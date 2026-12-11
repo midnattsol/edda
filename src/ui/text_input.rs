@@ -10,7 +10,22 @@ use gpui::{
 
 use crate::theme::Theme;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextInputOutcome {
+    Ignored,
+    /// Cursor, selection, or clipboard was updated without changing `text`.
+    Updated,
+    /// `text` was modified.
+    TextChanged,
+}
+
+impl TextInputOutcome {
+    pub fn is_handled(self) -> bool {
+        self != Self::Ignored
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TextInput {
     pub text: String,
     /// Cursor position in Unicode scalar values (`0..=char_len`).
@@ -125,9 +140,34 @@ impl TextInput {
         i
     }
 
+    pub fn clear(&mut self) -> bool {
+        if self.text.is_empty() && self.cursor == 0 && self.anchor.is_none() {
+            return false;
+        }
+        let changed = !self.text.is_empty();
+        self.text.clear();
+        self.cursor = 0;
+        self.anchor = None;
+        changed
+    }
+
+    pub fn delete_prev_word(&mut self) -> bool {
+        if self.delete_selection() {
+            return true;
+        }
+        if self.cursor == 0 {
+            return false;
+        }
+        let target = self.prev_word_boundary(self.cursor);
+        let start = self.char_to_byte(target);
+        let end = self.char_to_byte(self.cursor);
+        self.text.replace_range(start..end, "");
+        self.cursor = target;
+        true
+    }
+
     /// Handles navigation, selection, deletion, clipboard, and character input.
-    /// Returns `true` if the event was handled.
-    pub fn handle_key<T>(&mut self, event: &KeyDownEvent, cx: &mut Context<T>) -> bool {
+    pub fn handle_key<T>(&mut self, event: &KeyDownEvent, cx: &mut Context<T>) -> TextInputOutcome {
         let ks = &event.keystroke;
         let ctrl = ks.modifiers.control;
         let shift = ks.modifiers.shift;
@@ -136,109 +176,145 @@ impl TextInput {
 
         if ctrl && !alt && !platform {
             match ks.key.as_str() {
-                "a" => {
+                "a" if !shift => {
                     let len = self.char_len();
                     self.anchor = if len > 0 { Some(0) } else { None };
                     self.cursor = len;
-                    return true;
+                    return TextInputOutcome::Updated;
                 }
                 "c" => {
                     if let Some(sel) = self.selected_str() {
                         cx.write_to_clipboard(ClipboardItem::new_string(sel.to_owned()));
                     }
-                    return true;
+                    return TextInputOutcome::Updated;
                 }
-                "x" => {
+                "x" if !shift => {
                     if let Some(sel) = self.selected_str() {
                         cx.write_to_clipboard(ClipboardItem::new_string(sel.to_owned()));
                         self.delete_selection();
+                        return TextInputOutcome::TextChanged;
                     }
-                    return true;
+                    return TextInputOutcome::Updated;
                 }
                 "v" => {
                     if let Some(item) = cx.read_from_clipboard()
                         && let Some(clip) = item.text()
                     {
-                        let single_line = clip.replace(['\r', '\n'], " ");
-                        self.insert_str(&single_line);
+                        let single_line = sanitize_single_line(&clip);
+                        if !single_line.is_empty() {
+                            self.insert_str(&single_line);
+                            return TextInputOutcome::TextChanged;
+                        }
                     }
-                    return true;
+                    return TextInputOutcome::Updated;
                 }
-                "u" => {
-                    self.text.clear();
-                    self.cursor = 0;
-                    self.anchor = None;
-                    return true;
+                "u" if !shift => {
+                    return if self.clear() {
+                        TextInputOutcome::TextChanged
+                    } else {
+                        TextInputOutcome::Updated
+                    };
+                }
+                "w" if !shift => {
+                    return if self.delete_prev_word() {
+                        TextInputOutcome::TextChanged
+                    } else {
+                        TextInputOutcome::Updated
+                    };
                 }
                 _ => {}
             }
         }
 
-        match ks.key.as_str() {
-            "left" => {
-                if !shift && !ctrl && let Some(range) = self.selection_chars() {
-                    self.move_cursor(range.start, false);
-                } else {
-                    let next = if ctrl {
-                        self.prev_word_boundary(self.cursor)
+        if !alt && !platform {
+            match ks.key.as_str() {
+                "left" => {
+                    if !shift
+                        && !ctrl
+                        && let Some(range) = self.selection_chars()
+                    {
+                        self.move_cursor(range.start, false);
                     } else {
-                        self.cursor.saturating_sub(1)
-                    };
-                    self.move_cursor(next, shift);
+                        let next = if ctrl {
+                            self.prev_word_boundary(self.cursor)
+                        } else {
+                            self.cursor.saturating_sub(1)
+                        };
+                        self.move_cursor(next, shift);
+                    }
+                    return TextInputOutcome::Updated;
                 }
-                return true;
-            }
-            "right" => {
-                if !shift && !ctrl && let Some(range) = self.selection_chars() {
-                    self.move_cursor(range.end, false);
-                } else {
-                    let next = if ctrl {
-                        self.next_word_boundary(self.cursor)
+                "right" => {
+                    if !shift
+                        && !ctrl
+                        && let Some(range) = self.selection_chars()
+                    {
+                        self.move_cursor(range.end, false);
                     } else {
-                        (self.cursor + 1).min(self.char_len())
-                    };
-                    self.move_cursor(next, shift);
+                        let next = if ctrl {
+                            self.next_word_boundary(self.cursor)
+                        } else {
+                            (self.cursor + 1).min(self.char_len())
+                        };
+                        self.move_cursor(next, shift);
+                    }
+                    return TextInputOutcome::Updated;
                 }
-                return true;
-            }
-            "home" => {
-                self.move_cursor(0, shift);
-                return true;
-            }
-            "end" => {
-                let len = self.char_len();
-                self.move_cursor(len, shift);
-                return true;
-            }
-            "backspace" => {
-                if !self.delete_selection() && self.cursor > 0 {
-                    let target = if ctrl {
-                        self.prev_word_boundary(self.cursor)
+                "home" => {
+                    self.move_cursor(0, shift);
+                    return TextInputOutcome::Updated;
+                }
+                "end" => {
+                    let len = self.char_len();
+                    self.move_cursor(len, shift);
+                    return TextInputOutcome::Updated;
+                }
+                "backspace" => {
+                    let changed = if ctrl {
+                        self.delete_prev_word()
+                    } else if self.delete_selection() {
+                        true
+                    } else if self.cursor > 0 {
+                        let target = self.cursor - 1;
+                        let start = self.char_to_byte(target);
+                        let end = self.char_to_byte(self.cursor);
+                        self.text.replace_range(start..end, "");
+                        self.cursor = target;
+                        true
                     } else {
-                        self.cursor - 1
+                        false
                     };
-                    let start = self.char_to_byte(target);
-                    let end = self.char_to_byte(self.cursor);
-                    self.text.replace_range(start..end, "");
-                    self.cursor = target;
-                }
-                return true;
-            }
-            "delete" => {
-                let len = self.char_len();
-                if !self.delete_selection() && self.cursor < len {
-                    let target = if ctrl {
-                        self.next_word_boundary(self.cursor)
+                    return if changed {
+                        TextInputOutcome::TextChanged
                     } else {
-                        self.cursor + 1
+                        TextInputOutcome::Updated
                     };
-                    let start = self.char_to_byte(self.cursor);
-                    let end = self.char_to_byte(target);
-                    self.text.replace_range(start..end, "");
                 }
-                return true;
+                "delete" => {
+                    let len = self.char_len();
+                    let changed = if self.delete_selection() {
+                        true
+                    } else if self.cursor < len {
+                        let target = if ctrl {
+                            self.next_word_boundary(self.cursor)
+                        } else {
+                            self.cursor + 1
+                        };
+                        let start = self.char_to_byte(self.cursor);
+                        let end = self.char_to_byte(target);
+                        self.text.replace_range(start..end, "");
+                        true
+                    } else {
+                        false
+                    };
+                    return if changed {
+                        TextInputOutcome::TextChanged
+                    } else {
+                        TextInputOutcome::Updated
+                    };
+                }
+                _ => {}
             }
-            _ => {}
         }
 
         if let Some(ch) = &ks.key_char
@@ -248,14 +324,20 @@ impl TextInput {
             && !platform
         {
             self.insert_str(ch);
-            return true;
+            return TextInputOutcome::TextChanged;
         }
-        false
+        TextInputOutcome::Ignored
     }
 
-    /// Renders the input as a zero-shift flex row with a crisp 1.5px caret (`0px` layout width)
-    /// and theme-matched selection highlight, so moving the cursor never shifts characters.
+    /// Renders the input centered with a zero-width 1.5px caret and selection highlight
+    /// (used for inline tab and tab-group renaming).
     pub fn render(&self, t: Theme) -> Div {
+        self.render_styled(None, true, t)
+    }
+
+    /// Renders the input with optional placeholder text and alignment (`centered: false` for
+    /// left-aligned search / palette / history inputs).
+    pub fn render_styled(&self, placeholder: Option<&str>, centered: bool, t: Theme) -> Div {
         let cursor_byte = self.char_to_byte(self.cursor);
         let before = &self.text[..cursor_byte];
         let after = &self.text[cursor_byte..];
@@ -303,11 +385,23 @@ impl TextInput {
                 .bg(t.accent_hsla()),
         );
 
-        let mut row = div()
-            .flex()
-            .items_center()
-            .justify_center()
-            .whitespace_nowrap();
+        let mut row = div().flex().items_center().whitespace_nowrap();
+        row = if centered {
+            row.justify_center()
+        } else {
+            row.justify_start()
+        };
+
+        if self.text.is_empty()
+            && let Some(ph) = placeholder
+        {
+            return row.child(caret).child(
+                div()
+                    .text_color(t.muted_hsla())
+                    .child(SharedString::from(ph.to_owned())),
+            );
+        }
+
         if !before.is_empty() {
             row = row.child(make_part(before, before_sel));
         }
@@ -317,6 +411,26 @@ impl TextInput {
         }
         row
     }
+}
+
+/// Flattens multi-line clipboard text into a single line safe for inline inputs.
+pub fn sanitize_single_line(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push(' ');
+            }
+            '\n' | '\t' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 #[inline]
@@ -356,5 +470,25 @@ mod tests {
         assert_eq!(input.text, "dev");
         assert_eq!(input.cursor, 3);
         assert!(input.selection_chars().is_none());
+    }
+
+    #[test]
+    fn delete_prev_word_and_clear_utf8() {
+        let mut input = TextInput::new("cargo test --offline", false);
+        assert!(input.delete_prev_word());
+        assert_eq!(input.text, "cargo test --");
+        assert!(input.delete_prev_word());
+        assert_eq!(input.text, "cargo ");
+        assert!(input.clear());
+        assert_eq!(input.text, "");
+        assert!(!input.clear());
+    }
+
+    #[test]
+    fn sanitize_single_line_collapses_crlf_and_strips_control() {
+        assert_eq!(
+            sanitize_single_line("line1\r\nline2\t\x1b[31mred\n"),
+            "line1 line2 [31mred "
+        );
     }
 }

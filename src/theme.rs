@@ -331,7 +331,7 @@ fn ensure_contrast_rgb(fg_hex: u32, bg_hex: u32, min_ratio: f32) -> u32 {
             return pack_rgb(ur, ug, ub);
         }
     }
-    if lighten { 0xFFFFFF } else { 0x11111B }
+    if lighten { 0xFFFFFF } else { 0x000000 }
 }
 
 fn contrast_ratio(l1: f32, l2: f32) -> f32 {
@@ -343,20 +343,14 @@ fn to_u8(c: f32) -> u8 {
     (c.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
+/// Converts xterm-256 color cube indices (`16..=231`) to packed `0xRRGGBB`.
 fn xterm_256_hex(code: u8) -> u32 {
-    if code < 16 {
-        return THEMES[0].ansi[usize::from(code)];
-    }
-    if code < 232 {
-        let idx = code - 16;
-        let r = idx / 36;
-        let g = (idx % 36) / 6;
-        let b = idx % 6;
-        let level = |v: u8| if v == 0 { 0u32 } else { 55 + u32::from(v) * 40 };
-        return (level(r) << 16) | (level(g) << 8) | level(b);
-    }
-    let gray = 8 + u32::from(code - 232) * 10;
-    (gray << 16) | (gray << 8) | gray
+    let idx = code.saturating_sub(16);
+    let r = idx / 36;
+    let g = (idx % 36) / 6;
+    let b = idx % 6;
+    let level = |v: u8| if v == 0 { 0u32 } else { 55 + u32::from(v) * 40 };
+    (level(r) << 16) | (level(g) << 8) | level(b)
 }
 
 #[cfg(test)]
@@ -413,5 +407,22 @@ mod tests {
                 theme.id
             );
         }
+    }
+
+    #[test]
+    fn mid_luminance_bg_dark_fallback_meets_wcag_aa() {
+        // #777777 has relative luminance ~0.184 (just above 0.179 threshold).
+        let bg = 0x777777;
+        let safe_fg = ensure_contrast_rgb(0x808080, bg, MIN_CONTRAST_RATIO_EXPLICIT_BG);
+        let (fr, fg, fb) = unpack_rgb(safe_fg);
+        let (br, bg_g, bb) = unpack_rgb(bg);
+        let ratio = contrast_ratio(
+            rel_luminance_u8(fr, fg, fb),
+            rel_luminance_u8(br, bg_g, bb),
+        );
+        assert!(
+            ratio >= MIN_CONTRAST_RATIO_EXPLICIT_BG,
+            "expected >= 4.5 on mid-luminance bg, got {ratio} (fg=#{safe_fg:06x})"
+        );
     }
 }

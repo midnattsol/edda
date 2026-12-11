@@ -5,18 +5,20 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
     BoxShadow, Context, FontWeight, HighlightStyle, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, ScrollDelta, ScrollEvent, SharedString, Styled, StyledText, div, hsla, point, px,
+    ParentElement, ScrollEvent, SharedString, Styled, StyledText, div, hsla, point, px,
 };
 
 use crate::app::EddaApp;
 use crate::history::{HistoryEntry, HistoryMatch, filter_history, load_shell_history};
 use crate::theme::Theme;
+use crate::ui::scroll_delta_steps;
+use crate::ui::text_input::TextInput;
 
 const MAX_VISIBLE_ROWS: usize = 12;
 const MAX_DISPLAY_CHARS: usize = 96;
 
 pub struct HistoryOverlayState {
-    pub query: String,
+    pub input: TextInput,
     pub selected: usize,
     pub entries: Vec<HistoryEntry>,
     pub matches: Vec<HistoryMatch>,
@@ -27,33 +29,15 @@ impl HistoryOverlayState {
         let entries = load_shell_history();
         let matches = filter_history(&entries, "");
         Self {
-            query: String::new(),
+            input: TextInput::default(),
             selected: 0,
             entries,
             matches,
         }
     }
 
-    pub fn push_query(&mut self, text: &str) {
-        self.query.push_str(text);
-        self.refilter();
-    }
-
-    pub fn pop_query(&mut self) {
-        if self.query.pop().is_some() {
-            self.refilter();
-        }
-    }
-
-    pub fn clear_query(&mut self) {
-        if !self.query.is_empty() {
-            self.query.clear();
-            self.refilter();
-        }
-    }
-
-    fn refilter(&mut self) {
-        self.matches = filter_history(&self.entries, &self.query);
+    pub fn refilter(&mut self) {
+        self.matches = filter_history(&self.entries, &self.input.text);
         self.selected = 0;
     }
 
@@ -175,7 +159,7 @@ pub fn render(
     let total_entries = state.entries.len();
     let matched_count = state.matches.len();
     let selected = state.selected.min(matched_count.saturating_sub(1));
-    let mono_font: SharedString = app.config.font.family.clone().into();
+    let mono_font = app.font_family.clone();
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -187,12 +171,6 @@ pub fn render(
         0
     };
     let window_end = (window_start + MAX_VISIBLE_ROWS).min(matched_count);
-
-    let query_display = if state.query.is_empty() {
-        "Buscar en historial...".to_owned()
-    } else {
-        format!("{}│", state.query)
-    };
 
     let count_badge = format!("{matched_count}/{total_entries}");
 
@@ -317,12 +295,10 @@ pub fn render(
         .flex_col()
         .gap(px(8.0))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
             cx.stop_propagation();
-            let delta = match event.delta {
-                ScrollDelta::Lines(pt) => -pt.y.round() as isize,
-                ScrollDelta::Pixels(pt) => -(f32::from(pt.y) / 24.0).round() as isize,
-            };
+            let delta = scroll_delta_steps(event.delta);
             if delta != 0
                 && let Some(st) = this.history.as_mut()
                 && st.move_selection(delta, false)
@@ -344,17 +320,14 @@ pub fn render(
                 .gap(px(8.0))
                 .child(
                     div()
+                        .flex_1()
                         .min_w_0()
                         .overflow_hidden()
                         .font_family(mono_font.clone())
                         .text_size(px(13.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(if state.query.is_empty() {
-                            t.muted_hsla()
-                        } else {
-                            t.fg_hsla()
-                        })
-                        .child(SharedString::from(query_display)),
+                        .text_color(t.fg_hsla())
+                        .child(state.input.render_styled(Some("Buscar en historial..."), false, t)),
                 )
                 .child(
                     div()
@@ -397,5 +370,14 @@ pub fn render(
                 cx.notify();
             }),
         )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _, window, cx| {
+                this.history = None;
+                window.focus(&this.focus, cx);
+                cx.notify();
+            }),
+        )
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .child(modal)
 }

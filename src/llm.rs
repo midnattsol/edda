@@ -18,6 +18,11 @@ struct CountingReplacer<'a> {
 
 impl Replacer for CountingReplacer<'_> {
     fn replace_append(&mut self, caps: &Captures<'_>, dst: &mut String) {
+        let matched = caps.get(0).map_or("", |m| m.as_str());
+        if matched.contains("[REDACTED") {
+            dst.push_str(matched);
+            return;
+        }
         *self.count += 1;
         self.replacement.replace_append(caps, dst);
     }
@@ -122,12 +127,17 @@ mod tests {
                       ghp_abcdefghijklmnopqrstuvwxyz123456\n\
                       Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature1234567890";
         let (out, count) = redact_secrets(sample);
-        assert!(count >= 4, "expected >= 4 redactions, got {count}");
+        assert_eq!(count, 4, "expected exact 4 redactions without double-counting");
+        assert!(out.contains("OPENAI_API_KEY=[REDACTED_API_KEY]"));
         assert!(!out.contains("1234567890abcdefghijklmno"));
         assert!(!out.contains("supersecret99"));
         assert!(!out.contains("ghp_abcdef"));
         assert!(!out.contains("signature1234567890"));
         assert!(out.contains("postgres://admin:[REDACTED]@localhost:5432/app"));
+        // Already-redacted text must be idempotent (0 additional redactions).
+        let (out2, count2) = redact_secrets(&out);
+        assert_eq!(count2, 0);
+        assert_eq!(out2, out);
     }
 
     #[test]

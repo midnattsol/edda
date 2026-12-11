@@ -8,29 +8,25 @@ use gpui::{
 use crate::app::{EddaApp, TITLEBAR_HEIGHT};
 use crate::pty::SearchMatch;
 use crate::theme::Theme;
+use crate::ui::text_input::TextInput;
 
 type SearchNavAction = Box<dyn Fn(&mut EddaApp, &mut Context<EddaApp>)>;
 
 #[derive(Debug, Clone, Default)]
 pub struct SearchState {
-    pub query: String,
+    pub input: TextInput,
     pub matches: Vec<SearchMatch>,
     pub current: usize,
 }
 
 pub fn render(state: &SearchState, t: Theme, cx: &mut Context<EddaApp>) -> impl IntoElement {
-    let count_label = if state.query.is_empty() {
+    let query_empty = state.input.text.is_empty();
+    let count_label = if query_empty {
         "Escribe para buscar".to_owned()
     } else if state.matches.is_empty() {
         "0/0".to_owned()
     } else {
         format!("{}/{}", state.current + 1, state.matches.len())
-    };
-
-    let query_display = if state.query.is_empty() {
-        "Buscar en scrollback...".to_owned()
-    } else {
-        format!("{}│", state.query)
     };
 
     let nav_btn = |id: &'static str, glyph: &'static str, on_click: SearchNavAction| {
@@ -79,26 +75,22 @@ pub fn render(state: &SearchState, t: Theme, cx: &mut Context<EddaApp>) -> impl 
         .items_center()
         .gap(px(8.0))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .overflow_hidden()
-                .whitespace_nowrap()
                 .text_size(px(13.0))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(if state.query.is_empty() {
-                    t.muted_hsla()
-                } else {
-                    t.fg_hsla()
-                })
-                .child(SharedString::from(query_display)),
+                .text_color(t.fg_hsla())
+                .child(state.input.render_styled(Some("Buscar en scrollback..."), false, t)),
         )
         .child(
             div()
                 .flex_shrink_0()
                 .text_size(px(11.0))
-                .text_color(if !state.query.is_empty() && state.matches.is_empty() {
+                .text_color(if !query_empty && state.matches.is_empty() {
                     t.danger_hsla()
                 } else {
                     t.muted_hsla()

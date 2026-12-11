@@ -90,7 +90,9 @@ impl PaneNode {
                 ..
             } => {
                 if *id == target_split {
-                    *ratio = new_ratio.clamp(0.15, 0.85);
+                    if new_ratio.is_finite() {
+                        *ratio = new_ratio.clamp(0.15, 0.85);
+                    }
                     return true;
                 }
                 first.set_ratio(target_split, new_ratio)

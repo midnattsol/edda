@@ -13,7 +13,7 @@ use crate::app::{
 };
 use crate::pane::SplitAxis;
 use crate::theme::Theme;
-use crate::ui::context_menu::{ContextMenuState, ContextMenuTarget};
+use crate::ui::context_menu::ContextMenuTarget;
 
 #[derive(Clone, Copy)]
 struct TabDrag(usize);
@@ -49,8 +49,12 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
         .overflow_x_scroll();
 
     let mut prev_group: Option<TabGroupId> = None;
+    let mut waiting_count = 0usize;
 
     for (idx, tab) in app.tabs.iter().enumerate() {
+        if idx != app.active_tab && tab.needs_attention {
+            waiting_count += 1;
+        }
         let group_info = tab.group_id.and_then(|gid| app.tab_group(gid));
 
         // Emit Chrome-style group header pill once at the start of each contiguous group.
@@ -68,7 +72,10 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
             let mut count = 0usize;
             let mut any_attention = false;
             let mut any_working = false;
-            for tb in app.tabs.iter().filter(|tb| tb.group_id == Some(gid)) {
+            for tb in app.tabs[idx..]
+                .iter()
+                .take_while(|tb| tb.group_id == Some(gid))
+            {
                 count += 1;
                 if tb.needs_attention {
                     any_attention = true;
@@ -128,12 +135,11 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
                     MouseButton::Right,
                     cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
-                        this.commit_rename(cx);
-                        this.context_menu = Some(ContextMenuState {
-                            target: ContextMenuTarget::TabGroup(gid),
-                            position: event.position,
-                        });
-                        cx.notify();
+                        this.open_context_menu(
+                            ContextMenuTarget::TabGroup(gid),
+                            event.position,
+                            cx,
+                        );
                     }),
                 );
 
@@ -228,7 +234,10 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
         }
 
         let active = idx == app.active_tab;
-        let next_is_active = idx + 1 == app.active_tab;
+        let next_is_active = idx + 1 == app.active_tab
+            && app.tabs.get(idx + 1).is_some_and(|next| {
+                next.group_id == tab.group_id && !app.is_tab_collapsed(idx + 1)
+            });
         let pane_count = tab.root.leaf_count();
         let renaming_tab_input = app
             .renaming
@@ -242,13 +251,13 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
             .as_deref()
             .or_else(|| app.snapshots.get(&tab.focused_pane).map(|s| s.title.as_str()))
             .unwrap_or("shell");
-        let label = if pane_count > 1 {
-            format!("{base_title} · {pane_count}")
+        let label: SharedString = if pane_count > 1 {
+            SharedString::from(format!("{base_title} · {pane_count}"))
         } else {
-            base_title.to_owned()
+            SharedString::from(base_title.to_owned())
         };
 
-        let drag_label = SharedString::from(label.clone());
+        let drag_label = label.clone();
         let mut tab_el = div()
             .id(("edda-tab", tab.id))
             .h_full()
@@ -271,6 +280,10 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    if is_renaming {
+                        cx.stop_propagation();
+                        return;
+                    }
                     if event.click_count == 2 {
                         this.start_tab_rename(idx, cx);
                     } else {
@@ -289,12 +302,7 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
-                    this.commit_rename(cx);
-                    this.context_menu = Some(ContextMenuState {
-                        target: ContextMenuTarget::Tab(idx),
-                        position: event.position,
-                    });
-                    cx.notify();
+                    this.open_context_menu(ContextMenuTarget::Tab(idx), event.position, cx);
                 }),
             );
 
@@ -352,7 +360,7 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
             if let Some(input) = renaming_tab_input {
                 el.child(input.render(t))
             } else {
-                el.child(SharedString::from(label))
+                el.child(label)
             }
         };
 
@@ -508,12 +516,6 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
         );
 
     // Status pills (Agent Radar / Broadcast / Zoom) shown only when active
-    let waiting_count = app
-        .tabs
-        .iter()
-        .enumerate()
-        .filter(|(i, tb)| *i != app.active_tab && tb.needs_attention)
-        .count();
     let is_broadcast = app.broadcast != BroadcastMode::Off;
     let is_zoomed = app.tabs.get(app.active_tab).is_some_and(|tb| tb.zoomed);
 

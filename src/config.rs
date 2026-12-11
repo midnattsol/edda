@@ -189,8 +189,8 @@ impl EddaConfig {
     pub fn load_window_size(&self) -> (f32, f32) {
         if let Some(st) = Self::load_state() {
             return (
-                st.width.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH),
-                st.height.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT),
+                clamp_finite(st.width, MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH, self.window.width),
+                clamp_finite(st.height, MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT, self.window.height),
             );
         }
         (self.window.width, self.window.height)
@@ -204,7 +204,11 @@ impl EddaConfig {
     }
 
     pub fn save_window_size(width: f32, height: f32) {
-        if width < MIN_WINDOW_WIDTH || height < MIN_WINDOW_HEIGHT {
+        if !width.is_finite()
+            || !height.is_finite()
+            || width < MIN_WINDOW_WIDTH
+            || height < MIN_WINDOW_HEIGHT
+        {
             return;
         }
         let mut st = Self::load_state().unwrap_or_default();
@@ -248,16 +252,35 @@ impl EddaConfig {
     }
 
     fn clamp(&mut self) {
-        self.font.size = self.font.size.clamp(8.0, 40.0);
-        self.font.line_height = self.font.line_height.clamp(0.9, 2.0);
+        let def_font = FontConfig::default();
+        let def_win = WindowConfig::default();
+        self.font.size = clamp_finite(self.font.size, 8.0, 40.0, def_font.size);
+        self.font.line_height =
+            clamp_finite(self.font.line_height, 0.9, 2.0, def_font.line_height);
         self.terminal.scrollback_lines = self.terminal.scrollback_lines.clamp(100, 100_000);
-        self.window.padding_x = self.window.padding_x.clamp(0.0, 64.0);
-        self.window.padding_y = self.window.padding_y.clamp(0.0, 64.0);
-        self.window.width = self.window.width.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH);
-        self.window.height = self
-            .window
-            .height
-            .clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT);
+        self.window.padding_x = clamp_finite(self.window.padding_x, 0.0, 64.0, def_win.padding_x);
+        self.window.padding_y = clamp_finite(self.window.padding_y, 0.0, 64.0, def_win.padding_y);
+        self.window.width = clamp_finite(
+            self.window.width,
+            MIN_WINDOW_WIDTH,
+            MAX_WINDOW_WIDTH,
+            def_win.width,
+        );
+        self.window.height = clamp_finite(
+            self.window.height,
+            MIN_WINDOW_HEIGHT,
+            MAX_WINDOW_HEIGHT,
+            def_win.height,
+        );
+    }
+}
+
+#[inline]
+fn clamp_finite(val: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if val.is_finite() {
+        val.clamp(min, max)
+    } else {
+        fallback
     }
 }
 
@@ -318,6 +341,10 @@ pub fn matches_shortcut(event: &KeyDownEvent, spec: &str) -> bool {
         }
     }
 
+    if want_key.is_none() && spec.ends_with('+') {
+        want_key = Some("+");
+    }
+
     let Some(expected_key) = want_key else {
         return false;
     };
@@ -334,8 +361,10 @@ pub fn matches_shortcut(event: &KeyDownEvent, spec: &str) -> bool {
     if ks.key.eq_ignore_ascii_case(expected_key) {
         return true;
     }
-    // Handle shifted punctuation aliases like "," vs "<" on some layouts.
-    expected_key == "," && (ks.key.eq_ignore_ascii_case("comma") || ks.key == "<")
+    // Handle shifted punctuation aliases like "," vs "<" and "+" vs "plus".
+    (expected_key == "," && (ks.key.eq_ignore_ascii_case("comma") || ks.key == "<"))
+        || (expected_key == "+" && ks.key.eq_ignore_ascii_case("plus"))
+        || (expected_key.eq_ignore_ascii_case("plus") && ks.key == "+")
 }
 
 #[cfg(test)]
@@ -405,5 +434,22 @@ mod tests {
             &shifted_comma,
             &parsed.keybindings.reload_config
         ));
+
+        let ctrl_plus = mk(
+            "+",
+            Modifiers {
+                control: true,
+                ..Default::default()
+            },
+        );
+        assert!(matches_shortcut(&ctrl_plus, "ctrl++"));
+        assert!(matches_shortcut(&ctrl_plus, "ctrl+plus"));
+
+        let mut nan_cfg = EddaConfig::default();
+        nan_cfg.font.size = f32::NAN;
+        nan_cfg.window.width = f32::INFINITY;
+        nan_cfg.clamp();
+        assert_eq!(nan_cfg.font.size, FontConfig::default().size);
+        assert_eq!(nan_cfg.window.width, WindowConfig::default().width);
     }
 }

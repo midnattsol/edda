@@ -38,16 +38,34 @@ pub fn render(
 ) -> impl IntoElement {
     let vp = window.viewport_size();
     let (menu_w, menu_h) = match menu.target {
-        ContextMenuTarget::Pane(_) => (290.0f32, 548.0f32),
-        ContextMenuTarget::Tab(_) => (240.0f32, 260.0f32),
-        ContextMenuTarget::TabGroup(_) => (240.0f32, 260.0f32),
+        ContextMenuTarget::Pane(_) => (290.0f32, 556.0f32),
+        ContextMenuTarget::Tab(tab_idx) => {
+            let Some(tab) = app.tabs.get(tab_idx) else {
+                return div().id("edda-context-backdrop");
+            };
+            let other_groups = app
+                .tab_groups
+                .iter()
+                .filter(|g| Some(g.id) != tab.group_id)
+                .count();
+            let leave_row = usize::from(tab.group_id.is_some());
+            // 3 base items (new group, rename, close) + other groups + optional leave + 1 divider + padding
+            let rows = 3 + other_groups + leave_row;
+            (240.0f32, 12.0 + rows as f32 * 33.0 + 11.0)
+        }
+        ContextMenuTarget::TabGroup(group_id) => {
+            if app.tab_group(group_id).is_none() {
+                return div().id("edda-context-backdrop");
+            }
+            (240.0f32, 236.0f32)
+        }
     };
     let max_x = (f32::from(vp.width) - menu_w - 10.0).max(10.0);
     let max_y = (f32::from(vp.height) - menu_h - 10.0).max(TITLEBAR_HEIGHT + 6.0);
     let x = f32::from(menu.position.x).clamp(10.0, max_x);
     let y = f32::from(menu.position.y).clamp(TITLEBAR_HEIGHT + 4.0, max_y);
 
-    let mono_font: SharedString = app.config.font.family.clone().into();
+    let mono_font = app.font_family.clone();
     let divider = || {
         div()
             .my(px(5.0))
@@ -632,17 +650,20 @@ pub fn render(
         .inset_0()
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
+            cx.listener(|this, _, window, cx| {
                 this.context_menu = None;
+                window.focus(&this.focus, cx);
                 cx.notify();
             }),
         )
         .on_mouse_down(
             MouseButton::Right,
-            cx.listener(|this, _, _, cx| {
+            cx.listener(|this, _, window, cx| {
                 this.context_menu = None;
+                window.focus(&this.focus, cx);
                 cx.notify();
             }),
         )
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .child(popup)
 }

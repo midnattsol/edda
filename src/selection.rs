@@ -57,14 +57,23 @@ impl TextSelection {
             }
             let row_start = out.len();
             let mut col = 0usize;
+            let mut prev_included = false;
             for span in &line.spans {
                 for ch in span.text.chars() {
                     let w = ch.width().unwrap_or(1);
+                    if w == 0 {
+                        if prev_included {
+                            out.push(ch);
+                        }
+                        continue;
+                    }
                     let in_start = row > sr || col >= sc;
                     let in_end = row < er || col < ec;
-                    if in_start && in_end {
+                    let include = in_start && in_end;
+                    if include {
                         out.push(ch);
                     }
+                    prev_included = include;
                     col += w;
                 }
             }
@@ -87,10 +96,7 @@ pub fn word_bounds_at(line: &str, target_col: usize) -> Option<(usize, usize)> {
     if chars.is_empty() {
         return None;
     }
-    let idx = chars
-        .iter()
-        .position(|&(c, w, _)| c + w > target_col)
-        .unwrap_or(chars.len() - 1);
+    let idx = chars.iter().position(|&(c, w, _)| c + w > target_col)?;
     let is_word = |ch: char| !ch.is_whitespace();
     if !is_word(chars[idx].2) {
         return None;
@@ -143,12 +149,14 @@ mod tests {
     fn word_bounds_finds_non_whitespace_span() {
         assert_eq!(word_bounds_at("cargo build --release", 7), Some((6, 11)));
         assert_eq!(word_bounds_at("cargo build", 5), None);
+        // Clicking past the end of a trimmed line must not select the last word.
+        assert_eq!(word_bounds_at("cargo build", 20), None);
         // Second cell of wide CJK character still selects the word.
         assert_eq!(word_bounds_at("a中b x", 2), Some((0, 4)));
     }
 
     #[test]
-    fn extract_text_handles_empty_and_multiline_selections() {
+    fn extract_text_handles_empty_multiline_and_combining_marks() {
         let empty = snap_with_lines(&[]);
         let sel = TextSelection {
             pane_id: PaneId(1),
@@ -166,5 +174,22 @@ mod tests {
             dragging: false,
         };
         assert_eq!(multi.extract_text(&snap).as_deref(), Some("world\nsecond"));
+
+        // Zero-width combining acute on 'e' stays attached to col 0 and does not leak to col 1.
+        let combining = snap_with_lines(&["e\u{0301}x"]);
+        let first_cell = TextSelection {
+            pane_id: PaneId(1),
+            anchor: (0, 0),
+            head: (0, 1),
+            dragging: false,
+        };
+        assert_eq!(first_cell.extract_text(&combining).as_deref(), Some("e\u{0301}"));
+        let second_cell = TextSelection {
+            pane_id: PaneId(1),
+            anchor: (0, 1),
+            head: (0, 2),
+            dragging: false,
+        };
+        assert_eq!(second_cell.extract_text(&combining).as_deref(), Some("x"));
     }
 }

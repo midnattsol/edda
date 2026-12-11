@@ -16,7 +16,7 @@ use crate::pane::{PaneId, PaneNode, SplitAxis};
 use crate::pty::{SearchMatch, TermLine};
 use crate::selection::{TextSelection, word_bounds_at};
 use crate::theme::Theme;
-use crate::ui::context_menu::{ContextMenuState, ContextMenuTarget};
+use crate::ui::context_menu::ContextMenuTarget;
 
 pub fn render_pane_node(
     app: &EddaApp,
@@ -194,7 +194,7 @@ fn render_terminal_pane(
     cx: &mut Context<EddaApp>,
 ) -> impl IntoElement {
     let line_h = app.line_height_px();
-    let font_family: SharedString = app.config.font.family.clone().into();
+    let font_family = app.font_family.clone();
     let snap = app.snapshots.get(&pane_id);
     let active_sel = app.selection.filter(|s| s.pane_id == pane_id);
 
@@ -362,11 +362,7 @@ fn render_terminal_pane(
                 {
                     return;
                 }
-                this.context_menu = Some(ContextMenuState {
-                    target: ContextMenuTarget::Pane(pane_id),
-                    position: event.position,
-                });
-                cx.notify();
+                this.open_context_menu(ContextMenuTarget::Pane(pane_id), event.position, cx);
             }),
         )
         .on_mouse_down(

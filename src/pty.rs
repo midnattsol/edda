@@ -25,6 +25,7 @@ use rio_vt::crosswords::{Crosswords, CrosswordsSize, Mode};
 use rio_vt::event::{EventListener, RioEvent, WindowId};
 use rio_vt::performer::handler::Processor;
 use smallvec::smallvec;
+use unicode_width::UnicodeWidthChar;
 
 use crate::theme::TermColor;
 
@@ -41,6 +42,8 @@ const WORKING_WINDOW_MS: u64 = 600;
 const MIN_WORKING_BURST_MS: u64 = 300;
 /// Minimum sustained activity before going quiet triggers "needs attention" on background tabs.
 const SUBSTANTIAL_WORK_MS: u64 = 1_200;
+/// Short TTL for `/proc/.../children` checks inside `activity_state()` to avoid per-keystroke syscalls.
+const CHILD_CHECK_CACHE_MS: u64 = 150;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaneActivity {
@@ -117,6 +120,33 @@ struct SyncTiming {
     work_started_at: Option<Instant>,
     last_activity_at: Option<Instant>,
     substantial_work: bool,
+    cached_has_child: Option<(Instant, bool)>,
+}
+
+impl SyncTiming {
+    fn record_output(&mut self, now: Instant, bytes: usize) {
+        self.first_dirty_at.get_or_insert(now);
+        self.last_write_at = Some(now);
+        self.bytes_since_publish = self.bytes_since_publish.saturating_add(bytes);
+        let restart_burst = self.work_started_at.is_none()
+            || self.last_activity_at.is_none_or(|prev| {
+                now.duration_since(prev) > Duration::from_millis(WORKING_WINDOW_MS)
+            });
+        if restart_burst {
+            self.work_started_at = Some(now);
+            self.substantial_work = false;
+        } else if self.work_started_at.is_some_and(|start| {
+            now.duration_since(start) >= Duration::from_millis(SUBSTANTIAL_WORK_MS)
+        }) {
+            self.substantial_work = true;
+        }
+        self.last_activity_at = Some(now);
+    }
+
+    fn acknowledge(&mut self) {
+        self.substantial_work = false;
+        self.work_started_at = None;
+    }
 }
 
 /// Bridges `rio-vt` protocol events (`PtyWrite`, `UpdateGraphics`, `Bell`) to Edda.
@@ -209,7 +239,10 @@ pub struct PtySession {
     master: Mutex<Box<dyn MasterPty + Send>>,
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     last_size: (u16, u16, u16, u16),
-    shell_pid: Option<u32>,
+    #[cfg(target_os = "linux")]
+    proc_cwd_path: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    proc_children_path: Option<PathBuf>,
 }
 
 impl Drop for PtySession {
@@ -339,22 +372,7 @@ impl PtySession {
                             }
                             let now = Instant::now();
                             if let Ok(mut t) = timing_bg.lock() {
-                                t.first_dirty_at.get_or_insert(now);
-                                t.last_write_at = Some(now);
-                                t.bytes_since_publish = t.bytes_since_publish.saturating_add(n);
-                                if t.last_activity_at.is_none_or(|prev| {
-                                    now.duration_since(prev)
-                                        > Duration::from_millis(WORKING_WINDOW_MS)
-                                }) {
-                                    t.work_started_at = Some(now);
-                                    t.substantial_work = false;
-                                } else if t.work_started_at.is_some_and(|start| {
-                                    now.duration_since(start)
-                                        >= Duration::from_millis(SUBSTANTIAL_WORK_MS)
-                                }) {
-                                    t.substantial_work = true;
-                                }
-                                t.last_activity_at = Some(now);
+                                t.record_output(now, n);
                             }
                             dirty_bg.store(true, Ordering::Release);
                             let _ = wake_bg.try_send(());
@@ -369,6 +387,17 @@ impl PtySession {
             })
             .map_err(|e| format!("spawn reader thread failed: {e}"))?;
 
+        #[cfg(target_os = "linux")]
+        let (proc_cwd_path, proc_children_path) = match shell_pid {
+            Some(pid) => (
+                Some(PathBuf::from(format!("/proc/{pid}/cwd"))),
+                Some(PathBuf::from(format!("/proc/{pid}/task/{pid}/children"))),
+            ),
+            None => (None, None),
+        };
+        #[cfg(not(target_os = "linux"))]
+        let _ = shell_pid;
+
         Ok(Self {
             title,
             term,
@@ -382,7 +411,10 @@ impl PtySession {
             master: Mutex::new(pair.master),
             child,
             last_size: (cols, rows, cell_w, cell_h),
-            shell_pid,
+            #[cfg(target_os = "linux")]
+            proc_cwd_path,
+            #[cfg(target_os = "linux")]
+            proc_children_path,
         })
     }
 
@@ -416,7 +448,8 @@ impl PtySession {
         if self.exited.load(Ordering::Acquire) {
             return PaneActivity::Idle;
         }
-        let (elapsed, burst_dur, substantial) = {
+        let now = Instant::now();
+        let (elapsed, burst_dur, substantial, cached_child) = {
             let Ok(t) = self.timing.lock() else {
                 return PaneActivity::Idle;
             };
@@ -427,11 +460,35 @@ impl PtySession {
                 .work_started_at
                 .map(|start| last.saturating_duration_since(start))
                 .unwrap_or_default();
-            (last.elapsed(), burst_dur, t.substantial_work)
+            let cached_child = t
+                .cached_has_child
+                .filter(|(at, _)| {
+                    now.saturating_duration_since(*at)
+                        < Duration::from_millis(CHILD_CHECK_CACHE_MS)
+                })
+                .map(|(_, val)| val);
+            (
+                now.saturating_duration_since(last),
+                burst_dur,
+                t.substantial_work,
+                cached_child,
+            )
         };
         if elapsed < Duration::from_millis(WORKING_WINDOW_MS) {
-            if burst_dur >= Duration::from_millis(MIN_WORKING_BURST_MS) || self.has_running_child()
-            {
+            if burst_dur >= Duration::from_millis(MIN_WORKING_BURST_MS) {
+                return PaneActivity::Working;
+            }
+            let has_child = match cached_child {
+                Some(val) => val,
+                None => {
+                    let val = self.has_running_child();
+                    if let Ok(mut t) = self.timing.lock() {
+                        t.cached_has_child = Some((now, val));
+                    }
+                    val
+                }
+            };
+            if has_child {
                 PaneActivity::Working
             } else {
                 PaneActivity::Idle
@@ -446,8 +503,7 @@ impl PtySession {
     /// Resets the "needs attention" latch once the user focuses this pane/tab.
     pub fn acknowledge_attention(&self) {
         if let Ok(mut t) = self.timing.lock() {
-            t.substantial_work = false;
-            t.work_started_at = None;
+            t.acknowledge();
         }
         self.bell.store(false, Ordering::Release);
     }
@@ -534,7 +590,11 @@ impl PtySession {
         }
         let bracketed = self.lock_term().mode().contains(Mode::BRACKETED_PASTE);
         if bracketed {
-            let safe = text.replace("\x1b[201~", "");
+            let safe: std::borrow::Cow<'_, str> = if text.contains("\x1b[201~") {
+                std::borrow::Cow::Owned(text.replace("\x1b[201~", ""))
+            } else {
+                std::borrow::Cow::Borrowed(text)
+            };
             let mut buf = Vec::with_capacity(safe.len() + 12);
             buf.extend_from_slice(b"\x1b[200~");
             buf.extend_from_slice(safe.as_bytes());
@@ -736,9 +796,8 @@ impl PtySession {
             return false;
         }
         #[cfg(target_os = "linux")]
-        if let Some(pid) = self.shell_pid
-            && let Ok(children) =
-                std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+        if let Some(ref path) = self.proc_children_path
+            && let Ok(children) = std::fs::read_to_string(path)
         {
             return !children.trim().is_empty();
         }
@@ -747,8 +806,8 @@ impl PtySession {
 
     pub fn current_cwd(&self) -> Option<PathBuf> {
         #[cfg(target_os = "linux")]
-        if let Some(pid) = self.shell_pid {
-            return std::fs::read_link(format!("/proc/{pid}/cwd")).ok();
+        if let Some(ref path) = self.proc_cwd_path {
+            return std::fs::read_link(path).ok();
         }
         None
     }
@@ -780,7 +839,7 @@ impl PtySession {
         if q.is_empty() {
             return Vec::new();
         }
-        let q_chars = q.chars().count();
+        let q_width = display_width(&q);
         let guard = self.lock_term();
         let cols = guard.columns();
         let rows = guard.screen_lines();
@@ -795,7 +854,8 @@ impl PtySession {
             if buf.is_empty() {
                 continue;
             }
-            let haystack: &str = if buf.is_ascii() {
+            let is_ascii = buf.is_ascii();
+            let haystack: &str = if is_ascii {
                 buf.make_ascii_lowercase();
                 &buf
             } else {
@@ -809,19 +869,23 @@ impl PtySession {
             };
             let abs_row = base_abs + i64::from(line_i32);
             let mut search_from = 0usize;
-            let mut char_col = 0usize;
+            let mut cell_col = 0usize;
             while let Some(rel) = haystack[search_from..].find(&q) {
                 let byte_start = search_from + rel;
                 let byte_end = byte_start + q.len();
-                char_col += haystack[search_from..byte_start].chars().count();
-                let start_col = char_col;
-                let end_col = start_col + q_chars;
+                let start_col = if is_ascii {
+                    byte_start
+                } else {
+                    cell_col += display_width(&haystack[search_from..byte_start]);
+                    cell_col
+                };
+                let end_col = start_col + q_width;
                 matches.push(SearchMatch {
                     abs_row,
                     start_col,
                     end_col,
                 });
-                char_col = end_col;
+                cell_col = end_col;
                 search_from = byte_end;
             }
         }
@@ -851,7 +915,11 @@ impl PtySession {
 
     fn live_title(&self) -> String {
         self.current_cwd()
-            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .and_then(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .or_else(|| (p == Path::new("/")).then(|| "/".to_owned()))
+            })
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| self.title.clone())
     }
@@ -861,6 +929,10 @@ impl PtySession {
         let mut buf = String::new();
         {
             let guard = self.lock_term();
+            let cols = guard.columns();
+            if vis_row >= guard.screen_lines() || col >= cols {
+                return None;
+            }
             let offset = guard.display_offset() as i32;
             let line_idx = Line(vis_row as i32 - offset);
             if let Some(hl) = guard.cell_hyperlink(line_idx, Column(col)) {
@@ -869,7 +941,7 @@ impl PtySession {
                     return Some(uri.to_owned());
                 }
             }
-            extract_plain_line(&guard, line_idx, guard.columns(), &mut buf);
+            extract_plain_line(&guard, line_idx, cols, &mut buf);
         }
         find_url_at_col(&buf, col)
     }
@@ -1178,7 +1250,16 @@ fn map_color(color: AnsiColor) -> TermColor {
     }
 }
 
-/// Finds an `http://` or `https://` URL spanning character column `col` in `line`.
+#[inline]
+fn display_width(s: &str) -> usize {
+    if s.is_ascii() {
+        s.len()
+    } else {
+        s.chars().map(|c| c.width().unwrap_or(1)).sum()
+    }
+}
+
+/// Finds an `http://` or `https://` URL spanning display cell column `target_col` in `line`.
 pub fn find_url_at_col(line: &str, target_col: usize) -> Option<String> {
     let mut scan = 0usize;
     while scan < line.len() {
@@ -1200,9 +1281,10 @@ pub fn find_url_at_col(line: &str, target_col: usize) -> Option<String> {
             byte_len -= 1;
             candidate = &tail[..byte_len];
         }
-        let col_start = line[..byte_start].chars().count();
-        let col_end = col_start + candidate.chars().count();
-        if target_col >= col_start && target_col < col_end && candidate.len() > 8 {
+        let col_start = display_width(&line[..byte_start]);
+        let col_end = col_start + display_width(candidate);
+        let min_len = if candidate.starts_with("https://") { 8 } else { 7 };
+        if target_col >= col_start && target_col < col_end && candidate.len() > min_len {
             return Some(candidate.to_owned());
         }
         scan = byte_start + byte_len.max(1);
@@ -1227,6 +1309,34 @@ mod tests {
             Some("https://github.com/raphamorim/rio")
         );
         assert_eq!(find_url_at_col(line, 1), None);
+
+        // Wide CJK chars occupy 2 display columns each: "中文 " = 5 cols, URL starts at col 5.
+        let wide_line = "中文 https://example.com/a";
+        assert_eq!(find_url_at_col(wide_line, 4), None);
+        assert_eq!(
+            find_url_at_col(wide_line, 5).as_deref(),
+            Some("https://example.com/a")
+        );
+    }
+
+    #[test]
+    fn agent_radar_rearms_substantial_work_after_acknowledge_mid_stream() {
+        let mut t = SyncTiming::default();
+        let t0 = Instant::now();
+        t.record_output(t0, 64);
+        t.record_output(t0 + Duration::from_millis(400), 64);
+        // User focuses tab mid-stream: acknowledge resets work_started_at.
+        t.acknowledge();
+        assert!(!t.substantial_work);
+        // Output continues within WORKING_WINDOW_MS; burst must re-arm and reach substantial_work.
+        t.record_output(t0 + Duration::from_millis(500), 64);
+        t.record_output(t0 + Duration::from_millis(1_000), 64);
+        t.record_output(t0 + Duration::from_millis(1_500), 64);
+        t.record_output(t0 + Duration::from_millis(1_800), 64);
+        assert!(
+            t.substantial_work,
+            "continuous stream after acknowledge must re-arm substantial_work"
+        );
     }
 
     #[test]

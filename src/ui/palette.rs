@@ -2,20 +2,21 @@
 
 use gpui::{
     BoxShadow, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    ScrollDelta, ScrollEvent, SharedString, Styled, Window, div, hsla, point, px,
+    ScrollEvent, SharedString, Styled, Window, div, hsla, point, px,
 };
 
 use crate::app::{EddaApp, TITLEBAR_HEIGHT};
 use crate::config::KeybindingsConfig;
 use crate::pane::SplitAxis;
 use crate::theme::{THEMES, Theme};
-use crate::ui::{format_shortcut, shortcut_badge};
+use crate::ui::text_input::TextInput;
+use crate::ui::{format_shortcut, scroll_delta_steps, shortcut_badge};
 
 const MAX_VISIBLE_ROWS: usize = 9;
 
 #[derive(Debug, Clone)]
 pub struct PaletteState {
-    pub query: String,
+    pub input: TextInput,
     pub selected: usize,
     entries: Vec<PaletteEntry>,
     filtered: Vec<usize>,
@@ -72,7 +73,7 @@ impl PaletteEntry {
 
 impl PaletteState {
     pub fn new(kb: &KeybindingsConfig) -> Self {
-        let mut entries = Vec::with_capacity(15 + THEMES.len());
+        let mut entries = Vec::with_capacity(19 + THEMES.len());
         entries.extend([
             PaletteEntry::new(
                 "Nueva pestaña",
@@ -177,26 +178,16 @@ impl PaletteState {
 
         let filtered = (0..entries.len()).collect();
         Self {
-            query: String::new(),
+            input: TextInput::default(),
             selected: 0,
             entries,
             filtered,
         }
     }
 
-    pub fn push_query(&mut self, text: &str) {
-        self.query.push_str(text);
-        self.refilter();
-    }
-
-    pub fn pop_query(&mut self) {
-        self.query.pop();
-        self.refilter();
-    }
-
-    fn refilter(&mut self) {
+    pub fn refilter(&mut self) {
         self.filtered.clear();
-        let q = self.query.trim().to_lowercase();
+        let q = self.input.text.trim().to_lowercase();
         if q.is_empty() {
             self.filtered.extend(0..self.entries.len());
         } else {
@@ -319,7 +310,7 @@ pub fn render(
 ) -> impl IntoElement {
     let total = state.filtered.len();
     let selected = state.selected.min(total.saturating_sub(1));
-    let mono_font: SharedString = app.config.font.family.clone().into();
+    let mono_font = app.font_family.clone();
 
     // Sliding window so pressing Down scrolls smoothly through all commands & themes.
     let window_start = if selected >= MAX_VISIBLE_ROWS {
@@ -328,12 +319,6 @@ pub fn render(
         0
     };
     let window_end = (window_start + MAX_VISIBLE_ROWS).min(total);
-
-    let query_display = if state.query.is_empty() {
-        "Escribe un comando o tema...".to_owned()
-    } else {
-        format!("{}│", state.query)
-    };
 
     let mut list = div().flex().flex_col().gap(px(2.0)).overflow_hidden();
 
@@ -422,12 +407,10 @@ pub fn render(
         .flex_col()
         .gap(px(8.0))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
             cx.stop_propagation();
-            let delta = match event.delta {
-                ScrollDelta::Lines(pt) => -pt.y.round() as isize,
-                ScrollDelta::Pixels(pt) => -(f32::from(pt.y) / 24.0).round() as isize,
-            };
+            let delta = scroll_delta_steps(event.delta);
             if delta != 0
                 && let Some(st) = this.palette.as_mut()
                 && st.move_selection(delta, false)
@@ -445,14 +428,11 @@ pub fn render(
                 .border_color(t.accent_hsla().opacity(0.65))
                 .flex()
                 .items_center()
+                .overflow_hidden()
                 .text_size(px(13.5))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(if state.query.is_empty() {
-                    t.muted_hsla()
-                } else {
-                    t.fg_hsla()
-                })
-                .child(SharedString::from(query_display)),
+                .text_color(t.fg_hsla())
+                .child(state.input.render_styled(Some("Escribe un comando o tema..."), false, t)),
         )
         .child(list)
         .child(
@@ -477,11 +457,21 @@ pub fn render(
         .bg(hsla(0.0, 0.0, 0.0, 0.25))
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
+            cx.listener(|this, _, window, cx| {
                 this.palette = None;
+                window.focus(&this.focus, cx);
                 cx.notify();
             }),
         )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _, window, cx| {
+                this.palette = None;
+                window.focus(&this.focus, cx);
+                cx.notify();
+            }),
+        )
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .child(modal)
 }
 
@@ -498,15 +488,13 @@ mod tests {
         let mut st = PaletteState::new(&kb);
         assert!(st.entries.iter().any(|e| e.hint.as_ref() == "Alt+T"));
 
-        st.push_query("alt+t");
+        st.input.insert_str("alt+t");
+        st.refilter();
         assert_eq!(st.filtered.len(), 1);
         assert!(matches!(st.selected_action(), Some(PaletteAction::NewTab)));
 
-        st.pop_query();
-        st.pop_query();
-        st.pop_query();
-        st.pop_query();
-        st.pop_query();
+        st.input.clear();
+        st.refilter();
         assert_eq!(st.filtered.len(), st.entries.len());
         assert!(st.move_selection(-1, true));
         assert_eq!(st.selected, st.entries.len() - 1);

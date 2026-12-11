@@ -18,11 +18,11 @@ use crate::pane::{Direction, PaneId, PaneNode, SplitAxis, SplitId};
 use crate::pty::{PaneActivity, PtySession, TermSnapshot};
 use crate::selection::TextSelection;
 use crate::theme::{THEMES, Theme};
-use crate::ui::context_menu::ContextMenuState;
+use crate::ui::context_menu::{ContextMenuState, ContextMenuTarget};
 use crate::ui::history::HistoryOverlayState;
 use crate::ui::palette::{PaletteState, execute_action};
 use crate::ui::search_bar::SearchState;
-use crate::ui::text_input::TextInput;
+use crate::ui::text_input::{TextInput, TextInputOutcome};
 
 pub const TITLEBAR_HEIGHT: f32 = 36.0;
 const TITLEBAR_DRAG_SLOP: f32 = 4.0;
@@ -86,6 +86,7 @@ pub struct SplitDragState {
 
 pub struct EddaApp {
     pub config: EddaConfig,
+    pub font_family: SharedString,
     theme_idx: usize,
     pub font_size: f32,
     cell_width: f32,
@@ -157,6 +158,7 @@ impl EddaApp {
     pub fn new(config: EddaConfig, launch: LaunchArgs, cx: &mut Context<Self>) -> Self {
         let saved_theme = config.load_saved_theme();
         let theme_idx = Theme::index_by_name(&saved_theme);
+        let font_family: SharedString = config.font.family.clone().into();
         let font_size = config.font.size;
         let cell_width = measure_cell_width(&config.font.family, font_size, cx);
         let focus = cx.focus_handle();
@@ -164,6 +166,7 @@ impl EddaApp {
 
         let mut app = Self {
             config,
+            font_family,
             theme_idx,
             font_size,
             cell_width,
@@ -312,16 +315,8 @@ impl EddaApp {
     }
 
     pub fn move_active_tab(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.tabs.len() < 2 {
-            return;
-        }
-        let target = (self.active_tab as isize + delta).clamp(0, (self.tabs.len() - 1) as isize)
-            as usize;
-        if target != self.active_tab {
-            self.tabs.swap(self.active_tab, target);
-            self.active_tab = target;
+        if move_tab_with_groups(&mut self.tabs, &mut self.active_tab, delta) {
             self.renaming = None;
-            self.normalize_tab_group_contiguity();
             cx.notify();
         }
     }
@@ -333,6 +328,7 @@ impl EddaApp {
         if from >= len || insert_before > len || from == insert_before || from + 1 == insert_before {
             return;
         }
+        let active_id = self.tabs.get(self.active_tab).map(|t| t.id);
         let mut tab = self.tabs.remove(from);
         let target = if from < insert_before {
             insert_before - 1
@@ -352,9 +348,14 @@ impl EddaApp {
         };
 
         self.tabs.insert(target, tab);
-        self.active_tab = target;
+        if let Some(aid) = active_id
+            && let Some(pos) = self.tabs.iter().position(|t| t.id == aid)
+        {
+            self.active_tab = pos;
+        }
         self.renaming = None;
         self.prune_empty_tab_groups();
+        self.normalize_tab_group_contiguity();
         cx.notify();
     }
 
@@ -571,16 +572,78 @@ impl EddaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let indices: Vec<usize> = self
-            .tabs
-            .iter()
-            .enumerate()
-            .filter_map(|(i, t)| (t.group_id == Some(group_id)).then_some(i))
-            .collect();
-        for idx in indices.into_iter().rev() {
-            self.force_close_tab(idx, window, cx);
+        let active_id = self.tabs.get(self.active_tab).map(|t| t.id);
+        let mut removed_active = false;
+        let mut idx = self.tabs.len();
+        while idx > 0 {
+            idx -= 1;
+            if self.tabs[idx].group_id == Some(group_id) {
+                let removed = self.tabs.remove(idx);
+                if Some(removed.id) == active_id {
+                    removed_active = true;
+                }
+                self.cleanup_tab_panes(&removed);
+            }
         }
+        if !removed_active
+            && let Some(aid) = active_id
+            && let Some(pos) = self.tabs.iter().position(|t| t.id == aid)
+        {
+            self.active_tab = pos;
+        }
+        self.finalize_after_tab_removal(removed_active, window, cx);
+    }
+
+    fn cleanup_tab_panes(&mut self, tab: &Tab) {
+        tab.root.for_each_leaf(&mut |pane_id| {
+            if self.selection.is_some_and(|s| s.pane_id == pane_id) {
+                self.selection = None;
+            }
+            self.pane_groups.remove(&pane_id);
+            self.panes.remove(&pane_id);
+            self.snapshots.remove(&pane_id);
+        });
+    }
+
+    fn finalize_after_tab_removal(
+        &mut self,
+        removed_active: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tabs.is_empty() {
+            window.remove_window();
+            return;
+        }
+        if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        }
+        self.renaming = None;
         self.prune_empty_tab_groups();
+
+        if removed_active {
+            self.close_overlays();
+            if self.is_tab_collapsed(self.active_tab) {
+                if let Some(vis) = (0..self.tabs.len()).find(|&i| !self.is_tab_collapsed(i)) {
+                    self.active_tab = vis;
+                } else if let Some(gid) = self.tabs[self.active_tab].group_id
+                    && let Some(g) = self.tab_groups.iter_mut().find(|g| g.id == gid)
+                {
+                    g.collapsed = false;
+                }
+            }
+            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                tab.needs_attention = false;
+                let panes = &self.panes;
+                tab.root.for_each_leaf(&mut |id| {
+                    if let Some(session) = panes.get(&id) {
+                        session.acknowledge_attention();
+                    }
+                });
+            }
+            self.refresh_visible_snapshots();
+        }
+        self.commit_layout_change(window, cx);
     }
 
     fn prune_empty_tab_groups(&mut self) {
@@ -692,12 +755,9 @@ impl EddaApp {
     }
 
     pub fn select_tab_relative(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let len = self.tabs.len();
-        if len < 2 {
-            return;
+        if let Some(target) = next_tab_index(&self.tabs, &self.tab_groups, self.active_tab, delta) {
+            self.select_tab(target, window, cx);
         }
-        let target = (self.active_tab as isize + delta).rem_euclid(len as isize) as usize;
-        self.select_tab(target, window, cx);
     }
 
     pub fn select_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -718,7 +778,7 @@ impl EddaApp {
                 }
             }
             self.selection = None;
-            self.search = None;
+            self.close_overlays();
             self.commit_rename(cx);
             self.refresh_visible_snapshots();
             window.focus(&self.focus, cx);
@@ -802,7 +862,7 @@ impl EddaApp {
             .clone()
             .or_else(|| self.snapshots.get(&tab.focused_pane).map(|s| s.title.clone()))
             .unwrap_or_default();
-        self.active_tab = idx;
+        self.close_overlays();
         self.renaming = Some((RenameTarget::Tab(idx), TextInput::new(current, true)));
         cx.notify();
     }
@@ -932,8 +992,42 @@ impl EddaApp {
         }
     }
 
+    /// Closes all transient UI overlays (`context_menu`, `search`, `history`, `palette`).
+    pub fn close_overlays(&mut self) {
+        self.context_menu = None;
+        self.search = None;
+        self.history = None;
+        self.palette = None;
+    }
+
+    pub fn open_context_menu(
+        &mut self,
+        target: ContextMenuTarget,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_rename(cx);
+        self.palette = None;
+        self.history = None;
+        self.context_menu = Some(ContextMenuState { target, position });
+        cx.notify();
+    }
+
     pub fn open_search(&mut self, cx: &mut Context<Self>) {
+        self.commit_rename(cx);
+        self.close_overlays();
         self.search = Some(SearchState::default());
+        cx.notify();
+    }
+
+    pub fn toggle_palette(&mut self, cx: &mut Context<Self>) {
+        self.commit_rename(cx);
+        if self.palette.is_some() {
+            self.palette = None;
+        } else {
+            self.close_overlays();
+            self.palette = Some(PaletteState::new(&self.config.keybindings));
+        }
         cx.notify();
     }
 
@@ -945,7 +1039,7 @@ impl EddaApp {
         if let Some(session) = self.panes.get(&pane_id)
             && let Some(state) = self.search.as_mut()
         {
-            state.matches = session.search_all(&state.query);
+            state.matches = session.search_all(&state.input.text);
             state.current = state.matches.len().saturating_sub(1);
             if let Some(m) = state.matches.get(state.current).copied() {
                 new_snap = session.scroll_to_abs_row(m.abs_row);
@@ -1034,17 +1128,12 @@ impl EddaApp {
                 },
             );
             self.commit_layout_change(window, cx);
-        } else if self.tabs.is_empty() {
-            window.remove_window();
         } else {
+            let removed_active = tab_idx == self.active_tab;
             if tab_idx < self.active_tab {
                 self.active_tab -= 1;
-            } else if self.active_tab >= self.tabs.len() {
-                self.active_tab = self.tabs.len() - 1;
             }
-            self.renaming = None;
-            self.prune_empty_tab_groups();
-            self.commit_layout_change(window, cx);
+            self.finalize_after_tab_removal(removed_active, window, cx);
         }
     }
 
@@ -1078,29 +1167,12 @@ impl EddaApp {
             return;
         }
         let removed = self.tabs.remove(tab_idx);
-        removed.root.for_each_leaf(&mut |pane_id| {
-            if self.selection.is_some_and(|s| s.pane_id == pane_id) {
-                self.selection = None;
-            }
-            self.pane_groups.remove(&pane_id);
-            self.panes.remove(&pane_id);
-            self.snapshots.remove(&pane_id);
-        });
-        if self.tabs.is_empty() {
-            window.remove_window();
-            return;
-        }
-        if tab_idx == self.active_tab {
-            self.search = None;
-        }
+        self.cleanup_tab_panes(&removed);
+        let removed_active = tab_idx == self.active_tab;
         if tab_idx < self.active_tab {
             self.active_tab -= 1;
-        } else if self.active_tab >= self.tabs.len() {
-            self.active_tab = self.tabs.len() - 1;
         }
-        self.renaming = None;
-        self.prune_empty_tab_groups();
-        self.commit_layout_change(window, cx);
+        self.finalize_after_tab_removal(removed_active, window, cx);
     }
 
     fn confirm_pending_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1147,6 +1219,7 @@ impl EddaApp {
     pub fn reload_config(&mut self, window: &Window, cx: &mut Context<Self>) {
         let cfg = EddaConfig::load_or_create();
         self.theme_idx = Theme::index_by_name(&cfg.theme);
+        self.font_family = cfg.font.family.clone().into();
         self.font_size = cfg.font.size;
         self.config = cfg;
         self.update_cell_width(cx);
@@ -1425,20 +1498,22 @@ impl EddaApp {
         match event.keystroke.key.as_str() {
             "escape" => {
                 cx.notify();
-                return true;
+                true
             }
             "enter" => {
                 self.renaming = Some((target, input));
                 self.commit_rename(cx);
-                return true;
+                true
             }
             _ => {
-                input.handle_key(event, cx);
+                let outcome = input.handle_key(event, cx);
+                self.renaming = Some((target, input));
+                if outcome.is_handled() {
+                    cx.notify();
+                }
+                true
             }
         }
-        self.renaming = Some((target, input));
-        cx.notify();
-        true
     }
 
     fn handle_search_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
@@ -1456,28 +1531,23 @@ impl EddaApp {
                 self.search_step(!ks.modifiers.shift, cx);
                 return true;
             }
-            "backspace" => {
-                if let Some(st) = self.search.as_mut() {
-                    st.query.pop();
-                }
-                self.refresh_search(cx);
-                return true;
-            }
             _ => {}
         }
-        if let Some(text) = &ks.key_char
-            && !text.is_empty()
-            && !text.chars().any(char::is_control)
-            && !ks.modifiers.control
-            && !ks.modifiers.platform
-        {
-            if let Some(st) = self.search.as_mut() {
-                st.query.push_str(text);
+        let outcome = self
+            .search
+            .as_mut()
+            .map_or(TextInputOutcome::Ignored, |st| st.input.handle_key(event, cx));
+        match outcome {
+            TextInputOutcome::TextChanged => {
+                self.refresh_search(cx);
+                true
             }
-            self.refresh_search(cx);
-            return true;
+            TextInputOutcome::Updated => {
+                cx.notify();
+                true
+            }
+            TextInputOutcome::Ignored => false,
         }
-        false
     }
 
     fn handle_palette_key(
@@ -1522,33 +1592,26 @@ impl EddaApp {
                 }
                 return true;
             }
-            "backspace" => {
-                if let Some(st) = self.palette.as_mut() {
-                    st.pop_query();
-                }
-                cx.notify();
-                return true;
-            }
             _ => {}
         }
-        if let Some(text) = &ks.key_char
-            && !text.is_empty()
-            && !text.chars().any(char::is_control)
-            && !ks.modifiers.control
-            && !ks.modifiers.platform
-        {
-            if let Some(st) = self.palette.as_mut() {
-                st.push_query(text);
+        if let Some(st) = self.palette.as_mut() {
+            match st.input.handle_key(event, cx) {
+                TextInputOutcome::TextChanged => {
+                    st.refilter();
+                    cx.notify();
+                }
+                TextInputOutcome::Updated => {
+                    cx.notify();
+                }
+                TextInputOutcome::Ignored => {}
             }
-            cx.notify();
-            return true;
         }
         true
     }
 
     pub fn open_history(&mut self, cx: &mut Context<Self>) {
-        self.palette = None;
-        self.search = None;
+        self.commit_rename(cx);
+        self.close_overlays();
         self.history = Some(HistoryOverlayState::open());
         cx.notify();
     }
@@ -1599,14 +1662,16 @@ impl EddaApp {
                     }
                     return true;
                 }
-                "u" | "w" => {
-                    if let Some(st) = self.history.as_mut() {
-                        st.clear_query();
-                    }
+                "g" => {
+                    self.history = None;
                     cx.notify();
                     return true;
                 }
-                "c" | "g" => {
+                "c" if self
+                    .history
+                    .as_ref()
+                    .is_none_or(|st| st.input.selection_chars().is_none()) =>
+                {
                     self.history = None;
                     cx.notify();
                     return true;
@@ -1667,27 +1732,20 @@ impl EddaApp {
                 }
                 return true;
             }
-            "backspace" => {
-                if let Some(st) = self.history.as_mut() {
-                    st.pop_query();
-                }
-                cx.notify();
-                return true;
-            }
             _ => {}
         }
 
-        if let Some(text) = &ks.key_char
-            && !text.is_empty()
-            && !text.chars().any(char::is_control)
-            && !ks.modifiers.control
-            && !ks.modifiers.platform
-        {
-            if let Some(st) = self.history.as_mut() {
-                st.push_query(text);
+        if let Some(st) = self.history.as_mut() {
+            match st.input.handle_key(event, cx) {
+                TextInputOutcome::TextChanged => {
+                    st.refilter();
+                    cx.notify();
+                }
+                TextInputOutcome::Updated => {
+                    cx.notify();
+                }
+                TextInputOutcome::Ignored => {}
             }
-            cx.notify();
-            return true;
         }
         true
     }
@@ -1743,14 +1801,7 @@ impl EddaApp {
         }
 
         if matches_shortcut(event, &self.config.keybindings.command_palette) {
-            if self.palette.is_some() {
-                self.palette = None;
-            } else {
-                self.search = None;
-                self.history = None;
-                self.palette = Some(PaletteState::new(&self.config.keybindings));
-            }
-            cx.notify();
+            self.toggle_palette(cx);
             return;
         }
 
@@ -2220,6 +2271,7 @@ fn render_close_confirm(
         .flex_col()
         .gap(px(12.0))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .child(
             div()
                 .text_size(px(14.0))
@@ -2299,11 +2351,21 @@ fn render_close_confirm(
         .justify_center()
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
+            cx.listener(|this, _, window, cx| {
                 this.pending_close = None;
+                window.focus(&this.focus, cx);
                 cx.notify();
             }),
         )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _, window, cx| {
+                this.pending_close = None;
+                window.focus(&this.focus, cx);
+                cx.notify();
+            }),
+        )
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .child(dialog)
 }
 
@@ -2481,5 +2543,178 @@ fn resize_node_into(
                 }
             }
         }
+    }
+}
+
+/// Moves `tabs[*active_tab]` by one step in the direction of `delta` while preserving Chrome-style
+/// tab group contiguity (jumping cleanly over foreign groups instead of getting stuck).
+fn move_tab_with_groups(tabs: &mut Vec<Tab>, active_tab: &mut usize, delta: isize) -> bool {
+    let len = tabs.len();
+    if len < 2 || delta == 0 || *active_tab >= len {
+        return false;
+    }
+    let cur = *active_tab;
+    let step = delta.signum();
+    if (step < 0 && cur == 0) || (step > 0 && cur + 1 >= len) {
+        return false;
+    }
+
+    let neighbor_idx = (cur as isize + step) as usize;
+    let cur_gid = tabs[cur].group_id;
+    let neighbor_gid = tabs[neighbor_idx].group_id;
+
+    if cur_gid == neighbor_gid {
+        tabs.swap(cur, neighbor_idx);
+        *active_tab = neighbor_idx;
+        return true;
+    }
+
+    match (cur_gid, neighbor_gid) {
+        (None, Some(ngid)) => {
+            if step < 0 {
+                let first = tabs.iter().position(|t| t.group_id == Some(ngid)).unwrap_or(neighbor_idx);
+                let tab = tabs.remove(cur);
+                tabs.insert(first, tab);
+                *active_tab = first;
+            } else {
+                let last = tabs.iter().rposition(|t| t.group_id == Some(ngid)).unwrap_or(neighbor_idx);
+                let tab = tabs.remove(cur);
+                tabs.insert(last, tab);
+                *active_tab = last;
+            }
+            true
+        }
+        (Some(cgid), _) => {
+            let g_start = tabs.iter().position(|t| t.group_id == Some(cgid)).unwrap_or(cur);
+            let g_end = tabs.iter().rposition(|t| t.group_id == Some(cgid)).unwrap_or(cur);
+            if step < 0 {
+                if g_start == 0 {
+                    return false;
+                }
+                let dest = match tabs[g_start - 1].group_id {
+                    Some(other) => tabs.iter().position(|t| t.group_id == Some(other)).unwrap_or(g_start - 1),
+                    None => g_start - 1,
+                };
+                let shift = g_start - dest;
+                tabs[dest..=g_end].rotate_left(shift);
+                *active_tab = cur - shift;
+            } else {
+                if g_end + 1 >= len {
+                    return false;
+                }
+                let dest_end = match tabs[g_end + 1].group_id {
+                    Some(other) => tabs.iter().rposition(|t| t.group_id == Some(other)).unwrap_or(g_end + 1),
+                    None => g_end + 1,
+                };
+                let shift = dest_end - g_end;
+                tabs[g_start..=dest_end].rotate_right(shift);
+                *active_tab = cur + shift;
+            }
+            true
+        }
+        (None, None) => unreachable!(),
+    }
+}
+
+/// Computes the next tab index for `Ctrl+Tab` / `Ctrl+PageUp` / `Ctrl+PageDown`, skipping
+/// collapsed tab groups when any visible tab exists.
+fn next_tab_index(
+    tabs: &[Tab],
+    tab_groups: &[TabGroup],
+    active_tab: usize,
+    delta: isize,
+) -> Option<usize> {
+    let len = tabs.len();
+    if len < 2 || delta == 0 || active_tab >= len {
+        return None;
+    }
+    let is_collapsed = |idx: usize| -> bool {
+        tabs[idx]
+            .group_id
+            .and_then(|gid| tab_groups.iter().find(|g| g.id == gid))
+            .is_some_and(|g| g.collapsed)
+    };
+    let step = delta.signum();
+    for k in 1..len {
+        let candidate = (active_tab as isize + step * k as isize).rem_euclid(len as isize) as usize;
+        if !is_collapsed(candidate) {
+            return Some(candidate);
+        }
+    }
+    // Fallback if every tab belongs to a collapsed group.
+    Some((active_tab as isize + delta).rem_euclid(len as isize) as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_tab(id: u64, group_id: Option<TabGroupId>) -> Tab {
+        Tab {
+            id,
+            root: PaneNode::Leaf(PaneId(id)),
+            focused_pane: PaneId(id),
+            zoomed: false,
+            is_working: false,
+            needs_attention: false,
+            custom_title: None,
+            group_id,
+        }
+    }
+
+    #[test]
+    fn move_tab_with_groups_jumps_cleanly_left_and_right() {
+        let mut tabs = vec![
+            dummy_tab(1, Some(10)),
+            dummy_tab(2, Some(10)),
+            dummy_tab(3, None),
+        ];
+        let mut active = 2;
+
+        // Ungrouped tab moving left past a 2-tab group should jump to index 0 (not get stuck).
+        assert!(move_tab_with_groups(&mut tabs, &mut active, -1));
+        assert_eq!(active, 0);
+        assert_eq!(tabs.iter().map(|t| t.id).collect::<Vec<_>>(), vec![3, 1, 2]);
+
+        // Moving right jumps back past the 2-tab group to index 2.
+        assert!(move_tab_with_groups(&mut tabs, &mut active, 1));
+        assert_eq!(active, 2);
+        assert_eq!(tabs.iter().map(|t| t.id).collect::<Vec<_>>(), vec![1, 2, 3]);
+
+        // Reordering within a group swaps members.
+        active = 0;
+        assert!(move_tab_with_groups(&mut tabs, &mut active, 1));
+        assert_eq!(active, 1);
+        assert_eq!(tabs.iter().map(|t| t.id).collect::<Vec<_>>(), vec![2, 1, 3]);
+
+        // Moving the group right past ungrouped tab 3 moves the whole group block contiguously.
+        assert!(move_tab_with_groups(&mut tabs, &mut active, 1));
+        assert_eq!(active, 2);
+        assert_eq!(tabs.iter().map(|t| t.id).collect::<Vec<_>>(), vec![3, 2, 1]);
+    }
+
+    #[test]
+    fn next_tab_index_skips_collapsed_groups() {
+        let tabs = vec![
+            dummy_tab(1, None),
+            dummy_tab(2, Some(10)),
+            dummy_tab(3, Some(10)),
+            dummy_tab(4, None),
+        ];
+        let groups = vec![TabGroup {
+            id: 10,
+            name: "work".to_owned(),
+            color_idx: 0,
+            collapsed: true,
+        }];
+        assert_eq!(next_tab_index(&tabs, &groups, 0, 1), Some(3));
+        assert_eq!(next_tab_index(&tabs, &groups, 3, -1), Some(0));
+    }
+
+    #[test]
+    fn shell_escape_path_quotes_spaces_and_single_quotes() {
+        assert_eq!(shell_escape_path("/tmp/simple_file-1.txt"), "/tmp/simple_file-1.txt");
+        assert_eq!(shell_escape_path("/tmp/my file.txt"), "'/tmp/my file.txt'");
+        assert_eq!(shell_escape_path("/tmp/it's.txt"), "'/tmp/it'\\''s.txt'");
     }
 }
