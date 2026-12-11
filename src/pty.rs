@@ -1,10 +1,14 @@
 //! Live PTY-backed terminal session built on `alacritty_terminal` and `portable-pty`.
+//!
+//! Centralizes PTY I/O, bounded scrollback, resize (`SIGWINCH`), and frame coalescing so
+//! resize/clear/TUI redraw bursts never expose half-drawn intermediate frames to the UI.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::VoidListener;
 use alacritty_terminal::grid::{Dimensions, Scroll};
@@ -15,6 +19,13 @@ use alacritty_terminal::vte::ansi::{ClearMode, Color, Handler, NamedColor, Proce
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 use crate::theme::TermColor;
+
+/// Quiet window after a PTY write burst before publishing a snapshot (coalesces split ANSI frames).
+const BURST_SETTLE_MS: u64 = 4;
+/// Maximum time to hold a snapshot during a continuous stream (keeps 60fps smooth).
+const MAX_COALESCE_MS: u64 = 16;
+/// Grace window after `SIGWINCH` / `Ctrl+L` so the shell finishes redrawing before we repaint.
+const REDRAW_GRACE_MS: u64 = 35;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TermSpan {
@@ -31,6 +42,16 @@ pub struct TermLine {
     pub spans: Vec<TermSpan>,
 }
 
+impl TermLine {
+    pub fn plain_text(&self) -> String {
+        let mut out = String::new();
+        for span in &self.spans {
+            out.push_str(&span.text);
+        }
+        out
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TermSnapshot {
     pub title: String,
@@ -43,11 +64,19 @@ pub struct TermSnapshot {
     pub lines: Vec<TermLine>,
 }
 
+#[derive(Default)]
+struct SyncTiming {
+    first_dirty_at: Option<Instant>,
+    last_write_at: Option<Instant>,
+    hold_until: Option<Instant>,
+}
+
 pub struct PtySession {
     title: String,
     term: Arc<Mutex<Term<VoidListener>>>,
     dirty: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
+    timing: Arc<Mutex<SyncTiming>>,
     writer: Mutex<Box<dyn Write + Send>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
@@ -125,25 +154,34 @@ impl PtySession {
         let term = Arc::new(Mutex::new(Term::new(term_cfg, &term_size, VoidListener)));
         let dirty = Arc::new(AtomicBool::new(true));
         let exited = Arc::new(AtomicBool::new(false));
+        let timing = Arc::new(Mutex::new(SyncTiming::default()));
         let child = Arc::new(Mutex::new(child));
 
         let term_bg = Arc::clone(&term);
         let dirty_bg = Arc::clone(&dirty);
         let exited_bg = Arc::clone(&exited);
+        let timing_bg = Arc::clone(&timing);
 
         thread::Builder::new()
             .name("edda-pty-reader".to_owned())
             .spawn(move || {
                 let mut parser: Processor = Processor::new();
-                let mut buf = [0u8; 16 * 1024];
+                let mut buf = [0u8; 32 * 1024];
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            let mut guard = term_bg
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            parser.advance(&mut *guard, &buf[..n]);
+                            {
+                                let mut guard = term_bg
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                parser.advance(&mut *guard, &buf[..n]);
+                            }
+                            let now = Instant::now();
+                            if let Ok(mut t) = timing_bg.lock() {
+                                t.first_dirty_at.get_or_insert(now);
+                                t.last_write_at = Some(now);
+                            }
                             dirty_bg.store(true, Ordering::Release);
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -160,12 +198,24 @@ impl PtySession {
             term,
             dirty,
             exited,
+            timing,
             writer: Mutex::new(writer),
             master: Mutex::new(pair.master),
             child,
             last_size: (cols, rows),
             shell_pid,
         })
+    }
+
+    /// Arms a short grace window so asynchronous shell redraws (`SIGWINCH`, `Ctrl+L`)
+    /// finish before the UI publishes an intermediate half-drawn frame.
+    fn arm_redraw_grace(&self) {
+        let now = Instant::now();
+        if let Ok(mut t) = self.timing.lock() {
+            t.first_dirty_at.get_or_insert(now);
+            t.hold_until = Some(now + Duration::from_millis(REDRAW_GRACE_MS));
+        }
+        self.dirty.store(true, Ordering::Release);
     }
 
     pub fn write_input(&self, bytes: &[u8]) {
@@ -184,6 +234,8 @@ impl PtySession {
         }
     }
 
+    /// Resizes both the OS PTY (`SIGWINCH`) and `alacritty_terminal` grid, arming the
+    /// centralized redraw grace window so the UI waits briefly for the shell to repaint.
     pub fn resize(&mut self, cols: u16, rows: u16) -> bool {
         let cols = cols.clamp(10, 500);
         let rows = rows.clamp(4, 200);
@@ -199,11 +251,14 @@ impl PtySession {
                 pixel_height: 0,
             });
         }
-        let mut guard = self
-            .term
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.resize(TermSize::new(usize::from(cols), usize::from(rows)));
+        {
+            let mut guard = self
+                .term
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.resize(TermSize::new(usize::from(cols), usize::from(rows)));
+        }
+        self.arm_redraw_grace();
         true
     }
 
@@ -233,12 +288,42 @@ impl PtySession {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.clear_screen(ClearMode::Saved);
         }
-        // Let the shell handle clearing the visible screen + redrawing the prompt atomically.
+        self.arm_redraw_grace();
         self.write_input(b"\x0c");
     }
 
-    pub fn take_dirty(&self) -> bool {
-        self.dirty.swap(false, Ordering::AcqRel)
+    /// Centralized frame gate: returns `true` only when new output is ready AND any
+    /// in-flight burst or `SIGWINCH`/clear redraw has settled (or exceeded the cap).
+    pub fn take_ready_snapshot(&self) -> Option<TermSnapshot> {
+        if !self.dirty.load(Ordering::Acquire) {
+            return None;
+        }
+
+        let exited = self.exited.load(Ordering::Acquire);
+        if !exited && let Ok(mut t) = self.timing.lock() {
+            let now = Instant::now();
+            if let Some(until) = t.hold_until {
+                // Once the shell actually writes AND settles for BURST_SETTLE_MS, or `until` elapses, publish.
+                let settled = t
+                    .last_write_at
+                    .is_some_and(|w| now.duration_since(w) >= Duration::from_millis(BURST_SETTLE_MS));
+                if now < until && !settled {
+                    return None;
+                }
+                t.hold_until = None;
+            } else if let (Some(first), Some(last)) = (t.first_dirty_at, t.last_write_at) {
+                let quiet = now.duration_since(last) >= Duration::from_millis(BURST_SETTLE_MS);
+                let capped = now.duration_since(first) >= Duration::from_millis(MAX_COALESCE_MS);
+                if !quiet && !capped {
+                    return None;
+                }
+            }
+            t.first_dirty_at = None;
+            t.last_write_at = None;
+        }
+
+        self.dirty.store(false, Ordering::Release);
+        Some(self.snapshot())
     }
 
     pub fn is_exited(&self) -> bool {
@@ -254,7 +339,7 @@ impl PtySession {
         None
     }
 
-    /// Captures the visible viewport text as plain text (useful for copy).
+    /// Captures the visible viewport text as plain text.
     pub fn visible_plain_text(&self) -> String {
         let guard = self
             .term

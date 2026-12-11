@@ -6,7 +6,9 @@ mod gpu;
 mod keys;
 mod pane;
 mod pty;
+mod selection;
 mod theme;
+mod ui;
 
 use gpui::{
     App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions, px,
