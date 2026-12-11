@@ -36,6 +36,7 @@ pub fn open_window(cx: &mut App) {
                 appears_transparent: true,
                 traffic_light_position: None,
             }),
+            app_id: Some("edda".to_owned()),
             ..Default::default()
         },
         move |window, cx| {
