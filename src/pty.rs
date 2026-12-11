@@ -726,12 +726,6 @@ impl PtySession {
         self.exited.load(Ordering::Acquire)
     }
 
-    /// Returns `true` when the active program is using the alternate screen buffer
-    /// (e.g. `vim`, `nvim`, `htop`, `less`), where keys like `Ctrl+R` belong to the TUI.
-    pub fn is_alt_screen(&self) -> bool {
-        self.lock_term().mode().contains(Mode::ALT_SCREEN)
-    }
-
     /// Returns `true` if the shell currently has an active child process (e.g. ssh, nvim, cargo).
     pub fn has_running_child(&self) -> bool {
         if self.is_exited() {

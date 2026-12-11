@@ -16,7 +16,7 @@ use crate::pane::{PaneId, PaneNode, SplitAxis};
 use crate::pty::{SearchMatch, TermLine};
 use crate::selection::{TextSelection, word_bounds_at};
 use crate::theme::Theme;
-use crate::ui::context_menu::ContextMenuState;
+use crate::ui::context_menu::{ContextMenuState, ContextMenuTarget};
 
 pub fn render_pane_node(
     app: &EddaApp,
@@ -363,7 +363,7 @@ fn render_terminal_pane(
                     return;
                 }
                 this.context_menu = Some(ContextMenuState {
-                    pane_id,
+                    target: ContextMenuTarget::Pane(pane_id),
                     position: event.position,
                 });
                 cx.notify();

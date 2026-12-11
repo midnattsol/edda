@@ -7,9 +7,13 @@ use gpui::{
     Window, WindowControlArea, div, px, relative,
 };
 
-use crate::app::{BroadcastMode, EddaApp, TITLEBAR_HEIGHT, group_color};
+use crate::app::{
+    BroadcastMode, EddaApp, RenameTarget, TITLEBAR_HEIGHT, TabGroupId, group_color,
+    tab_group_color,
+};
 use crate::pane::SplitAxis;
 use crate::theme::Theme;
+use crate::ui::context_menu::{ContextMenuState, ContextMenuTarget};
 
 #[derive(Clone, Copy)]
 struct TabDrag(usize);
@@ -44,16 +48,153 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
         .items_end()
         .overflow_x_scroll();
 
+    let mut prev_group: Option<TabGroupId> = None;
+
     for (idx, tab) in app.tabs.iter().enumerate() {
+        let group_info = tab.group_id.and_then(|gid| app.tab_group(gid));
+
+        // Emit Chrome-style group header pill once at the start of each contiguous group.
+        if let Some(group) = group_info
+            && prev_group != Some(group.id)
+        {
+            let gid = group.id;
+            let g_color = tab_group_color(group.color_idx, t);
+            let is_renaming_group = matches!(
+                app.renaming,
+                Some((RenameTarget::Group(id), _)) if id == gid
+            );
+            let mut count = 0usize;
+            let mut any_attention = false;
+            let mut any_working = false;
+            for tb in app.tabs.iter().filter(|tb| tb.group_id == Some(gid)) {
+                count += 1;
+                if tb.needs_attention {
+                    any_attention = true;
+                }
+                if tb.is_working {
+                    any_working = true;
+                }
+            }
+            let pill_label = if let Some((_, buf)) = app
+                .renaming
+                .as_ref()
+                .filter(|(target, _)| *target == RenameTarget::Group(gid))
+            {
+                format!("{buf}│")
+            } else if group.collapsed {
+                format!("{} · {count}", group.name)
+            } else {
+                group.name.clone()
+            };
+
+            let dot_color = if group.collapsed && any_attention {
+                gpui::rgb(t.ansi[3]).into()
+            } else if group.collapsed && any_working {
+                gpui::rgb(t.ansi[2]).into()
+            } else {
+                g_color
+            };
+
+            let mut pill_slot = div()
+                .id(("edda-tab-group", gid))
+                .relative()
+                .h_full()
+                .px(px(6.0))
+                .flex()
+                .items_center()
+                .bg(t.bar_hsla())
+                .border_b_1()
+                .border_color(t.border_hsla())
+                .drag_over::<TabDrag>(move |style, _, _, _| {
+                    style.bg(g_color.opacity(0.22))
+                })
+                .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
+                    this.assign_tab_to_group(drag.0, Some(gid), cx);
+                }))
+                .child(
+                    div()
+                        .id(("edda-tab-group-pill", gid))
+                        .h(px(22.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .cursor_pointer()
+                        .bg(g_color.opacity(if group.collapsed || is_renaming_group {
+                            0.28
+                        } else {
+                            0.18
+                        }))
+                        .border_1()
+                        .border_color(g_color.opacity(if group.collapsed || is_renaming_group {
+                            0.90
+                        } else {
+                            0.60
+                        }))
+                        .hover(move |s| s.bg(g_color.opacity(0.32)))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.fg_hsla())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                if event.click_count == 2 {
+                                    this.start_group_rename(gid, cx);
+                                } else {
+                                    this.toggle_tab_group_collapsed(gid, window, cx);
+                                }
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.context_menu = Some(ContextMenuState {
+                                    target: ContextMenuTarget::TabGroup(gid),
+                                    position: event.position,
+                                });
+                                cx.notify();
+                            }),
+                        )
+                        .child(div().w(px(6.5)).h(px(6.5)).rounded_full().bg(dot_color))
+                        .child(SharedString::from(pill_label)),
+                );
+
+            if !group.collapsed {
+                pill_slot = pill_slot.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(2.0))
+                        .bg(g_color),
+                );
+            }
+
+            tab_strip = tab_strip.child(pill_slot);
+        }
+        prev_group = tab.group_id;
+
+        if group_info.is_some_and(|g| g.collapsed) {
+            continue;
+        }
+
         let active = idx == app.active_tab;
         let next_is_active = idx + 1 == app.active_tab;
         let pane_count = tab.root.leaf_count();
-        let is_renaming = app
-            .renaming_tab
-            .as_ref()
-            .is_some_and(|(r_idx, _)| *r_idx == idx);
+        let is_renaming = matches!(
+            app.renaming,
+            Some((RenameTarget::Tab(r_idx), _)) if r_idx == idx
+        );
 
-        let label = if let Some((_, buf)) = app.renaming_tab.as_ref().filter(|(i, _)| *i == idx) {
+        let label = if let Some((_, buf)) = app
+            .renaming
+            .as_ref()
+            .filter(|(target, _)| *target == RenameTarget::Tab(idx))
+        {
             format!("{buf}│")
         } else {
             let base_title = tab
@@ -104,13 +245,25 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
                     cx.stop_propagation();
                     this.close_tab(idx, window, cx);
                 }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.context_menu = Some(ContextMenuState {
+                        target: ContextMenuTarget::Tab(idx),
+                        position: event.position,
+                    });
+                    cx.notify();
+                }),
             );
 
-        let top_bar_color = match app.broadcast {
+        let group_bar_color = group_info.map(|g| tab_group_color(g.color_idx, t));
+        let top_bar_color = group_bar_color.unwrap_or_else(|| match app.broadcast {
             BroadcastMode::Off => t.accent_hsla(),
             BroadcastMode::Group(g) => group_color(g, t),
             BroadcastMode::Tab | BroadcastMode::All => t.danger_hsla(),
-        };
+        });
 
         if active {
             tab_el = tab_el
@@ -138,6 +291,17 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
                 .border_b_1()
                 .border_color(t.border_hsla())
                 .hover(move |s| s.bg(t.tab_hover_hsla()).text_color(t.fg_hsla()));
+            if let Some(g_color) = group_bar_color {
+                tab_el = tab_el.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(2.0))
+                        .bg(g_color.opacity(0.85)),
+                );
+            }
             if !next_is_active {
                 tab_el = tab_el.border_r_1();
             }

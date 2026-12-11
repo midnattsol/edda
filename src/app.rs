@@ -27,6 +27,24 @@ pub const TITLEBAR_HEIGHT: f32 = 36.0;
 const TITLEBAR_DRAG_SLOP: f32 = 4.0;
 const COALESCE_TICK_MS: u64 = 4;
 
+pub type TabGroupId = u64;
+
+pub const TAB_GROUP_COLOR_COUNT: u8 = 6;
+
+#[derive(Debug, Clone)]
+pub struct TabGroup {
+    pub id: TabGroupId,
+    pub name: String,
+    pub color_idx: u8,
+    pub collapsed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenameTarget {
+    Tab(usize),
+    Group(TabGroupId),
+}
+
 pub struct Tab {
     pub id: u64,
     pub root: PaneNode,
@@ -35,6 +53,7 @@ pub struct Tab {
     pub is_working: bool,
     pub needs_attention: bool,
     pub custom_title: Option<String>,
+    pub group_id: Option<TabGroupId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +74,7 @@ pub struct LaunchArgs {
 pub enum PendingClose {
     Pane(PaneId),
     Tab(usize),
+    Group(TabGroupId),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -69,6 +89,7 @@ pub struct EddaApp {
     pub font_size: f32,
     cell_width: f32,
     pub tabs: Vec<Tab>,
+    pub tab_groups: Vec<TabGroup>,
     pub active_tab: usize,
     pub panes: HashMap<PaneId, PtySession>,
     pub snapshots: HashMap<PaneId, TermSnapshot>,
@@ -87,7 +108,7 @@ pub struct EddaApp {
     pub palette: Option<PaletteState>,
     pub pending_close: Option<PendingClose>,
     pub toast: Option<(String, Instant)>,
-    pub renaming_tab: Option<(usize, String)>,
+    pub renaming: Option<(RenameTarget, String)>,
     last_primary: Option<String>,
     wake_tx: async_channel::Sender<()>,
     next_id: u64,
@@ -104,6 +125,19 @@ pub fn group_color(group: u8, t: Theme) -> gpui::Hsla {
         _ => 5, // magenta
     };
     gpui::rgb(t.ansi[idx]).into()
+}
+
+/// Returns the theme-matched color for Chrome-style tab group color index `0..6`.
+pub fn tab_group_color(color_idx: u8, t: Theme) -> gpui::Hsla {
+    let ansi_idx = match color_idx % TAB_GROUP_COLOR_COUNT {
+        0 => 4, // blue
+        1 => 2, // green
+        2 => 3, // yellow
+        3 => 5, // magenta
+        4 => 6, // cyan
+        _ => 1, // red
+    };
+    gpui::rgb(t.ansi[ansi_idx]).into()
 }
 
 fn measure_cell_width(family: &str, size_px: f32, cx: &App) -> f32 {
@@ -133,6 +167,7 @@ impl EddaApp {
             font_size,
             cell_width,
             tabs: Vec::new(),
+            tab_groups: Vec::new(),
             active_tab: 0,
             panes: HashMap::new(),
             snapshots: HashMap::new(),
@@ -151,7 +186,7 @@ impl EddaApp {
             palette: None,
             pending_close: None,
             toast: None,
-            renaming_tab: None,
+            renaming: None,
             last_primary: None,
             wake_tx,
             next_id: 1,
@@ -284,27 +319,308 @@ impl EddaApp {
         if target != self.active_tab {
             self.tabs.swap(self.active_tab, target);
             self.active_tab = target;
-            self.renaming_tab = None;
+            self.renaming = None;
+            self.normalize_tab_group_contiguity();
             cx.notify();
         }
     }
 
     /// Inserts tab `from` at gap index `insert_before` (`0..=tabs.len()`), Zed/VS Code style.
+    /// Automatically adopts or leaves a Chrome-style tab group based on the drop target.
     pub fn insert_tab_at(&mut self, from: usize, insert_before: usize, cx: &mut Context<Self>) {
         let len = self.tabs.len();
         if from >= len || insert_before > len || from == insert_before || from + 1 == insert_before {
             return;
         }
-        let tab = self.tabs.remove(from);
+        let mut tab = self.tabs.remove(from);
         let target = if from < insert_before {
             insert_before - 1
         } else {
             insert_before
         };
+
+        // Determine target group from neighboring tabs at the insertion point:
+        // dropping strictly inside a group adopts it; dropping at a boundary between ungrouped tabs leaves it.
+        let prev_group = target.checked_sub(1).and_then(|i| self.tabs.get(i)?.group_id);
+        let next_group = self.tabs.get(target).and_then(|t| t.group_id);
+        tab.group_id = match (prev_group, next_group) {
+            (Some(a), Some(b)) if a == b => Some(a),
+            (Some(a), _) if tab.group_id == Some(a) => Some(a),
+            (_, Some(b)) if tab.group_id == Some(b) => Some(b),
+            _ => None,
+        };
+
         self.tabs.insert(target, tab);
         self.active_tab = target;
-        self.renaming_tab = None;
+        self.renaming = None;
+        self.prune_empty_tab_groups();
         cx.notify();
+    }
+
+    pub fn tab_group(&self, id: TabGroupId) -> Option<&TabGroup> {
+        self.tab_groups.iter().find(|g| g.id == id)
+    }
+
+    pub fn is_tab_collapsed(&self, idx: usize) -> bool {
+        self.tabs
+            .get(idx)
+            .and_then(|tab| tab.group_id)
+            .and_then(|gid| self.tab_group(gid))
+            .is_some_and(|g| g.collapsed)
+    }
+
+    pub fn create_tab_group_for_tab(
+        &mut self,
+        tab_idx: usize,
+        start_rename: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if tab_idx >= self.tabs.len() {
+            return;
+        }
+        let id = self.alloc_id();
+        let color_idx = (self.tab_groups.len() as u8) % TAB_GROUP_COLOR_COUNT;
+        let name = format!("Grupo {}", self.tab_groups.len() + 1);
+        self.tab_groups.push(TabGroup {
+            id,
+            name: name.clone(),
+            color_idx,
+            collapsed: false,
+        });
+        self.assign_tab_to_group(tab_idx, Some(id), cx);
+        if start_rename {
+            self.renaming = Some((RenameTarget::Group(id), name));
+            cx.notify();
+        }
+    }
+
+    pub fn assign_tab_to_group(
+        &mut self,
+        tab_idx: usize,
+        group_id: Option<TabGroupId>,
+        cx: &mut Context<Self>,
+    ) {
+        if tab_idx >= self.tabs.len() {
+            return;
+        }
+        let active_id = self.tabs.get(self.active_tab).map(|t| t.id);
+        let old_group = self.tabs[tab_idx].group_id;
+        if old_group == group_id {
+            return;
+        }
+        self.tabs[tab_idx].group_id = group_id;
+
+        if let Some(gid) = group_id {
+            if let Some(g) = self.tab_groups.iter_mut().find(|g| g.id == gid) {
+                g.collapsed = false;
+            }
+            // Move tab next to the last existing member of `gid` (if any other exists).
+            let tab = self.tabs.remove(tab_idx);
+            let insert_at = self
+                .tabs
+                .iter()
+                .rposition(|t| t.group_id == Some(gid))
+                .map_or(tab_idx.min(self.tabs.len()), |last| last + 1);
+            self.tabs.insert(insert_at, tab);
+        } else if let Some(prev_gid) = old_group {
+            // Move ungrouped tab right after its former group so the group stays contiguous.
+            let tab = self.tabs.remove(tab_idx);
+            let insert_at = self
+                .tabs
+                .iter()
+                .rposition(|t| t.group_id == Some(prev_gid))
+                .map_or(tab_idx.min(self.tabs.len()), |last| last + 1);
+            self.tabs.insert(insert_at, tab);
+        }
+
+        if let Some(aid) = active_id
+            && let Some(pos) = self.tabs.iter().position(|t| t.id == aid)
+        {
+            self.active_tab = pos;
+        }
+        self.prune_empty_tab_groups();
+        cx.notify();
+    }
+
+    pub fn toggle_tab_group_collapsed(
+        &mut self,
+        group_id: TabGroupId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(group) = self.tab_groups.iter_mut().find(|g| g.id == group_id) else {
+            return;
+        };
+        group.collapsed = !group.collapsed;
+        let now_collapsed = group.collapsed;
+
+        // If we just collapsed the group containing the active tab, switch to a visible tab if one exists.
+        if now_collapsed
+            && self
+                .tabs
+                .get(self.active_tab)
+                .is_some_and(|t| t.group_id == Some(group_id))
+            && let Some(visible_idx) = (0..self.tabs.len()).find(|&i| !self.is_tab_collapsed(i))
+        {
+            self.select_tab(visible_idx, window, cx);
+            return;
+        }
+        cx.notify();
+    }
+
+    pub fn set_tab_group_color(
+        &mut self,
+        group_id: TabGroupId,
+        color_idx: u8,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(g) = self.tab_groups.iter_mut().find(|g| g.id == group_id) {
+            g.color_idx = color_idx % TAB_GROUP_COLOR_COUNT;
+            cx.notify();
+        }
+    }
+
+    pub fn start_group_rename(&mut self, group_id: TabGroupId, cx: &mut Context<Self>) {
+        if let Some(g) = self.tab_group(group_id) {
+            self.renaming = Some((RenameTarget::Group(group_id), g.name.clone()));
+            cx.notify();
+        }
+    }
+
+    pub fn new_tab_in_group(
+        &mut self,
+        group_id: TabGroupId,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cwd = self.active_cwd();
+        let Some(pane_id) = self.spawn_pane(&cwd, None) else {
+            return;
+        };
+        if let Some(g) = self.tab_groups.iter_mut().find(|g| g.id == group_id) {
+            g.collapsed = false;
+        }
+        let tab_id = self.alloc_id();
+        let insert_at = self
+            .tabs
+            .iter()
+            .rposition(|t| t.group_id == Some(group_id))
+            .map_or(self.tabs.len(), |last| last + 1);
+        self.tabs.insert(
+            insert_at,
+            Tab {
+                id: tab_id,
+                root: PaneNode::Leaf(pane_id),
+                focused_pane: pane_id,
+                zoomed: false,
+                is_working: false,
+                needs_attention: false,
+                custom_title: None,
+                group_id: Some(group_id),
+            },
+        );
+        self.active_tab = insert_at;
+        self.commit_layout_change(window, cx);
+    }
+
+    pub fn ungroup_tab_group(&mut self, group_id: TabGroupId, cx: &mut Context<Self>) {
+        for tab in &mut self.tabs {
+            if tab.group_id == Some(group_id) {
+                tab.group_id = None;
+            }
+        }
+        self.tab_groups.retain(|g| g.id != group_id);
+        if matches!(self.renaming, Some((RenameTarget::Group(id), _)) if id == group_id) {
+            self.renaming = None;
+        }
+        cx.notify();
+    }
+
+    pub fn close_tab_group(
+        &mut self,
+        group_id: TabGroupId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.config.window.confirm_close_running {
+            let mut has_active = false;
+            for tab in self.tabs.iter().filter(|t| t.group_id == Some(group_id)) {
+                tab.root.for_each_leaf(&mut |id| {
+                    if !has_active
+                        && self
+                            .panes
+                            .get(&id)
+                            .is_some_and(PtySession::has_running_child)
+                    {
+                        has_active = true;
+                    }
+                });
+            }
+            if has_active {
+                self.pending_close = Some(PendingClose::Group(group_id));
+                cx.notify();
+                return;
+            }
+        }
+        self.force_close_tab_group(group_id, window, cx);
+    }
+
+    fn force_close_tab_group(
+        &mut self,
+        group_id: TabGroupId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let indices: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| (t.group_id == Some(group_id)).then_some(i))
+            .collect();
+        for idx in indices.into_iter().rev() {
+            self.force_close_tab(idx, window, cx);
+        }
+        self.prune_empty_tab_groups();
+    }
+
+    fn prune_empty_tab_groups(&mut self) {
+        let tabs = &self.tabs;
+        self.tab_groups
+            .retain(|g| tabs.iter().any(|t| t.group_id == Some(g.id)));
+        if let Some((RenameTarget::Group(gid), _)) = &self.renaming
+            && !self.tab_groups.iter().any(|g| g.id == *gid)
+        {
+            self.renaming = None;
+        }
+    }
+
+    /// Ensures every group's tabs remain contiguous after keyboard tab swaps.
+    fn normalize_tab_group_contiguity(&mut self) {
+        let active_id = self.tabs.get(self.active_tab).map(|t| t.id);
+        let group_ids: Vec<TabGroupId> = self.tab_groups.iter().map(|g| g.id).collect();
+        for gid in group_ids {
+            let first = self.tabs.iter().position(|t| t.group_id == Some(gid));
+            let Some(first) = first else {
+                continue;
+            };
+            let mut insert_at = first + 1;
+            let mut i = first + 1;
+            while i < self.tabs.len() {
+                if self.tabs[i].group_id == Some(gid) {
+                    if i != insert_at {
+                        let tab = self.tabs.remove(i);
+                        self.tabs.insert(insert_at, tab);
+                    }
+                    insert_at += 1;
+                }
+                i += 1;
+            }
+        }
+        if let Some(aid) = active_id
+            && let Some(pos) = self.tabs.iter().position(|t| t.id == aid)
+        {
+            self.active_tab = pos;
+        }
     }
 
     fn active_cwd(&self) -> PathBuf {
@@ -364,6 +680,7 @@ impl EddaApp {
             is_working: false,
             needs_attention: false,
             custom_title: None,
+            group_id: None,
         });
         self.active_tab = self.tabs.len() - 1;
     }
@@ -388,15 +705,21 @@ impl EddaApp {
             self.active_tab = idx;
             if let Some(tab) = self.tabs.get_mut(idx) {
                 tab.needs_attention = false;
+                let gid = tab.group_id;
                 tab.root.for_each_leaf(&mut |id| {
                     if let Some(session) = self.panes.get(&id) {
                         session.acknowledge_attention();
                     }
                 });
+                if let Some(gid) = gid
+                    && let Some(g) = self.tab_groups.iter_mut().find(|g| g.id == gid)
+                {
+                    g.collapsed = false;
+                }
             }
             self.selection = None;
             self.search = None;
-            self.renaming_tab = None;
+            self.renaming = None;
             self.refresh_visible_snapshots();
             window.focus(&self.focus, cx);
             self.commit_layout_change(window, cx);
@@ -480,7 +803,7 @@ impl EddaApp {
             .or_else(|| self.snapshots.get(&tab.focused_pane).map(|s| s.title.clone()))
             .unwrap_or_default();
         self.active_tab = idx;
-        self.renaming_tab = Some((idx, current));
+        self.renaming = Some((RenameTarget::Tab(idx), current));
         cx.notify();
     }
 
@@ -686,6 +1009,7 @@ impl EddaApp {
                     is_working: old_tab.is_working,
                     needs_attention: old_tab.needs_attention,
                     custom_title: old_tab.custom_title,
+                    group_id: old_tab.group_id,
                 },
             );
             self.commit_layout_change(window, cx);
@@ -697,7 +1021,8 @@ impl EddaApp {
             } else if self.active_tab >= self.tabs.len() {
                 self.active_tab = self.tabs.len() - 1;
             }
-            self.renaming_tab = None;
+            self.renaming = None;
+            self.prune_empty_tab_groups();
             self.commit_layout_change(window, cx);
         }
     }
@@ -752,7 +1077,8 @@ impl EddaApp {
         } else if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
         }
-        self.renaming_tab = None;
+        self.renaming = None;
+        self.prune_empty_tab_groups();
         self.commit_layout_change(window, cx);
     }
 
@@ -763,6 +1089,7 @@ impl EddaApp {
         match pending {
             PendingClose::Pane(id) => self.force_close_pane(id, window, cx),
             PendingClose::Tab(idx) => self.force_close_tab(idx, window, cx),
+            PendingClose::Group(gid) => self.force_close_tab_group(gid, window, cx),
         }
     }
 
@@ -1071,7 +1398,7 @@ impl EddaApp {
     }
 
     fn handle_tab_rename_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
-        let Some((idx, mut buf)) = self.renaming_tab.take() else {
+        let Some((target, mut buf)) = self.renaming.take() else {
             return false;
         };
         match event.keystroke.key.as_str() {
@@ -1080,9 +1407,22 @@ impl EddaApp {
                 return true;
             }
             "enter" => {
-                if let Some(tab) = self.tabs.get_mut(idx) {
-                    let trimmed = buf.trim().to_owned();
-                    tab.custom_title = (!trimmed.is_empty()).then_some(trimmed);
+                let trimmed = buf.trim().to_owned();
+                match target {
+                    RenameTarget::Tab(idx) => {
+                        if let Some(tab) = self.tabs.get_mut(idx) {
+                            tab.custom_title = (!trimmed.is_empty()).then_some(trimmed);
+                        }
+                    }
+                    RenameTarget::Group(gid) => {
+                        if let Some(g) = self.tab_groups.iter_mut().find(|g| g.id == gid) {
+                            g.name = if trimmed.is_empty() {
+                                "Grupo".to_owned()
+                            } else {
+                                trimmed
+                            };
+                        }
+                    }
                 }
                 cx.notify();
                 return true;
@@ -1100,7 +1440,7 @@ impl EddaApp {
                 }
             }
         }
-        self.renaming_tab = Some((idx, buf));
+        self.renaming = Some((target, buf));
         cx.notify();
         true
     }
@@ -1430,7 +1770,7 @@ impl EddaApp {
             let in_alt_screen = self
                 .active_pane_id()
                 .and_then(|id| self.panes.get(&id))
-                .is_some_and(PtySession::is_alt_screen);
+                .is_some_and(PtySession::alt_screen_active);
             if !in_alt_screen {
                 self.open_history(cx);
                 return;
@@ -1850,6 +2190,7 @@ fn render_close_confirm(
     let title = match pending {
         PendingClose::Pane(_) => "Hay un proceso activo en este panel",
         PendingClose::Tab(_) => "Hay procesos activos en esta pestaña",
+        PendingClose::Group(_) => "Hay procesos activos en este grupo",
     };
 
     let dialog = div()

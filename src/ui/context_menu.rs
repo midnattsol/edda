@@ -6,7 +6,10 @@ use gpui::{
     Pixels, Point, SharedString, Styled, Window, div, hsla, point, px,
 };
 
-use crate::app::{BroadcastMode, EddaApp, TITLEBAR_HEIGHT, group_color};
+use crate::app::{
+    BroadcastMode, EddaApp, TAB_GROUP_COLOR_COUNT, TITLEBAR_HEIGHT, TabGroupId, group_color,
+    tab_group_color,
+};
 use crate::pane::{PaneId, SplitAxis};
 use crate::theme::Theme;
 use crate::ui::{format_shortcut, shortcut_badge};
@@ -14,8 +17,15 @@ use crate::ui::{format_shortcut, shortcut_badge};
 type MenuAction = Box<dyn Fn(&mut EddaApp, &mut Window, &mut Context<EddaApp>)>;
 
 #[derive(Debug, Clone, Copy)]
+pub enum ContextMenuTarget {
+    Pane(PaneId),
+    Tab(usize),
+    TabGroup(TabGroupId),
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct ContextMenuState {
-    pub pane_id: PaneId,
+    pub target: ContextMenuTarget,
     pub position: Point<Pixels>,
 }
 
@@ -27,20 +37,16 @@ pub fn render(
     cx: &mut Context<EddaApp>,
 ) -> impl IntoElement {
     let vp = window.viewport_size();
-    let menu_w = 290.0f32;
-    let menu_h = 548.0f32;
+    let (menu_w, menu_h) = match menu.target {
+        ContextMenuTarget::Pane(_) => (290.0f32, 548.0f32),
+        ContextMenuTarget::Tab(_) => (240.0f32, 260.0f32),
+        ContextMenuTarget::TabGroup(_) => (240.0f32, 260.0f32),
+    };
     let max_x = (f32::from(vp.width) - menu_w - 10.0).max(10.0);
     let max_y = (f32::from(vp.height) - menu_h - 10.0).max(TITLEBAR_HEIGHT + 6.0);
     let x = f32::from(menu.position.x).clamp(10.0, max_x);
-    let y = f32::from(menu.position.y).clamp(TITLEBAR_HEIGHT + 6.0, max_y);
+    let y = f32::from(menu.position.y).clamp(TITLEBAR_HEIGHT + 4.0, max_y);
 
-    let has_sel = app.selected_text().is_some();
-    let is_broadcast = app.broadcast != BroadcastMode::Off;
-    let is_broadcast_all = app.broadcast == BroadcastMode::All;
-    let is_zoomed = app.tabs.get(app.active_tab).is_some_and(|tb| tb.zoomed);
-    let pane_id = menu.pane_id;
-    let current_group = app.pane_groups.get(&pane_id).copied();
-    let kb = &app.config.keybindings;
     let mono_font: SharedString = app.config.font.family.clone().into();
     let divider = || {
         div()
@@ -109,7 +115,7 @@ pub fn render(
         row
     };
 
-    let popup = div()
+    let mut popup = div()
         .id("edda-context-menu")
         .absolute()
         .left(px(x))
@@ -140,7 +146,216 @@ pub fn render(
         .flex_col()
         .gap(px(1.0))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+
+    match menu.target {
+        ContextMenuTarget::Tab(tab_idx) => {
+            let current_gid = app.tabs.get(tab_idx).and_then(|tb| tb.group_id);
+            popup = popup.child(item(
+                "ctx-tab-new-group",
+                "Añadir a nuevo grupo",
+                String::new(),
+                true,
+                false,
+                false,
+                Box::new(move |this, _, cx| {
+                    this.create_tab_group_for_tab(tab_idx, true, cx);
+                }),
+            ));
+
+            for g in &app.tab_groups {
+                if Some(g.id) == current_gid {
+                    continue;
+                }
+                let gid = g.id;
+                let g_color = tab_group_color(g.color_idx, t);
+                let g_name = SharedString::from(format!("Mover a: {}", g.name));
+                popup = popup.child(
+                    div()
+                        .id(("ctx-tab-join-group", gid))
+                        .h(px(32.0))
+                        .px(px(10.0))
+                        .rounded(px(6.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .cursor_pointer()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.fg_hsla())
+                        .hover(move |s| s.bg(t.border_hsla()))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.context_menu = None;
+                                this.assign_tab_to_group(tab_idx, Some(gid), cx);
+                                window.focus(&this.focus, cx);
+                            }),
+                        )
+                        .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(g_color))
+                        .child(g_name),
+                );
+            }
+
+            if current_gid.is_some() {
+                popup = popup.child(item(
+                    "ctx-tab-leave-group",
+                    "Sacar del grupo",
+                    String::new(),
+                    true,
+                    false,
+                    false,
+                    Box::new(move |this, _, cx| {
+                        this.assign_tab_to_group(tab_idx, None, cx);
+                    }),
+                ));
+            }
+
+            popup = popup
+                .child(divider())
+                .child(item(
+                    "ctx-tab-rename",
+                    "Renombrar pestaña",
+                    String::new(),
+                    true,
+                    false,
+                    false,
+                    Box::new(move |this, _, cx| {
+                        this.start_tab_rename(tab_idx, cx);
+                    }),
+                ))
+                .child(item(
+                    "ctx-tab-close",
+                    "Cerrar pestaña",
+                    String::new(),
+                    true,
+                    true,
+                    false,
+                    Box::new(move |this, window, cx| {
+                        this.close_tab(tab_idx, window, cx);
+                    }),
+                ));
+        }
+        ContextMenuTarget::TabGroup(group_id) => {
+            if let Some(group) = app.tab_group(group_id) {
+                let current_color = group.color_idx % TAB_GROUP_COLOR_COUNT;
+                let collapsed = group.collapsed;
+
+                let mut color_row = div()
+                    .h(px(34.0))
+                    .px(px(10.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0));
+                for c in 0..TAB_GROUP_COLOR_COUNT {
+                    let swatch = tab_group_color(c, t);
+                    let selected = c == current_color;
+                    color_row = color_row.child(
+                        div()
+                            .id(("ctx-grp-color", u64::from(c)))
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .border_2()
+                            .border_color(if selected {
+                                t.fg_hsla()
+                            } else {
+                                hsla(0.0, 0.0, 0.0, 0.0)
+                            })
+                            .hover(move |s| s.border_color(t.fg_hsla().opacity(0.65)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.context_menu = None;
+                                    this.set_tab_group_color(group_id, c, cx);
+                                    window.focus(&this.focus, cx);
+                                }),
+                            )
+                            .child(div().w(px(14.0)).h(px(14.0)).rounded_full().bg(swatch)),
+                    );
+                }
+
+                popup = popup
+                    .child(color_row)
+                    .child(divider())
+                    .child(item(
+                        "ctx-grp-rename",
+                        "Renombrar grupo",
+                        String::new(),
+                        true,
+                        false,
+                        false,
+                        Box::new(move |this, _, cx| {
+                            this.start_group_rename(group_id, cx);
+                        }),
+                    ))
+                    .child(item(
+                        "ctx-grp-new-tab",
+                        "Nueva pestaña en grupo",
+                        String::new(),
+                        true,
+                        false,
+                        false,
+                        Box::new(move |this, window, cx| {
+                            this.new_tab_in_group(group_id, window, cx);
+                        }),
+                    ))
+                    .child(item(
+                        "ctx-grp-toggle",
+                        if collapsed {
+                            "Expandir grupo"
+                        } else {
+                            "Colapsar grupo"
+                        },
+                        String::new(),
+                        true,
+                        false,
+                        false,
+                        Box::new(move |this, window, cx| {
+                            this.toggle_tab_group_collapsed(group_id, window, cx);
+                        }),
+                    ))
+                    .child(divider())
+                    .child(item(
+                        "ctx-grp-ungroup",
+                        "Desagrupar",
+                        String::new(),
+                        true,
+                        false,
+                        false,
+                        Box::new(move |this, _, cx| {
+                            this.ungroup_tab_group(group_id, cx);
+                        }),
+                    ))
+                    .child(item(
+                        "ctx-grp-close",
+                        "Cerrar grupo",
+                        String::new(),
+                        true,
+                        true,
+                        false,
+                        Box::new(move |this, window, cx| {
+                            this.close_tab_group(group_id, window, cx);
+                        }),
+                    ));
+            }
+        }
+        ContextMenuTarget::Pane(pane_id) => {
+            let has_sel = app.selected_text().is_some();
+            let is_broadcast = app.broadcast != BroadcastMode::Off;
+            let is_broadcast_all = app.broadcast == BroadcastMode::All;
+            let is_zoomed = app.tabs.get(app.active_tab).is_some_and(|tb| tb.zoomed);
+            let current_group = app.pane_groups.get(&pane_id).copied();
+            let kb = &app.config.keybindings;
+
+            popup = popup
         .child(item(
             "ctx-copy",
             "Copiar",
@@ -404,6 +619,8 @@ pub fn render(
                 this.close_pane(pane_id, window, cx);
             }),
         ));
+        }
+    }
 
     div()
         .id("edda-context-backdrop")

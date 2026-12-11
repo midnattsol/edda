@@ -39,6 +39,9 @@ pub enum PaletteAction {
     ReloadConfig,
     MoveTabLeft,
     MoveTabRight,
+    GroupActiveTab,
+    ToggleActiveGroupCollapsed,
+    UngroupActiveTab,
     SetTheme(usize),
 }
 
@@ -141,6 +144,21 @@ impl PaletteState {
                 "Mover pestaña a la derecha",
                 "Ctrl+Shift+PgDn",
                 PaletteAction::MoveTabRight,
+            ),
+            PaletteEntry::new(
+                "Agrupar pestaña actual (nuevo grupo)",
+                "",
+                PaletteAction::GroupActiveTab,
+            ),
+            PaletteEntry::new(
+                "Colapsar / Expandir grupo actual",
+                "",
+                PaletteAction::ToggleActiveGroupCollapsed,
+            ),
+            PaletteEntry::new(
+                "Sacar pestaña actual del grupo",
+                "",
+                PaletteAction::UngroupActiveTab,
             ),
             PaletteEntry::new(
                 "Recargar configuración",
@@ -275,6 +293,17 @@ pub fn execute_action(
         }
         PaletteAction::MoveTabRight => {
             app.move_active_tab(1, cx);
+        }
+        PaletteAction::GroupActiveTab => {
+            app.create_tab_group_for_tab(app.active_tab, true, cx);
+        }
+        PaletteAction::ToggleActiveGroupCollapsed => {
+            if let Some(gid) = app.tabs.get(app.active_tab).and_then(|t| t.group_id) {
+                app.toggle_tab_group_collapsed(gid, window, cx);
+            }
+        }
+        PaletteAction::UngroupActiveTab => {
+            app.assign_tab_to_group(app.active_tab, None, cx);
         }
         PaletteAction::SetTheme(idx) => {
             app.set_theme_index(idx, cx);
