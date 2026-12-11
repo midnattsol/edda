@@ -37,7 +37,10 @@ const REDRAW_GRACE_MS: u64 = 35;
 /// Minimum interval between `/proc/<pid>/cwd` syscalls for tab title updates.
 const CWD_CACHE_MS: u64 = 300;
 /// Output within this window counts as actively streaming/working.
-const WORKING_WINDOW_MS: u64 = 1_500;
+const WORKING_WINDOW_MS: u64 = 600;
+/// Minimum continuous output duration to treat a burst without a foreground child as "working"
+/// (ignores brief shell prompt redraws on tab creation / resize).
+const MIN_WORKING_BURST_MS: u64 = 300;
 /// Minimum sustained activity before going quiet triggers "needs attention" on background tabs.
 const SUBSTANTIAL_WORK_MS: u64 = 1_200;
 
@@ -423,16 +426,27 @@ impl PtySession {
         if self.exited.load(Ordering::Acquire) {
             return PaneActivity::Idle;
         }
-        let Ok(t) = self.timing.lock() else {
-            return PaneActivity::Idle;
+        let (elapsed, burst_dur, substantial) = {
+            let Ok(t) = self.timing.lock() else {
+                return PaneActivity::Idle;
+            };
+            let Some(last) = t.last_activity_at else {
+                return PaneActivity::Idle;
+            };
+            let burst_dur = t
+                .work_started_at
+                .map(|start| last.saturating_duration_since(start))
+                .unwrap_or_default();
+            (last.elapsed(), burst_dur, t.substantial_work)
         };
-        let Some(last) = t.last_activity_at else {
-            return PaneActivity::Idle;
-        };
-        let elapsed = last.elapsed();
         if elapsed < Duration::from_millis(WORKING_WINDOW_MS) {
-            PaneActivity::Working
-        } else if t.substantial_work {
+            if burst_dur >= Duration::from_millis(MIN_WORKING_BURST_MS) || self.has_running_child()
+            {
+                PaneActivity::Working
+            } else {
+                PaneActivity::Idle
+            }
+        } else if substantial {
             PaneActivity::NeedsAttention
         } else {
             PaneActivity::Idle
