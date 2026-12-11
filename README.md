@@ -23,6 +23,12 @@ All shortcuts can be customized under `[keybindings]` in `~/.config/edda/config.
 | `Ctrl+Shift+W` | Close active pane / tab |
 | `Ctrl+Shift+O` | Split right (horizontal) |
 | `Ctrl+Shift+E` | Split down (vertical) |
+| `Ctrl+Shift+Z` | Zoom / unzoom active pane |
+| `Ctrl+Shift+B` | Toggle broadcast input to all splits in active tab |
+| `Ctrl+Shift+F` | Search scrollback (`Enter` / `Shift+Enter` to navigate) |
+| `Ctrl+Click` | Open URL / OSC 8 hyperlink |
+| Double-click tab | Rename tab inline |
+| Drag split divider | Resize split ratio |
 | `Alt+← / → / ↑ / ↓` | Move focus between split panes |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
 | `Ctrl+PageUp` / `Ctrl+PageDown` | Previous / next tab |

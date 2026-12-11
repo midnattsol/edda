@@ -71,6 +71,14 @@ pub struct TermImagePlacement {
     pub z_index: i32,
 }
 
+/// A search match in stable absolute row space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchMatch {
+    pub abs_row: i64,
+    pub start_col: usize,
+    pub end_col: usize,
+}
+
 #[derive(Clone)]
 pub struct TermSnapshot {
     pub title: String,
@@ -79,6 +87,7 @@ pub struct TermSnapshot {
     pub cursor_visible: bool,
     pub display_offset: usize,
     pub history_size: usize,
+    pub viewport_top_abs: i64,
     pub exited: bool,
     pub lines: Vec<TermLine>,
     pub images: Vec<TermImagePlacement>,
@@ -477,6 +486,85 @@ impl PtySession {
         lines.join("\n")
     }
 
+    /// Searches case-insensitively across the entire scrollback + visible grid.
+    pub fn search_all(&self, query: &str) -> Vec<SearchMatch> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let guard = self
+            .term
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cols = guard.columns();
+        let rows = guard.screen_lines();
+        let hist = guard.history_size();
+        let base_abs = guard.lines_evicted() as i64 + hist as i64;
+        let mut matches = Vec::new();
+
+        for line_i32 in -(hist as i32)..(rows as i32) {
+            let line = extract_line(&guard, Line(line_i32), cols);
+            let text = line.plain_text();
+            if text.is_empty() {
+                continue;
+            }
+            let lower = text.to_lowercase();
+            let abs_row = base_abs + i64::from(line_i32);
+            let mut search_from = 0usize;
+            while let Some(rel) = lower[search_from..].find(&q) {
+                let byte_start = search_from + rel;
+                let byte_end = byte_start + q.len();
+                let start_col = lower[..byte_start].chars().count();
+                let end_col = start_col + q.chars().count();
+                matches.push(SearchMatch {
+                    abs_row,
+                    start_col,
+                    end_col,
+                });
+                search_from = byte_end;
+            }
+        }
+        matches
+    }
+
+    /// Scrolls the viewport so `abs_row` is visible near the center.
+    pub fn scroll_to_abs_row(&self, abs_row: i64) {
+        let mut guard = self
+            .term
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let hist = guard.history_size() as i64;
+        let rows = guard.screen_lines() as i64;
+        let base_abs = guard.lines_evicted() as i64 + hist;
+        // Viewport top at display_offset `d` is `base_abs - d`.
+        // We want `abs_row` around `rows / 2` from the top => `base_abs - d = abs_row - rows / 2`.
+        let desired_offset = (base_abs - (abs_row - rows / 2)).clamp(0, hist) as usize;
+        let current_offset = guard.display_offset();
+        let delta = desired_offset as i32 - current_offset as i32;
+        if delta != 0 {
+            guard.scroll_display(Scroll::Delta(delta));
+            self.dirty.store(true, Ordering::Release);
+        }
+    }
+
+    /// Resolves a URL at visible `(row, col)` from either native OSC 8 hyperlinks or `http(s)://` text.
+    pub fn url_at(&self, vis_row: usize, col: usize) -> Option<String> {
+        let guard = self
+            .term
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let offset = guard.display_offset() as i32;
+        let line_idx = Line(vis_row as i32 - offset);
+        if let Some(hl) = guard.cell_hyperlink(line_idx, Column(col)) {
+            let uri = hl.uri();
+            if !uri.is_empty() {
+                return Some(uri.to_owned());
+            }
+        }
+        let line = extract_line(&guard, line_idx, guard.columns());
+        find_url_at_col(&line.plain_text(), col)
+    }
+
     pub fn snapshot(&self) -> TermSnapshot {
         let exited = self.exited.load(Ordering::Acquire);
         let guard = self
@@ -557,6 +645,7 @@ impl PtySession {
             cursor_visible,
             display_offset,
             history_size,
+            viewport_top_abs,
             exited,
             lines,
             images,
@@ -678,5 +767,52 @@ fn map_color(color: AnsiColor) -> TermColor {
         AnsiColor::Named(named) => TermColor::Ansi(named as u8),
         AnsiColor::Indexed(idx) => TermColor::Ansi(idx),
         AnsiColor::Spec(rgb) => TermColor::Rgb(rgb.r, rgb.g, rgb.b),
+    }
+}
+
+/// Finds an `http://` or `https://` URL spanning character column `col` in `line`.
+pub fn find_url_at_col(line: &str, target_col: usize) -> Option<String> {
+    let mut scan = 0usize;
+    while scan < line.len() {
+        let rest = &line[scan..];
+        let rel = match (rest.find("https://"), rest.find("http://")) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => break,
+        };
+        let byte_start = scan + rel;
+        let tail = &line[byte_start..];
+        let mut byte_len = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`'))
+            .unwrap_or(tail.len());
+        let mut candidate = &tail[..byte_len];
+        // Strip common trailing punctuation not part of URLs.
+        while candidate.ends_with(['.', ',', ';', ':', ')', ']', '}']) {
+            byte_len -= 1;
+            candidate = &tail[..byte_len];
+        }
+        let col_start = line[..byte_start].chars().count();
+        let col_end = col_start + candidate.chars().count();
+        if target_col >= col_start && target_col < col_end && candidate.len() > 8 {
+            return Some(candidate.to_owned());
+        }
+        scan = byte_start + byte_len.max(1);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_url_at_column() {
+        let line = "see https://github.com/raphamorim/rio, thanks!";
+        assert_eq!(
+            find_url_at_col(line, 10).as_deref(),
+            Some("https://github.com/raphamorim/rio")
+        );
+        assert_eq!(find_url_at_col(line, 1), None);
     }
 }

@@ -1,5 +1,5 @@
-//! Integrated Wayland CSD titlebar with full-height connected tabs, geometric split icons,
-//! and GNOME-style circular window controls.
+//! Integrated Wayland CSD titlebar with full-height connected tabs, inline tab rename,
+//! broadcast/zoom indicators, geometric split icons, and GNOME-style circular window controls.
 
 use gpui::{
     AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, MouseButton,
@@ -24,15 +24,24 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
         let active = idx == app.active_tab;
         let next_is_active = idx + 1 == app.active_tab;
         let pane_count = tab.root.leaves().len();
-        let base_title = app
-            .snapshots
-            .get(&tab.focused_pane)
-            .map(|s| s.title.as_str())
-            .unwrap_or("shell");
-        let label = if pane_count > 1 {
-            format!("{base_title} · {pane_count}")
+        let is_renaming = app
+            .renaming_tab
+            .as_ref()
+            .is_some_and(|(r_idx, _)| *r_idx == idx);
+
+        let label = if let Some((_, buf)) = app.renaming_tab.as_ref().filter(|(i, _)| *i == idx) {
+            format!("{buf}│")
         } else {
-            base_title.to_owned()
+            let base_title = tab
+                .custom_title
+                .as_deref()
+                .or_else(|| app.snapshots.get(&tab.focused_pane).map(|s| s.title.as_str()))
+                .unwrap_or("shell");
+            if pane_count > 1 {
+                format!("{base_title} · {pane_count}")
+            } else {
+                base_title.to_owned()
+            }
         };
 
         let mut tab_el = div()
@@ -49,8 +58,12 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
             .text_size(px(12.5))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
-                    this.select_tab(idx, window, cx);
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    if event.click_count == 2 {
+                        this.start_tab_rename(idx, cx);
+                    } else {
+                        this.select_tab(idx, window, cx);
+                    }
                 }),
             )
             .on_mouse_down(
@@ -61,6 +74,12 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
                     cx.notify();
                 }),
             );
+
+        let top_bar_color = if tab.broadcast {
+            t.danger_hsla()
+        } else {
+            t.accent_hsla()
+        };
 
         if active {
             tab_el = tab_el
@@ -76,7 +95,7 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
                         .left_0()
                         .right_0()
                         .h(px(2.0))
-                        .bg(t.accent_hsla()),
+                        .bg(top_bar_color),
                 );
             if idx > 0 {
                 tab_el = tab_el.border_l_1();
@@ -93,19 +112,26 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
             }
         }
 
+        let label_el = div()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .text_center()
+            .px(px(if is_renaming { 4.0 } else { 0.0 }))
+            .rounded(px(4.0))
+            .bg(if is_renaming {
+                t.tab_active_hsla()
+            } else {
+                gpui::hsla(0.0, 0.0, 0.0, 0.0)
+            })
+            .child(SharedString::from(label));
+
         let tab_el = tab_el
             .relative()
             .child(div().w(px(18.0)).flex_shrink_0())
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_center()
-                    .child(SharedString::from(label)),
-            )
+            .child(label_el)
             .child(
                 div()
                     .id(("edda-tab-close", tab.id))
@@ -178,9 +204,73 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
             }),
         );
 
+    // Status pills (Broadcast / Zoom) shown only when active on the current tab
+    let active_tab = app.tabs.get(app.active_tab);
+    let is_broadcast = active_tab.is_some_and(|tb| tb.broadcast);
+    let is_zoomed = active_tab.is_some_and(|tb| tb.zoomed);
+
+    let mut status_pills = div()
+        .flex_shrink_0()
+        .h_full()
+        .border_b_1()
+        .border_color(t.border_hsla())
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .pr(px(if is_broadcast || is_zoomed { 8.0 } else { 0.0 }));
+
+    if is_broadcast {
+        status_pills = status_pills.child(
+            div()
+                .id("edda-broadcast-pill")
+                .h(px(22.0))
+                .px(px(8.0))
+                .rounded(px(999.0))
+                .bg(t.danger_hsla().opacity(0.2))
+                .border_1()
+                .border_color(t.danger_hsla())
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.danger_hsla())
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_broadcast();
+                    window.focus(&this.focus, cx);
+                    cx.notify();
+                }))
+                .child("BROADCAST"),
+        );
+    }
+
+    if is_zoomed {
+        status_pills = status_pills.child(
+            div()
+                .id("edda-zoom-pill")
+                .h(px(22.0))
+                .px(px(8.0))
+                .rounded(px(999.0))
+                .bg(t.accent_hsla().opacity(0.18))
+                .border_1()
+                .border_color(t.accent_hsla())
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.accent_hsla())
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_zoom();
+                    window.focus(&this.focus, cx);
+                    cx.notify();
+                }))
+                .child("ZOOM"),
+        );
+    }
+
     let icon_stroke = t.fg_hsla().opacity(0.78);
 
-    // Crisp geometric split icons (horizontal & vertical)
     let split_h_icon = div()
         .w(px(14.0))
         .h(px(11.0))
@@ -236,7 +326,6 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
             }),
         ));
 
-    // Subtle divider between split actions and window controls
     let sep = div()
         .h_full()
         .border_b_1()
@@ -245,7 +334,6 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
         .items_center()
         .child(div().w(px(1.0)).h(px(16.0)).bg(t.border_hsla()));
 
-    // GNOME/Adwaita-style crisp circular window controls
     let min_icon = div()
         .w(px(10.0))
         .h(px(1.5))
@@ -312,6 +400,7 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
         .child(tab_strip)
         .child(new_tab_btn)
         .child(drag_space)
+        .child(status_pills)
         .child(actions)
         .child(sep)
         .child(win_controls)

@@ -1,7 +1,10 @@
-//! Recursive split-pane tree powering tabs, arbitrary splits, and spatial pane navigation.
+//! Recursive split-pane tree powering tabs, resizable splits, and spatial pane navigation.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PaneId(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SplitId(pub u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SplitAxis {
@@ -39,7 +42,9 @@ impl Rect {
 pub enum PaneNode {
     Leaf(PaneId),
     Split {
+        id: SplitId,
         axis: SplitAxis,
+        ratio: f32,
         first: Box<PaneNode>,
         second: Box<PaneNode>,
     },
@@ -47,11 +52,19 @@ pub enum PaneNode {
 
 impl PaneNode {
     /// Splits the leaf `target` along `axis`, inserting `new_pane` as the second child.
-    pub fn split(&mut self, target: PaneId, axis: SplitAxis, new_pane: PaneId) -> bool {
+    pub fn split(
+        &mut self,
+        target: PaneId,
+        axis: SplitAxis,
+        split_id: SplitId,
+        new_pane: PaneId,
+    ) -> bool {
         match self {
             PaneNode::Leaf(id) if *id == target => {
                 *self = PaneNode::Split {
+                    id: split_id,
                     axis,
+                    ratio: 0.5,
                     first: Box::new(PaneNode::Leaf(target)),
                     second: Box::new(PaneNode::Leaf(new_pane)),
                 };
@@ -59,18 +72,41 @@ impl PaneNode {
             }
             PaneNode::Leaf(_) => false,
             PaneNode::Split { first, second, .. } => {
-                first.split(target, axis, new_pane) || second.split(target, axis, new_pane)
+                first.split(target, axis, split_id, new_pane)
+                    || second.split(target, axis, split_id, new_pane)
+            }
+        }
+    }
+
+    /// Updates the split ratio (clamped to `[0.15, 0.85]`) for `target_split`.
+    pub fn set_ratio(&mut self, target_split: SplitId, new_ratio: f32) -> bool {
+        match self {
+            PaneNode::Leaf(_) => false,
+            PaneNode::Split {
+                id,
+                ratio,
+                first,
+                second,
+                ..
+            } => {
+                if *id == target_split {
+                    *ratio = new_ratio.clamp(0.15, 0.85);
+                    return true;
+                }
+                first.set_ratio(target_split, new_ratio)
+                    || second.set_ratio(target_split, new_ratio)
             }
         }
     }
 
     /// Removes `target` from the tree, collapsing its parent split if needed.
-    /// Returns `None` if `target` was the only remaining leaf in this tree.
     pub fn remove(self, target: PaneId) -> Option<Self> {
         match self {
             PaneNode::Leaf(id) => (id != target).then_some(PaneNode::Leaf(id)),
             PaneNode::Split {
+                id,
                 axis,
+                ratio,
                 first,
                 second,
             } => {
@@ -78,7 +114,9 @@ impl PaneNode {
                 let second_res = second.remove(target);
                 match (first_res, second_res) {
                     (Some(f), Some(s)) => Some(PaneNode::Split {
+                        id,
                         axis,
+                        ratio,
                         first: Box::new(f),
                         second: Box::new(s),
                     }),
@@ -190,15 +228,18 @@ impl PaneNode {
             PaneNode::Leaf(id) => out.push((*id, rect)),
             PaneNode::Split {
                 axis: SplitAxis::Horizontal,
+                ratio,
                 first,
                 second,
+                ..
             } => {
-                let hw = rect.w * 0.5;
-                first.collect_rects(Rect { w: hw, ..rect }, out);
+                let w1 = rect.w * *ratio;
+                let w2 = rect.w - w1;
+                first.collect_rects(Rect { w: w1, ..rect }, out);
                 second.collect_rects(
                     Rect {
-                        x: rect.x + hw,
-                        w: hw,
+                        x: rect.x + w1,
+                        w: w2,
                         ..rect
                     },
                     out,
@@ -206,15 +247,18 @@ impl PaneNode {
             }
             PaneNode::Split {
                 axis: SplitAxis::Vertical,
+                ratio,
                 first,
                 second,
+                ..
             } => {
-                let hh = rect.h * 0.5;
-                first.collect_rects(Rect { h: hh, ..rect }, out);
+                let h1 = rect.h * *ratio;
+                let h2 = rect.h - h1;
+                first.collect_rects(Rect { h: h1, ..rect }, out);
                 second.collect_rects(
                     Rect {
-                        y: rect.y + hh,
-                        h: hh,
+                        y: rect.y + h1,
+                        h: h2,
                         ..rect
                     },
                     out,
@@ -229,10 +273,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn split_and_remove_collapses_cleanly() {
+    fn split_resize_and_remove_collapses_cleanly() {
         let mut root = PaneNode::Leaf(PaneId(1));
-        assert!(root.split(PaneId(1), SplitAxis::Horizontal, PaneId(2)));
-        assert!(root.split(PaneId(2), SplitAxis::Vertical, PaneId(3)));
+        assert!(root.split(PaneId(1), SplitAxis::Horizontal, SplitId(10), PaneId(2)));
+        assert!(root.split(PaneId(2), SplitAxis::Vertical, SplitId(11), PaneId(3)));
+        assert!(root.set_ratio(SplitId(10), 0.7));
         assert_eq!(root.leaves(), vec![PaneId(1), PaneId(2), PaneId(3)]);
 
         let root = root.remove(PaneId(2)).expect("still has 2 panes");
@@ -246,11 +291,9 @@ mod tests {
 
     #[test]
     fn spatial_navigation_moves_across_nested_splits() {
-        // [ 1 | 2 ]
-        // [ 1 | 3 ]
         let mut root = PaneNode::Leaf(PaneId(1));
-        root.split(PaneId(1), SplitAxis::Horizontal, PaneId(2));
-        root.split(PaneId(2), SplitAxis::Vertical, PaneId(3));
+        root.split(PaneId(1), SplitAxis::Horizontal, SplitId(10), PaneId(2));
+        root.split(PaneId(2), SplitAxis::Vertical, SplitId(11), PaneId(3));
 
         assert_eq!(root.navigate(PaneId(1), Direction::Right), Some(PaneId(2)));
         assert_eq!(root.navigate(PaneId(2), Direction::Down), Some(PaneId(3)));

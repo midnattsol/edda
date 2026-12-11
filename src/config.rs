@@ -57,6 +57,9 @@ pub struct KeybindingsConfig {
     pub prev_tab: String,
     pub copy: String,
     pub paste: String,
+    pub search: String,
+    pub toggle_zoom: String,
+    pub toggle_broadcast: String,
     pub reload_config: String,
     pub cycle_theme: String,
 }
@@ -107,6 +110,9 @@ impl Default for KeybindingsConfig {
             prev_tab: "ctrl+shift+tab".to_owned(),
             copy: "ctrl+shift+c".to_owned(),
             paste: "ctrl+shift+v".to_owned(),
+            search: "ctrl+shift+f".to_owned(),
+            toggle_zoom: "ctrl+shift+z".to_owned(),
+            toggle_broadcast: "ctrl+shift+b".to_owned(),
             reload_config: "ctrl+shift+,".to_owned(),
             cycle_theme: "ctrl+shift+l".to_owned(),
         }

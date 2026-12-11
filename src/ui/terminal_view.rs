@@ -1,4 +1,5 @@
-//! Terminal split-pane tree and styled cell-grid renderer.
+//! Terminal split-pane tree (with draggable resize dividers), search highlights,
+//! Ctrl+Click URL opener, and styled cell-grid + image renderer.
 
 use std::ops::Range;
 
@@ -6,13 +7,13 @@ use gpui::{
     AnyElement, Context, CursorStyle, Div, FontStyle, FontWeight, HighlightStyle,
     InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ObjectFit, ParentElement,
     ScrollDelta, ScrollEvent, SharedString, Styled, StyledImage, StyledText, UnderlineStyle, div,
-    img, px,
+    img, px, relative,
 };
 use unicode_width::UnicodeWidthChar;
 
-use crate::app::EddaApp;
+use crate::app::{EddaApp, SplitDragState};
 use crate::pane::{PaneId, PaneNode, SplitAxis};
-use crate::pty::TermLine;
+use crate::pty::{SearchMatch, TermLine};
 use crate::selection::{TextSelection, word_bounds_at};
 use crate::theme::Theme;
 use crate::ui::context_menu::ContextMenuState;
@@ -22,20 +23,145 @@ pub fn render_pane_node(
     node: &PaneNode,
     focused_pane: PaneId,
     multiple_panes: bool,
+    broadcast: bool,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> AnyElement {
     match node {
-        PaneNode::Leaf(pane_id) => {
-            render_terminal_pane(app, *pane_id, *pane_id == focused_pane, multiple_panes, t, cx)
-                .into_any_element()
-        }
+        PaneNode::Leaf(pane_id) => render_terminal_pane(
+            app,
+            *pane_id,
+            *pane_id == focused_pane,
+            multiple_panes,
+            broadcast,
+            t,
+            cx,
+        )
+        .into_any_element(),
         PaneNode::Split {
+            id: split_id,
             axis,
+            ratio,
             first,
             second,
         } => {
             let is_horiz = *axis == SplitAxis::Horizontal;
+            let sid = *split_id;
+            let ax = *axis;
+            let r1 = (*ratio).clamp(0.15, 0.85);
+            let r2 = 1.0 - r1;
+
+            let first_wrap = if is_horiz {
+                div()
+                    .w(relative(r1))
+                    .h_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .flex()
+                    .child(render_pane_node(
+                        app,
+                        first,
+                        focused_pane,
+                        multiple_panes,
+                        broadcast,
+                        t,
+                        cx,
+                    ))
+            } else {
+                div()
+                    .h(relative(r1))
+                    .w_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .flex()
+                    .child(render_pane_node(
+                        app,
+                        first,
+                        focused_pane,
+                        multiple_panes,
+                        broadcast,
+                        t,
+                        cx,
+                    ))
+            };
+
+            let second_wrap = if is_horiz {
+                div()
+                    .w(relative(r2))
+                    .h_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .flex()
+                    .child(render_pane_node(
+                        app,
+                        second,
+                        focused_pane,
+                        multiple_panes,
+                        broadcast,
+                        t,
+                        cx,
+                    ))
+            } else {
+                div()
+                    .h(relative(r2))
+                    .w_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .flex()
+                    .child(render_pane_node(
+                        app,
+                        second,
+                        focused_pane,
+                        multiple_panes,
+                        broadcast,
+                        t,
+                        cx,
+                    ))
+            };
+
+            // Draggable split divider (5px hit area with crisp 1px center line)
+            let divider = if is_horiz {
+                div()
+                    .id(("edda-split-div", sid.0))
+                    .w(px(5.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .justify_center()
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .hover(move |s| s.bg(t.accent_hsla().opacity(0.25)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, _| {
+                            this.split_drag = Some(SplitDragState {
+                                split_id: sid,
+                                axis: ax,
+                            });
+                        }),
+                    )
+                    .child(div().w(px(1.0)).h_full().bg(t.border_hsla()))
+            } else {
+                div()
+                    .id(("edda-split-div", sid.0))
+                    .h(px(5.0))
+                    .w_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .cursor(CursorStyle::ResizeUpDown)
+                    .hover(move |s| s.bg(t.accent_hsla().opacity(0.25)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, _| {
+                            this.split_drag = Some(SplitDragState {
+                                split_id: sid,
+                                axis: ax,
+                            });
+                        }),
+                    )
+                    .child(div().h(px(1.0)).w_full().bg(t.border_hsla()))
+            };
+
             let container = if is_horiz {
                 div()
                     .flex_1()
@@ -55,15 +181,11 @@ pub fn render_pane_node(
                     .flex()
                     .flex_col()
             };
-            let divider = if is_horiz {
-                div().w(px(1.0)).h_full().bg(t.border_hsla())
-            } else {
-                div().h(px(1.0)).w_full().bg(t.border_hsla())
-            };
+
             container
-                .child(render_pane_node(app, first, focused_pane, multiple_panes, t, cx))
+                .child(first_wrap)
                 .child(divider)
-                .child(render_pane_node(app, second, focused_pane, multiple_panes, t, cx))
+                .child(second_wrap)
                 .into_any_element()
         }
     }
@@ -74,6 +196,7 @@ fn render_terminal_pane(
     pane_id: PaneId,
     is_focused: bool,
     multiple_panes: bool,
+    broadcast: bool,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> impl IntoElement {
@@ -81,6 +204,22 @@ fn render_terminal_pane(
     let font_family: SharedString = app.config.font.family.clone().into();
     let snap = app.snapshots.get(&pane_id);
     let active_sel = app.selection.filter(|s| s.pane_id == pane_id);
+
+    let search_matches: &[SearchMatch] = if is_focused {
+        app.search
+            .as_ref()
+            .map(|s| s.matches.as_slice())
+            .unwrap_or(&[])
+    } else {
+        &[]
+    };
+    let active_match = if is_focused {
+        app.search
+            .as_ref()
+            .and_then(|s| s.matches.get(s.current).copied())
+    } else {
+        None
+    };
 
     let mut lines_col = div()
         .flex_1()
@@ -102,9 +241,27 @@ fn render_terminal_pane(
                 None
             };
             let sel_range = active_sel.and_then(|s| s.row_range(row_idx));
-            lines_col = lines_col.child(render_term_line(line, cursor_col, sel_range, line_h, t));
+            let abs_row = snap.viewport_top_abs + row_idx as i64;
+            lines_col = lines_col.child(render_term_line(
+                line,
+                cursor_col,
+                sel_range,
+                abs_row,
+                search_matches,
+                active_match,
+                line_h,
+                t,
+            ));
         }
     }
+
+    let top_border_color = if broadcast && multiple_panes {
+        t.danger_hsla()
+    } else if multiple_panes && is_focused {
+        t.border_active_hsla()
+    } else {
+        t.bg_hsla()
+    };
 
     let mut pane = div()
         .id(("edda-pane", pane_id.0))
@@ -118,11 +275,7 @@ fn render_terminal_pane(
         .cursor(CursorStyle::IBeam)
         .bg(t.bg_hsla())
         .border_t_2()
-        .border_color(if multiple_panes && is_focused {
-            t.border_active_hsla()
-        } else {
-            t.bg_hsla()
-        })
+        .border_color(top_border_color)
         .px(px(app.config.window.padding_x))
         .py(px(app.config.window.padding_y))
         .flex()
@@ -133,6 +286,18 @@ fn render_terminal_pane(
                 this.context_menu = None;
                 this.focus_pane(pane_id, window, cx);
                 if let Some((row, col)) = this.point_to_cell(pane_id, event.position) {
+                    // Ctrl + Left-click opens URL / OSC 8 hyperlink
+                    if event.modifiers.control {
+                        if let Some(url) = this
+                            .panes
+                            .get(&pane_id)
+                            .and_then(|s| s.url_at(row, col))
+                        {
+                            open_external_url(&url);
+                            return;
+                        }
+                    }
+
                     if event.click_count == 2 {
                         if let Some(snap) = this.snapshots.get(&pane_id)
                             && let Some(line) = snap.lines.get(row)
@@ -263,6 +428,13 @@ fn render_terminal_pane(
     pane
 }
 
+fn open_external_url(url: &str) {
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(url).spawn();
+}
+
 fn push_merged_highlight(
     highlights: &mut Vec<(Range<usize>, HighlightStyle)>,
     range: Range<usize>,
@@ -281,17 +453,22 @@ fn push_merged_highlight(
     highlights.push((range, style));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_term_line(
     line: &TermLine,
     cursor_col: Option<usize>,
     sel_range: Option<(usize, usize)>,
+    abs_row: i64,
+    search_matches: &[SearchMatch],
+    active_match: Option<SearchMatch>,
     line_h: f32,
     t: Theme,
 ) -> Div {
     let mut text = String::new();
     let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
     let mut current_col = 0usize;
-    let needs_per_char = cursor_col.is_some() || sel_range.is_some();
+    let has_row_match = search_matches.iter().any(|m| m.abs_row == abs_row);
+    let needs_per_char = cursor_col.is_some() || sel_range.is_some() || has_row_match;
 
     for span in &line.spans {
         let (fg, bg) = t.resolve_span_colors(span.fg, span.bg);
@@ -317,10 +494,33 @@ fn render_term_line(
                 let is_cursor = cursor_col == Some(current_col);
                 let is_selected =
                     sel_range.is_some_and(|(sc, ec)| current_col >= sc && current_col < ec);
+                let is_active_match = active_match.is_some_and(|m| {
+                    m.abs_row == abs_row && current_col >= m.start_col && current_col < m.end_col
+                });
+                let is_any_match = !is_active_match
+                    && has_row_match
+                    && search_matches.iter().any(|m| {
+                        m.abs_row == abs_row
+                            && current_col >= m.start_col
+                            && current_col < m.end_col
+                    });
+
                 let style = if is_cursor {
                     HighlightStyle {
                         color: Some(t.bg_hsla()),
                         background_color: Some(t.cursor_hsla()),
+                        ..base_style
+                    }
+                } else if is_active_match {
+                    HighlightStyle {
+                        color: Some(t.bar_hsla()),
+                        background_color: Some(t.accent_hsla()),
+                        ..base_style
+                    }
+                } else if is_any_match {
+                    HighlightStyle {
+                        color: Some(t.fg_hsla()),
+                        background_color: Some(t.selection_bg_hsla()),
                         ..base_style
                     }
                 } else if is_selected {

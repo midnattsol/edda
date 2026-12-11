@@ -23,14 +23,17 @@ pub fn render(
     cx: &mut Context<EddaApp>,
 ) -> impl IntoElement {
     let vp = window.viewport_size();
-    let menu_w = 264.0f32;
-    let menu_h = 304.0f32;
+    let menu_w = 276.0f32;
+    let menu_h = 412.0f32;
     let max_x = (f32::from(vp.width) - menu_w - 10.0).max(10.0);
     let max_y = (f32::from(vp.height) - menu_h - 10.0).max(TITLEBAR_HEIGHT + 6.0);
     let x = f32::from(menu.position.x).clamp(10.0, max_x);
     let y = f32::from(menu.position.y).clamp(TITLEBAR_HEIGHT + 6.0, max_y);
 
     let has_sel = app.selected_text().is_some();
+    let active_tab = app.tabs.get(app.active_tab);
+    let is_broadcast = active_tab.is_some_and(|tb| tb.broadcast);
+    let is_zoomed = active_tab.is_some_and(|tb| tb.zoomed);
     let pane_id = menu.pane_id;
     let mono_font: SharedString = app.config.font.family.clone().into();
     let divider = || {
@@ -165,6 +168,16 @@ pub fn render(
                 this.paste_clipboard(pane_id, cx);
             }),
         ))
+        .child(item(
+            "ctx-search",
+            "Buscar en scrollback",
+            "Ctrl+Shift+F",
+            true,
+            false,
+            Box::new(|this, _, cx| {
+                this.open_search(cx);
+            }),
+        ))
         .child(divider())
         .child(item(
             "ctx-split-h",
@@ -186,6 +199,35 @@ pub fn render(
                 this.split_active(SplitAxis::Vertical);
             }),
         ))
+        .child(item(
+            "ctx-zoom",
+            if is_zoomed {
+                "Restaurar splits"
+            } else {
+                "Zoom de panel"
+            },
+            "Ctrl+Shift+Z",
+            true,
+            false,
+            Box::new(|this, _, _| {
+                this.toggle_zoom();
+            }),
+        ))
+        .child(item(
+            "ctx-broadcast",
+            if is_broadcast {
+                "Desactivar Broadcast"
+            } else {
+                "Broadcast a splits"
+            },
+            "Ctrl+Shift+B",
+            true,
+            false,
+            Box::new(|this, _, _| {
+                this.toggle_broadcast();
+            }),
+        ))
+        .child(divider())
         .child(item(
             "ctx-new-tab",
             "Nueva pestaña",
