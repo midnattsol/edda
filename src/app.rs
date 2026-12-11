@@ -30,6 +30,41 @@ struct Tab {
     focused_pane: PaneId,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TextSelection {
+    pane_id: PaneId,
+    anchor: (usize, usize),
+    head: (usize, usize),
+    dragging: bool,
+}
+
+impl TextSelection {
+    fn ordered(self) -> ((usize, usize), (usize, usize)) {
+        if self.anchor <= self.head {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+
+    fn is_non_empty(self) -> bool {
+        self.anchor != self.head
+    }
+
+    fn row_range(self, row: usize) -> Option<(usize, usize)> {
+        if !self.is_non_empty() {
+            return None;
+        }
+        let ((sr, sc), (er, ec)) = self.ordered();
+        if row < sr || row > er {
+            return None;
+        }
+        let start_col = if row == sr { sc } else { 0 };
+        let end_col = if row == er { ec } else { usize::MAX };
+        Some((start_col, end_col))
+    }
+}
+
 pub struct EddaApp {
     config: EddaConfig,
     theme_idx: usize,
@@ -38,6 +73,9 @@ pub struct EddaApp {
     active_tab: usize,
     panes: HashMap<PaneId, PtySession>,
     snapshots: HashMap<PaneId, TermSnapshot>,
+    pane_rects: HashMap<PaneId, (f32, f32, f32, f32)>,
+    selection: Option<TextSelection>,
+    last_primary: Option<String>,
     next_id: u64,
     focus: FocusHandle,
     titlebar_drag_origin: Option<Point<Pixels>>,
@@ -57,6 +95,9 @@ impl EddaApp {
             active_tab: 0,
             panes: HashMap::new(),
             snapshots: HashMap::new(),
+            pane_rects: HashMap::new(),
+            selection: None,
+            last_primary: None,
             next_id: 1,
             focus,
             titlebar_drag_origin: None,
@@ -172,7 +213,7 @@ impl EddaApp {
         }
     }
 
-    fn close_pane(&mut self, pane_id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+    fn close_pane(&mut self, pane_id: PaneId, window: &mut Window) {
         self.panes.remove(&pane_id);
         self.snapshots.remove(&pane_id);
 
@@ -201,14 +242,13 @@ impl EddaApp {
             );
         } else if self.tabs.is_empty() {
             window.remove_window();
-            cx.quit();
             return;
         } else if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
         }
     }
 
-    fn close_tab(&mut self, tab_idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn close_tab(&mut self, tab_idx: usize, window: &mut Window) {
         if tab_idx >= self.tabs.len() {
             return;
         }
@@ -219,7 +259,6 @@ impl EddaApp {
         }
         if self.tabs.is_empty() {
             window.remove_window();
-            cx.quit();
             return;
         }
         if self.active_tab >= self.tabs.len() {
@@ -268,12 +307,14 @@ impl EddaApp {
         let Some(root) = self.tabs.get(self.active_tab).map(|t| t.root.clone()) else {
             return;
         };
-        self.resize_node(&root, avail_w, avail_h);
+        self.pane_rects.clear();
+        self.resize_node(&root, 0.0, TITLEBAR_HEIGHT, avail_w, avail_h);
     }
 
-    fn resize_node(&mut self, node: &PaneNode, w: f32, h: f32) {
+    fn resize_node(&mut self, node: &PaneNode, x: f32, y: f32, w: f32, h: f32) {
         match node {
             PaneNode::Leaf(id) => {
+                self.pane_rects.insert(*id, (x, y, w, h));
                 let inner_w = (w - self.config.window.padding_x * 2.0).max(40.0);
                 let inner_h = (h - self.config.window.padding_y * 2.0).max(40.0);
                 let cell_w = (self.font_size * 0.602).max(4.0);
@@ -291,15 +332,83 @@ impl EddaApp {
             } => match axis {
                 SplitAxis::Horizontal => {
                     let half = ((w - 1.0) * 0.5).max(80.0);
-                    self.resize_node(first, half, h);
-                    self.resize_node(second, half, h);
+                    self.resize_node(first, x, y, half, h);
+                    self.resize_node(second, x + half + 1.0, y, half, h);
                 }
                 SplitAxis::Vertical => {
                     let half = ((h - 1.0) * 0.5).max(60.0);
-                    self.resize_node(first, w, half);
-                    self.resize_node(second, w, half);
+                    self.resize_node(first, x, y, w, half);
+                    self.resize_node(second, x, y + half + 1.0, w, half);
                 }
             },
+        }
+    }
+
+    fn point_to_cell(&self, pane_id: PaneId, pos: Point<Pixels>) -> Option<(usize, usize)> {
+        let &(px_x, px_y, _, _) = self.pane_rects.get(&pane_id)?;
+        let cell_w = (self.font_size * 0.602).max(4.0);
+        let cell_h = (self.font_size * self.config.font.line_height).max(8.0);
+        let rel_x = (f32::from(pos.x) - px_x - self.config.window.padding_x).max(0.0);
+        let rel_y = (f32::from(pos.y) - px_y - self.config.window.padding_y).max(0.0);
+        let col = (rel_x / cell_w).floor() as usize;
+        let row = (rel_y / cell_h).floor() as usize;
+        Some((row, col))
+    }
+
+    fn selected_text(&self) -> Option<String> {
+        let sel = self.selection?;
+        if !sel.is_non_empty() {
+            return None;
+        }
+        let snap = self.snapshots.get(&sel.pane_id)?;
+        let ((sr, sc), (er, ec)) = sel.ordered();
+        let mut out = Vec::new();
+        for row in sr..=er.min(snap.lines.len().saturating_sub(1)) {
+            let line_str = line_plain_text(&snap.lines[row]);
+            let mut row_out = String::new();
+            let mut col = 0usize;
+            for ch in line_str.chars() {
+                let w = ch.width().unwrap_or(1);
+                let in_start = row > sr || col >= sc;
+                let in_end = row < er || col <= ec;
+                if in_start && in_end {
+                    row_out.push(ch);
+                }
+                col += w;
+            }
+            out.push(row_out.trim_end().to_owned());
+        }
+        let joined = out.join("\n");
+        (!joined.is_empty()).then_some(joined)
+    }
+
+    fn commit_primary_selection(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = self.selected_text() {
+            self.last_primary = Some(text.clone());
+            cx.write_to_primary(ClipboardItem::new_string(text));
+        }
+    }
+
+    fn paste_primary(&self, pane_id: PaneId, cx: &mut Context<Self>) {
+        let text = cx
+            .read_from_primary()
+            .and_then(|item| item.text())
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.last_primary.clone())
+            .or_else(|| cx.read_from_clipboard().and_then(|item| item.text()));
+        if let Some(text) = text
+            && let Some(session) = self.panes.get(&pane_id)
+        {
+            session.write_input(text.as_bytes());
+        }
+    }
+
+    fn paste_clipboard(&self, pane_id: PaneId, cx: &mut Context<Self>) {
+        if let Some(item) = cx.read_from_clipboard()
+            && let Some(text) = item.text()
+            && let Some(session) = self.panes.get(&pane_id)
+        {
+            session.write_input(text.as_bytes());
         }
     }
 
@@ -322,7 +431,7 @@ impl EddaApp {
         }
         if matches_shortcut(event, &kb.close_pane) {
             if let Some(id) = self.active_pane_id() {
-                self.close_pane(id, window, cx);
+                self.close_pane(id, window);
                 cx.notify();
             }
             return;
@@ -372,7 +481,11 @@ impl EddaApp {
             return;
         }
         if matches_shortcut(event, &kb.copy) {
-            if let Some(id) = self.active_pane_id()
+            if let Some(text) = self.selected_text() {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.selection = None;
+                cx.notify();
+            } else if let Some(id) = self.active_pane_id()
                 && let Some(session) = self.panes.get(&id)
             {
                 let text = session.visible_plain_text();
@@ -383,12 +496,8 @@ impl EddaApp {
             return;
         }
         if matches_shortcut(event, &kb.paste) {
-            if let Some(item) = cx.read_from_clipboard()
-                && let Some(text) = item.text()
-                && let Some(id) = self.active_pane_id()
-                && let Some(session) = self.panes.get(&id)
-            {
-                session.write_input(text.as_bytes());
+            if let Some(id) = self.active_pane_id() {
+                self.paste_clipboard(id, cx);
             }
             return;
         }
@@ -457,9 +566,15 @@ impl EddaApp {
             }
         }
 
-        // Shift+PageUp / Shift+PageDown scrollback
+        // Shift+Insert (paste primary), Shift+PageUp / Shift+PageDown (scrollback)
         if shift && !ctrl && !alt {
             match ks.key.as_str() {
+                "insert" => {
+                    if let Some(id) = self.active_pane_id() {
+                        self.paste_primary(id, cx);
+                    }
+                    return;
+                }
                 "pageup" => {
                     if let Some(id) = self.active_pane_id()
                         && let Some(session) = self.panes.get(&id)
@@ -487,8 +602,11 @@ impl EddaApp {
             && let Some(id) = self.active_pane_id()
             && let Some(session) = self.panes.get(&id)
         {
+            if self.selection.take().is_some() {
+                cx.notify();
+            }
             if session.is_exited() {
-                self.close_pane(id, window, cx);
+                self.close_pane(id, window);
                 cx.notify();
             } else {
                 session.write_input(&bytes);
@@ -544,7 +662,7 @@ impl EddaApp {
                     MouseButton::Middle,
                     cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        this.close_tab(idx, window, cx);
+                        this.close_tab(idx, window);
                         cx.notify();
                     }),
                 );
@@ -609,7 +727,7 @@ impl EddaApp {
                             MouseButton::Left,
                             cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                this.close_tab(idx, window, cx);
+                                this.close_tab(idx, window);
                                 cx.notify();
                             }),
                         )
@@ -860,6 +978,8 @@ impl EddaApp {
             .text_size(px(self.font_size))
             .line_height(px(line_h));
 
+        let active_sel = self.selection.filter(|s| s.pane_id == pane_id);
+
         if let Some(snap) = snap {
             for (row_idx, line) in snap.lines.iter().enumerate() {
                 let cursor_col = if snap.cursor_visible && is_focused && row_idx == snap.cursor_row
@@ -868,7 +988,9 @@ impl EddaApp {
                 } else {
                     None
                 };
-                lines_col = lines_col.child(render_term_line(line, cursor_col, line_h, t));
+                let sel_range = active_sel.and_then(|s| s.row_range(row_idx));
+                lines_col =
+                    lines_col.child(render_term_line(line, cursor_col, sel_range, line_h, t));
             }
         }
 
@@ -888,12 +1010,71 @@ impl EddaApp {
             .flex_col()
             .on_mouse_down(
                 MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    if let Some(tab) = this.tabs.get_mut(this.active_tab) {
+                        tab.focused_pane = pane_id;
+                    }
+                    window.focus(&this.focus, cx);
+                    if let Some((row, col)) = this.point_to_cell(pane_id, event.position) {
+                        if event.click_count == 2 {
+                            if let Some(snap) = this.snapshots.get(&pane_id)
+                                && let Some(line) = snap.lines.get(row)
+                                && let Some((sc, ec)) = word_bounds_at(&line_plain_text(line), col)
+                            {
+                                this.selection = Some(TextSelection {
+                                    pane_id,
+                                    anchor: (row, sc),
+                                    head: (row, ec),
+                                    dragging: false,
+                                });
+                                this.commit_primary_selection(cx);
+                            }
+                        } else if event.click_count >= 3 {
+                            this.selection = Some(TextSelection {
+                                pane_id,
+                                anchor: (row, 0),
+                                head: (row, usize::MAX),
+                                dragging: false,
+                            });
+                            this.commit_primary_selection(cx);
+                        } else {
+                            this.selection = Some(TextSelection {
+                                pane_id,
+                                anchor: (row, col),
+                                head: (row, col),
+                                dragging: true,
+                            });
+                        }
+                    }
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
                 cx.listener(move |this, _, window, cx| {
                     if let Some(tab) = this.tabs.get_mut(this.active_tab) {
                         tab.focused_pane = pane_id;
                     }
                     window.focus(&this.focus, cx);
-                    cx.notify();
+                    if let Some(text) = this.selected_text() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                        this.last_primary = Some(text.clone());
+                        cx.write_to_primary(ClipboardItem::new_string(text));
+                        this.selection = None;
+                        cx.notify();
+                    } else {
+                        this.paste_clipboard(pane_id, cx);
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |this, _, window, cx| {
+                    if let Some(tab) = this.tabs.get_mut(this.active_tab) {
+                        tab.focused_pane = pane_id;
+                    }
+                    window.focus(&this.focus, cx);
+                    this.paste_primary(pane_id, cx);
                 }),
             )
             .on_scroll(cx.listener(move |this, event: &ScrollEvent, _, cx| {
@@ -959,15 +1140,57 @@ impl EddaApp {
     }
 }
 
+fn line_plain_text(line: &crate::pty::TermLine) -> String {
+    let mut out = String::new();
+    for span in &line.spans {
+        out.push_str(&span.text);
+    }
+    out
+}
+
+fn word_bounds_at(line: &str, target_col: usize) -> Option<(usize, usize)> {
+    let chars: Vec<(usize, char)> = {
+        let mut v = Vec::new();
+        let mut col = 0usize;
+        for ch in line.chars() {
+            v.push((col, ch));
+            col += ch.width().unwrap_or(1);
+        }
+        v
+    };
+    if chars.is_empty() {
+        return None;
+    }
+    let idx = chars
+        .iter()
+        .position(|(c, _)| *c >= target_col)
+        .unwrap_or(chars.len() - 1);
+    let is_word = |ch: char| !ch.is_whitespace();
+    if !is_word(chars[idx].1) {
+        return None;
+    }
+    let mut start = idx;
+    while start > 0 && is_word(chars[start - 1].1) {
+        start -= 1;
+    }
+    let mut end = idx;
+    while end + 1 < chars.len() && is_word(chars[end + 1].1) {
+        end += 1;
+    }
+    Some((chars[start].0, chars[end].0))
+}
+
 fn render_term_line(
     line: &crate::pty::TermLine,
     cursor_col: Option<usize>,
+    sel_range: Option<(usize, usize)>,
     line_h: f32,
     t: Theme,
 ) -> Div {
     let mut text = String::new();
     let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
     let mut current_col = 0usize;
+    let needs_per_char = cursor_col.is_some() || sel_range.is_some();
 
     for span in &line.spans {
         let (fg, bg) = t.resolve_span_colors(span.fg, span.bg);
@@ -984,18 +1207,30 @@ fn render_term_line(
             ..Default::default()
         };
 
-        if let Some(c_col) = cursor_col {
+        if needs_per_char {
             for ch in span.text.chars() {
                 let w = ch.width().unwrap_or(1);
                 let start = text.len();
                 text.push(ch);
                 let end = text.len();
-                if current_col == c_col {
+                let is_cursor = cursor_col == Some(current_col);
+                let is_selected =
+                    sel_range.is_some_and(|(sc, ec)| current_col >= sc && current_col <= ec);
+                if is_cursor {
                     highlights.push((
                         start..end,
                         HighlightStyle {
                             color: Some(t.bg_hsla()),
                             background_color: Some(t.cursor_hsla()),
+                            ..base_style
+                        },
+                    ));
+                } else if is_selected {
+                    highlights.push((
+                        start..end,
+                        HighlightStyle {
+                            color: Some(t.bg_hsla()),
+                            background_color: Some(t.accent_hsla()),
                             ..base_style
                         },
                     ));
@@ -1073,7 +1308,7 @@ impl Render for EddaApp {
             .flex_col()
             .overflow_hidden()
             .on_key_down(cx.listener(Self::handle_key_down))
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, _| {
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 if let Some(origin) = this.titlebar_drag_origin {
                     if event.pressed_button != Some(MouseButton::Left) {
                         this.titlebar_drag_origin = None;
@@ -1084,11 +1319,39 @@ impl Render for EddaApp {
                         window.start_window_move();
                     }
                 }
+                if let Some(sel) = this.selection
+                    && sel.dragging
+                {
+                    if event.pressed_button != Some(MouseButton::Left) {
+                        if let Some(s) = this.selection.as_mut() {
+                            s.dragging = false;
+                        }
+                        this.commit_primary_selection(cx);
+                    } else if let Some(cell) = this.point_to_cell(sel.pane_id, event.position)
+                        && cell != sel.head
+                    {
+                        if let Some(s) = this.selection.as_mut() {
+                            s.head = cell;
+                        }
+                        cx.notify();
+                    }
+                }
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| {
+                cx.listener(|this, _, _, cx| {
                     this.titlebar_drag_origin = None;
+                    if let Some(sel) = this.selection.as_mut()
+                        && sel.dragging
+                    {
+                        sel.dragging = false;
+                        if sel.is_non_empty() {
+                            this.commit_primary_selection(cx);
+                        } else {
+                            this.selection = None;
+                        }
+                        cx.notify();
+                    }
                 }),
             )
             .child(self.render_titlebar(t, cx))
