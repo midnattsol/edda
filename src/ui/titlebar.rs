@@ -292,11 +292,6 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
             );
 
         let group_bar_color = group_info.map(|g| tab_group_color(g.color_idx, t));
-        let top_bar_color = group_bar_color.unwrap_or_else(|| match app.broadcast {
-            BroadcastMode::Off => t.accent_hsla(),
-            BroadcastMode::Group(g) => group_color(g, t),
-            BroadcastMode::Tab | BroadcastMode::All => t.danger_hsla(),
-        });
 
         if active {
             tab_el = tab_el
@@ -304,16 +299,7 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
                 .text_color(t.fg_hsla())
                 .font_weight(FontWeight::MEDIUM)
                 .border_r_1()
-                .border_color(t.border_hsla())
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .h(px(2.0))
-                        .bg(top_bar_color),
-                );
+                .border_color(t.border_hsla());
             if idx > 0 {
                 tab_el = tab_el.border_l_1();
             }
@@ -324,20 +310,21 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
                 .border_b_1()
                 .border_color(t.border_hsla())
                 .hover(move |s| s.bg(t.tab_hover_hsla()).text_color(t.fg_hsla()));
-            if let Some(g_color) = group_bar_color {
-                tab_el = tab_el.child(
-                    div()
-                        .absolute()
-                        .bottom_0()
-                        .left_0()
-                        .right_0()
-                        .h(px(2.0))
-                        .bg(g_color),
-                );
-            }
             if !next_is_active {
                 tab_el = tab_el.border_r_1();
             }
+        }
+
+        if let Some(g_color) = group_bar_color {
+            tab_el = tab_el.child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(2.0))
+                    .bg(g_color),
+            );
         }
 
         let label_el = div()
