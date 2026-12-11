@@ -164,8 +164,10 @@ impl EddaApp {
             .map(|(prog, args)| (prog.as_str(), args.as_slice()));
         app.spawn_tab_with_command(&start_dir, cmd_ref);
 
-        // Event-driven wakeup loop: 0 wakeups & 0% CPU when idle;
-        // 4ms coalesce ticks while dirty, 400ms radar ticks only while an agent is working or a toast is visible.
+        let (radar_tx, radar_rx) = async_channel::bounded::<()>(1);
+
+        // Task 1: Instant event-driven PTY wakeup (NEVER blocks on slow timers -> 0ms typing latency).
+        let radar_kick = radar_tx.clone();
         cx.spawn(async move |this, cx| {
             while wake_rx.recv().await.is_ok() {
                 loop {
@@ -175,20 +177,43 @@ impl EddaApp {
                         if published {
                             cx.notify();
                         }
-                        (still_pending, radar_active)
+                        if radar_active {
+                            let _ = radar_kick.try_send(());
+                        }
+                        still_pending
                     });
                     match res {
-                        Ok((true, _)) => {
+                        Ok(true) => {
                             cx.background_executor()
                                 .timer(Duration::from_millis(COALESCE_TICK_MS))
                                 .await;
                         }
-                        Ok((false, true)) => {
-                            cx.background_executor()
-                                .timer(Duration::from_millis(400))
-                                .await;
+                        Ok(false) => break,
+                        Err(_) => return,
+                    }
+                }
+            }
+        })
+        .detach();
+
+        // Task 2: Independent low-frequency housekeeping for Agent Radar transitions & toast expiry.
+        // Sleeps indefinitely when idle (0 wakeups / 0% CPU) and never delays PTY frames.
+        cx.spawn(async move |this, cx| {
+            while radar_rx.recv().await.is_ok() {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(400))
+                        .await;
+                    let res = this.update(cx, |app, cx| {
+                        let (published, _, radar_active) = app.publish_ready_snapshots();
+                        if published {
+                            cx.notify();
                         }
-                        Ok((false, false)) => break,
+                        radar_active
+                    });
+                    match res {
+                        Ok(true) => continue,
+                        Ok(false) => break,
                         Err(_) => return,
                     }
                 }

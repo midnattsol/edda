@@ -111,6 +111,7 @@ struct SyncTiming {
     first_dirty_at: Option<Instant>,
     last_write_at: Option<Instant>,
     hold_until: Option<Instant>,
+    bytes_since_publish: usize,
     work_started_at: Option<Instant>,
     last_activity_at: Option<Instant>,
     substantial_work: bool,
@@ -350,6 +351,7 @@ impl PtySession {
                             if let Ok(mut t) = timing_bg.lock() {
                                 t.first_dirty_at.get_or_insert(now);
                                 t.last_write_at = Some(now);
+                                t.bytes_since_publish = t.bytes_since_publish.saturating_add(n);
                                 if t.last_activity_at.is_none_or(|prev| {
                                     now.duration_since(prev)
                                         > Duration::from_millis(WORKING_WINDOW_MS)
@@ -723,7 +725,9 @@ impl PtySession {
                         return None;
                     }
                     t.hold_until = None;
-                } else if let (Some(first), Some(last)) = (t.first_dirty_at, t.last_write_at) {
+                } else if t.bytes_since_publish >= 512
+                    && let (Some(first), Some(last)) = (t.first_dirty_at, t.last_write_at)
+                {
                     let quiet = now.duration_since(last) >= Duration::from_millis(BURST_SETTLE_MS);
                     let capped = now.duration_since(first) >= Duration::from_millis(MAX_COALESCE_MS);
                     if !quiet && !capped {
@@ -732,6 +736,7 @@ impl PtySession {
                 }
                 t.first_dirty_at = None;
                 t.last_write_at = None;
+                t.bytes_since_publish = 0;
             }
         }
 
