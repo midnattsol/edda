@@ -10,16 +10,78 @@ mod selection;
 mod theme;
 mod ui;
 
+use std::path::PathBuf;
+
 use gpui::{
     App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions, px,
     size,
 };
 
-use crate::app::EddaApp;
+use crate::app::{EddaApp, LaunchArgs};
 use crate::config::EddaConfig;
 
-/// Opens a new Edda terminal window using the current `~/.config/edda/config.toml` and saved size.
+fn parse_cli_args() -> Result<LaunchArgs, i32> {
+    let mut args = std::env::args().skip(1);
+    let mut out = LaunchArgs::default();
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "Edda {} — fast Rust terminal manager (rio-vt + GPUI)\n\n\
+                     USAGE:\n  edda [OPTIONS]\n\n\
+                     OPTIONS:\n  \
+                       -w, --working-dir <DIR>   Start in the given working directory\n  \
+                       -e, --command <CMD...>    Run command instead of default shell (must be last)\n  \
+                       -V, --version             Print version\n  \
+                       -h, --help                Print help",
+                    env!("CARGO_PKG_VERSION")
+                );
+                return Err(0);
+            }
+            "-V" | "--version" => {
+                println!("edda {}", env!("CARGO_PKG_VERSION"));
+                return Err(0);
+            }
+            "-w" | "--working-dir" => {
+                let Some(dir) = args.next() else {
+                    eprintln!("edda: {arg} requires a directory path");
+                    return Err(2);
+                };
+                out.working_dir = Some(PathBuf::from(dir));
+            }
+            s if s.starts_with("--working-dir=") => {
+                let dir = &s["--working-dir=".len()..];
+                if !dir.is_empty() {
+                    out.working_dir = Some(PathBuf::from(dir));
+                }
+            }
+            "-e" | "--command" => {
+                let Some(prog) = args.next() else {
+                    eprintln!("edda: {arg} requires a command");
+                    return Err(2);
+                };
+                let rest: Vec<String> = args.collect();
+                out.command = Some((prog, rest));
+                break;
+            }
+            other => {
+                eprintln!("edda: unknown option '{other}' (try --help)");
+                return Err(2);
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// Opens a new Edda terminal window using default launch args.
 pub fn open_window(cx: &mut App) {
+    open_window_with_args(cx, LaunchArgs::default());
+}
+
+/// Opens a new Edda terminal window with optional CLI `--working-dir` / `--command`.
+pub fn open_window_with_args(cx: &mut App, launch: LaunchArgs) {
     let config = EddaConfig::load_or_create();
     let (win_w, win_h) = config.load_window_size();
     let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
@@ -37,7 +99,7 @@ pub fn open_window(cx: &mut App) {
             ..Default::default()
         },
         move |window, cx| {
-            let app = cx.new(|cx| EddaApp::new(config, cx));
+            let app = cx.new(|cx| EddaApp::new(config, launch, cx));
             window.on_window_should_close(cx, move |window, _| {
                 let sz = window.viewport_size();
                 EddaConfig::save_window_size(f32::from(sz.width), f32::from(sz.height));
@@ -53,17 +115,20 @@ pub fn open_window(cx: &mut App) {
     cx.activate(true);
 }
 
-fn boot(cx: &mut App) {
-    cx.on_window_closed(|cx, _| {
-        if cx.windows().is_empty() {
-            cx.quit();
-        }
-    })
-    .detach();
-    open_window(cx);
-}
-
 fn main() {
+    let launch = match parse_cli_args() {
+        Ok(args) => args,
+        Err(code) => std::process::exit(code),
+    };
+
     gpu::prefer_integrated_vulkan_icd();
-    gpui_platform::application().run(boot);
+    gpui_platform::application().run(move |cx| {
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        open_window_with_args(cx, launch.clone());
+    });
 }

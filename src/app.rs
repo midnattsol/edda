@@ -6,9 +6,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{
-    App, ClipboardItem, Context, ExternalPaths, FocusHandle, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
-    SharedString, Styled, Window, div, font, px,
+    App, BoxShadow, ClipboardItem, Context, ExternalPaths, FocusHandle, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, Point, Render, SharedString, Styled, Window, div, font, hsla, point, px,
 };
 
 use crate::config::{EddaConfig, matches_shortcut};
@@ -42,6 +42,18 @@ pub enum BroadcastMode {
     All,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct LaunchArgs {
+    pub working_dir: Option<PathBuf>,
+    pub command: Option<(String, Vec<String>)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum PendingClose {
+    Pane(PaneId),
+    Tab(usize),
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct SplitDragState {
     pub split_id: SplitId,
@@ -67,6 +79,7 @@ pub struct EddaApp {
     pub context_menu: Option<ContextMenuState>,
     pub search: Option<SearchState>,
     pub palette: Option<PaletteState>,
+    pub pending_close: Option<PendingClose>,
     pub renaming_tab: Option<(usize, String)>,
     last_primary: Option<String>,
     wake_tx: async_channel::Sender<()>,
@@ -99,8 +112,9 @@ fn measure_cell_width(family: &str, size_px: f32, cx: &App) -> f32 {
 }
 
 impl EddaApp {
-    pub fn new(config: EddaConfig, cx: &mut Context<Self>) -> Self {
-        let theme_idx = Theme::index_by_name(&config.theme);
+    pub fn new(config: EddaConfig, launch: LaunchArgs, cx: &mut Context<Self>) -> Self {
+        let saved_theme = config.load_saved_theme();
+        let theme_idx = Theme::index_by_name(&saved_theme);
         let font_size = config.font.size;
         let cell_width = measure_cell_width(&config.font.family, font_size, cx);
         let focus = cx.focus_handle();
@@ -125,6 +139,7 @@ impl EddaApp {
             context_menu: None,
             search: None,
             palette: None,
+            pending_close: None,
             renaming_tab: None,
             last_primary: None,
             wake_tx,
@@ -133,11 +148,17 @@ impl EddaApp {
             titlebar_drag_origin: None,
         };
 
-        let start_dir = std::env::current_dir()
-            .ok()
+        let start_dir = launch
+            .working_dir
+            .filter(|p| p.is_dir())
+            .or_else(|| std::env::current_dir().ok())
             .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
             .unwrap_or_else(|| PathBuf::from("/"));
-        app.spawn_tab_at(&start_dir);
+        let cmd_ref = launch
+            .command
+            .as_ref()
+            .map(|(prog, args)| (prog.as_str(), args.as_slice()));
+        app.spawn_tab_with_command(&start_dir, cmd_ref);
 
         // Event-driven wakeup loop: 0 wakeups & 0% CPU when idle; 4ms coalesce ticks only while dirty.
         cx.spawn(async move |this, cx| {
@@ -210,6 +231,7 @@ impl EddaApp {
     pub fn set_theme_index(&mut self, idx: usize, cx: &mut Context<Self>) {
         if idx < THEMES.len() {
             self.theme_idx = idx;
+            EddaConfig::save_theme(THEMES[idx].id);
             cx.notify();
         }
     }
@@ -252,7 +274,11 @@ impl EddaApp {
             .unwrap_or_else(|| PathBuf::from("/"))
     }
 
-    fn spawn_pane(&mut self, cwd: &PathBuf) -> Option<PaneId> {
+    fn spawn_pane(
+        &mut self,
+        cwd: &PathBuf,
+        command: Option<(&str, &[String])>,
+    ) -> Option<PaneId> {
         let pane_id = PaneId(self.alloc_id());
         let cell_w = self.cell_width_px().round() as u16;
         let cell_h = self.line_height_px().round() as u16;
@@ -264,6 +290,7 @@ impl EddaApp {
             cell_h,
             self.config.terminal.scrollback_lines,
             self.config.terminal.shell.as_deref(),
+            command,
             self.wake_tx.clone(),
         ) {
             Ok(session) => {
@@ -280,7 +307,11 @@ impl EddaApp {
     }
 
     fn spawn_tab_at(&mut self, cwd: &PathBuf) {
-        let Some(pane_id) = self.spawn_pane(cwd) else {
+        self.spawn_tab_with_command(cwd, None);
+    }
+
+    fn spawn_tab_with_command(&mut self, cwd: &PathBuf, command: Option<(&str, &[String])>) {
+        let Some(pane_id) = self.spawn_pane(cwd, command) else {
             return;
         };
         let tab_id = self.alloc_id();
@@ -368,7 +399,7 @@ impl EddaApp {
         };
         let cwd = self.active_cwd();
         let split_id = SplitId(self.alloc_id());
-        let Some(new_pane) = self.spawn_pane(&cwd) else {
+        let Some(new_pane) = self.spawn_pane(&cwd, None) else {
             return;
         };
         if let Some(tab) = self.tabs.get_mut(self.active_tab)
@@ -488,6 +519,20 @@ impl EddaApp {
     }
 
     pub fn close_pane(&mut self, pane_id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.config.window.confirm_close_running
+            && self
+                .panes
+                .get(&pane_id)
+                .is_some_and(PtySession::has_running_child)
+        {
+            self.pending_close = Some(PendingClose::Pane(pane_id));
+            cx.notify();
+            return;
+        }
+        self.force_close_pane(pane_id, window, cx);
+    }
+
+    fn force_close_pane(&mut self, pane_id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
         if self.selection.is_some_and(|s| s.pane_id == pane_id) {
             self.selection = None;
         }
@@ -539,6 +584,24 @@ impl EddaApp {
         if tab_idx >= self.tabs.len() {
             return;
         }
+        if self.config.window.confirm_close_running {
+            let has_active = self.tabs[tab_idx].root.leaves().iter().any(|id| {
+                self.panes
+                    .get(id)
+                    .is_some_and(PtySession::has_running_child)
+            });
+            if has_active {
+                self.pending_close = Some(PendingClose::Tab(tab_idx));
+                return;
+            }
+        }
+        self.force_close_tab(tab_idx, window);
+    }
+
+    fn force_close_tab(&mut self, tab_idx: usize, window: &mut Window) {
+        if tab_idx >= self.tabs.len() {
+            return;
+        }
         let removed = self.tabs.remove(tab_idx);
         for pane_id in removed.root.leaves() {
             if self.selection.is_some_and(|s| s.pane_id == pane_id) {
@@ -585,6 +648,7 @@ impl EddaApp {
 
     fn cycle_theme(&mut self) {
         self.theme_idx = (self.theme_idx + 1) % THEMES.len();
+        EddaConfig::save_theme(THEMES[self.theme_idx].id);
     }
 
     fn reload_config(&mut self, cx: &App) {
@@ -966,6 +1030,27 @@ impl EddaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(pending) = self.pending_close {
+            match event.keystroke.key.as_str() {
+                "escape" => {
+                    self.pending_close = None;
+                    cx.notify();
+                }
+                "enter" => {
+                    self.pending_close = None;
+                    match pending {
+                        PendingClose::Pane(id) => self.force_close_pane(id, window, cx),
+                        PendingClose::Tab(idx) => {
+                            self.force_close_tab(idx, window);
+                            cx.notify();
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
         if self.context_menu.is_some() {
             self.context_menu = None;
             cx.notify();
@@ -1443,8 +1528,137 @@ impl Render for EddaApp {
             root = root.child(crate::ui::context_menu::render(self, menu, t, window, cx));
         }
 
+        if let Some(pending) = self.pending_close {
+            root = root.child(render_close_confirm(pending, t, cx));
+        }
+
         root
     }
+}
+
+fn render_close_confirm(
+    pending: PendingClose,
+    t: Theme,
+    cx: &mut Context<EddaApp>,
+) -> impl IntoElement {
+    let title = match pending {
+        PendingClose::Pane(_) => "Hay un proceso activo en este panel",
+        PendingClose::Tab(_) => "Hay procesos activos en esta pestaña",
+    };
+
+    let dialog = div()
+        .id("edda-confirm-dialog")
+        .w(px(360.0))
+        .p(px(16.0))
+        .rounded(px(12.0))
+        .bg(t.tab_active_hsla())
+        .border_1()
+        .border_color(t.border_hsla())
+        .shadow(vec![BoxShadow {
+            color: hsla(0.0, 0.0, 0.0, 0.55),
+            offset: point(px(0.0), px(12.0)),
+            blur_radius: px(28.0),
+            spread_radius: px(0.0),
+            inset: false,
+        }])
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            div()
+                .text_size(px(14.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.fg_hsla())
+                .child(title),
+        )
+        .child(
+            div()
+                .text_size(px(12.5))
+                .text_color(t.muted_hsla())
+                .child("¿Quieres cerrarlo igualmente? (Enter para confirmar, Esc para cancelar)"),
+        )
+        .child(
+            div()
+                .flex()
+                .justify_end()
+                .gap(px(8.0))
+                .pt(px(4.0))
+                .child(
+                    div()
+                        .id("edda-confirm-cancel")
+                        .h(px(30.0))
+                        .px(px(12.0))
+                        .rounded(px(6.0))
+                        .bg(t.border_hsla())
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.fg_hsla())
+                        .hover(move |s| s.bg(t.tab_hover_hsla()))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.pending_close = None;
+                                window.focus(&this.focus, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .child("Cancelar"),
+                )
+                .child(
+                    div()
+                        .id("edda-confirm-ok")
+                        .h(px(30.0))
+                        .px(px(12.0))
+                        .rounded(px(6.0))
+                        .bg(t.danger_hsla())
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.bar_hsla())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.pending_close = None;
+                                match pending {
+                                    PendingClose::Pane(id) => {
+                                        this.force_close_pane(id, window, cx);
+                                    }
+                                    PendingClose::Tab(idx) => {
+                                        this.force_close_tab(idx, window);
+                                        cx.notify();
+                                    }
+                                }
+                                window.focus(&this.focus, cx);
+                            }),
+                        )
+                        .child("Cerrar"),
+                ),
+        );
+
+    div()
+        .id("edda-confirm-backdrop")
+        .absolute()
+        .inset_0()
+        .bg(hsla(0.0, 0.0, 0.0, 0.35))
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.pending_close = None;
+                cx.notify();
+            }),
+        )
+        .child(dialog)
 }
 
 fn shell_escape_path(path: &str) -> String {

@@ -206,6 +206,7 @@ impl Drop for PtySession {
 }
 
 impl PtySession {
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         cwd: &Path,
         cols: u16,
@@ -214,6 +215,7 @@ impl PtySession {
         cell_h: u16,
         scrollback_lines: usize,
         shell_override: Option<&str>,
+        command: Option<(&str, &[String])>,
         wake_tx: async_channel::Sender<()>,
     ) -> Result<Self, String> {
         let cols = cols.clamp(10, 500);
@@ -233,18 +235,27 @@ impl PtySession {
             })
             .map_err(|e| format!("openpty failed: {e}"))?;
 
-        let shell = shell_override
-            .map(str::to_owned)
-            .or_else(|| std::env::var("SHELL").ok().filter(|s| !s.is_empty()))
-            .unwrap_or_else(|| "/bin/sh".to_owned());
+        let (program, cmd_args): (String, &[String]) = match command {
+            Some((prog, args)) => (prog.to_owned(), args),
+            None => {
+                let shell = shell_override
+                    .map(str::to_owned)
+                    .or_else(|| std::env::var("SHELL").ok().filter(|s| !s.is_empty()))
+                    .unwrap_or_else(|| "/bin/sh".to_owned());
+                (shell, &[])
+            }
+        };
 
-        let title = Path::new(&shell)
+        let title = Path::new(&program)
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("shell")
             .to_owned();
 
-        let mut cmd = CommandBuilder::new(&shell);
+        let mut cmd = CommandBuilder::new(&program);
+        for arg in cmd_args {
+            cmd.arg(arg);
+        }
         cmd.cwd(cwd);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
@@ -253,7 +264,7 @@ impl PtySession {
         let child = pair
             .slave
             .spawn_command(cmd)
-            .map_err(|e| format!("spawn {shell} failed: {e}"))?;
+            .map_err(|e| format!("spawn {program} failed: {e}"))?;
         let shell_pid = child.process_id();
         drop(pair.slave);
 
@@ -614,6 +625,22 @@ impl PtySession {
 
     pub fn is_exited(&self) -> bool {
         self.exited.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` if the shell currently has an active child process (e.g. ssh, nvim, cargo).
+    pub fn has_running_child(&self) -> bool {
+        if self.is_exited() {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(pid) = self.shell_pid {
+            if let Ok(children) =
+                std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+            {
+                return !children.trim().is_empty();
+            }
+        }
+        false
     }
 
     pub fn current_cwd(&self) -> Option<PathBuf> {

@@ -31,6 +31,7 @@ pub struct WindowConfig {
     pub height: f32,
     pub padding_x: f32,
     pub padding_y: f32,
+    pub confirm_close_running: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,6 +83,7 @@ impl Default for WindowConfig {
             height: 760.0,
             padding_x: 12.0,
             padding_y: 8.0,
+            confirm_close_running: true,
         }
     }
 }
@@ -172,30 +174,57 @@ impl EddaConfig {
     }
 
     pub fn load_window_size(&self) -> (f32, f32) {
-        if let Some(path) = Self::state_path()
-            && let Ok(raw) = std::fs::read_to_string(&path)
-            && let Ok(st) = toml::from_str::<WindowState>(&raw)
-        {
+        if let Some(st) = Self::load_state() {
             return (st.width.clamp(480.0, 4096.0), st.height.clamp(320.0, 2160.0));
         }
         (self.window.width, self.window.height)
     }
 
+    pub fn load_saved_theme(&self) -> String {
+        Self::load_state()
+            .and_then(|st| st.theme)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.theme.clone())
+    }
+
     pub fn save_window_size(width: f32, height: f32) {
-        let Some(path) = Self::state_path() else {
-            return;
-        };
         if width < 480.0 || height < 320.0 {
             return;
         }
+        let mut st = Self::load_state().unwrap_or(WindowState {
+            width: 1180.0,
+            height: 760.0,
+            theme: None,
+        });
+        st.width = width.round();
+        st.height = height.round();
+        Self::write_state(&st);
+    }
+
+    pub fn save_theme(theme_id: &str) {
+        let mut st = Self::load_state().unwrap_or(WindowState {
+            width: 1180.0,
+            height: 760.0,
+            theme: None,
+        });
+        st.theme = Some(theme_id.to_owned());
+        Self::write_state(&st);
+    }
+
+    fn load_state() -> Option<WindowState> {
+        let path = Self::state_path()?;
+        let raw = std::fs::read_to_string(&path).ok()?;
+        toml::from_str::<WindowState>(&raw).ok()
+    }
+
+    fn write_state(st: &WindowState) {
+        let Some(path) = Self::state_path() else {
+            return;
+        };
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let st = WindowState {
-            width: width.round(),
-            height: height.round(),
-        };
-        if let Ok(raw) = toml::to_string_pretty(&st) {
+        if let Ok(raw) = toml::to_string_pretty(st) {
             let _ = std::fs::write(&path, raw);
         }
     }
@@ -225,6 +254,8 @@ impl EddaConfig {
 struct WindowState {
     width: f32,
     height: f32,
+    #[serde(default)]
+    theme: Option<String>,
 }
 
 /// Checks whether a GPUI [`KeyDownEvent`] matches a shortcut string like `"ctrl+shift+o"` or `"alt+left"`.
