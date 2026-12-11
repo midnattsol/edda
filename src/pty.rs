@@ -11,7 +11,7 @@ use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode, test::TermSize};
-use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
+use alacritty_terminal::vte::ansi::{ClearMode, Color, Handler, NamedColor, Processor};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 use crate::theme::TermColor;
@@ -223,6 +223,20 @@ impl PtySession {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.scroll_display(if up { Scroll::PageUp } else { Scroll::PageDown });
         self.dirty.store(true, Ordering::Release);
+    }
+
+    pub fn clear_screen(&self) {
+        {
+            let mut guard = self
+                .term
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.clear_screen(ClearMode::All);
+            guard.clear_screen(ClearMode::Saved);
+            guard.goto(0, 0);
+        }
+        self.dirty.store(true, Ordering::Release);
+        self.write_input(b"\x0c");
     }
 
     pub fn take_dirty(&self) -> bool {

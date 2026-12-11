@@ -66,6 +66,12 @@ impl TextSelection {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ContextMenuState {
+    pane_id: PaneId,
+    position: Point<Pixels>,
+}
+
 pub struct EddaApp {
     config: EddaConfig,
     theme_idx: usize,
@@ -77,6 +83,7 @@ pub struct EddaApp {
     snapshots: HashMap<PaneId, TermSnapshot>,
     pane_rects: HashMap<PaneId, (f32, f32, f32, f32)>,
     selection: Option<TextSelection>,
+    context_menu: Option<ContextMenuState>,
     last_primary: Option<String>,
     next_id: u64,
     focus: FocusHandle,
@@ -113,6 +120,7 @@ impl EddaApp {
             snapshots: HashMap::new(),
             pane_rects: HashMap::new(),
             selection: None,
+            context_menu: None,
             last_primary: None,
             next_id: 1,
             focus,
@@ -457,6 +465,14 @@ impl EddaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.context_menu.is_some() {
+            self.context_menu = None;
+            if event.keystroke.key == "escape" {
+                cx.notify();
+                return;
+            }
+            cx.notify();
+        }
         let kb = self.config.keybindings.clone();
 
         if matches_shortcut(event, &kb.new_window) {
@@ -1054,6 +1070,7 @@ impl EddaApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.context_menu = None;
                     if let Some(tab) = this.tabs.get_mut(this.active_tab) {
                         tab.focused_pane = pane_id;
                     }
@@ -1094,20 +1111,16 @@ impl EddaApp {
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, _, window, cx| {
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     if let Some(tab) = this.tabs.get_mut(this.active_tab) {
                         tab.focused_pane = pane_id;
                     }
                     window.focus(&this.focus, cx);
-                    if let Some(text) = this.selected_text() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                        this.last_primary = Some(text.clone());
-                        cx.write_to_primary(ClipboardItem::new_string(text));
-                        this.selection = None;
-                        cx.notify();
-                    } else {
-                        this.paste_clipboard(pane_id, cx);
-                    }
+                    this.context_menu = Some(ContextMenuState {
+                        pane_id,
+                        position: event.position,
+                    });
+                    cx.notify();
                 }),
             )
             .on_mouse_down(
@@ -1180,6 +1193,206 @@ impl EddaApp {
         }
 
         pane
+    }
+    fn render_context_menu(
+        &self,
+        menu: ContextMenuState,
+        t: Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let vp = window.viewport_size();
+        let menu_w = 230.0f32;
+        let menu_h = 268.0f32;
+        let max_x = (f32::from(vp.width) - menu_w - 8.0).max(8.0);
+        let max_y = (f32::from(vp.height) - menu_h - 8.0).max(TITLEBAR_HEIGHT + 4.0);
+        let x = f32::from(menu.position.x).clamp(8.0, max_x);
+        let y = f32::from(menu.position.y).clamp(TITLEBAR_HEIGHT + 4.0, max_y);
+
+        let has_sel = self.selected_text().is_some();
+        let pane_id = menu.pane_id;
+
+        let divider = || div().my(px(4.0)).h(px(1.0)).w_full().bg(t.border_hsla());
+
+        let item = |id: &'static str,
+                    label: &'static str,
+                    shortcut: &'static str,
+                    enabled: bool,
+                    danger: bool,
+                    on_click: Box<dyn Fn(&mut Self, &mut Window, &mut Context<Self>)>| {
+            let fg = if !enabled {
+                t.muted_hsla()
+            } else if danger {
+                t.danger_hsla()
+            } else {
+                t.fg_hsla()
+            };
+            let mut row = div()
+                .id(id)
+                .h(px(28.0))
+                .px(px(10.0))
+                .rounded(px(5.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_size(px(12.0))
+                .text_color(fg)
+                .child(label)
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(t.muted_hsla())
+                        .child(shortcut),
+                );
+            if enabled {
+                row = row
+                    .cursor_pointer()
+                    .hover(move |s| {
+                        if danger {
+                            s.bg(t.danger_hsla()).text_color(t.bar_hsla())
+                        } else {
+                            s.bg(t.tab_hover_hsla())
+                        }
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.context_menu = None;
+                            on_click(this, window, cx);
+                            window.focus(&this.focus, cx);
+                            cx.notify();
+                        }),
+                    );
+            }
+            row
+        };
+
+        let popup = div()
+            .id("edda-context-menu")
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .w(px(menu_w))
+            .p(px(5.0))
+            .rounded(px(8.0))
+            .bg(t.bar_hsla())
+            .border_1()
+            .border_color(t.border_hsla())
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(item(
+                "ctx-copy",
+                "Copiar",
+                "Ctrl+Shift+C",
+                has_sel,
+                false,
+                Box::new(|this, _, cx| {
+                    if let Some(text) = this.selected_text() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                        this.last_primary = Some(text.clone());
+                        cx.write_to_primary(ClipboardItem::new_string(text));
+                        this.selection = None;
+                    }
+                }),
+            ))
+            .child(item(
+                "ctx-paste",
+                "Pegar",
+                "Ctrl+Shift+V",
+                true,
+                false,
+                Box::new(move |this, _, cx| {
+                    this.paste_clipboard(pane_id, cx);
+                }),
+            ))
+            .child(divider())
+            .child(item(
+                "ctx-split-h",
+                "Dividir a la derecha",
+                "Ctrl+Shift+O",
+                true,
+                false,
+                Box::new(|this, _, _| {
+                    this.split_active(SplitAxis::Horizontal);
+                }),
+            ))
+            .child(item(
+                "ctx-split-v",
+                "Dividir abajo",
+                "Ctrl+Shift+E",
+                true,
+                false,
+                Box::new(|this, _, _| {
+                    this.split_active(SplitAxis::Vertical);
+                }),
+            ))
+            .child(item(
+                "ctx-new-tab",
+                "Nueva pestaña",
+                "Ctrl+Shift+T",
+                true,
+                false,
+                Box::new(|this, _, _| {
+                    this.new_tab();
+                }),
+            ))
+            .child(item(
+                "ctx-new-win",
+                "Nueva ventana",
+                "Ctrl+Shift+N",
+                true,
+                false,
+                Box::new(|_, _, cx| {
+                    cx.defer(|cx| crate::open_window(cx));
+                }),
+            ))
+            .child(divider())
+            .child(item(
+                "ctx-clear",
+                "Limpiar terminal",
+                "",
+                true,
+                false,
+                Box::new(move |this, _, _| {
+                    if let Some(session) = this.panes.get(&pane_id) {
+                        session.clear_screen();
+                    }
+                }),
+            ))
+            .child(item(
+                "ctx-close",
+                "Cerrar panel",
+                "Ctrl+Shift+W",
+                true,
+                true,
+                Box::new(move |this, window, _| {
+                    this.close_pane(pane_id, window);
+                }),
+            ));
+
+        // Transparent backdrop to dismiss menu when clicking outside
+        div()
+            .id("edda-context-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(popup)
     }
 }
 
@@ -1353,8 +1566,9 @@ impl Render for EddaApp {
             div().flex_1().bg(t.bg_hsla()).into_any_element()
         };
 
-        div()
+        let mut root = div()
             .id("edda-root")
+            .relative()
             .track_focus(&self.focus)
             .size_full()
             .bg(t.bg_hsla())
@@ -1418,6 +1632,12 @@ impl Render for EddaApp {
                     .flex()
                     .overflow_hidden()
                     .child(body),
-            )
+            );
+
+        if let Some(menu) = self.context_menu {
+            root = root.child(self.render_context_menu(menu, t, window, cx));
+        }
+
+        root
     }
 }
