@@ -1,8 +1,8 @@
-//! Floating right-click context menu reusing centralized EddaApp actions.
+//! Elevated, high-contrast right-click context menu reusing centralized EddaApp actions.
 
 use gpui::{
-    Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Point, Styled,
-    Window, div, px,
+    BoxShadow, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    Pixels, Point, SharedString, Styled, Window, div, hsla, point, px,
 };
 
 use crate::app::{EddaApp, TITLEBAR_HEIGHT};
@@ -23,16 +23,23 @@ pub fn render(
     cx: &mut Context<EddaApp>,
 ) -> impl IntoElement {
     let vp = window.viewport_size();
-    let menu_w = 230.0f32;
-    let menu_h = 268.0f32;
-    let max_x = (f32::from(vp.width) - menu_w - 8.0).max(8.0);
-    let max_y = (f32::from(vp.height) - menu_h - 8.0).max(TITLEBAR_HEIGHT + 4.0);
-    let x = f32::from(menu.position.x).clamp(8.0, max_x);
-    let y = f32::from(menu.position.y).clamp(TITLEBAR_HEIGHT + 4.0, max_y);
+    let menu_w = 264.0f32;
+    let menu_h = 304.0f32;
+    let max_x = (f32::from(vp.width) - menu_w - 10.0).max(10.0);
+    let max_y = (f32::from(vp.height) - menu_h - 10.0).max(TITLEBAR_HEIGHT + 6.0);
+    let x = f32::from(menu.position.x).clamp(10.0, max_x);
+    let y = f32::from(menu.position.y).clamp(TITLEBAR_HEIGHT + 6.0, max_y);
 
     let has_sel = app.selected_text().is_some();
     let pane_id = menu.pane_id;
-    let divider = || div().my(px(4.0)).h(px(1.0)).w_full().bg(t.border_hsla());
+    let mono_font: SharedString = app.config.font.family.clone().into();
+    let divider = || {
+        div()
+            .my(px(5.0))
+            .mx(px(6.0))
+            .h(px(1.0))
+            .bg(t.border_hsla())
+    };
 
     let item = |id: &'static str,
                 label: &'static str,
@@ -41,29 +48,47 @@ pub fn render(
                 danger: bool,
                 on_click: Box<dyn Fn(&mut EddaApp, &mut Window, &mut Context<EddaApp>)>| {
         let fg = if !enabled {
-            t.muted_hsla()
+            t.fg_hsla().opacity(0.35)
         } else if danger {
             t.danger_hsla()
         } else {
             t.fg_hsla()
         };
+        let shortcut_fg = if enabled {
+            t.fg_hsla().opacity(0.62)
+        } else {
+            t.fg_hsla().opacity(0.25)
+        };
+
         let mut row = div()
             .id(id)
-            .h(px(28.0))
+            .h(px(32.0))
             .px(px(10.0))
-            .rounded(px(5.0))
+            .rounded(px(6.0))
             .flex()
             .items_center()
             .justify_between()
-            .text_size(px(12.0))
+            .gap(px(14.0))
+            .text_size(px(13.0))
+            .font_weight(FontWeight::MEDIUM)
             .text_color(fg)
-            .child(label)
-            .child(
+            .child(label);
+
+        if !shortcut.is_empty() {
+            row = row.child(
                 div()
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(t.bar_hsla().opacity(0.75))
+                    .font_family(mono_font.clone())
                     .text_size(px(11.0))
-                    .text_color(t.muted_hsla())
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(shortcut_fg)
                     .child(shortcut),
             );
+        }
+
         if enabled {
             row = row
                 .cursor_pointer()
@@ -71,7 +96,7 @@ pub fn render(
                     if danger {
                         s.bg(t.danger_hsla()).text_color(t.bar_hsla())
                     } else {
-                        s.bg(t.tab_hover_hsla())
+                        s.bg(t.border_hsla()).text_color(t.fg_hsla())
                     }
                 })
                 .on_mouse_down(
@@ -94,13 +119,30 @@ pub fn render(
         .left(px(x))
         .top(px(y))
         .w(px(menu_w))
-        .p(px(5.0))
-        .rounded(px(8.0))
-        .bg(t.bar_hsla())
+        .p(px(6.0))
+        .rounded(px(10.0))
+        .bg(t.tab_active_hsla())
         .border_1()
         .border_color(t.border_hsla())
+        .shadow(vec![
+            BoxShadow {
+                color: hsla(0.0, 0.0, 0.0, 0.45),
+                offset: point(px(0.0), px(10.0)),
+                blur_radius: px(24.0),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+            BoxShadow {
+                color: hsla(0.0, 0.0, 0.0, 0.25),
+                offset: point(px(0.0), px(2.0)),
+                blur_radius: px(6.0),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+        ])
         .flex()
         .flex_col()
+        .gap(px(1.0))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .child(item(

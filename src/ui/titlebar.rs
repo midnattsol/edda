@@ -1,9 +1,10 @@
-//! Integrated Wayland CSD titlebar with full-height connected tabs, split triggers, and window controls.
+//! Integrated Wayland CSD titlebar with full-height connected tabs, geometric split icons,
+//! and GNOME-style circular window controls.
 
 use gpui::{
-    Context, Div, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, WindowControlArea,
-    div, px,
+    AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
+    WindowControlArea, div, px,
 };
 
 use crate::app::{EddaApp, TITLEBAR_HEIGHT};
@@ -37,15 +38,15 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
         let mut tab_el = div()
             .id(("edda-tab", tab.id))
             .h_full()
-            .min_w(px(120.0))
+            .min_w(px(124.0))
             .max_w(px(220.0))
             .px(px(12.0))
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(10.0))
+            .gap(px(8.0))
             .cursor_pointer()
-            .text_size(px(12.0))
+            .text_size(px(12.5))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
@@ -114,7 +115,7 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(12.0))
+                    .text_size(px(13.0))
                     .text_color(t.muted_hsla())
                     .hover(move |s| s.bg(t.tab_hover_hsla()).text_color(t.danger_hsla()))
                     .on_mouse_down(
@@ -142,13 +143,13 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
                 .id("edda-new-tab")
                 .w(px(26.0))
                 .h(px(26.0))
-                .rounded(px(5.0))
+                .rounded(px(6.0))
                 .flex()
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .text_size(px(15.0))
-                .text_color(t.muted_hsla())
+                .text_size(px(16.0))
+                .text_color(t.fg_hsla().opacity(0.75))
                 .hover(move |s| s.bg(t.tab_hover_hsla()).text_color(t.fg_hsla()))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.new_tab();
@@ -177,6 +178,34 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
             }),
         );
 
+    let icon_stroke = t.fg_hsla().opacity(0.78);
+
+    // Crisp geometric split icons (horizontal & vertical)
+    let split_h_icon = div()
+        .w(px(14.0))
+        .h(px(11.0))
+        .rounded(px(2.0))
+        .border_1()
+        .border_color(icon_stroke)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(div().w(px(1.0)).h_full().bg(icon_stroke))
+        .into_any_element();
+
+    let split_v_icon = div()
+        .w(px(14.0))
+        .h(px(11.0))
+        .rounded(px(2.0))
+        .border_1()
+        .border_color(icon_stroke)
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .child(div().h(px(1.0)).w_full().bg(icon_stroke))
+        .into_any_element();
+
     let actions = div()
         .flex_shrink_0()
         .h_full()
@@ -185,9 +214,10 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
         .flex()
         .items_center()
         .gap(px(4.0))
-        .child(toolbar_pill(
+        .pr(px(8.0))
+        .child(icon_btn(
             "edda-split-h",
-            "◫",
+            split_h_icon,
             t,
             cx.listener(|this, _, window, cx| {
                 this.split_active(SplitAxis::Horizontal);
@@ -195,9 +225,9 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
                 cx.notify();
             }),
         ))
-        .child(toolbar_pill(
+        .child(icon_btn(
             "edda-split-v",
-            "⬓",
+            split_v_icon,
             t,
             cx.listener(|this, _, window, cx| {
                 this.split_active(SplitAxis::Vertical);
@@ -206,20 +236,51 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
             }),
         ));
 
-    let win_controls = div()
-        .flex_shrink_0()
+    // Subtle divider between split actions and window controls
+    let sep = div()
         .h_full()
-        .pr(px(8.0))
-        .pl(px(6.0))
         .border_b_1()
         .border_color(t.border_hsla())
         .flex()
         .items_center()
-        .gap(px(2.0))
+        .child(div().w(px(1.0)).h(px(16.0)).bg(t.border_hsla()));
+
+    // GNOME/Adwaita-style crisp circular window controls
+    let min_icon = div()
+        .w(px(10.0))
+        .h(px(1.5))
+        .rounded(px(1.0))
+        .bg(icon_stroke)
+        .into_any_element();
+
+    let max_icon = div()
+        .w(px(9.0))
+        .h(px(9.0))
+        .rounded(px(1.5))
+        .border_1()
+        .border_color(icon_stroke)
+        .into_any_element();
+
+    let close_icon = div()
+        .text_size(px(15.0))
+        .line_height(px(15.0))
+        .font_weight(FontWeight::MEDIUM)
+        .child("×")
+        .into_any_element();
+
+    let win_controls = div()
+        .flex_shrink_0()
+        .h_full()
+        .pl(px(8.0))
+        .pr(px(10.0))
+        .border_b_1()
+        .border_color(t.border_hsla())
+        .flex()
+        .items_center()
+        .gap(px(6.0))
         .child(win_btn(
             "edda-win-min",
-            "─",
-            12.0,
+            min_icon,
             WindowControlArea::Min,
             false,
             t,
@@ -227,8 +288,7 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
         ))
         .child(win_btn(
             "edda-win-max",
-            "□",
-            11.0,
+            max_icon,
             WindowControlArea::Max,
             false,
             t,
@@ -236,8 +296,7 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
         ))
         .child(win_btn(
             "edda-win-close",
-            "×",
-            14.0,
+            close_icon,
             WindowControlArea::Close,
             true,
             t,
@@ -254,37 +313,13 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
         .child(new_tab_btn)
         .child(drag_space)
         .child(actions)
+        .child(sep)
         .child(win_controls)
 }
 
-fn toolbar_pill(
+fn icon_btn(
     id: &'static str,
-    label: &'static str,
-    t: Theme,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .h(px(24.0))
-        .px(px(8.0))
-        .rounded(px(6.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .text_size(px(11.0))
-        .text_color(t.muted_hsla())
-        .hover(move |s| s.bg(t.tab_hover_hsla()).text_color(t.fg_hsla()))
-        .on_click(on_click)
-        .child(label)
-}
-
-fn win_btn(
-    id: &'static str,
-    glyph: &'static str,
-    text_px: f32,
-    area: WindowControlArea,
-    danger: bool,
+    icon: AnyElement,
     t: Theme,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
@@ -297,16 +332,38 @@ fn win_btn(
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .text_size(px(text_px))
-        .text_color(t.muted_hsla())
+        .hover(move |s| s.bg(t.tab_hover_hsla()))
+        .on_click(on_click)
+        .child(icon)
+}
+
+fn win_btn(
+    id: &'static str,
+    icon: AnyElement,
+    area: WindowControlArea,
+    danger: bool,
+    t: Theme,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .w(px(24.0))
+        .h(px(24.0))
+        .rounded_full()
+        .bg(t.tab_active_hsla().opacity(0.65))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .text_color(t.fg_hsla().opacity(0.85))
         .hover(move |s| {
             if danger {
                 s.bg(t.danger_hsla()).text_color(t.bar_hsla())
             } else {
-                s.bg(t.tab_hover_hsla()).text_color(t.fg_hsla())
+                s.bg(t.border_hsla()).text_color(t.fg_hsla())
             }
         })
         .window_control_area(area)
         .on_click(on_click)
-        .child(glyph)
+        .child(icon)
 }
