@@ -1234,8 +1234,15 @@ impl EddaApp {
         self.commit_layout_change(window, cx);
     }
 
+    pub fn adjust_font_size(&mut self, delta_pt: f32, window: &Window, cx: &mut Context<Self>) {
+        let next = (self.font_size + delta_pt).clamp(8.0, 36.0);
+        if (next - self.font_size).abs() > f32::EPSILON {
+            self.set_font_size(next, window, cx);
+        }
+    }
+
     fn set_font_size(&mut self, size: f32, window: &Window, cx: &mut Context<Self>) {
-        self.font_size = size;
+        self.font_size = size.clamp(8.0, 36.0);
         self.update_cell_width(cx);
         self.commit_layout_change(window, cx);
     }
@@ -1957,13 +1964,11 @@ impl EddaApp {
                     return;
                 }
                 "=" | "+" => {
-                    let next = (self.font_size + 1.0).min(36.0);
-                    self.set_font_size(next, window, cx);
+                    self.adjust_font_size(1.0, window, cx);
                     return;
                 }
                 "-" => {
-                    let next = (self.font_size - 1.0).max(8.0);
-                    self.set_font_size(next, window, cx);
+                    self.adjust_font_size(-1.0, window, cx);
                     return;
                 }
                 "0" => {

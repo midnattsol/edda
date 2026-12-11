@@ -378,12 +378,17 @@ fn render_terminal_pane(
                 this.paste_primary(pane_id, cx);
             }),
         )
-        .on_scroll(cx.listener(move |this, event: &ScrollEvent, _, cx| {
+        .on_scroll(cx.listener(move |this, event: &ScrollEvent, window, cx| {
             let delta_lines = match event.delta {
                 ScrollDelta::Lines(pt) => (pt.y * 3.0).round() as i32,
                 ScrollDelta::Pixels(pt) => (f32::from(pt.y) / 16.0).round() as i32,
             };
             if delta_lines == 0 {
+                return;
+            }
+            if event.modifiers.control && !event.modifiers.alt && !event.modifiers.platform {
+                let step = if delta_lines > 0 { 1.0 } else { -1.0 };
+                this.adjust_font_size(step, window, cx);
                 return;
             }
             if let Some(session) = this.panes.get(&pane_id) {
