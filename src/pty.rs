@@ -34,6 +34,8 @@ const BURST_SETTLE_MS: u64 = 4;
 const MAX_COALESCE_MS: u64 = 16;
 /// Grace window after `SIGWINCH` / `Ctrl+L` so the shell finishes redrawing before we repaint.
 const REDRAW_GRACE_MS: u64 = 35;
+/// Minimum interval between `/proc/<pid>/cwd` syscalls for tab title updates.
+const CWD_CACHE_MS: u64 = 300;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TermSpan {
@@ -100,12 +102,19 @@ struct SyncTiming {
     hold_until: Option<Instant>,
 }
 
+#[derive(Default)]
+struct CwdCache {
+    last_check: Option<Instant>,
+    title: Option<String>,
+}
+
 /// Bridges `rio-vt` protocol events (`PtyWrite` responses & `UpdateGraphics` textures) to Edda.
 #[derive(Clone)]
 struct EddaEventListener {
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     textures: Arc<Mutex<HashMap<u64, Arc<RenderImage>>>>,
     dirty: Arc<AtomicBool>,
+    wake_tx: async_channel::Sender<()>,
 }
 
 impl EventListener for EddaEventListener {
@@ -134,6 +143,7 @@ impl EventListener for EddaEventListener {
                     }
                 }
                 self.dirty.store(true, Ordering::Release);
+                let _ = self.wake_tx.try_send(());
             }
             _ => {}
         }
@@ -166,11 +176,13 @@ fn graphic_to_render_image(data: &GraphicData) -> Option<Arc<RenderImage>> {
 
 pub struct PtySession {
     title: String,
+    cwd_cache: Mutex<CwdCache>,
     term: Arc<Mutex<Crosswords<EddaEventListener>>>,
     textures: Arc<Mutex<HashMap<u64, Arc<RenderImage>>>>,
     dirty: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
     timing: Arc<Mutex<SyncTiming>>,
+    wake_tx: async_channel::Sender<()>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
@@ -196,6 +208,7 @@ impl PtySession {
         cell_h: u16,
         scrollback_lines: usize,
         shell_override: Option<&str>,
+        wake_tx: async_channel::Sender<()>,
     ) -> Result<Self, String> {
         let cols = cols.clamp(10, 500);
         let rows = rows.clamp(4, 200);
@@ -258,6 +271,7 @@ impl PtySession {
             writer: Arc::clone(&writer),
             textures: Arc::clone(&textures),
             dirty: Arc::clone(&dirty),
+            wake_tx: wake_tx.clone(),
         };
 
         let cw_size = CrosswordsSize::new_with_dimensions(
@@ -281,6 +295,7 @@ impl PtySession {
         let dirty_bg = Arc::clone(&dirty);
         let exited_bg = Arc::clone(&exited);
         let timing_bg = Arc::clone(&timing);
+        let wake_bg = wake_tx.clone();
 
         thread::Builder::new()
             .name("edda-pty-reader".to_owned())
@@ -304,6 +319,7 @@ impl PtySession {
                                 t.last_write_at = Some(now);
                             }
                             dirty_bg.store(true, Ordering::Release);
+                            let _ = wake_bg.try_send(());
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(_) => break,
@@ -311,16 +327,19 @@ impl PtySession {
                 }
                 exited_bg.store(true, Ordering::Release);
                 dirty_bg.store(true, Ordering::Release);
+                let _ = wake_bg.try_send(());
             })
             .map_err(|e| format!("spawn reader thread failed: {e}"))?;
 
         Ok(Self {
             title,
+            cwd_cache: Mutex::new(CwdCache::default()),
             term,
             textures,
             dirty,
             exited,
             timing,
+            wake_tx,
             writer,
             master: Mutex::new(pair.master),
             child,
@@ -337,6 +356,11 @@ impl PtySession {
             t.hold_until = Some(now + Duration::from_millis(REDRAW_GRACE_MS));
         }
         self.dirty.store(true, Ordering::Release);
+        let _ = self.wake_tx.try_send(());
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty.load(Ordering::Acquire)
     }
 
     pub fn write_input(&self, bytes: &[u8]) {
@@ -394,22 +418,28 @@ impl PtySession {
         true
     }
 
-    pub fn scroll_lines(&self, delta: i32) {
-        let mut guard = self
-            .term
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.scroll_display(Scroll::Delta(delta));
-        self.dirty.store(true, Ordering::Release);
+    pub fn scroll_lines(&self, delta: i32) -> TermSnapshot {
+        {
+            let mut guard = self
+                .term
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.scroll_display(Scroll::Delta(delta));
+        }
+        self.dirty.store(false, Ordering::Release);
+        self.snapshot()
     }
 
-    pub fn scroll_page(&self, up: bool) {
-        let mut guard = self
-            .term
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.scroll_display(if up { Scroll::PageUp } else { Scroll::PageDown });
-        self.dirty.store(true, Ordering::Release);
+    pub fn scroll_page(&self, up: bool) -> TermSnapshot {
+        {
+            let mut guard = self
+                .term
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.scroll_display(if up { Scroll::PageUp } else { Scroll::PageDown });
+        }
+        self.dirty.store(false, Ordering::Release);
+        self.snapshot()
     }
 
     pub fn clear_screen(&self) {
@@ -487,7 +517,7 @@ impl PtySession {
         lines.join("\n")
     }
 
-    /// Searches case-insensitively across the entire scrollback + visible grid.
+    /// Searches case-insensitively across the entire scrollback + visible grid without building styles.
     pub fn search_all(&self, query: &str) -> Vec<SearchMatch> {
         let q = query.trim().to_lowercase();
         if q.is_empty() {
@@ -502,14 +532,14 @@ impl PtySession {
         let hist = guard.history_size();
         let base_abs = guard.lines_evicted() as i64 + hist as i64;
         let mut matches = Vec::new();
+        let mut buf = String::with_capacity(cols);
 
         for line_i32 in -(hist as i32)..(rows as i32) {
-            let line = extract_line(&guard, Line(line_i32), cols);
-            let text = line.plain_text();
-            if text.is_empty() {
+            extract_plain_line(&guard, Line(line_i32), cols, &mut buf);
+            if buf.is_empty() {
                 continue;
             }
-            let lower = text.to_lowercase();
+            let lower = buf.to_lowercase();
             let abs_row = base_abs + i64::from(line_i32);
             let mut search_from = 0usize;
             while let Some(rel) = lower[search_from..].find(&q) {
@@ -528,24 +558,51 @@ impl PtySession {
         matches
     }
 
-    /// Scrolls the viewport so `abs_row` is visible near the center.
-    pub fn scroll_to_abs_row(&self, abs_row: i64) {
-        let mut guard = self
-            .term
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let hist = guard.history_size() as i64;
-        let rows = guard.screen_lines() as i64;
-        let base_abs = guard.lines_evicted() as i64 + hist;
-        // Viewport top at display_offset `d` is `base_abs - d`.
-        // We want `abs_row` around `rows / 2` from the top => `base_abs - d = abs_row - rows / 2`.
-        let desired_offset = (base_abs - (abs_row - rows / 2)).clamp(0, hist) as usize;
-        let current_offset = guard.display_offset();
-        let delta = desired_offset as i32 - current_offset as i32;
-        if delta != 0 {
-            guard.scroll_display(Scroll::Delta(delta));
-            self.dirty.store(true, Ordering::Release);
+    /// Scrolls the viewport so `abs_row` is visible near the center and returns the fresh snapshot.
+    pub fn scroll_to_abs_row(&self, abs_row: i64) -> Option<TermSnapshot> {
+        let changed = {
+            let mut guard = self
+                .term
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let hist = guard.history_size() as i64;
+            let rows = guard.screen_lines() as i64;
+            let base_abs = guard.lines_evicted() as i64 + hist;
+            let desired_offset = (base_abs - (abs_row - rows / 2)).clamp(0, hist) as usize;
+            let current_offset = guard.display_offset();
+            let delta = desired_offset as i32 - current_offset as i32;
+            if delta != 0 {
+                guard.scroll_display(Scroll::Delta(delta));
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.dirty.store(false, Ordering::Release);
+            Some(self.snapshot())
+        } else {
+            None
         }
+    }
+
+    fn cached_title(&self) -> String {
+        if let Ok(mut cache) = self.cwd_cache.lock() {
+            let stale = cache
+                .last_check
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(CWD_CACHE_MS));
+            if stale {
+                cache.last_check = Some(Instant::now());
+                cache.title = self
+                    .current_cwd()
+                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .filter(|s| !s.is_empty());
+            }
+            if let Some(title) = &cache.title {
+                return title.clone();
+            }
+        }
+        self.title.clone()
     }
 
     /// Resolves a URL at visible `(row, col)` from either native OSC 8 hyperlinks or `http(s)://` text.
@@ -633,11 +690,7 @@ impl PtySession {
         }
         images.sort_by_key(|p| p.z_index);
 
-        let title = self
-            .current_cwd()
-            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| self.title.clone());
+        let title = self.cached_title();
 
         TermSnapshot {
             title,
@@ -652,6 +705,35 @@ impl PtySession {
             images,
         }
     }
+}
+
+fn extract_plain_line<T: EventListener>(
+    term: &Crosswords<T>,
+    line_idx: Line,
+    cols: usize,
+    out: &mut String,
+) {
+    out.clear();
+    let grid = &term.grid;
+    for col in 0..cols {
+        let sq: Square = grid[Pos::new(line_idx, Column(col))];
+        if sq.is_spacer() || sq.is_leading_spacer() {
+            continue;
+        }
+        if matches!(sq.content_tag(), ContentTag::Codepoint) {
+            let c = sq.c();
+            out.push(if c == '\0' { ' ' } else { c });
+            if let Some(eid) = sq.extras_id_checked()
+                && let Some(ex) = grid.extras_table.get(eid)
+            {
+                out.extend(ex.zerowidth.iter().copied());
+            }
+        } else {
+            out.push(' ');
+        }
+    }
+    let trimmed_len = out.trim_end_matches(' ').len();
+    out.truncate(trimmed_len);
 }
 
 fn extract_line<T: EventListener>(term: &Crosswords<T>, line_idx: Line, cols: usize) -> TermLine {

@@ -1,4 +1,5 @@
-//! Elevated, high-contrast right-click context menu reusing centralized EddaApp actions.
+//! Elevated, high-contrast right-click context menu reusing centralized EddaApp actions
+//! and dynamically displaying configured keybindings.
 
 use gpui::{
     BoxShadow, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
@@ -13,6 +14,20 @@ use crate::theme::Theme;
 pub struct ContextMenuState {
     pub pane_id: PaneId,
     pub position: Point<Pixels>,
+}
+
+fn format_shortcut(spec: &str) -> String {
+    spec.split('+')
+        .map(|part| {
+            let p = part.trim();
+            let mut chars = p.chars();
+            match chars.next() {
+                None => String::new(),
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("+")
 }
 
 pub fn render(
@@ -35,6 +50,7 @@ pub fn render(
     let is_broadcast = active_tab.is_some_and(|tb| tb.broadcast);
     let is_zoomed = active_tab.is_some_and(|tb| tb.zoomed);
     let pane_id = menu.pane_id;
+    let kb = &app.config.keybindings;
     let mono_font: SharedString = app.config.font.family.clone().into();
     let divider = || {
         div()
@@ -46,9 +62,10 @@ pub fn render(
 
     let item = |id: &'static str,
                 label: &'static str,
-                shortcut: &'static str,
+                shortcut: String,
                 enabled: bool,
                 danger: bool,
+                auto_notify: bool,
                 on_click: Box<dyn Fn(&mut EddaApp, &mut Window, &mut Context<EddaApp>)>| {
         let fg = if !enabled {
             t.fg_hsla().opacity(0.35)
@@ -88,7 +105,7 @@ pub fn render(
                     .text_size(px(11.0))
                     .font_weight(FontWeight::NORMAL)
                     .text_color(shortcut_fg)
-                    .child(shortcut),
+                    .child(SharedString::from(shortcut)),
             );
         }
 
@@ -109,7 +126,9 @@ pub fn render(
                         this.context_menu = None;
                         on_click(this, window, cx);
                         window.focus(&this.focus, cx);
-                        cx.notify();
+                        if auto_notify {
+                            cx.notify();
+                        }
                     }),
                 );
         }
@@ -151,9 +170,10 @@ pub fn render(
         .child(item(
             "ctx-copy",
             "Copiar",
-            "Ctrl+Shift+C",
+            format_shortcut(&kb.copy),
             has_sel,
             false,
+            true,
             Box::new(|this, _, cx| {
                 this.copy_selection_to_clipboard(cx);
             }),
@@ -161,9 +181,10 @@ pub fn render(
         .child(item(
             "ctx-paste",
             "Pegar",
-            "Ctrl+Shift+V",
+            format_shortcut(&kb.paste),
             true,
             false,
+            true,
             Box::new(move |this, _, cx| {
                 this.paste_clipboard(pane_id, cx);
             }),
@@ -171,8 +192,9 @@ pub fn render(
         .child(item(
             "ctx-search",
             "Buscar en scrollback",
-            "Ctrl+Shift+F",
+            format_shortcut(&kb.search),
             true,
+            false,
             false,
             Box::new(|this, _, cx| {
                 this.open_search(cx);
@@ -182,8 +204,9 @@ pub fn render(
         .child(item(
             "ctx-split-h",
             "Dividir a la derecha",
-            "Ctrl+Shift+O",
+            format_shortcut(&kb.split_right),
             true,
+            false,
             false,
             Box::new(|this, window, cx| {
                 this.split_active(SplitAxis::Horizontal, window, cx);
@@ -192,8 +215,9 @@ pub fn render(
         .child(item(
             "ctx-split-v",
             "Dividir abajo",
-            "Ctrl+Shift+E",
+            format_shortcut(&kb.split_down),
             true,
+            false,
             false,
             Box::new(|this, window, cx| {
                 this.split_active(SplitAxis::Vertical, window, cx);
@@ -206,8 +230,9 @@ pub fn render(
             } else {
                 "Zoom de panel"
             },
-            "Ctrl+Shift+Z",
+            format_shortcut(&kb.toggle_zoom),
             true,
+            false,
             false,
             Box::new(|this, window, cx| {
                 this.toggle_zoom(window, cx);
@@ -220,9 +245,10 @@ pub fn render(
             } else {
                 "Broadcast a splits"
             },
-            "Ctrl+Shift+B",
+            format_shortcut(&kb.toggle_broadcast),
             true,
             false,
+            true,
             Box::new(|this, _, _| {
                 this.toggle_broadcast();
             }),
@@ -231,9 +257,10 @@ pub fn render(
         .child(item(
             "ctx-new-tab",
             "Nueva pestaña",
-            "Ctrl+Shift+T",
+            format_shortcut(&kb.new_tab),
             true,
             false,
+            true,
             Box::new(|this, _, _| {
                 this.new_tab();
             }),
@@ -241,9 +268,10 @@ pub fn render(
         .child(item(
             "ctx-new-win",
             "Nueva ventana",
-            "Ctrl+Shift+N",
+            format_shortcut(&kb.new_window),
             true,
             false,
+            true,
             Box::new(|_, _, cx| {
                 cx.defer(|cx| crate::open_window(cx));
             }),
@@ -252,9 +280,10 @@ pub fn render(
         .child(item(
             "ctx-clear",
             "Limpiar terminal",
-            "",
+            String::new(),
             true,
             false,
+            true,
             Box::new(move |this, _, _| {
                 this.clear_pane(pane_id);
             }),
@@ -262,9 +291,10 @@ pub fn render(
         .child(item(
             "ctx-close",
             "Cerrar panel",
-            "Ctrl+Shift+W",
+            format_shortcut(&kb.close_pane),
             true,
             true,
+            false,
             Box::new(move |this, window, cx| {
                 this.close_pane(pane_id, window, cx);
             }),

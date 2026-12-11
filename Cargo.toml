@@ -6,6 +6,7 @@ description = "Fast, native-feeling Rust terminal manager built on alacritty_ter
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+async-channel = "2"
 gpui = { package = "gpui-pre", version = "0.3.15" }
 image = { version = "0.25.10", default-features = false }
 libc = "0.2"

@@ -355,11 +355,8 @@ fn render_terminal_pane(
                 ScrollDelta::Lines(pt) => (pt.y * 3.0).round() as i32,
                 ScrollDelta::Pixels(pt) => (f32::from(pt.y) / 16.0).round() as i32,
             };
-            if delta_lines != 0
-                && let Some(session) = this.panes.get(&pane_id)
-            {
-                session.scroll_lines(delta_lines);
-                cx.notify();
+            if delta_lines != 0 {
+                this.scroll_pane_lines(pane_id, delta_lines, cx);
             }
         }))
         .child(lines_col);

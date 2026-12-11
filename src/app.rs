@@ -22,7 +22,7 @@ use crate::ui::search_bar::SearchState;
 
 pub const TITLEBAR_HEIGHT: f32 = 36.0;
 const TITLEBAR_DRAG_SLOP: f32 = 4.0;
-const POLL_INTERVAL_MS: u64 = 8;
+const COALESCE_TICK_MS: u64 = 4;
 
 pub struct Tab {
     pub id: u64,
@@ -56,6 +56,7 @@ pub struct EddaApp {
     pub search: Option<SearchState>,
     pub renaming_tab: Option<(usize, String)>,
     last_primary: Option<String>,
+    wake_tx: async_channel::Sender<()>,
     next_id: u64,
     pub focus: FocusHandle,
     pub titlebar_drag_origin: Option<Point<Pixels>>,
@@ -79,6 +80,7 @@ impl EddaApp {
         let font_size = config.font.size;
         let cell_width = measure_cell_width(&config.font.family, font_size, cx);
         let focus = cx.focus_handle();
+        let (wake_tx, wake_rx) = async_channel::bounded::<()>(1);
 
         let mut app = Self {
             config,
@@ -97,6 +99,7 @@ impl EddaApp {
             search: None,
             renaming_tab: None,
             last_primary: None,
+            wake_tx,
             next_id: 1,
             focus,
             titlebar_drag_origin: None,
@@ -108,20 +111,26 @@ impl EddaApp {
             .unwrap_or_else(|| PathBuf::from("/"));
         app.spawn_tab_at(&start_dir);
 
+        // Event-driven wakeup loop: 0 wakeups & 0% CPU when idle; 4ms coalesce ticks only while dirty.
         cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(POLL_INTERVAL_MS))
-                    .await;
-                let keep_going = this
-                    .update(cx, |app, cx| {
-                        if app.publish_ready_snapshots() {
+            while wake_rx.recv().await.is_ok() {
+                loop {
+                    let res = this.update(cx, |app, cx| {
+                        let (published, still_pending) = app.publish_ready_snapshots();
+                        if published {
                             cx.notify();
                         }
-                    })
-                    .is_ok();
-                if !keep_going {
-                    break;
+                        still_pending
+                    });
+                    match res {
+                        Ok(true) => {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(COALESCE_TICK_MS))
+                                .await;
+                        }
+                        Ok(false) => break,
+                        Err(_) => return,
+                    }
                 }
             }
         })
@@ -182,6 +191,7 @@ impl EddaApp {
             cell_h,
             self.config.terminal.scrollback_lines,
             self.config.terminal.shell.as_deref(),
+            self.wake_tx.clone(),
         ) {
             Ok(session) => {
                 let snap = session.snapshot();
@@ -223,7 +233,24 @@ impl EddaApp {
             self.selection = None;
             self.search = None;
             self.renaming_tab = None;
+            self.refresh_visible_snapshots();
             window.focus(&self.focus, cx);
+            self.commit_layout_change(window, cx);
+        }
+    }
+
+    pub fn scroll_pane_lines(&mut self, pane_id: PaneId, delta: i32, cx: &mut Context<Self>) {
+        if let Some(session) = self.panes.get(&pane_id) {
+            let snap = session.scroll_lines(delta);
+            self.snapshots.insert(pane_id, snap);
+            cx.notify();
+        }
+    }
+
+    pub fn scroll_pane_page(&mut self, pane_id: PaneId, up: bool, cx: &mut Context<Self>) {
+        if let Some(session) = self.panes.get(&pane_id) {
+            let snap = session.scroll_page(up);
+            self.snapshots.insert(pane_id, snap);
             cx.notify();
         }
     }
@@ -303,15 +330,18 @@ impl EddaApp {
         let Some(pane_id) = self.active_pane_id() else {
             return;
         };
-        let Some(session) = self.panes.get(&pane_id) else {
-            return;
-        };
-        if let Some(state) = self.search.as_mut() {
+        let mut new_snap = None;
+        if let Some(session) = self.panes.get(&pane_id)
+            && let Some(state) = self.search.as_mut()
+        {
             state.matches = session.search_all(&state.query);
             state.current = state.matches.len().saturating_sub(1);
             if let Some(m) = state.matches.get(state.current).copied() {
-                session.scroll_to_abs_row(m.abs_row);
+                new_snap = session.scroll_to_abs_row(m.abs_row);
             }
+        }
+        if let Some(snap) = new_snap {
+            self.snapshots.insert(pane_id, snap);
         }
         cx.notify();
     }
@@ -320,10 +350,9 @@ impl EddaApp {
         let Some(pane_id) = self.active_pane_id() else {
             return;
         };
-        let Some(session) = self.panes.get(&pane_id) else {
-            return;
-        };
-        if let Some(state) = self.search.as_mut()
+        let mut new_snap = None;
+        if let Some(session) = self.panes.get(&pane_id)
+            && let Some(state) = self.search.as_mut()
             && !state.matches.is_empty()
         {
             let len = state.matches.len();
@@ -333,8 +362,11 @@ impl EddaApp {
                 (state.current + len - 1) % len
             };
             if let Some(m) = state.matches.get(state.current).copied() {
-                session.scroll_to_abs_row(m.abs_row);
+                new_snap = session.scroll_to_abs_row(m.abs_row);
             }
+        }
+        if let Some(snap) = new_snap {
+            self.snapshots.insert(pane_id, snap);
         }
         cx.notify();
     }
@@ -450,18 +482,42 @@ impl EddaApp {
         }
     }
 
-    fn publish_ready_snapshots(&mut self) -> bool {
-        let mut any = false;
-        let ids: Vec<PaneId> = self.panes.keys().copied().collect();
-        for id in ids {
-            if let Some(session) = self.panes.get(&id)
-                && let Some(snap) = session.take_ready_snapshot()
-            {
+    fn visible_pane_ids(&self) -> Vec<PaneId> {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return Vec::new();
+        };
+        if tab.zoomed {
+            vec![tab.focused_pane]
+        } else {
+            tab.root.leaves()
+        }
+    }
+
+    fn refresh_visible_snapshots(&mut self) {
+        for id in self.visible_pane_ids() {
+            if let Some(session) = self.panes.get(&id) {
+                let snap = session.snapshot();
                 self.snapshots.insert(id, snap);
-                any = true;
             }
         }
-        any
+    }
+
+    /// Publishes ready snapshots ONLY for panes currently visible in the active tab.
+    /// Returns `(published_any, still_pending_coalesce)`.
+    fn publish_ready_snapshots(&mut self) -> (bool, bool) {
+        let mut published = false;
+        let mut still_pending = false;
+        for id in self.visible_pane_ids() {
+            if let Some(session) = self.panes.get(&id) {
+                if let Some(snap) = session.take_ready_snapshot() {
+                    self.snapshots.insert(id, snap);
+                    published = true;
+                } else if session.is_dirty() {
+                    still_pending = true;
+                }
+            }
+        }
+        (published, still_pending)
     }
 
     fn sync_pane_sizes(&mut self, window: &Window) -> bool {
@@ -765,15 +821,15 @@ impl EddaApp {
         }
         if matches_shortcut(event, &kb.next_tab) {
             if !self.tabs.is_empty() {
-                self.active_tab = (self.active_tab + 1) % self.tabs.len();
-                cx.notify();
+                let next = (self.active_tab + 1) % self.tabs.len();
+                self.select_tab(next, window, cx);
             }
             return;
         }
         if matches_shortcut(event, &kb.prev_tab) {
             if !self.tabs.is_empty() {
-                self.active_tab = (self.active_tab + self.tabs.len() - 1) % self.tabs.len();
-                cx.notify();
+                let prev = (self.active_tab + self.tabs.len() - 1) % self.tabs.len();
+                self.select_tab(prev, window, cx);
             }
             return;
         }
@@ -816,15 +872,15 @@ impl EddaApp {
             match ks.key.as_str() {
                 "pageup" => {
                     if !self.tabs.is_empty() {
-                        self.active_tab = (self.active_tab + self.tabs.len() - 1) % self.tabs.len();
-                        cx.notify();
+                        let prev = (self.active_tab + self.tabs.len() - 1) % self.tabs.len();
+                        self.select_tab(prev, window, cx);
                     }
                     return;
                 }
                 "pagedown" => {
                     if !self.tabs.is_empty() {
-                        self.active_tab = (self.active_tab + 1) % self.tabs.len();
-                        cx.notify();
+                        let next = (self.active_tab + 1) % self.tabs.len();
+                        self.select_tab(next, window, cx);
                     }
                     return;
                 }
@@ -855,8 +911,7 @@ impl EddaApp {
             if (b'1'..=b'9').contains(&b) {
                 let target = usize::from(b - b'1');
                 if target < self.tabs.len() {
-                    self.active_tab = target;
-                    cx.notify();
+                    self.select_tab(target, window, cx);
                 }
                 return;
             }
@@ -871,20 +926,14 @@ impl EddaApp {
                     return;
                 }
                 "pageup" => {
-                    if let Some(id) = self.active_pane_id()
-                        && let Some(session) = self.panes.get(&id)
-                    {
-                        session.scroll_page(true);
-                        cx.notify();
+                    if let Some(id) = self.active_pane_id() {
+                        self.scroll_pane_page(id, true, cx);
                     }
                     return;
                 }
                 "pagedown" => {
-                    if let Some(id) = self.active_pane_id()
-                        && let Some(session) = self.panes.get(&id)
-                    {
-                        session.scroll_page(false);
-                        cx.notify();
+                    if let Some(id) = self.active_pane_id() {
+                        self.scroll_pane_page(id, false, cx);
                     }
                     return;
                 }
