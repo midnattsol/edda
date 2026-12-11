@@ -22,6 +22,7 @@ use crate::ui::context_menu::ContextMenuState;
 use crate::ui::history::HistoryOverlayState;
 use crate::ui::palette::{PaletteState, execute_action};
 use crate::ui::search_bar::SearchState;
+use crate::ui::text_input::TextInput;
 
 pub const TITLEBAR_HEIGHT: f32 = 36.0;
 const TITLEBAR_DRAG_SLOP: f32 = 4.0;
@@ -108,7 +109,7 @@ pub struct EddaApp {
     pub palette: Option<PaletteState>,
     pub pending_close: Option<PendingClose>,
     pub toast: Option<(String, Instant)>,
-    pub renaming: Option<(RenameTarget, String)>,
+    pub renaming: Option<(RenameTarget, TextInput)>,
     last_primary: Option<String>,
     wake_tx: async_channel::Sender<()>,
     next_id: u64,
@@ -388,7 +389,7 @@ impl EddaApp {
         });
         self.assign_tab_to_group(tab_idx, Some(id), cx);
         if start_rename {
-            self.renaming = Some((RenameTarget::Group(id), String::new()));
+            self.renaming = Some((RenameTarget::Group(id), TextInput::new("", false)));
             cx.notify();
         }
     }
@@ -481,7 +482,7 @@ impl EddaApp {
 
     pub fn start_group_rename(&mut self, group_id: TabGroupId, cx: &mut Context<Self>) {
         if let Some(g) = self.tab_group(group_id) {
-            self.renaming = Some((RenameTarget::Group(group_id), g.name.clone()));
+            self.renaming = Some((RenameTarget::Group(group_id), TextInput::new(g.name.clone(), true)));
             cx.notify();
         }
     }
@@ -802,15 +803,15 @@ impl EddaApp {
             .or_else(|| self.snapshots.get(&tab.focused_pane).map(|s| s.title.clone()))
             .unwrap_or_default();
         self.active_tab = idx;
-        self.renaming = Some((RenameTarget::Tab(idx), current));
+        self.renaming = Some((RenameTarget::Tab(idx), TextInput::new(current, true)));
         cx.notify();
     }
 
     pub fn commit_rename(&mut self, cx: &mut Context<Self>) {
-        let Some((target, buf)) = self.renaming.take() else {
+        let Some((target, input)) = self.renaming.take() else {
             return;
         };
-        let trimmed = buf.trim().to_owned();
+        let trimmed = input.text.trim().to_owned();
         match target {
             RenameTarget::Tab(idx) => {
                 if let Some(tab) = self.tabs.get_mut(idx) {
@@ -1418,7 +1419,7 @@ impl EddaApp {
     }
 
     fn handle_tab_rename_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
-        let Some((target, mut buf)) = self.renaming.take() else {
+        let Some((target, mut input)) = self.renaming.take() else {
             return false;
         };
         match event.keystroke.key.as_str() {
@@ -1427,24 +1428,15 @@ impl EddaApp {
                 return true;
             }
             "enter" => {
-                self.renaming = Some((target, buf));
+                self.renaming = Some((target, input));
                 self.commit_rename(cx);
                 return true;
             }
-            "backspace" => {
-                buf.pop();
-            }
             _ => {
-                if let Some(ch) = &event.keystroke.key_char
-                    && !ch.chars().any(char::is_control)
-                    && !event.keystroke.modifiers.control
-                    && !event.keystroke.modifiers.platform
-                {
-                    buf.push_str(ch);
-                }
+                input.handle_key(event, cx);
             }
         }
-        self.renaming = Some((target, buf));
+        self.renaming = Some((target, input));
         cx.notify();
         true
     }

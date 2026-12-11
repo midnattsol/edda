@@ -59,10 +59,12 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
         {
             let gid = group.id;
             let g_color = tab_group_color(group.color_idx, t);
-            let is_renaming_group = matches!(
-                app.renaming,
-                Some((RenameTarget::Group(id), _)) if id == gid
-            );
+            let renaming_group_input = app
+                .renaming
+                .as_ref()
+                .filter(|(target, _)| *target == RenameTarget::Group(gid))
+                .map(|(_, input)| input);
+            let is_renaming_group = renaming_group_input.is_some();
             let mut count = 0usize;
             let mut any_attention = false;
             let mut any_working = false;
@@ -75,15 +77,7 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
                     any_working = true;
                 }
             }
-            let pill_label = if let Some((_, buf)) = app
-                .renaming
-                .as_ref()
-                .filter(|(target, _)| *target == RenameTarget::Group(gid))
-            {
-                format!("{buf}│")
-            } else {
-                group.name.clone()
-            };
+            let pill_label = &group.name;
 
             let pill_bg = if is_renaming_group {
                 t.bg_hsla()
@@ -168,8 +162,10 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
                         .border_color(t.bar_hsla()),
                 );
             }
-            if !pill_label.is_empty() {
-                pill = pill.child(SharedString::from(pill_label));
+            if let Some(input) = renaming_group_input {
+                pill = pill.child(input.to_styled_text(t));
+            } else if !pill_label.is_empty() {
+                pill = pill.child(SharedString::from(pill_label.clone()));
             }
             if group.collapsed && !is_renaming_group {
                 if group.name.is_empty() {
@@ -234,28 +230,22 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
         let active = idx == app.active_tab;
         let next_is_active = idx + 1 == app.active_tab;
         let pane_count = tab.root.leaf_count();
-        let is_renaming = matches!(
-            app.renaming,
-            Some((RenameTarget::Tab(r_idx), _)) if r_idx == idx
-        );
-
-        let label = if let Some((_, buf)) = app
+        let renaming_tab_input = app
             .renaming
             .as_ref()
             .filter(|(target, _)| *target == RenameTarget::Tab(idx))
-        {
-            format!("{buf}│")
+            .map(|(_, input)| input);
+        let is_renaming = renaming_tab_input.is_some();
+
+        let base_title = tab
+            .custom_title
+            .as_deref()
+            .or_else(|| app.snapshots.get(&tab.focused_pane).map(|s| s.title.as_str()))
+            .unwrap_or("shell");
+        let label = if pane_count > 1 {
+            format!("{base_title} · {pane_count}")
         } else {
-            let base_title = tab
-                .custom_title
-                .as_deref()
-                .or_else(|| app.snapshots.get(&tab.focused_pane).map(|s| s.title.as_str()))
-                .unwrap_or("shell");
-            if pane_count > 1 {
-                format!("{base_title} · {pane_count}")
-            } else {
-                base_title.to_owned()
-            }
+            base_title.to_owned()
         };
 
         let drag_label = SharedString::from(label.clone());
@@ -344,21 +334,27 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
             );
         }
 
-        let label_el = div()
-            .flex_1()
-            .min_w_0()
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .text_ellipsis()
-            .text_center()
-            .px(px(if is_renaming { 4.0 } else { 0.0 }))
-            .rounded(px(4.0))
-            .bg(if is_renaming {
-                t.tab_active_hsla()
+        let label_el = {
+            let el = div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_center()
+                .px(px(if is_renaming { 4.0 } else { 0.0 }))
+                .rounded(px(4.0))
+                .bg(if is_renaming {
+                    t.tab_active_hsla()
+                } else {
+                    gpui::hsla(0.0, 0.0, 0.0, 0.0)
+                });
+            if let Some(input) = renaming_tab_input {
+                el.child(input.to_styled_text(t))
             } else {
-                gpui::hsla(0.0, 0.0, 0.0, 0.0)
-            })
-            .child(SharedString::from(label));
+                el.child(SharedString::from(label))
+            }
+        };
 
         let leading_indicator = if tab.needs_attention && !active {
             // Amber dot: background agent finished / waiting for confirmation
