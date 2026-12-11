@@ -7,7 +7,7 @@ use gpui::{
     WindowControlArea, div, px,
 };
 
-use crate::app::{EddaApp, TITLEBAR_HEIGHT};
+use crate::app::{BroadcastMode, EddaApp, TITLEBAR_HEIGHT, group_color};
 use crate::pane::SplitAxis;
 use crate::theme::Theme;
 
@@ -75,10 +75,10 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
                 }),
             );
 
-        let top_bar_color = if tab.broadcast {
-            t.danger_hsla()
-        } else {
-            t.accent_hsla()
+        let top_bar_color = match app.broadcast {
+            BroadcastMode::Off => t.accent_hsla(),
+            BroadcastMode::Group(g) => group_color(g, t),
+            BroadcastMode::Tab | BroadcastMode::All => t.danger_hsla(),
         };
 
         if active {
@@ -204,10 +204,9 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
             }),
         );
 
-    // Status pills (Broadcast / Zoom) shown only when active on the current tab
-    let active_tab = app.tabs.get(app.active_tab);
-    let is_broadcast = active_tab.is_some_and(|tb| tb.broadcast);
-    let is_zoomed = active_tab.is_some_and(|tb| tb.zoomed);
+    // Status pills (Broadcast / Zoom) shown only when active
+    let is_broadcast = app.broadcast != BroadcastMode::Off;
+    let is_zoomed = app.tabs.get(app.active_tab).is_some_and(|tb| tb.zoomed);
 
     let mut status_pills = div()
         .flex_shrink_0()
@@ -220,27 +219,33 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
         .pr(px(if is_broadcast || is_zoomed { 8.0 } else { 0.0 }));
 
     if is_broadcast {
+        let (label, color) = match app.broadcast {
+            BroadcastMode::Tab => ("BROADCAST · TAB".to_owned(), t.danger_hsla()),
+            BroadcastMode::Group(g) => (format!("BROADCAST · G{g}"), group_color(g, t)),
+            BroadcastMode::All => ("BROADCAST · ALL".to_owned(), t.danger_hsla()),
+            BroadcastMode::Off => unreachable!(),
+        };
         status_pills = status_pills.child(
             div()
                 .id("edda-broadcast-pill")
                 .h(px(22.0))
                 .px(px(8.0))
                 .rounded(px(999.0))
-                .bg(t.danger_hsla().opacity(0.2))
+                .bg(color.opacity(0.2))
                 .border_1()
-                .border_color(t.danger_hsla())
+                .border_color(color)
                 .flex()
                 .items_center()
                 .cursor_pointer()
                 .text_size(px(10.5))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(t.danger_hsla())
+                .text_color(color)
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.toggle_broadcast();
+                    this.broadcast = BroadcastMode::Off;
                     window.focus(&this.focus, cx);
                     cx.notify();
                 }))
-                .child("BROADCAST"),
+                .child(SharedString::from(label)),
         );
     }
 

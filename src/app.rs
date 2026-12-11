@@ -29,8 +29,15 @@ pub struct Tab {
     pub root: PaneNode,
     pub focused_pane: PaneId,
     pub zoomed: bool,
-    pub broadcast: bool,
     pub custom_title: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BroadcastMode {
+    Off,
+    Tab,
+    Group(u8),
+    All,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -48,6 +55,8 @@ pub struct EddaApp {
     pub active_tab: usize,
     pub panes: HashMap<PaneId, PtySession>,
     pub snapshots: HashMap<PaneId, TermSnapshot>,
+    pub pane_groups: HashMap<PaneId, u8>,
+    pub broadcast: BroadcastMode,
     pane_rects: HashMap<PaneId, (f32, f32, f32, f32)>,
     split_rects: HashMap<SplitId, (f32, f32, f32, f32)>,
     pub split_drag: Option<SplitDragState>,
@@ -60,6 +69,17 @@ pub struct EddaApp {
     next_id: u64,
     pub focus: FocusHandle,
     pub titlebar_drag_origin: Option<Point<Pixels>>,
+}
+
+/// Returns the theme-matched accent color for broadcast group `1..=4`.
+pub fn group_color(group: u8, t: Theme) -> gpui::Hsla {
+    let idx = match group {
+        1 => 4, // blue
+        2 => 2, // green
+        3 => 3, // yellow
+        _ => 5, // magenta
+    };
+    gpui::rgb(t.ansi[idx]).into()
 }
 
 fn measure_cell_width(family: &str, size_px: f32, cx: &App) -> f32 {
@@ -91,6 +111,8 @@ impl EddaApp {
             active_tab: 0,
             panes: HashMap::new(),
             snapshots: HashMap::new(),
+            pane_groups: HashMap::new(),
+            broadcast: BroadcastMode::Off,
             pane_rects: HashMap::new(),
             split_rects: HashMap::new(),
             split_drag: None,
@@ -216,7 +238,6 @@ impl EddaApp {
             root: PaneNode::Leaf(pane_id),
             focused_pane: pane_id,
             zoomed: false,
-            broadcast: false,
             custom_title: None,
         });
         self.active_tab = self.tabs.len() - 1;
@@ -316,8 +337,48 @@ impl EddaApp {
     }
 
     pub fn toggle_broadcast(&mut self) {
-        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-            tab.broadcast = !tab.broadcast;
+        if self.broadcast != BroadcastMode::Off {
+            self.broadcast = BroadcastMode::Off;
+            return;
+        }
+        if let Some(id) = self.active_pane_id()
+            && let Some(&group) = self.pane_groups.get(&id)
+        {
+            self.broadcast = BroadcastMode::Group(group);
+        } else {
+            self.broadcast = BroadcastMode::Tab;
+        }
+    }
+
+    pub fn toggle_broadcast_all(&mut self) {
+        self.broadcast = if self.broadcast == BroadcastMode::All {
+            BroadcastMode::Off
+        } else {
+            BroadcastMode::All
+        };
+    }
+
+    pub fn set_pane_group(&mut self, pane_id: PaneId, group: Option<u8>) {
+        match group {
+            Some(g) => {
+                self.pane_groups.insert(pane_id, g.clamp(1, 4));
+            }
+            None => {
+                self.pane_groups.remove(&pane_id);
+            }
+        }
+    }
+
+    /// Single source of truth: returns `true` if `pane_id` will receive broadcast input right now.
+    pub fn is_pane_broadcast_target(&self, pane_id: PaneId) -> bool {
+        match self.broadcast {
+            BroadcastMode::Off => false,
+            BroadcastMode::All => true,
+            BroadcastMode::Tab => self
+                .tabs
+                .get(self.active_tab)
+                .is_some_and(|t| t.root.leaves().contains(&pane_id)),
+            BroadcastMode::Group(g) => self.pane_groups.get(&pane_id) == Some(&g),
         }
     }
 
@@ -375,6 +436,7 @@ impl EddaApp {
         if self.selection.is_some_and(|s| s.pane_id == pane_id) {
             self.selection = None;
         }
+        self.pane_groups.remove(&pane_id);
         self.panes.remove(&pane_id);
         self.snapshots.remove(&pane_id);
 
@@ -402,7 +464,6 @@ impl EddaApp {
                     root: new_root,
                     focused_pane: next_focus,
                     zoomed: old_tab.zoomed && has_splits,
-                    broadcast: old_tab.broadcast && has_splits,
                     custom_title: old_tab.custom_title,
                 },
             );
@@ -427,6 +488,7 @@ impl EddaApp {
             if self.selection.is_some_and(|s| s.pane_id == pane_id) {
                 self.selection = None;
             }
+            self.pane_groups.remove(&pane_id);
             self.panes.remove(&pane_id);
             self.snapshots.remove(&pane_id);
         }
@@ -445,19 +507,23 @@ impl EddaApp {
         }
     }
 
-    /// Writes `bytes` to the active pane, or to ALL panes in the active tab when Broadcast is on.
+    /// Writes `bytes` to the active pane, or to all broadcast targets when Broadcast is active.
     fn write_to_active_targets(&self, bytes: &[u8]) {
-        let Some(tab) = self.tabs.get(self.active_tab) else {
-            return;
-        };
-        if tab.broadcast {
-            for id in tab.root.leaves() {
-                if let Some(session) = self.panes.get(&id) {
+        match self.broadcast {
+            BroadcastMode::Off => {
+                if let Some(id) = self.active_pane_id()
+                    && let Some(session) = self.panes.get(&id)
+                {
                     session.write_input(bytes);
                 }
             }
-        } else if let Some(session) = self.panes.get(&tab.focused_pane) {
-            session.write_input(bytes);
+            BroadcastMode::Tab | BroadcastMode::Group(_) | BroadcastMode::All => {
+                for (&id, session) in &self.panes {
+                    if self.is_pane_broadcast_target(id) {
+                        session.write_input(bytes);
+                    }
+                }
+            }
         }
     }
 
@@ -636,11 +702,7 @@ impl EddaApp {
             .or_else(|| self.last_primary.clone())
             .or_else(|| cx.read_from_clipboard().and_then(|item| item.text()));
         if let Some(text) = text {
-            if self
-                .tabs
-                .get(self.active_tab)
-                .is_some_and(|t| t.broadcast && t.focused_pane == pane_id)
-            {
+            if self.is_pane_broadcast_target(pane_id) {
                 self.write_to_active_targets(text.as_bytes());
             } else if let Some(session) = self.panes.get(&pane_id) {
                 session.write_input(text.as_bytes());
@@ -652,11 +714,7 @@ impl EddaApp {
         if let Some(item) = cx.read_from_clipboard()
             && let Some(text) = item.text()
         {
-            if self
-                .tabs
-                .get(self.active_tab)
-                .is_some_and(|t| t.broadcast && t.focused_pane == pane_id)
-            {
+            if self.is_pane_broadcast_target(pane_id) {
                 self.write_to_active_targets(text.as_bytes());
             } else if let Some(session) = self.panes.get(&pane_id) {
                 session.write_input(text.as_bytes());
@@ -969,7 +1027,6 @@ impl Render for EddaApp {
                     &single,
                     tab.focused_pane,
                     false,
-                    tab.broadcast,
                     t,
                     cx,
                 )
@@ -980,7 +1037,6 @@ impl Render for EddaApp {
                     &tab.root,
                     tab.focused_pane,
                     multiple,
-                    tab.broadcast,
                     t,
                     cx,
                 )

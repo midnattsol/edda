@@ -11,7 +11,7 @@ use gpui::{
 };
 use unicode_width::UnicodeWidthChar;
 
-use crate::app::{EddaApp, SplitDragState};
+use crate::app::{BroadcastMode, EddaApp, SplitDragState, group_color};
 use crate::pane::{PaneId, PaneNode, SplitAxis};
 use crate::pty::{SearchMatch, TermLine};
 use crate::selection::{TextSelection, word_bounds_at};
@@ -23,7 +23,6 @@ pub fn render_pane_node(
     node: &PaneNode,
     focused_pane: PaneId,
     multiple_panes: bool,
-    broadcast: bool,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> AnyElement {
@@ -33,7 +32,6 @@ pub fn render_pane_node(
             *pane_id,
             *pane_id == focused_pane,
             multiple_panes,
-            broadcast,
             t,
             cx,
         )
@@ -63,7 +61,6 @@ pub fn render_pane_node(
                         first,
                         focused_pane,
                         multiple_panes,
-                        broadcast,
                         t,
                         cx,
                     ))
@@ -79,7 +76,6 @@ pub fn render_pane_node(
                         first,
                         focused_pane,
                         multiple_panes,
-                        broadcast,
                         t,
                         cx,
                     ))
@@ -97,7 +93,6 @@ pub fn render_pane_node(
                         second,
                         focused_pane,
                         multiple_panes,
-                        broadcast,
                         t,
                         cx,
                     ))
@@ -113,7 +108,6 @@ pub fn render_pane_node(
                         second,
                         focused_pane,
                         multiple_panes,
-                        broadcast,
                         t,
                         cx,
                     ))
@@ -196,7 +190,6 @@ fn render_terminal_pane(
     pane_id: PaneId,
     is_focused: bool,
     multiple_panes: bool,
-    broadcast: bool,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> impl IntoElement {
@@ -255,8 +248,13 @@ fn render_terminal_pane(
         }
     }
 
-    let top_border_color = if broadcast && multiple_panes {
-        t.danger_hsla()
+    let pane_group = app.pane_groups.get(&pane_id).copied();
+    let is_broadcast_target = app.is_pane_broadcast_target(pane_id);
+    let top_border_color = if is_broadcast_target {
+        match app.broadcast {
+            BroadcastMode::Group(g) => group_color(g, t),
+            _ => t.danger_hsla(),
+        }
     } else if multiple_panes && is_focused {
         t.border_active_hsla()
     } else {
@@ -360,6 +358,26 @@ fn render_terminal_pane(
             }
         }))
         .child(lines_col);
+
+    if let Some(group) = pane_group {
+        let g_color = group_color(group, t);
+        pane = pane.child(
+            div()
+                .absolute()
+                .top(px(6.0))
+                .right(px(10.0))
+                .px(px(6.0))
+                .py(px(1.0))
+                .rounded(px(4.0))
+                .bg(g_color.opacity(if is_broadcast_target { 0.28 } else { 0.14 }))
+                .border_1()
+                .border_color(g_color.opacity(if is_broadcast_target { 1.0 } else { 0.55 }))
+                .text_size(px(10.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(g_color)
+                .child(SharedString::from(format!("G{group}"))),
+        );
+    }
 
     if let Some(snap) = snap {
         let cell_w = app.cell_width_px();
