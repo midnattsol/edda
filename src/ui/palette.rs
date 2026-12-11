@@ -2,7 +2,7 @@
 
 use gpui::{
     BoxShadow, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, Styled, Window, div, hsla, point, px,
+    ScrollDelta, ScrollEvent, SharedString, Styled, Window, div, hsla, point, px,
 };
 
 use crate::app::{EddaApp, TITLEBAR_HEIGHT};
@@ -289,6 +289,23 @@ pub fn render(
         .flex_col()
         .gap(px(8.0))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+            cx.stop_propagation();
+            let delta = match event.delta {
+                ScrollDelta::Lines(pt) => -pt.y.round() as isize,
+                ScrollDelta::Pixels(pt) => -(f32::from(pt.y) / 24.0).round() as isize,
+            };
+            if delta != 0
+                && let Some(st) = this.palette.as_mut()
+            {
+                let total = filtered_entries(&st.query).len();
+                if total > 0 {
+                    st.selected =
+                        (st.selected as isize + delta).clamp(0, (total - 1) as isize) as usize;
+                    cx.notify();
+                }
+            }
+        }))
         .child(
             div()
                 .h(px(36.0))
