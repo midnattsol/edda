@@ -87,87 +87,106 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
                 group.name.clone()
             };
 
-            let dot_color = if group.collapsed && any_attention {
-                gpui::rgb(t.ansi[3]).into()
-            } else if group.collapsed && any_working {
-                gpui::rgb(t.ansi[2]).into()
+            let pill_bg = if is_renaming_group {
+                t.bg_hsla()
             } else {
                 g_color
             };
+            let pill_fg = if is_renaming_group {
+                t.fg_hsla()
+            } else {
+                t.bar_hsla()
+            };
+
+            let mut pill = div()
+                .id(("edda-tab-group-pill", gid))
+                .h(px(20.0))
+                .px(px(8.0))
+                .rounded(px(5.0))
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .cursor_pointer()
+                .bg(pill_bg)
+                .hover(move |s| {
+                    if is_renaming_group {
+                        s
+                    } else {
+                        s.bg(g_color.opacity(0.88))
+                    }
+                })
+                .text_size(px(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pill_fg)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        if event.click_count == 2 {
+                            this.start_group_rename(gid, cx);
+                        } else {
+                            this.toggle_tab_group_collapsed(gid, window, cx);
+                        }
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.context_menu = Some(ContextMenuState {
+                            target: ContextMenuTarget::TabGroup(gid),
+                            position: event.position,
+                        });
+                        cx.notify();
+                    }),
+                );
+
+            if is_renaming_group {
+                pill = pill.border_1().border_color(g_color);
+            }
+            if group.collapsed && (any_attention || any_working) {
+                let alert_color: gpui::Hsla = if any_attention {
+                    gpui::rgb(t.ansi[3]).into()
+                } else {
+                    gpui::rgb(t.ansi[2]).into()
+                };
+                pill = pill.child(
+                    div()
+                        .w(px(6.0))
+                        .h(px(6.0))
+                        .rounded_full()
+                        .bg(alert_color)
+                        .border_1()
+                        .border_color(t.bar_hsla()),
+                );
+            }
+            pill = pill.child(SharedString::from(pill_label));
 
             let mut pill_slot = div()
                 .id(("edda-tab-group", gid))
                 .relative()
                 .h_full()
-                .px(px(6.0))
+                .pl(px(8.0))
+                .pr(px(6.0))
                 .flex()
                 .items_center()
                 .bg(t.bar_hsla())
                 .border_b_1()
                 .border_color(t.border_hsla())
                 .drag_over::<TabDrag>(move |style, _, _, _| {
-                    style.bg(g_color.opacity(0.22))
+                    style.bg(g_color.opacity(0.18))
                 })
                 .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
                     this.assign_tab_to_group(drag.0, Some(gid), cx);
                 }))
-                .child(
-                    div()
-                        .id(("edda-tab-group-pill", gid))
-                        .h(px(22.0))
-                        .px(px(8.0))
-                        .rounded(px(6.0))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .cursor_pointer()
-                        .bg(g_color.opacity(if group.collapsed || is_renaming_group {
-                            0.28
-                        } else {
-                            0.18
-                        }))
-                        .border_1()
-                        .border_color(g_color.opacity(if group.collapsed || is_renaming_group {
-                            0.90
-                        } else {
-                            0.60
-                        }))
-                        .hover(move |s| s.bg(g_color.opacity(0.32)))
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.fg_hsla())
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                                cx.stop_propagation();
-                                if event.click_count == 2 {
-                                    this.start_group_rename(gid, cx);
-                                } else {
-                                    this.toggle_tab_group_collapsed(gid, window, cx);
-                                }
-                            }),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                                cx.stop_propagation();
-                                this.context_menu = Some(ContextMenuState {
-                                    target: ContextMenuTarget::TabGroup(gid),
-                                    position: event.position,
-                                });
-                                cx.notify();
-                            }),
-                        )
-                        .child(div().w(px(6.5)).h(px(6.5)).rounded_full().bg(dot_color))
-                        .child(SharedString::from(pill_label)),
-                );
+                .child(pill);
 
             if !group.collapsed {
                 pill_slot = pill_slot.child(
                     div()
                         .absolute()
-                        .top_0()
-                        .left_0()
+                        .bottom_0()
+                        .left(px(8.0))
                         .right_0()
                         .h(px(2.0))
                         .bg(g_color),
@@ -295,11 +314,11 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
                 tab_el = tab_el.child(
                     div()
                         .absolute()
-                        .top_0()
+                        .bottom_0()
                         .left_0()
                         .right_0()
                         .h(px(2.0))
-                        .bg(g_color.opacity(0.85)),
+                        .bg(g_color),
                 );
             }
             if !next_is_active {
