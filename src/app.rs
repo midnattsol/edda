@@ -1,0 +1,988 @@
+//! Main GPUI application view for Edda: integrated titlebar, tabs, splits, themes, and PTY viewports.
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use gpui::{
+    AnyElement, ClipboardItem, Context, Div, FocusHandle, FontStyle, FontWeight, HighlightStyle,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
+    ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, StyledText,
+    UnderlineStyle, Window, WindowControlArea, div, px,
+};
+use unicode_width::UnicodeWidthChar;
+
+use crate::config::EddaConfig;
+use crate::keys::key_event_to_bytes;
+use crate::pane::{PaneId, PaneNode, SplitAxis};
+use crate::pty::{PtySession, TermSnapshot};
+use crate::theme::{THEMES, Theme};
+
+const TITLEBAR_HEIGHT: f32 = 38.0;
+const POLL_INTERVAL_MS: u64 = 16;
+
+struct Tab {
+    id: u64,
+    root: PaneNode,
+    focused_pane: PaneId,
+}
+
+pub struct EddaApp {
+    config: EddaConfig,
+    theme_idx: usize,
+    font_size: f32,
+    tabs: Vec<Tab>,
+    active_tab: usize,
+    panes: HashMap<PaneId, PtySession>,
+    snapshots: HashMap<PaneId, TermSnapshot>,
+    next_id: u64,
+    focus: FocusHandle,
+}
+
+impl EddaApp {
+    pub fn new(config: EddaConfig, cx: &mut Context<Self>) -> Self {
+        let theme_idx = Theme::index_by_name(&config.theme);
+        let font_size = config.font_size;
+        let focus = cx.focus_handle();
+
+        let mut app = Self {
+            config,
+            theme_idx,
+            font_size,
+            tabs: Vec::new(),
+            active_tab: 0,
+            panes: HashMap::new(),
+            snapshots: HashMap::new(),
+            next_id: 1,
+            focus,
+        };
+
+        let start_dir = std::env::current_dir()
+            .ok()
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("/"));
+        app.spawn_tab_at(&start_dir);
+
+        // Background 60Hz dirty-check loop (only repaints when PTY output arrives).
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(POLL_INTERVAL_MS))
+                    .await;
+                let keep_going = this
+                    .update(cx, |app, cx| {
+                        if app.refresh_dirty_panes() {
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        app
+    }
+
+    pub fn focus_handle(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+
+    fn theme(&self) -> Theme {
+        THEMES[self.theme_idx]
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn active_cwd(&self) -> PathBuf {
+        self.active_pane_id()
+            .and_then(|id| self.panes.get(&id))
+            .and_then(PtySession::current_cwd)
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("/"))
+    }
+
+    fn active_pane_id(&self) -> Option<PaneId> {
+        self.tabs.get(self.active_tab).map(|t| t.focused_pane)
+    }
+
+    fn spawn_pane(&mut self, cwd: &PathBuf) -> Option<PaneId> {
+        let pane_id = PaneId(self.alloc_id());
+        match PtySession::spawn(
+            cwd,
+            100,
+            30,
+            self.config.scrollback_lines,
+            self.config.shell.as_deref(),
+        ) {
+            Ok(session) => {
+                let snap = session.snapshot();
+                self.panes.insert(pane_id, session);
+                self.snapshots.insert(pane_id, snap);
+                Some(pane_id)
+            }
+            Err(err) => {
+                eprintln!("edda: failed to spawn PTY: {err}");
+                None
+            }
+        }
+    }
+
+    fn spawn_tab_at(&mut self, cwd: &PathBuf) {
+        let Some(pane_id) = self.spawn_pane(cwd) else {
+            return;
+        };
+        let tab_id = self.alloc_id();
+        self.tabs.push(Tab {
+            id: tab_id,
+            root: PaneNode::Leaf(pane_id),
+            focused_pane: pane_id,
+        });
+        self.active_tab = self.tabs.len() - 1;
+    }
+
+    fn new_tab(&mut self) {
+        let cwd = self.active_cwd();
+        self.spawn_tab_at(&cwd);
+    }
+
+    fn split_active(&mut self, axis: SplitAxis) {
+        let Some(target) = self.active_pane_id() else {
+            return;
+        };
+        let cwd = self.active_cwd();
+        let Some(new_pane) = self.spawn_pane(&cwd) else {
+            return;
+        };
+        if let Some(tab) = self.tabs.get_mut(self.active_tab)
+            && tab.root.split(target, axis, new_pane)
+        {
+            tab.focused_pane = new_pane;
+        }
+    }
+
+    fn close_pane(&mut self, pane_id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        self.panes.remove(&pane_id);
+        self.snapshots.remove(&pane_id);
+
+        let Some(tab_idx) = self
+            .tabs
+            .iter()
+            .position(|t| t.root.leaves().contains(&pane_id))
+        else {
+            return;
+        };
+
+        let old_tab = self.tabs.remove(tab_idx);
+        if let Some(new_root) = old_tab.root.remove(pane_id) {
+            let next_focus = if old_tab.focused_pane == pane_id {
+                new_root.leaves().into_iter().next().unwrap_or(pane_id)
+            } else {
+                old_tab.focused_pane
+            };
+            self.tabs.insert(
+                tab_idx,
+                Tab {
+                    id: old_tab.id,
+                    root: new_root,
+                    focused_pane: next_focus,
+                },
+            );
+        } else if self.tabs.is_empty() {
+            window.remove_window();
+            cx.quit();
+            return;
+        } else if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        }
+    }
+
+    fn close_tab(&mut self, tab_idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if tab_idx >= self.tabs.len() {
+            return;
+        }
+        let removed = self.tabs.remove(tab_idx);
+        for pane_id in removed.root.leaves() {
+            self.panes.remove(&pane_id);
+            self.snapshots.remove(&pane_id);
+        }
+        if self.tabs.is_empty() {
+            window.remove_window();
+            cx.quit();
+            return;
+        }
+        if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        }
+    }
+
+    fn cycle_theme(&mut self) {
+        self.theme_idx = (self.theme_idx + 1) % THEMES.len();
+    }
+
+    fn refresh_dirty_panes(&mut self) -> bool {
+        let mut any_dirty = false;
+        let ids: Vec<PaneId> = self.panes.keys().copied().collect();
+        for id in ids {
+            if let Some(session) = self.panes.get(&id)
+                && session.take_dirty()
+            {
+                let snap = session.snapshot();
+                self.snapshots.insert(id, snap);
+                any_dirty = true;
+            }
+        }
+        any_dirty
+    }
+
+    fn sync_pane_sizes(&mut self, window: &Window) {
+        let vp = window.viewport_size();
+        let avail_w = f32::from(vp.width).max(200.0);
+        let avail_h = (f32::from(vp.height) - TITLEBAR_HEIGHT).max(100.0);
+        let Some(root) = self.tabs.get(self.active_tab).map(|t| t.root.clone()) else {
+            return;
+        };
+        self.resize_node(&root, avail_w, avail_h);
+    }
+
+    fn resize_node(&mut self, node: &PaneNode, w: f32, h: f32) {
+        match node {
+            PaneNode::Leaf(id) => {
+                let inner_w = (w - self.config.padding_x * 2.0).max(40.0);
+                let inner_h = (h - self.config.padding_y * 2.0).max(40.0);
+                let cell_w = (self.font_size * 0.602).max(4.0);
+                let cell_h = (self.font_size * self.config.line_height).max(8.0);
+                let cols = (inner_w / cell_w).floor().clamp(10.0, 500.0) as u16;
+                let rows = (inner_h / cell_h).floor().clamp(4.0, 200.0) as u16;
+                if let Some(session) = self.panes.get_mut(id) {
+                    session.resize(cols, rows);
+                }
+            }
+            PaneNode::Split {
+                axis,
+                first,
+                second,
+            } => match axis {
+                SplitAxis::Horizontal => {
+                    let half = ((w - 1.0) * 0.5).max(80.0);
+                    self.resize_node(first, half, h);
+                    self.resize_node(second, half, h);
+                }
+                SplitAxis::Vertical => {
+                    let half = ((h - 1.0) * 0.5).max(60.0);
+                    self.resize_node(first, w, half);
+                    self.resize_node(second, w, half);
+                }
+            },
+        }
+    }
+
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &event.keystroke;
+        let ctrl = ks.modifiers.control;
+        let shift = ks.modifiers.shift;
+        let alt = ks.modifiers.alt;
+
+        // App shortcuts
+        if ctrl && shift && !alt {
+            match ks.key.to_ascii_lowercase().as_str() {
+                "t" => {
+                    self.new_tab();
+                    cx.notify();
+                    return;
+                }
+                "w" => {
+                    if let Some(id) = self.active_pane_id() {
+                        self.close_pane(id, window, cx);
+                        cx.notify();
+                    }
+                    return;
+                }
+                "d" => {
+                    self.split_active(SplitAxis::Horizontal);
+                    cx.notify();
+                    return;
+                }
+                "e" => {
+                    self.split_active(SplitAxis::Vertical);
+                    cx.notify();
+                    return;
+                }
+                "l" => {
+                    self.cycle_theme();
+                    cx.notify();
+                    return;
+                }
+                "c" => {
+                    if let Some(id) = self.active_pane_id()
+                        && let Some(session) = self.panes.get(&id)
+                    {
+                        let text = session.visible_plain_text();
+                        if !text.is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        }
+                    }
+                    return;
+                }
+                "v" => {
+                    if let Some(item) = cx.read_from_clipboard()
+                        && let Some(text) = item.text()
+                        && let Some(id) = self.active_pane_id()
+                        && let Some(session) = self.panes.get(&id)
+                    {
+                        session.write_input(text.as_bytes());
+                    }
+                    return;
+                }
+                "tab" => {
+                    if !self.tabs.is_empty() {
+                        self.active_tab = (self.active_tab + self.tabs.len() - 1) % self.tabs.len();
+                        cx.notify();
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if ctrl && !shift && !alt {
+            match ks.key.as_str() {
+                "tab" => {
+                    if !self.tabs.is_empty() {
+                        self.active_tab = (self.active_tab + 1) % self.tabs.len();
+                        cx.notify();
+                    }
+                    return;
+                }
+                "=" | "+" => {
+                    self.font_size = (self.font_size + 1.0).min(36.0);
+                    cx.notify();
+                    return;
+                }
+                "-" => {
+                    self.font_size = (self.font_size - 1.0).max(8.0);
+                    cx.notify();
+                    return;
+                }
+                "0" => {
+                    self.font_size = self.config.font_size;
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // Alt+1..9 jump directly to tab
+        if alt && !ctrl && !shift && ks.key.len() == 1 {
+            let b = ks.key.as_bytes()[0];
+            if (b'1'..=b'9').contains(&b) {
+                let target = usize::from(b - b'1');
+                if target < self.tabs.len() {
+                    self.active_tab = target;
+                    cx.notify();
+                }
+                return;
+            }
+        }
+
+        // Shift+PageUp / Shift+PageDown scrollback
+        if shift && !ctrl && !alt {
+            match ks.key.as_str() {
+                "pageup" => {
+                    if let Some(id) = self.active_pane_id()
+                        && let Some(session) = self.panes.get(&id)
+                    {
+                        session.scroll_page(true);
+                        cx.notify();
+                    }
+                    return;
+                }
+                "pagedown" => {
+                    if let Some(id) = self.active_pane_id()
+                        && let Some(session) = self.panes.get(&id)
+                    {
+                        session.scroll_page(false);
+                        cx.notify();
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // Forward to active PTY
+        if let Some(bytes) = key_event_to_bytes(event)
+            && let Some(id) = self.active_pane_id()
+            && let Some(session) = self.panes.get(&id)
+        {
+            if session.is_exited() {
+                self.close_pane(id, window, cx);
+                cx.notify();
+            } else {
+                session.write_input(&bytes);
+            }
+        }
+    }
+
+    fn render_titlebar(&self, t: Theme, cx: &mut Context<Self>) -> Div {
+        let mut tab_strip = div()
+            .id("edda-tab-strip")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .overflow_x_scroll();
+
+        for (idx, tab) in self.tabs.iter().enumerate() {
+            let active = idx == self.active_tab;
+            let pane_count = tab.root.leaves().len();
+            let base_title = self
+                .snapshots
+                .get(&tab.focused_pane)
+                .map(|s| s.title.as_str())
+                .unwrap_or("shell");
+            let label = if pane_count > 1 {
+                format!("{base_title} ({pane_count})")
+            } else {
+                base_title.to_owned()
+            };
+
+            let tab_el = div()
+                .id(("edda-tab", tab.id))
+                .h(px(28.0))
+                .px(px(10.0))
+                .rounded(px(6.0))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .cursor_pointer()
+                .bg(if active { t.tab_active_hsla() } else { t.bar_hsla() })
+                .border_1()
+                .border_color(if active {
+                    t.border_hsla()
+                } else {
+                    t.bar_hsla()
+                })
+                .hover(move |s| s.bg(t.tab_hover_hsla()))
+                .text_size(px(12.0))
+                .text_color(if active {
+                    t.fg_hsla()
+                } else {
+                    t.muted_hsla()
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        this.active_tab = idx;
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.close_tab(idx, window, cx);
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .w(px(6.0))
+                        .h(px(6.0))
+                        .rounded(px(999.0))
+                        .bg(if active {
+                            t.accent_hsla()
+                        } else {
+                            t.border_hsla()
+                        }),
+                )
+                .child(SharedString::from(label))
+                .child(
+                    div()
+                        .id(("edda-tab-close", tab.id))
+                        .px(px(3.0))
+                        .rounded(px(4.0))
+                        .text_size(px(11.0))
+                        .text_color(t.muted_hsla())
+                        .hover(move |s| s.text_color(t.danger_hsla()))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.close_tab(idx, window, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .child("×"),
+                );
+            tab_strip = tab_strip.child(tab_el);
+        }
+
+        // New tab "+" button
+        tab_strip = tab_strip.child(
+            div()
+                .id("edda-new-tab")
+                .w(px(26.0))
+                .h(px(26.0))
+                .rounded(px(6.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_size(px(15.0))
+                .text_color(t.muted_hsla())
+                .hover(move |s| s.bg(t.tab_hover_hsla()).text_color(t.fg_hsla()))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.new_tab();
+                    window.focus(&this.focus, cx);
+                    cx.notify();
+                }))
+                .child("+"),
+        );
+
+        // Draggable spacer in titlebar
+        let drag_space = div()
+            .flex_1()
+            .min_w(px(24.0))
+            .h_full()
+            .window_control_area(WindowControlArea::Drag)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, event: &gpui::MouseDownEvent, window, _| {
+                    if event.click_count == 2 {
+                        window.zoom_window();
+                    }
+                }),
+            );
+
+        // Quick split & theme controls
+        let actions = div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .child(self.toolbar_pill("edda-split-h", "◫", t, cx.listener(|this, _, window, cx| {
+                this.split_active(SplitAxis::Horizontal);
+                window.focus(&this.focus, cx);
+                cx.notify();
+            })))
+            .child(self.toolbar_pill("edda-split-v", "⬓", t, cx.listener(|this, _, window, cx| {
+                this.split_active(SplitAxis::Vertical);
+                window.focus(&this.focus, cx);
+                cx.notify();
+            })))
+            .child(self.toolbar_pill(
+                "edda-theme",
+                t.label,
+                t,
+                cx.listener(|this, _, window, cx| {
+                    this.cycle_theme();
+                    window.focus(&this.focus, cx);
+                    cx.notify();
+                }),
+            ));
+
+        // Window controls (min / max / close)
+        let win_controls = div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .pl(px(6.0))
+            .child(
+                div()
+                    .id("edda-win-min")
+                    .w(px(28.0))
+                    .h(px(26.0))
+                    .rounded(px(6.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_size(px(12.0))
+                    .text_color(t.muted_hsla())
+                    .hover(move |s| s.bg(t.tab_hover_hsla()).text_color(t.fg_hsla()))
+                    .window_control_area(WindowControlArea::Min)
+                    .on_click(cx.listener(|_, _, window, _| window.minimize_window()))
+                    .child("─"),
+            )
+            .child(
+                div()
+                    .id("edda-win-max")
+                    .w(px(28.0))
+                    .h(px(26.0))
+                    .rounded(px(6.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_size(px(11.0))
+                    .text_color(t.muted_hsla())
+                    .hover(move |s| s.bg(t.tab_hover_hsla()).text_color(t.fg_hsla()))
+                    .window_control_area(WindowControlArea::Max)
+                    .on_click(cx.listener(|_, _, window, _| window.zoom_window()))
+                    .child("□"),
+            )
+            .child(
+                div()
+                    .id("edda-win-close")
+                    .w(px(28.0))
+                    .h(px(26.0))
+                    .rounded(px(6.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_size(px(14.0))
+                    .text_color(t.muted_hsla())
+                    .hover(move |s| s.bg(t.danger_hsla()).text_color(t.bar_hsla()))
+                    .window_control_area(WindowControlArea::Close)
+                    .on_click(cx.listener(|_, _, window, cx| {
+                        window.remove_window();
+                        cx.quit();
+                    }))
+                    .child("×"),
+            );
+
+        div()
+            .h(px(TITLEBAR_HEIGHT))
+            .w_full()
+            .px(px(10.0))
+            .bg(t.bar_hsla())
+            .border_b_1()
+            .border_color(t.border_hsla())
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(tab_strip)
+            .child(drag_space)
+            .child(actions)
+            .child(win_controls)
+    }
+
+    fn toolbar_pill(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        t: Theme,
+        on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    ) -> impl IntoElement {
+        div()
+            .id(id)
+            .h(px(24.0))
+            .px(px(8.0))
+            .rounded(px(6.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .text_size(px(11.0))
+            .text_color(t.muted_hsla())
+            .hover(move |s| s.bg(t.tab_hover_hsla()).text_color(t.fg_hsla()))
+            .on_click(on_click)
+            .child(label)
+    }
+
+    fn render_pane_node(
+        &self,
+        node: &PaneNode,
+        focused_pane: PaneId,
+        multiple_panes: bool,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match node {
+            PaneNode::Leaf(pane_id) => self
+                .render_terminal_pane(*pane_id, *pane_id == focused_pane, multiple_panes, t, cx)
+                .into_any_element(),
+            PaneNode::Split {
+                axis,
+                first,
+                second,
+            } => {
+                let is_horiz = *axis == SplitAxis::Horizontal;
+                let container = if is_horiz {
+                    div().flex_1().w_full().h_full().min_w_0().min_h_0().flex().flex_row()
+                } else {
+                    div().flex_1().w_full().h_full().min_w_0().min_h_0().flex().flex_col()
+                };
+                let divider = if is_horiz {
+                    div().w(px(1.0)).h_full().bg(t.border_hsla())
+                } else {
+                    div().h(px(1.0)).w_full().bg(t.border_hsla())
+                };
+                container
+                    .child(self.render_pane_node(first, focused_pane, multiple_panes, t, cx))
+                    .child(divider)
+                    .child(self.render_pane_node(second, focused_pane, multiple_panes, t, cx))
+                    .into_any_element()
+            }
+        }
+    }
+
+    fn render_terminal_pane(
+        &self,
+        pane_id: PaneId,
+        is_focused: bool,
+        multiple_panes: bool,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let line_h = self.font_size * self.config.line_height;
+        let font_family: SharedString = self.config.font_family.clone().into();
+        let snap = self.snapshots.get(&pane_id);
+
+        let mut lines_col = div()
+            .flex_1()
+            .w_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .font_family(font_family)
+            .text_size(px(self.font_size))
+            .line_height(px(line_h));
+
+        if let Some(snap) = snap {
+            for (row_idx, line) in snap.lines.iter().enumerate() {
+                let cursor_col = if snap.cursor_visible && is_focused && row_idx == snap.cursor_row
+                {
+                    Some(snap.cursor_col)
+                } else {
+                    None
+                };
+                lines_col = lines_col.child(render_term_line(line, cursor_col, line_h, t));
+            }
+        }
+
+        let mut pane = div()
+            .id(("edda-pane", pane_id.0))
+            .relative()
+            .flex_1()
+            .w_full()
+            .h_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(t.bg_hsla())
+            .px(px(self.config.padding_x))
+            .py(px(self.config.padding_y))
+            .flex()
+            .flex_col()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    if let Some(tab) = this.tabs.get_mut(this.active_tab) {
+                        tab.focused_pane = pane_id;
+                    }
+                    window.focus(&this.focus, cx);
+                    cx.notify();
+                }),
+            )
+            .on_scroll(cx.listener(move |this, event: &ScrollEvent, _, cx| {
+                let delta_lines = match event.delta {
+                    ScrollDelta::Lines(pt) => (pt.y * 3.0).round() as i32,
+                    ScrollDelta::Pixels(pt) => (f32::from(pt.y) / 16.0).round() as i32,
+                };
+                if delta_lines != 0
+                    && let Some(session) = this.panes.get(&pane_id)
+                {
+                    session.scroll_lines(delta_lines);
+                    cx.notify();
+                }
+            }))
+            .child(lines_col);
+
+        if multiple_panes && is_focused {
+            pane = pane.border_t_2().border_color(t.border_active_hsla());
+        } else if multiple_panes {
+            pane = pane.border_t_2().border_color(t.bg_hsla());
+        }
+
+        if let Some(snap) = snap {
+            if snap.display_offset > 0 {
+                pane = pane.child(
+                    div()
+                        .absolute()
+                        .top(px(8.0))
+                        .right(px(12.0))
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(px(999.0))
+                        .bg(t.tab_active_hsla())
+                        .border_1()
+                        .border_color(t.accent_hsla())
+                        .text_size(px(11.0))
+                        .text_color(t.accent_hsla())
+                        .child(format!(
+                            "↑ {}/{}",
+                            snap.display_offset, snap.history_size
+                        )),
+                );
+            } else if snap.exited {
+                pane = pane.child(
+                    div()
+                        .absolute()
+                        .bottom(px(10.0))
+                        .right(px(12.0))
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .rounded(px(6.0))
+                        .bg(t.tab_active_hsla())
+                        .border_1()
+                        .border_color(t.danger_hsla())
+                        .text_size(px(11.0))
+                        .text_color(t.danger_hsla())
+                        .child("Proceso terminado — pulsa cualquier tecla para cerrar"),
+                );
+            }
+        }
+
+        pane
+    }
+}
+
+fn render_term_line(
+    line: &crate::pty::TermLine,
+    cursor_col: Option<usize>,
+    line_h: f32,
+    t: Theme,
+) -> Div {
+    let mut text = String::new();
+    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    let mut current_col = 0usize;
+
+    for span in &line.spans {
+        let fg = t.resolve_fg(span.fg);
+        let bg = span.bg.map(|c| t.resolve_bg(c));
+        let base_style = HighlightStyle {
+            color: Some(fg),
+            background_color: bg,
+            font_weight: span.bold.then_some(FontWeight::BOLD),
+            font_style: span.italic.then_some(FontStyle::Italic),
+            underline: span.underline.then(|| UnderlineStyle {
+                thickness: px(1.0),
+                color: Some(fg),
+                wavy: false,
+            }),
+            ..Default::default()
+        };
+
+        if let Some(c_col) = cursor_col {
+            for ch in span.text.chars() {
+                let w = ch.width().unwrap_or(1);
+                let start = text.len();
+                text.push(ch);
+                let end = text.len();
+                if current_col == c_col {
+                    highlights.push((
+                        start..end,
+                        HighlightStyle {
+                            color: Some(t.bg_hsla()),
+                            background_color: Some(t.cursor_hsla()),
+                            ..base_style
+                        },
+                    ));
+                } else if base_style != HighlightStyle::default() {
+                    highlights.push((start..end, base_style));
+                }
+                current_col += w;
+            }
+        } else {
+            let start = text.len();
+            text.push_str(&span.text);
+            let end = text.len();
+            if start < end && base_style != HighlightStyle::default() {
+                highlights.push((start..end, base_style));
+            }
+            for ch in span.text.chars() {
+                current_col += ch.width().unwrap_or(1);
+            }
+        }
+    }
+
+    if let Some(c_col) = cursor_col
+        && c_col >= current_col
+    {
+        let pad = c_col - current_col;
+        for _ in 0..pad {
+            text.push(' ');
+        }
+        let start = text.len();
+        text.push(' ');
+        let end = text.len();
+        highlights.push((
+            start..end,
+            HighlightStyle {
+                color: Some(t.bg_hsla()),
+                background_color: Some(t.cursor_hsla()),
+                ..Default::default()
+            },
+        ));
+    }
+
+    if text.is_empty() {
+        return div().h(px(line_h)).w_full().flex_shrink_0();
+    }
+
+    div()
+        .h(px(line_h))
+        .w_full()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .overflow_hidden()
+        .text_color(t.fg_hsla())
+        .child(StyledText::new(text).with_highlights(highlights))
+}
+
+impl Render for EddaApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_pane_sizes(window);
+        let t = self.theme();
+
+        let body = if let Some(tab) = self.tabs.get(self.active_tab) {
+            let multiple = tab.root.leaves().len() > 1;
+            self.render_pane_node(&tab.root, tab.focused_pane, multiple, t, cx)
+        } else {
+            div().flex_1().bg(t.bg_hsla()).into_any_element()
+        };
+
+        div()
+            .id("edda-root")
+            .track_focus(&self.focus)
+            .size_full()
+            .bg(t.bg_hsla())
+            .text_color(t.fg_hsla())
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .child(self.render_titlebar(t, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    .flex()
+                    .overflow_hidden()
+                    .child(body),
+            )
+    }
+}
