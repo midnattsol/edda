@@ -1,0 +1,290 @@
+//! Quick Command Palette (`Ctrl+Shift+P`) for actions and live theme switching.
+
+use gpui::{
+    BoxShadow, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    SharedString, Styled, Window, div, hsla, point, px,
+};
+
+use crate::app::{EddaApp, TITLEBAR_HEIGHT};
+use crate::pane::SplitAxis;
+use crate::theme::{THEMES, Theme};
+
+#[derive(Debug, Clone, Default)]
+pub struct PaletteState {
+    pub query: String,
+    pub selected: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum PaletteAction {
+    NewTab,
+    NewWindow,
+    SplitRight,
+    SplitDown,
+    ToggleZoom,
+    ToggleBroadcast,
+    ToggleBroadcastAll,
+    OpenSearch,
+    ClearTerminal,
+    ReloadConfig,
+    MoveTabLeft,
+    MoveTabRight,
+    SetTheme(usize),
+}
+
+pub struct PaletteEntry {
+    pub label: String,
+    pub hint: &'static str,
+    pub action: PaletteAction,
+}
+
+pub fn filtered_entries(query: &str) -> Vec<PaletteEntry> {
+    let mut all = vec![
+        PaletteEntry {
+            label: "Nueva pestaña".to_owned(),
+            hint: "Ctrl+Shift+T",
+            action: PaletteAction::NewTab,
+        },
+        PaletteEntry {
+            label: "Nueva ventana".to_owned(),
+            hint: "Ctrl+Shift+N",
+            action: PaletteAction::NewWindow,
+        },
+        PaletteEntry {
+            label: "Dividir a la derecha".to_owned(),
+            hint: "Ctrl+Shift+O",
+            action: PaletteAction::SplitRight,
+        },
+        PaletteEntry {
+            label: "Dividir abajo".to_owned(),
+            hint: "Ctrl+Shift+E",
+            action: PaletteAction::SplitDown,
+        },
+        PaletteEntry {
+            label: "Zoom / Restaurar panel".to_owned(),
+            hint: "Ctrl+Shift+Z",
+            action: PaletteAction::ToggleZoom,
+        },
+        PaletteEntry {
+            label: "Broadcast (grupo / splits)".to_owned(),
+            hint: "Ctrl+Shift+B",
+            action: PaletteAction::ToggleBroadcast,
+        },
+        PaletteEntry {
+            label: "Broadcast a toda la ventana".to_owned(),
+            hint: "",
+            action: PaletteAction::ToggleBroadcastAll,
+        },
+        PaletteEntry {
+            label: "Buscar en scrollback".to_owned(),
+            hint: "Ctrl+Shift+F",
+            action: PaletteAction::OpenSearch,
+        },
+        PaletteEntry {
+            label: "Limpiar terminal".to_owned(),
+            hint: "",
+            action: PaletteAction::ClearTerminal,
+        },
+        PaletteEntry {
+            label: "Mover pestaña a la izquierda".to_owned(),
+            hint: "Ctrl+Shift+PgUp",
+            action: PaletteAction::MoveTabLeft,
+        },
+        PaletteEntry {
+            label: "Mover pestaña a la derecha".to_owned(),
+            hint: "Ctrl+Shift+PgDn",
+            action: PaletteAction::MoveTabRight,
+        },
+        PaletteEntry {
+            label: "Recargar configuración".to_owned(),
+            hint: "Ctrl+Shift+,",
+            action: PaletteAction::ReloadConfig,
+        },
+    ];
+
+    for (idx, theme) in THEMES.iter().enumerate() {
+        all.push(PaletteEntry {
+            label: format!("Tema: {}", theme.label),
+            hint: theme.id,
+            action: PaletteAction::SetTheme(idx),
+        });
+    }
+
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return all;
+    }
+    all.into_iter()
+        .filter(|e| e.label.to_lowercase().contains(&q) || e.hint.to_lowercase().contains(&q))
+        .collect()
+}
+
+pub fn execute_action(
+    app: &mut EddaApp,
+    action: PaletteAction,
+    window: &mut Window,
+    cx: &mut Context<EddaApp>,
+) {
+    match action {
+        PaletteAction::NewTab => {
+            app.new_tab();
+            cx.notify();
+        }
+        PaletteAction::NewWindow => {
+            cx.defer(|cx| crate::open_window(cx));
+        }
+        PaletteAction::SplitRight => {
+            app.split_active(SplitAxis::Horizontal, window, cx);
+        }
+        PaletteAction::SplitDown => {
+            app.split_active(SplitAxis::Vertical, window, cx);
+        }
+        PaletteAction::ToggleZoom => {
+            app.toggle_zoom(window, cx);
+        }
+        PaletteAction::ToggleBroadcast => {
+            app.toggle_broadcast();
+            cx.notify();
+        }
+        PaletteAction::ToggleBroadcastAll => {
+            app.toggle_broadcast_all();
+            cx.notify();
+        }
+        PaletteAction::OpenSearch => {
+            app.open_search(cx);
+        }
+        PaletteAction::ClearTerminal => {
+            if let Some(id) = app.active_pane_id_pub() {
+                app.clear_pane(id);
+            }
+        }
+        PaletteAction::ReloadConfig => {
+            app.reload_config_pub(cx);
+            cx.notify();
+        }
+        PaletteAction::MoveTabLeft => {
+            app.move_active_tab(-1, cx);
+        }
+        PaletteAction::MoveTabRight => {
+            app.move_active_tab(1, cx);
+        }
+        PaletteAction::SetTheme(idx) => {
+            app.set_theme_index(idx, cx);
+        }
+    }
+}
+
+pub fn render(state: &PaletteState, t: Theme, cx: &mut Context<EddaApp>) -> impl IntoElement {
+    let entries = filtered_entries(&state.query);
+    let selected = state.selected.min(entries.len().saturating_sub(1));
+
+    let query_display = if state.query.is_empty() {
+        "Escribe un comando o tema...".to_owned()
+    } else {
+        format!("{}│", state.query)
+    };
+
+    let mut list = div().flex().flex_col().gap(px(2.0)).max_h(px(320.0)).overflow_hidden();
+
+    for (idx, entry) in entries.into_iter().take(10).enumerate() {
+        let is_sel = idx == selected;
+        let action = entry.action;
+        list = list.child(
+            div()
+                .id(("edda-pal-item", idx))
+                .h(px(32.0))
+                .px(px(10.0))
+                .rounded(px(6.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .cursor_pointer()
+                .bg(if is_sel {
+                    t.border_hsla()
+                } else {
+                    hsla(0.0, 0.0, 0.0, 0.0)
+                })
+                .hover(move |s| s.bg(t.border_hsla()))
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.fg_hsla())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.palette = None;
+                        execute_action(this, action, window, cx);
+                        window.focus(&this.focus, cx);
+                    }),
+                )
+                .child(SharedString::from(entry.label))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(t.muted_hsla())
+                        .child(entry.hint),
+                ),
+        );
+    }
+
+    let modal = div()
+        .id("edda-palette")
+        .w(px(460.0))
+        .p(px(10.0))
+        .rounded(px(12.0))
+        .bg(t.tab_active_hsla())
+        .border_1()
+        .border_color(t.accent_hsla())
+        .shadow(vec![
+            BoxShadow {
+                color: hsla(0.0, 0.0, 0.0, 0.55),
+                offset: point(px(0.0), px(14.0)),
+                blur_radius: px(32.0),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+        ])
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            div()
+                .h(px(36.0))
+                .px(px(10.0))
+                .rounded(px(7.0))
+                .bg(t.bar_hsla())
+                .border_1()
+                .border_color(t.border_hsla())
+                .flex()
+                .items_center()
+                .text_size(px(13.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if state.query.is_empty() {
+                    t.muted_hsla()
+                } else {
+                    t.fg_hsla()
+                })
+                .child(SharedString::from(query_display)),
+        )
+        .child(list);
+
+    div()
+        .id("edda-palette-backdrop")
+        .absolute()
+        .inset_0()
+        .pt(px(TITLEBAR_HEIGHT + 44.0))
+        .flex()
+        .justify_center()
+        .items_start()
+        .bg(hsla(0.0, 0.0, 0.0, 0.25))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.palette = None;
+                cx.notify();
+            }),
+        )
+        .child(modal)
+}

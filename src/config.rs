@@ -58,6 +58,7 @@ pub struct KeybindingsConfig {
     pub copy: String,
     pub paste: String,
     pub search: String,
+    pub command_palette: String,
     pub toggle_zoom: String,
     pub toggle_broadcast: String,
     pub reload_config: String,
@@ -111,6 +112,7 @@ impl Default for KeybindingsConfig {
             copy: "ctrl+shift+c".to_owned(),
             paste: "ctrl+shift+v".to_owned(),
             search: "ctrl+shift+f".to_owned(),
+            command_palette: "ctrl+shift+p".to_owned(),
             toggle_zoom: "ctrl+shift+z".to_owned(),
             toggle_broadcast: "ctrl+shift+b".to_owned(),
             reload_config: "ctrl+shift+,".to_owned(),
@@ -165,6 +167,39 @@ impl EddaConfig {
         default
     }
 
+    pub fn state_path() -> Option<PathBuf> {
+        Self::config_path().map(|p| p.with_file_name("state.toml"))
+    }
+
+    pub fn load_window_size(&self) -> (f32, f32) {
+        if let Some(path) = Self::state_path()
+            && let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(st) = toml::from_str::<WindowState>(&raw)
+        {
+            return (st.width.clamp(480.0, 4096.0), st.height.clamp(320.0, 2160.0));
+        }
+        (self.window.width, self.window.height)
+    }
+
+    pub fn save_window_size(width: f32, height: f32) {
+        let Some(path) = Self::state_path() else {
+            return;
+        };
+        if width < 480.0 || height < 320.0 {
+            return;
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let st = WindowState {
+            width: width.round(),
+            height: height.round(),
+        };
+        if let Ok(raw) = toml::to_string_pretty(&st) {
+            let _ = std::fs::write(&path, raw);
+        }
+    }
+
     pub fn to_commented_toml(&self) -> String {
         let body = toml::to_string_pretty(self).unwrap_or_default();
         format!(
@@ -184,6 +219,12 @@ impl EddaConfig {
         self.window.width = self.window.width.clamp(480.0, 4096.0);
         self.window.height = self.window.height.clamp(320.0, 2160.0);
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WindowState {
+    width: f32,
+    height: f32,
 }
 
 /// Checks whether a GPUI [`KeyDownEvent`] matches a shortcut string like `"ctrl+shift+o"` or `"alt+left"`.

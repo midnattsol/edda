@@ -128,9 +128,21 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
             })
             .child(SharedString::from(label));
 
+        let leading_indicator = if tab.has_bell && !active {
+            div()
+                .w(px(18.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(t.accent_hsla()))
+        } else {
+            div().w(px(18.0)).flex_shrink_0()
+        };
+
         let tab_el = tab_el
             .relative()
-            .child(div().w(px(18.0)).flex_shrink_0())
+            .child(leading_indicator)
             .child(label_el)
             .child(
                 div()

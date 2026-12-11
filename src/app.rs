@@ -6,9 +6,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{
-    App, ClipboardItem, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseMoveEvent, ParentElement, Pixels, Point, Render, SharedString, Styled,
-    Window, div, font, px,
+    App, ClipboardItem, Context, ExternalPaths, FocusHandle, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
+    SharedString, Styled, Window, div, font, px,
 };
 
 use crate::config::{EddaConfig, matches_shortcut};
@@ -18,6 +18,7 @@ use crate::pty::{PtySession, TermSnapshot};
 use crate::selection::TextSelection;
 use crate::theme::{THEMES, Theme};
 use crate::ui::context_menu::ContextMenuState;
+use crate::ui::palette::{PaletteState, execute_action, filtered_entries};
 use crate::ui::search_bar::SearchState;
 
 pub const TITLEBAR_HEIGHT: f32 = 36.0;
@@ -29,6 +30,7 @@ pub struct Tab {
     pub root: PaneNode,
     pub focused_pane: PaneId,
     pub zoomed: bool,
+    pub has_bell: bool,
     pub custom_title: Option<String>,
 }
 
@@ -60,9 +62,11 @@ pub struct EddaApp {
     pane_rects: HashMap<PaneId, (f32, f32, f32, f32)>,
     split_rects: HashMap<SplitId, (f32, f32, f32, f32)>,
     pub split_drag: Option<SplitDragState>,
+    pub tui_mouse_down: Option<(PaneId, u8)>,
     pub selection: Option<TextSelection>,
     pub context_menu: Option<ContextMenuState>,
     pub search: Option<SearchState>,
+    pub palette: Option<PaletteState>,
     pub renaming_tab: Option<(usize, String)>,
     last_primary: Option<String>,
     wake_tx: async_channel::Sender<()>,
@@ -116,9 +120,11 @@ impl EddaApp {
             pane_rects: HashMap::new(),
             split_rects: HashMap::new(),
             split_drag: None,
+            tui_mouse_down: None,
             selection: None,
             context_menu: None,
             search: None,
+            palette: None,
             renaming_tab: None,
             last_primary: None,
             wake_tx,
@@ -193,6 +199,34 @@ impl EddaApp {
         self.tabs.get(self.active_tab).map(|t| t.focused_pane)
     }
 
+    pub fn active_pane_id_pub(&self) -> Option<PaneId> {
+        self.active_pane_id()
+    }
+
+    pub fn reload_config_pub(&mut self, cx: &App) {
+        self.reload_config(cx);
+    }
+
+    pub fn set_theme_index(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx < THEMES.len() {
+            self.theme_idx = idx;
+            cx.notify();
+        }
+    }
+
+    pub fn move_active_tab(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.tabs.len() < 2 {
+            return;
+        }
+        let target = (self.active_tab as isize + delta).clamp(0, (self.tabs.len() - 1) as isize)
+            as usize;
+        if target != self.active_tab {
+            self.tabs.swap(self.active_tab, target);
+            self.active_tab = target;
+            cx.notify();
+        }
+    }
+
     fn active_cwd(&self) -> PathBuf {
         self.active_pane_id()
             .and_then(|id| self.panes.get(&id))
@@ -238,6 +272,7 @@ impl EddaApp {
             root: PaneNode::Leaf(pane_id),
             focused_pane: pane_id,
             zoomed: false,
+            has_bell: false,
             custom_title: None,
         });
         self.active_tab = self.tabs.len() - 1;
@@ -251,6 +286,9 @@ impl EddaApp {
     pub fn select_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         if idx < self.tabs.len() {
             self.active_tab = idx;
+            if let Some(tab) = self.tabs.get_mut(idx) {
+                tab.has_bell = false;
+            }
             self.selection = None;
             self.search = None;
             self.renaming_tab = None;
@@ -464,6 +502,7 @@ impl EddaApp {
                     root: new_root,
                     focused_pane: next_focus,
                     zoomed: old_tab.zoomed && has_splits,
+                    has_bell: old_tab.has_bell,
                     custom_title: old_tab.custom_title,
                 },
             );
@@ -568,11 +607,45 @@ impl EddaApp {
         }
     }
 
-    /// Publishes ready snapshots ONLY for panes currently visible in the active tab.
-    /// Returns `(published_any, still_pending_coalesce)`.
+    /// Writes pasted text using Bracketed Paste when enabled, respecting Broadcast mode.
+    fn write_paste_to_active_targets(&self, text: &str) {
+        match self.broadcast {
+            BroadcastMode::Off => {
+                if let Some(id) = self.active_pane_id()
+                    && let Some(session) = self.panes.get(&id)
+                {
+                    session.write_paste(text);
+                }
+            }
+            BroadcastMode::Tab | BroadcastMode::Group(_) | BroadcastMode::All => {
+                for (&id, session) in &self.panes {
+                    if self.is_pane_broadcast_target(id) {
+                        session.write_paste(text);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Publishes ready snapshots ONLY for panes currently visible in the active tab,
+    /// and checks BEL flags on background tabs to show subtle activity dots.
     fn publish_ready_snapshots(&mut self) -> (bool, bool) {
         let mut published = false;
         let mut still_pending = false;
+
+        for (tab_idx, tab) in self.tabs.iter_mut().enumerate() {
+            for pane_id in tab.root.leaves() {
+                if let Some(session) = self.panes.get(&pane_id)
+                    && session.take_bell()
+                    && tab_idx != self.active_tab
+                    && !tab.has_bell
+                {
+                    tab.has_bell = true;
+                    published = true;
+                }
+            }
+        }
+
         for id in self.visible_pane_ids() {
             if let Some(session) = self.panes.get(&id) {
                 if let Some(snap) = session.take_ready_snapshot() {
@@ -703,9 +776,9 @@ impl EddaApp {
             .or_else(|| cx.read_from_clipboard().and_then(|item| item.text()));
         if let Some(text) = text {
             if self.is_pane_broadcast_target(pane_id) {
-                self.write_to_active_targets(text.as_bytes());
+                self.write_paste_to_active_targets(&text);
             } else if let Some(session) = self.panes.get(&pane_id) {
-                session.write_input(text.as_bytes());
+                session.write_paste(&text);
             }
         }
     }
@@ -715,9 +788,9 @@ impl EddaApp {
             && let Some(text) = item.text()
         {
             if self.is_pane_broadcast_target(pane_id) {
-                self.write_to_active_targets(text.as_bytes());
+                self.write_paste_to_active_targets(&text);
             } else if let Some(session) = self.panes.get(&pane_id) {
-                session.write_input(text.as_bytes());
+                session.write_paste(&text);
             }
         }
     }
@@ -796,6 +869,80 @@ impl EddaApp {
         false
     }
 
+    fn handle_palette_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.palette.is_none() {
+            return false;
+        }
+        let ks = &event.keystroke;
+        match ks.key.as_str() {
+            "escape" => {
+                self.palette = None;
+                cx.notify();
+                return true;
+            }
+            "up" => {
+                if let Some(st) = self.palette.as_mut() {
+                    let count = filtered_entries(&st.query).len().min(10);
+                    if count > 0 {
+                        st.selected = (st.selected + count - 1) % count;
+                    }
+                }
+                cx.notify();
+                return true;
+            }
+            "down" => {
+                if let Some(st) = self.palette.as_mut() {
+                    let count = filtered_entries(&st.query).len().min(10);
+                    if count > 0 {
+                        st.selected = (st.selected + 1) % count;
+                    }
+                }
+                cx.notify();
+                return true;
+            }
+            "enter" => {
+                if let Some(st) = self.palette.take() {
+                    let entries = filtered_entries(&st.query);
+                    if let Some(entry) = entries.get(st.selected.min(entries.len().saturating_sub(1)))
+                    {
+                        execute_action(self, entry.action, window, cx);
+                    } else {
+                        cx.notify();
+                    }
+                }
+                return true;
+            }
+            "backspace" => {
+                if let Some(st) = self.palette.as_mut() {
+                    st.query.pop();
+                    st.selected = 0;
+                }
+                cx.notify();
+                return true;
+            }
+            _ => {}
+        }
+        if let Some(text) = &ks.key_char
+            && !text.is_empty()
+            && !text.chars().any(char::is_control)
+            && !ks.modifiers.control
+            && !ks.modifiers.platform
+        {
+            if let Some(st) = self.palette.as_mut() {
+                st.query.push_str(text);
+                st.selected = 0;
+            }
+            cx.notify();
+            return true;
+        }
+        true
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -815,6 +962,21 @@ impl EddaApp {
         }
 
         let kb = self.config.keybindings.clone();
+
+        if matches_shortcut(event, &kb.command_palette) {
+            if self.palette.is_some() {
+                self.palette = None;
+            } else {
+                self.search = None;
+                self.palette = Some(PaletteState::default());
+            }
+            cx.notify();
+            return;
+        }
+
+        if self.handle_palette_key(event, window, cx) {
+            return;
+        }
 
         if matches_shortcut(event, &kb.search) {
             self.open_search(cx);
@@ -925,6 +1087,41 @@ impl EddaApp {
         let ctrl = ks.modifiers.control;
         let shift = ks.modifiers.shift;
         let alt = ks.modifiers.alt;
+
+        // OSC 133 prompt navigation (Ctrl+Shift+Up / Down) & tab reordering (Ctrl+Shift+PageUp / PageDown)
+        if ctrl && shift && !alt {
+            match ks.key.as_str() {
+                "up" => {
+                    if let Some(id) = self.active_pane_id()
+                        && let Some(session) = self.panes.get(&id)
+                    {
+                        let snap = session.scroll_to_prompt(false);
+                        self.snapshots.insert(id, snap);
+                        cx.notify();
+                    }
+                    return;
+                }
+                "down" => {
+                    if let Some(id) = self.active_pane_id()
+                        && let Some(session) = self.panes.get(&id)
+                    {
+                        let snap = session.scroll_to_prompt(true);
+                        self.snapshots.insert(id, snap);
+                        cx.notify();
+                    }
+                    return;
+                }
+                "pageup" => {
+                    self.move_active_tab(-1, cx);
+                    return;
+                }
+                "pagedown" => {
+                    self.move_active_tab(1, cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
 
         if ctrl && !shift && !alt {
             match ks.key.as_str() {
@@ -1056,7 +1253,34 @@ impl Render for EddaApp {
             .flex_col()
             .overflow_hidden()
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, _| {
+                let escaped: Vec<String> = paths
+                    .paths()
+                    .iter()
+                    .map(|p| shell_escape_path(&p.to_string_lossy()))
+                    .collect();
+                if !escaped.is_empty() {
+                    let joined = format!("{} ", escaped.join(" "));
+                    this.write_paste_to_active_targets(&joined);
+                }
+            }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                if let Some((pane_id, btn)) = this.tui_mouse_down
+                    && let Some(session) = this.panes.get(&pane_id)
+                    && session.mouse_drag_active()
+                    && let Some((row, col)) = this.point_to_cell(pane_id, event.position)
+                {
+                    session.send_mouse_event(
+                        btn,
+                        col,
+                        row,
+                        true,
+                        true,
+                        event.modifiers.shift,
+                        event.modifiers.alt,
+                        event.modifiers.control,
+                    );
+                }
                 if let Some(origin) = this.titlebar_drag_origin {
                     if event.pressed_button != Some(MouseButton::Left) {
                         this.titlebar_drag_origin = None;
@@ -1102,7 +1326,22 @@ impl Render for EddaApp {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                    if let Some((pane_id, btn)) = this.tui_mouse_down.take()
+                        && let Some(session) = this.panes.get(&pane_id)
+                        && let Some((row, col)) = this.point_to_cell(pane_id, event.position)
+                    {
+                        session.send_mouse_event(
+                            btn,
+                            col,
+                            row,
+                            false,
+                            false,
+                            event.modifiers.shift,
+                            event.modifiers.alt,
+                            event.modifiers.control,
+                        );
+                    }
                     this.titlebar_drag_origin = None;
                     this.split_drag = None;
                     if let Some(sel) = this.selection.as_mut()
@@ -1115,6 +1354,46 @@ impl Render for EddaApp {
                             this.selection = None;
                         }
                         cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseUpEvent, _, _| {
+                    if let Some((pane_id, btn)) = this.tui_mouse_down.take()
+                        && let Some(session) = this.panes.get(&pane_id)
+                        && let Some((row, col)) = this.point_to_cell(pane_id, event.position)
+                    {
+                        session.send_mouse_event(
+                            btn,
+                            col,
+                            row,
+                            false,
+                            false,
+                            event.modifiers.shift,
+                            event.modifiers.alt,
+                            event.modifiers.control,
+                        );
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(|this, event: &MouseUpEvent, _, _| {
+                    if let Some((pane_id, btn)) = this.tui_mouse_down.take()
+                        && let Some(session) = this.panes.get(&pane_id)
+                        && let Some((row, col)) = this.point_to_cell(pane_id, event.position)
+                    {
+                        session.send_mouse_event(
+                            btn,
+                            col,
+                            row,
+                            false,
+                            false,
+                            event.modifiers.shift,
+                            event.modifiers.alt,
+                            event.modifiers.control,
+                        );
                     }
                 }),
             )
@@ -1133,10 +1412,25 @@ impl Render for EddaApp {
             root = root.child(crate::ui::search_bar::render(search, t, cx));
         }
 
+        if let Some(palette) = &self.palette {
+            root = root.child(crate::ui::palette::render(palette, t, cx));
+        }
+
         if let Some(menu) = self.context_menu {
             root = root.child(crate::ui::context_menu::render(self, menu, t, window, cx));
         }
 
         root
+    }
+}
+
+fn shell_escape_path(path: &str) -> String {
+    if path
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | ':'))
+    {
+        path.to_owned()
+    } else {
+        format!("'{}'", path.replace('\'', "'\\''"))
     }
 }

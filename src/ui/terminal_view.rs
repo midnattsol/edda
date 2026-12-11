@@ -296,6 +296,26 @@ fn render_terminal_pane(
                         }
                     }
 
+                    // Forward mouse clicks to TUI apps (nvim, btop, yazi) unless Shift is held to select text
+                    if !event.modifiers.shift
+                        && let Some(session) = this.panes.get(&pane_id)
+                        && session.mouse_reporting_active()
+                    {
+                        this.selection = None;
+                        this.tui_mouse_down = Some((pane_id, 0));
+                        session.send_mouse_event(
+                            0,
+                            col,
+                            row,
+                            true,
+                            false,
+                            event.modifiers.shift,
+                            event.modifiers.alt,
+                            event.modifiers.control,
+                        );
+                        return;
+                    }
+
                     if event.click_count == 2 {
                         if let Some(snap) = this.snapshots.get(&pane_id)
                             && let Some(line) = snap.lines.get(row)
@@ -333,6 +353,24 @@ fn render_terminal_pane(
             MouseButton::Right,
             cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                 this.focus_pane(pane_id, window, cx);
+                if !event.modifiers.shift
+                    && let Some(session) = this.panes.get(&pane_id)
+                    && session.mouse_reporting_active()
+                    && let Some((row, col)) = this.point_to_cell(pane_id, event.position)
+                {
+                    this.tui_mouse_down = Some((pane_id, 2));
+                    session.send_mouse_event(
+                        2,
+                        col,
+                        row,
+                        true,
+                        false,
+                        event.modifiers.shift,
+                        event.modifiers.alt,
+                        event.modifiers.control,
+                    );
+                    return;
+                }
                 this.context_menu = Some(ContextMenuState {
                     pane_id,
                     position: event.position,
@@ -342,9 +380,27 @@ fn render_terminal_pane(
         )
         .on_mouse_down(
             MouseButton::Middle,
-            cx.listener(move |this, _, window, cx| {
+            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                 this.context_menu = None;
                 this.focus_pane(pane_id, window, cx);
+                if !event.modifiers.shift
+                    && let Some(session) = this.panes.get(&pane_id)
+                    && session.mouse_reporting_active()
+                    && let Some((row, col)) = this.point_to_cell(pane_id, event.position)
+                {
+                    this.tui_mouse_down = Some((pane_id, 1));
+                    session.send_mouse_event(
+                        1,
+                        col,
+                        row,
+                        true,
+                        false,
+                        event.modifiers.shift,
+                        event.modifiers.alt,
+                        event.modifiers.control,
+                    );
+                    return;
+                }
                 this.paste_primary(pane_id, cx);
             }),
         )
@@ -353,9 +409,39 @@ fn render_terminal_pane(
                 ScrollDelta::Lines(pt) => (pt.y * 3.0).round() as i32,
                 ScrollDelta::Pixels(pt) => (f32::from(pt.y) / 16.0).round() as i32,
             };
-            if delta_lines != 0 {
-                this.scroll_pane_lines(pane_id, delta_lines, cx);
+            if delta_lines == 0 {
+                return;
             }
+            if let Some(session) = this.panes.get(&pane_id) {
+                if !event.modifiers.shift && session.mouse_reporting_active() {
+                    if let Some((row, col)) = this.point_to_cell(pane_id, event.position) {
+                        let btn = if delta_lines > 0 { 64 } else { 65 };
+                        let steps = delta_lines.unsigned_abs().clamp(1, 5);
+                        for _ in 0..steps {
+                            session.send_mouse_event(
+                                btn,
+                                col,
+                                row,
+                                true,
+                                false,
+                                event.modifiers.shift,
+                                event.modifiers.alt,
+                                event.modifiers.control,
+                            );
+                        }
+                    }
+                    return;
+                }
+                if session.alt_screen_active() {
+                    let seq: &[u8] = if delta_lines > 0 { b"\x1b[A" } else { b"\x1b[B" };
+                    let steps = delta_lines.unsigned_abs().clamp(1, 5);
+                    for _ in 0..steps {
+                        session.write_input(seq);
+                    }
+                    return;
+                }
+            }
+            this.scroll_pane_lines(pane_id, delta_lines, cx);
         }))
         .child(lines_col);
 
