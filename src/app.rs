@@ -227,6 +227,16 @@ impl EddaApp {
         }
     }
 
+    pub fn reorder_tab(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        if from == to || from >= self.tabs.len() || to >= self.tabs.len() {
+            return;
+        }
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        self.active_tab = to;
+        cx.notify();
+    }
+
     fn active_cwd(&self) -> PathBuf {
         self.active_pane_id()
             .and_then(|id| self.panes.get(&id))

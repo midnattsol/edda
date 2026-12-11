@@ -2,14 +2,38 @@
 //! broadcast/zoom indicators, geometric split icons, and GNOME-style circular window controls.
 
 use gpui::{
-    AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
-    WindowControlArea, div, px,
+    AnyElement, AppContext, Context, Div, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
+    Window, WindowControlArea, div, px,
 };
 
 use crate::app::{BroadcastMode, EddaApp, TITLEBAR_HEIGHT, group_color};
 use crate::pane::SplitAxis;
 use crate::theme::Theme;
+
+#[derive(Clone, Copy)]
+struct TabDrag(usize);
+
+struct TabDragPreview {
+    label: SharedString,
+    theme: Theme,
+}
+
+impl Render for TabDragPreview {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(12.0))
+            .py(px(5.0))
+            .rounded(px(6.0))
+            .bg(self.theme.tab_active_hsla())
+            .border_1()
+            .border_color(self.theme.accent_hsla())
+            .text_size(px(12.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(self.theme.fg_hsla())
+            .child(self.label.clone())
+    }
+}
 
 pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
     let mut tab_strip = div()
@@ -44,6 +68,7 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
             }
         };
 
+        let drag_label = SharedString::from(label.clone());
         let mut tab_el = div()
             .id(("edda-tab", tab.id))
             .h_full()
@@ -56,6 +81,19 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
             .gap(px(8.0))
             .cursor_pointer()
             .text_size(px(12.5))
+            .on_drag(TabDrag(idx), move |_, _, _, cx| {
+                let lbl = drag_label.clone();
+                cx.new(move |_| TabDragPreview {
+                    label: lbl,
+                    theme: t,
+                })
+            })
+            .drag_over::<TabDrag>(move |style, _, _, _| {
+                style.border_l_2().border_color(t.accent_hsla())
+            })
+            .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
+                this.reorder_tab(drag.0, idx, cx);
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
