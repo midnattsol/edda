@@ -79,7 +79,7 @@ impl Default for FontConfig {
     fn default() -> Self {
         Self {
             family: "MesloLGS NF".to_owned(),
-            size: 13.5,
+            size: 14.0,
             line_height: 1.18,
         }
     }

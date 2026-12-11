@@ -142,6 +142,8 @@ pub fn tab_group_color(color_idx: u8, t: Theme) -> gpui::Hsla {
     gpui::rgb(t.ansi[ansi_idx]).into()
 }
 
+const PT_TO_PX: f32 = 96.0 / 72.0;
+
 fn measure_cell_width(family: &str, size_px: f32, cx: &App) -> f32 {
     let font_id = cx
         .text_system()
@@ -150,7 +152,7 @@ fn measure_cell_width(family: &str, size_px: f32, cx: &App) -> f32 {
         .advance(font_id, px(size_px), 'M')
         .ok()
         .map(|sz| f32::from(sz.width))
-        .filter(|&w| w > 3.0 && w < 40.0)
+        .filter(|&w| w > 3.0 && w < 60.0)
         .unwrap_or(size_px * 0.6)
 }
 
@@ -160,7 +162,7 @@ impl EddaApp {
         let theme_idx = Theme::index_by_name(&saved_theme);
         let font_family: SharedString = config.font.family.clone().into();
         let font_size = config.font.size;
-        let cell_width = measure_cell_width(&config.font.family, font_size, cx);
+        let cell_width = measure_cell_width(&config.font.family, font_size * PT_TO_PX, cx);
         let focus = cx.focus_handle();
         let (wake_tx, wake_rx) = async_channel::bounded::<()>(1);
 
@@ -278,8 +280,14 @@ impl EddaApp {
         THEMES[self.theme_idx]
     }
 
+    /// Terminal font size converted from typographic points (`pt`, matching Ghostty/Alacritty)
+    /// into CSS pixels (`px` at 96 DPI) for GPUI rendering.
+    pub fn font_size_px(&self) -> f32 {
+        self.font_size * PT_TO_PX
+    }
+
     pub fn line_height_px(&self) -> f32 {
-        (self.font_size * self.config.font.line_height)
+        (self.font_size_px() * self.config.font.line_height)
             .round()
             .max(10.0)
     }
@@ -295,7 +303,7 @@ impl EddaApp {
     }
 
     fn update_cell_width(&mut self, cx: &App) {
-        self.cell_width = measure_cell_width(&self.config.font.family, self.font_size, cx);
+        self.cell_width = measure_cell_width(&self.config.font.family, self.font_size_px(), cx);
     }
 
     fn bump_layout_version(&mut self) {

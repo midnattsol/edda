@@ -223,7 +223,7 @@ fn render_terminal_pane(
         .flex()
         .flex_col()
         .font_family(font_family)
-        .text_size(px(app.font_size))
+        .text_size(px(app.font_size_px()))
         .line_height(px(line_h));
 
     if let Some(snap) = snap {
