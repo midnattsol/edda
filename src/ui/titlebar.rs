@@ -81,8 +81,6 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
                 .filter(|(target, _)| *target == RenameTarget::Group(gid))
             {
                 format!("{buf}│")
-            } else if group.collapsed {
-                format!("{} · {count}", group.name)
             } else {
                 group.name.clone()
             };
@@ -161,6 +159,22 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
                 );
             }
             pill = pill.child(SharedString::from(pill_label));
+            if group.collapsed && !is_renaming_group {
+                pill = pill.child(
+                    div()
+                        .px(px(4.5))
+                        .h(px(14.0))
+                        .rounded(px(4.0))
+                        .bg(t.bar_hsla().opacity(0.22))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(t.bar_hsla())
+                        .child(SharedString::from(count.to_string())),
+                );
+            }
 
             let mut pill_slot = div()
                 .id(("edda-tab-group", gid))
