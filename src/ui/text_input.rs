@@ -3,7 +3,10 @@
 
 use std::ops::Range;
 
-use gpui::{ClipboardItem, Context, HighlightStyle, KeyDownEvent, SharedString, StyledText};
+use gpui::{
+    ClipboardItem, Context, Div, HighlightStyle, KeyDownEvent, ParentElement, SharedString, Styled,
+    StyledText, div, px,
+};
 
 use crate::theme::Theme;
 
@@ -250,48 +253,69 @@ impl TextInput {
         false
     }
 
-    /// Builds a GPUI `StyledText` displaying the text with a live caret `│` at `self.cursor`
-    /// and theme-matched selection highlight when a range is selected.
-    pub fn to_styled_text(&self, t: Theme) -> StyledText {
+    /// Renders the input as a zero-shift flex row with a crisp 1.5px caret (`0px` layout width)
+    /// and theme-matched selection highlight, so moving the cursor never shifts characters.
+    pub fn render(&self, t: Theme) -> Div {
         let cursor_byte = self.char_to_byte(self.cursor);
-        let mut display = String::with_capacity(self.text.len() + 3);
-        display.push_str(&self.text[..cursor_byte]);
-        let caret_start = display.len();
-        display.push('│');
-        let caret_end = display.len();
-        display.push_str(&self.text[cursor_byte..]);
-
-        let caret_len = caret_end - caret_start;
-        let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+        let before = &self.text[..cursor_byte];
+        let after = &self.text[cursor_byte..];
 
         let sel_style = HighlightStyle {
             background_color: Some(t.selection_bg_hsla()),
             ..Default::default()
         };
-        let caret_style = HighlightStyle {
-            color: Some(t.accent_hsla()),
-            ..Default::default()
+
+        let (before_sel, after_sel) = if let Some(sel) = self.selection_chars() {
+            let s = self.char_to_byte(sel.start);
+            let e = self.char_to_byte(sel.end);
+            let b_range = if s < cursor_byte {
+                Some(s..e.min(cursor_byte))
+            } else {
+                None
+            };
+            let a_range = if e > cursor_byte {
+                Some(s.saturating_sub(cursor_byte)..(e - cursor_byte))
+            } else {
+                None
+            };
+            (b_range, a_range)
+        } else {
+            (None, None)
         };
 
-        if let Some(sel) = self.selection_chars() {
-            let s_byte = self.char_to_byte(sel.start);
-            let e_byte = self.char_to_byte(sel.end);
-            if e_byte <= cursor_byte {
-                highlights.push((s_byte..e_byte, sel_style));
-                highlights.push((caret_start..caret_end, caret_style));
-            } else if s_byte >= cursor_byte {
-                highlights.push((caret_start..caret_end, caret_style));
-                highlights.push(((s_byte + caret_len)..(e_byte + caret_len), sel_style));
+        let make_part = |slice: &str, sel: Option<Range<usize>>| {
+            let text = SharedString::from(slice.to_owned());
+            if let Some(range) = sel {
+                StyledText::new(text).with_highlights(vec![(range, sel_style)])
             } else {
-                highlights.push((s_byte..caret_start, sel_style));
-                highlights.push((caret_start..caret_end, caret_style));
-                highlights.push((caret_end..(e_byte + caret_len), sel_style));
+                StyledText::new(text)
             }
-        } else {
-            highlights.push((caret_start..caret_end, caret_style));
-        }
+        };
 
-        StyledText::new(SharedString::from(display)).with_highlights(highlights)
+        let caret = div().relative().w(px(0.0)).h(px(14.0)).flex_shrink_0().child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(px(-0.75))
+                .w(px(1.5))
+                .rounded(px(1.0))
+                .bg(t.accent_hsla()),
+        );
+
+        let mut row = div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .whitespace_nowrap();
+        if !before.is_empty() {
+            row = row.child(make_part(before, before_sel));
+        }
+        row = row.child(caret);
+        if !after.is_empty() {
+            row = row.child(make_part(after, after_sel));
+        }
+        row
     }
 }
 

@@ -163,7 +163,7 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
                 );
             }
             if let Some(input) = renaming_group_input {
-                pill = pill.child(input.to_styled_text(t));
+                pill = pill.child(input.render(t));
             } else if !pill_label.is_empty() {
                 pill = pill.child(SharedString::from(pill_label.clone()));
             }
@@ -350,7 +350,7 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
                     gpui::hsla(0.0, 0.0, 0.0, 0.0)
                 });
             if let Some(input) = renaming_tab_input {
-                el.child(input.to_styled_text(t))
+                el.child(input.render(t))
             } else {
                 el.child(SharedString::from(label))
             }
