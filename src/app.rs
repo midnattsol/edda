@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     App, BoxShadow, ClipboardItem, Context, ExternalPaths, FocusHandle, FontWeight,
@@ -13,8 +13,9 @@ use gpui::{
 
 use crate::config::{EddaConfig, matches_shortcut};
 use crate::keys::key_event_to_bytes;
+use crate::llm::format_for_llm;
 use crate::pane::{Direction, PaneId, PaneNode, SplitAxis, SplitId};
-use crate::pty::{PtySession, TermSnapshot};
+use crate::pty::{PaneActivity, PtySession, TermSnapshot};
 use crate::selection::TextSelection;
 use crate::theme::{THEMES, Theme};
 use crate::ui::context_menu::ContextMenuState;
@@ -30,7 +31,8 @@ pub struct Tab {
     pub root: PaneNode,
     pub focused_pane: PaneId,
     pub zoomed: bool,
-    pub has_bell: bool,
+    pub is_working: bool,
+    pub needs_attention: bool,
     pub custom_title: Option<String>,
 }
 
@@ -80,6 +82,7 @@ pub struct EddaApp {
     pub search: Option<SearchState>,
     pub palette: Option<PaletteState>,
     pub pending_close: Option<PendingClose>,
+    pub toast: Option<(String, Instant)>,
     pub renaming_tab: Option<(usize, String)>,
     last_primary: Option<String>,
     wake_tx: async_channel::Sender<()>,
@@ -140,6 +143,7 @@ impl EddaApp {
             search: None,
             palette: None,
             pending_close: None,
+            toast: None,
             renaming_tab: None,
             last_primary: None,
             wake_tx,
@@ -160,24 +164,31 @@ impl EddaApp {
             .map(|(prog, args)| (prog.as_str(), args.as_slice()));
         app.spawn_tab_with_command(&start_dir, cmd_ref);
 
-        // Event-driven wakeup loop: 0 wakeups & 0% CPU when idle; 4ms coalesce ticks only while dirty.
+        // Event-driven wakeup loop: 0 wakeups & 0% CPU when idle;
+        // 4ms coalesce ticks while dirty, 400ms radar ticks only while an agent is working or a toast is visible.
         cx.spawn(async move |this, cx| {
             while wake_rx.recv().await.is_ok() {
                 loop {
                     let res = this.update(cx, |app, cx| {
-                        let (published, still_pending) = app.publish_ready_snapshots();
+                        let (published, still_pending, radar_active) =
+                            app.publish_ready_snapshots();
                         if published {
                             cx.notify();
                         }
-                        still_pending
+                        (still_pending, radar_active)
                     });
                     match res {
-                        Ok(true) => {
+                        Ok((true, _)) => {
                             cx.background_executor()
                                 .timer(Duration::from_millis(COALESCE_TICK_MS))
                                 .await;
                         }
-                        Ok(false) => break,
+                        Ok((false, true)) => {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(400))
+                                .await;
+                        }
+                        Ok((false, false)) => break,
                         Err(_) => return,
                     }
                 }
@@ -320,7 +331,8 @@ impl EddaApp {
             root: PaneNode::Leaf(pane_id),
             focused_pane: pane_id,
             zoomed: false,
-            has_bell: false,
+            is_working: false,
+            needs_attention: false,
             custom_title: None,
         });
         self.active_tab = self.tabs.len() - 1;
@@ -334,8 +346,16 @@ impl EddaApp {
     pub fn select_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         if idx < self.tabs.len() {
             self.active_tab = idx;
-            if let Some(tab) = self.tabs.get_mut(idx) {
-                tab.has_bell = false;
+            let leaves = if let Some(tab) = self.tabs.get_mut(idx) {
+                tab.needs_attention = false;
+                tab.root.leaves()
+            } else {
+                Vec::new()
+            };
+            for id in leaves {
+                if let Some(session) = self.panes.get(&id) {
+                    session.acknowledge_attention();
+                }
             }
             self.selection = None;
             self.search = None;
@@ -344,6 +364,57 @@ impl EddaApp {
             window.focus(&self.focus, cx);
             self.commit_layout_change(window, cx);
         }
+    }
+
+    /// Jumps to the next background tab that needs attention (Agent Radar).
+    pub fn jump_to_next_attention(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let len = self.tabs.len();
+        if len < 2 {
+            return;
+        }
+        for step in 1..len {
+            let idx = (self.active_tab + step) % len;
+            if self.tabs[idx].needs_attention {
+                self.select_tab(idx, window, cx);
+                return;
+            }
+        }
+    }
+
+    pub fn show_toast(&mut self, message: String, cx: &mut Context<Self>) {
+        self.toast = Some((message, Instant::now() + Duration::from_millis(2_400)));
+        let _ = self.wake_tx.try_send(());
+        cx.notify();
+    }
+
+    /// Copies the active selection (or the last command + output block) formatted as Markdown
+    /// with Secret Shield redaction, ready to paste into an LLM.
+    pub fn copy_for_llm(&mut self, cx: &mut Context<Self>) {
+        let Some(pane_id) = self.active_pane_id() else {
+            return;
+        };
+        let raw = if let Some(sel) = self.selected_text() {
+            self.selection = None;
+            sel
+        } else if let Some(session) = self.panes.get(&pane_id) {
+            session.capture_last_command_block()
+        } else {
+            return;
+        };
+        if raw.trim().is_empty() {
+            self.show_toast("Nada que copiar en este panel".to_owned(), cx);
+            return;
+        }
+        let cwd = self.panes.get(&pane_id).and_then(PtySession::current_cwd);
+        let line_count = raw.lines().count();
+        let (md, redacted) = format_for_llm(cwd.as_deref(), &raw);
+        cx.write_to_clipboard(ClipboardItem::new_string(md));
+        let msg = if redacted > 0 {
+            format!("Copiado para LLM · {line_count} líneas · {redacted} secreto(s) redactado(s)")
+        } else {
+            format!("Copiado para LLM · {line_count} líneas")
+        };
+        self.show_toast(msg, cx);
     }
 
     pub fn scroll_pane_lines(&mut self, pane_id: PaneId, delta: i32, cx: &mut Context<Self>) {
@@ -564,7 +635,8 @@ impl EddaApp {
                     root: new_root,
                     focused_pane: next_focus,
                     zoomed: old_tab.zoomed && has_splits,
-                    has_bell: old_tab.has_bell,
+                    is_working: old_tab.is_working,
+                    needs_attention: old_tab.needs_attention,
                     custom_title: old_tab.custom_title,
                 },
             );
@@ -709,21 +781,51 @@ impl EddaApp {
     }
 
     /// Publishes ready snapshots ONLY for panes currently visible in the active tab,
-    /// and checks BEL flags on background tabs to show subtle activity dots.
-    fn publish_ready_snapshots(&mut self) -> (bool, bool) {
+    /// updates Agent Radar activity states (`is_working` / `needs_attention`), and expires toasts.
+    /// Returns `(published_any, still_pending_coalesce, radar_or_toast_active)`.
+    fn publish_ready_snapshots(&mut self) -> (bool, bool, bool) {
         let mut published = false;
         let mut still_pending = false;
+        let mut any_working = false;
+
+        if let Some((_, expires)) = &self.toast
+            && Instant::now() >= *expires
+        {
+            self.toast = None;
+            published = true;
+        }
 
         for (tab_idx, tab) in self.tabs.iter_mut().enumerate() {
+            let mut tab_working = false;
+            let mut tab_attention = tab.needs_attention;
             for pane_id in tab.root.leaves() {
-                if let Some(session) = self.panes.get(&pane_id)
-                    && session.take_bell()
-                    && tab_idx != self.active_tab
-                    && !tab.has_bell
-                {
-                    tab.has_bell = true;
-                    published = true;
+                if let Some(session) = self.panes.get(&pane_id) {
+                    if session.take_bell() && tab_idx != self.active_tab {
+                        tab_attention = true;
+                    }
+                    match session.activity_state() {
+                        PaneActivity::Working => {
+                            tab_working = true;
+                            any_working = true;
+                        }
+                        PaneActivity::NeedsAttention => {
+                            if tab_idx != self.active_tab {
+                                tab_attention = true;
+                            } else {
+                                session.acknowledge_attention();
+                            }
+                        }
+                        PaneActivity::Idle => {}
+                    }
                 }
+            }
+            if tab_idx == self.active_tab {
+                tab_attention = false;
+            }
+            if tab.is_working != tab_working || tab.needs_attention != tab_attention {
+                tab.is_working = tab_working;
+                tab.needs_attention = tab_attention;
+                published = true;
             }
         }
 
@@ -737,7 +839,7 @@ impl EddaApp {
                 }
             }
         }
-        (published, still_pending)
+        (published, still_pending, any_working || self.toast.is_some())
     }
 
     fn sync_pane_sizes(&mut self, window: &Window) -> bool {
@@ -1119,6 +1221,14 @@ impl EddaApp {
         if matches_shortcut(event, &kb.toggle_broadcast) {
             self.toggle_broadcast();
             cx.notify();
+            return;
+        }
+        if matches_shortcut(event, &kb.jump_attention) {
+            self.jump_to_next_attention(window, cx);
+            return;
+        }
+        if matches_shortcut(event, &kb.copy_for_llm) {
+            self.copy_for_llm(cx);
             return;
         }
         if matches_shortcut(event, &kb.focus_left) {
@@ -1526,6 +1636,32 @@ impl Render for EddaApp {
 
         if let Some(menu) = self.context_menu {
             root = root.child(crate::ui::context_menu::render(self, menu, t, window, cx));
+        }
+
+        if let Some((msg, _)) = &self.toast {
+            root = root.child(
+                div()
+                    .absolute()
+                    .bottom(px(14.0))
+                    .right(px(16.0))
+                    .px(px(12.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .bg(t.tab_active_hsla())
+                    .border_1()
+                    .border_color(t.accent_hsla().opacity(0.75))
+                    .shadow(vec![BoxShadow {
+                        color: hsla(0.0, 0.0, 0.0, 0.45),
+                        offset: point(px(0.0), px(6.0)),
+                        blur_radius: px(16.0),
+                        spread_radius: px(0.0),
+                        inset: false,
+                    }])
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.fg_hsla())
+                    .child(SharedString::from(msg.clone())),
+            );
         }
 
         if let Some(pending) = self.pending_close {

@@ -39,8 +39,8 @@ pub fn render(
     cx: &mut Context<EddaApp>,
 ) -> impl IntoElement {
     let vp = window.viewport_size();
-    let menu_w = 276.0f32;
-    let menu_h = 480.0f32;
+    let menu_w = 290.0f32;
+    let menu_h = 516.0f32;
     let max_x = (f32::from(vp.width) - menu_w - 10.0).max(10.0);
     let max_y = (f32::from(vp.height) - menu_h - 10.0).max(TITLEBAR_HEIGHT + 6.0);
     let x = f32::from(menu.position.x).clamp(10.0, max_x);
@@ -162,6 +162,17 @@ pub fn render(
             true,
             Box::new(|this, _, cx| {
                 this.copy_selection_to_clipboard(cx);
+            }),
+        ))
+        .child(item(
+            "ctx-copy-llm",
+            "Copiar para LLM (redactado)",
+            format_shortcut(&kb.copy_for_llm),
+            true,
+            false,
+            true,
+            Box::new(|this, _, cx| {
+                this.copy_for_llm(cx);
             }),
         ))
         .child(item(

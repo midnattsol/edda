@@ -4,6 +4,7 @@ mod app;
 mod config;
 mod gpu;
 mod keys;
+mod llm;
 mod pane;
 mod pty;
 mod selection;

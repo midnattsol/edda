@@ -11,6 +11,7 @@ gpui = { package = "gpui-pre", version = "0.3.15" }
 image = { version = "0.25.10", default-features = false }
 libc = "0.2"
 portable-pty = "0.9"
+regex = "1"
 rio-graphics = { version = "0.5.32", features = ["image"] }
 rio-vt = { version = "0.5.32", default-features = false, features = ["graphics"] }
 serde = { version = "1", features = ["derive"] }

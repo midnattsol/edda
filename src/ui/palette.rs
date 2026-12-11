@@ -27,6 +27,8 @@ pub enum PaletteAction {
     ToggleZoom,
     ToggleBroadcast,
     ToggleBroadcastAll,
+    JumpAttention,
+    CopyForLlm,
     OpenSearch,
     ClearTerminal,
     ReloadConfig,
@@ -77,6 +79,16 @@ pub fn filtered_entries(query: &str) -> Vec<PaletteEntry> {
             label: "Broadcast a toda la ventana".to_owned(),
             hint: "",
             action: PaletteAction::ToggleBroadcastAll,
+        },
+        PaletteEntry {
+            label: "Copiar para LLM (Secret Shield)".to_owned(),
+            hint: "Ctrl+Shift+Y",
+            action: PaletteAction::CopyForLlm,
+        },
+        PaletteEntry {
+            label: "Ir a pestaña esperando (Agent Radar)".to_owned(),
+            hint: "Ctrl+Shift+Space",
+            action: PaletteAction::JumpAttention,
         },
         PaletteEntry {
             label: "Buscar en scrollback".to_owned(),
@@ -152,6 +164,12 @@ pub fn execute_action(
         PaletteAction::ToggleBroadcastAll => {
             app.toggle_broadcast_all();
             cx.notify();
+        }
+        PaletteAction::JumpAttention => {
+            app.jump_to_next_attention(window, cx);
+        }
+        PaletteAction::CopyForLlm => {
+            app.copy_for_llm(cx);
         }
         PaletteAction::OpenSearch => {
             app.open_search(cx);

@@ -1175,6 +1175,7 @@ dependencies = [
  "image",
  "libc",
  "portable-pty",
+ "regex",
  "rio-graphics",
  "rio-vt",
  "serde",

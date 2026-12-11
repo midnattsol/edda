@@ -36,6 +36,17 @@ const MAX_COALESCE_MS: u64 = 16;
 const REDRAW_GRACE_MS: u64 = 35;
 /// Minimum interval between `/proc/<pid>/cwd` syscalls for tab title updates.
 const CWD_CACHE_MS: u64 = 300;
+/// Output within this window counts as actively streaming/working.
+const WORKING_WINDOW_MS: u64 = 1_500;
+/// Minimum sustained activity before going quiet triggers "needs attention" on background tabs.
+const SUBSTANTIAL_WORK_MS: u64 = 1_200;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneActivity {
+    Idle,
+    Working,
+    NeedsAttention,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TermSpan {
@@ -100,6 +111,9 @@ struct SyncTiming {
     first_dirty_at: Option<Instant>,
     last_write_at: Option<Instant>,
     hold_until: Option<Instant>,
+    work_started_at: Option<Instant>,
+    last_activity_at: Option<Instant>,
+    substantial_work: bool,
 }
 
 #[derive(Default)]
@@ -336,6 +350,19 @@ impl PtySession {
                             if let Ok(mut t) = timing_bg.lock() {
                                 t.first_dirty_at.get_or_insert(now);
                                 t.last_write_at = Some(now);
+                                if t.last_activity_at.is_none_or(|prev| {
+                                    now.duration_since(prev)
+                                        > Duration::from_millis(WORKING_WINDOW_MS)
+                                }) {
+                                    t.work_started_at = Some(now);
+                                    t.substantial_work = false;
+                                } else if t.work_started_at.is_some_and(|start| {
+                                    now.duration_since(start)
+                                        >= Duration::from_millis(SUBSTANTIAL_WORK_MS)
+                                }) {
+                                    t.substantial_work = true;
+                                }
+                                t.last_activity_at = Some(now);
                             }
                             dirty_bg.store(true, Ordering::Release);
                             let _ = wake_bg.try_send(());
@@ -385,6 +412,95 @@ impl PtySession {
 
     pub fn take_bell(&self) -> bool {
         self.bell.swap(false, Ordering::AcqRel)
+    }
+
+    /// Evaluates the live Agent Radar activity state for this PTY session.
+    pub fn activity_state(&self) -> PaneActivity {
+        if self.exited.load(Ordering::Acquire) {
+            return PaneActivity::Idle;
+        }
+        let Ok(t) = self.timing.lock() else {
+            return PaneActivity::Idle;
+        };
+        let Some(last) = t.last_activity_at else {
+            return PaneActivity::Idle;
+        };
+        let elapsed = last.elapsed();
+        if elapsed < Duration::from_millis(WORKING_WINDOW_MS) {
+            PaneActivity::Working
+        } else if t.substantial_work {
+            PaneActivity::NeedsAttention
+        } else {
+            PaneActivity::Idle
+        }
+    }
+
+    /// Resets the "needs attention" latch once the user focuses this pane/tab.
+    pub fn acknowledge_attention(&self) {
+        if let Ok(mut t) = self.timing.lock() {
+            t.substantial_work = false;
+            t.work_started_at = None;
+        }
+        self.bell.store(false, Ordering::Release);
+    }
+
+    /// Captures the last command + its output (up to 200 lines) cleanly for LLM pasting.
+    pub fn capture_last_command_block(&self) -> String {
+        let guard = self
+            .term
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cols = guard.columns();
+        let rows = guard.screen_lines();
+        let hist = guard.history_size().min(200);
+        let mut lines = Vec::with_capacity(hist + rows);
+        let mut buf = String::with_capacity(cols);
+
+        for line_i32 in -(hist as i32)..(rows as i32) {
+            extract_plain_line(&guard, Line(line_i32), cols, &mut buf);
+            lines.push(buf.clone());
+        }
+
+        // Trim trailing blank lines.
+        while lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+        if lines.is_empty() {
+            return String::new();
+        }
+
+        // Drop the current empty prompt at the bottom (e.g. Starship `❯` / `>` / `$` / `%`)
+        // and any single-line header immediately above it (like `~/code/oss/edda on master`).
+        if let Some(last) = lines.last()
+            && is_empty_prompt_line(last)
+        {
+            lines.pop();
+            if let Some(prev) = lines.last()
+                && (prev.starts_with("~/") || prev.starts_with('/'))
+                && !prev.contains(' ')
+            {
+                lines.pop();
+            } else if let Some(prev) = lines.last()
+                && (prev.starts_with("~/") || prev.contains(" on "))
+            {
+                lines.pop();
+            }
+            while lines.last().is_some_and(String::is_empty) {
+                lines.pop();
+            }
+        }
+
+        // Walk backwards to find the start of the last command block (prompt line or max 100 lines).
+        let max_back = lines.len().saturating_sub(100);
+        let mut start = max_back;
+        for idx in (max_back..lines.len()).rev() {
+            if is_command_prompt_line(&lines[idx]) {
+                start = idx;
+                break;
+            }
+        }
+
+        lines[start..].join("\n")
     }
 
     pub fn mouse_reporting_active(&self) -> bool {
@@ -982,6 +1098,21 @@ fn trim_trailing_spaces(spans: &mut Vec<TermSpan>) {
             break;
         }
     }
+}
+
+fn is_empty_prompt_line(line: &str) -> bool {
+    let t = line.trim();
+    matches!(t, "❯" | ">" | "$" | "%" | "#" | "λ")
+}
+
+fn is_command_prompt_line(line: &str) -> bool {
+    let t = line.trim_start();
+    t.starts_with("❯ ")
+        || t.starts_with("> ")
+        || t.starts_with("$ ")
+        || t.starts_with("% ")
+        || t.starts_with("# ")
+        || t.starts_with("λ ")
 }
 
 fn map_color(color: AnsiColor) -> TermColor {

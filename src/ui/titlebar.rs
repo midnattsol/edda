@@ -160,14 +160,36 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
             })
             .child(SharedString::from(label));
 
-        let leading_indicator = if tab.has_bell && !active {
+        let leading_indicator = if tab.needs_attention && !active {
+            // Amber dot: background agent finished / waiting for confirmation
             div()
                 .w(px(18.0))
                 .flex_shrink_0()
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(t.accent_hsla()))
+                .child(
+                    div()
+                        .w(px(7.5))
+                        .h(px(7.5))
+                        .rounded_full()
+                        .bg(gpui::rgb(t.ansi[3])),
+                )
+        } else if tab.is_working {
+            // Green/cyan dot: actively streaming / working
+            div()
+                .w(px(18.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .w(px(6.5))
+                        .h(px(6.5))
+                        .rounded_full()
+                        .bg(gpui::rgb(t.ansi[2])),
+                )
         } else {
             div().w(px(18.0)).flex_shrink_0()
         };
@@ -291,7 +313,13 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
             }),
         );
 
-    // Status pills (Broadcast / Zoom) shown only when active
+    // Status pills (Agent Radar / Broadcast / Zoom) shown only when active
+    let waiting_count = app
+        .tabs
+        .iter()
+        .enumerate()
+        .filter(|(i, tb)| *i != app.active_tab && tb.needs_attention)
+        .count();
     let is_broadcast = app.broadcast != BroadcastMode::Off;
     let is_zoomed = app.tabs.get(app.active_tab).is_some_and(|tb| tb.zoomed);
 
@@ -303,7 +331,40 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
         .flex()
         .items_center()
         .gap(px(6.0))
-        .pr(px(if is_broadcast || is_zoomed { 8.0 } else { 0.0 }));
+        .pr(px(if waiting_count > 0 || is_broadcast || is_zoomed {
+            8.0
+        } else {
+            0.0
+        }));
+
+    if waiting_count > 0 {
+        let amber: gpui::Hsla = gpui::rgb(t.ansi[3]).into();
+        let label = if waiting_count == 1 {
+            "⚡ 1 esperando".to_owned()
+        } else {
+            format!("⚡ {waiting_count} esperando")
+        };
+        status_pills = status_pills.child(
+            div()
+                .id("edda-radar-pill")
+                .h(px(22.0))
+                .px(px(8.0))
+                .rounded(px(999.0))
+                .bg(amber.opacity(0.18))
+                .border_1()
+                .border_color(amber)
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(amber)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.jump_to_next_attention(window, cx);
+                }))
+                .child(SharedString::from(label)),
+        );
+    }
 
     if is_broadcast {
         let (label, color) = match app.broadcast {
