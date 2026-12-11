@@ -227,13 +227,20 @@ impl EddaApp {
         }
     }
 
-    pub fn reorder_tab(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
-        if from == to || from >= self.tabs.len() || to >= self.tabs.len() {
+    /// Inserts tab `from` at gap index `insert_before` (`0..=tabs.len()`), Zed/VS Code style.
+    pub fn insert_tab_at(&mut self, from: usize, insert_before: usize, cx: &mut Context<Self>) {
+        let len = self.tabs.len();
+        if from >= len || insert_before > len || from == insert_before || from + 1 == insert_before {
             return;
         }
         let tab = self.tabs.remove(from);
-        self.tabs.insert(to, tab);
-        self.active_tab = to;
+        let target = if from < insert_before {
+            insert_before - 1
+        } else {
+            insert_before
+        };
+        self.tabs.insert(target, tab);
+        self.active_tab = target;
         cx.notify();
     }
 

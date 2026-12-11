@@ -4,7 +4,7 @@
 use gpui::{
     AnyElement, AppContext, Context, Div, FontWeight, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
-    Window, WindowControlArea, div, px,
+    Window, WindowControlArea, div, px, relative,
 };
 
 use crate::app::{BroadcastMode, EddaApp, TITLEBAR_HEIGHT, group_color};
@@ -88,12 +88,6 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
                     theme: t,
                 })
             })
-            .drag_over::<TabDrag>(move |style, _, _, _| {
-                style.border_l_2().border_color(t.accent_hsla())
-            })
-            .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
-                this.reorder_tab(drag.0, idx, cx);
-            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -178,8 +172,39 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
             div().w(px(18.0)).flex_shrink_0()
         };
 
+        // Left & right half drop zones show a crisp Zed/VS Code insertion bar between tabs.
+        let left_drop = div()
+            .id(("edda-tab-drop-l", tab.id))
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left_0()
+            .w(relative(0.5))
+            .drag_over::<TabDrag>(move |style, _, _, _| {
+                style.border_l_2().border_color(t.accent_hsla())
+            })
+            .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
+                this.insert_tab_at(drag.0, idx, cx);
+            }));
+
+        let right_drop = div()
+            .id(("edda-tab-drop-r", tab.id))
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .right_0()
+            .w(relative(0.5))
+            .drag_over::<TabDrag>(move |style, _, _, _| {
+                style.border_r_2().border_color(t.accent_hsla())
+            })
+            .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
+                this.insert_tab_at(drag.0, idx + 1, cx);
+            }));
+
         let tab_el = tab_el
             .relative()
+            .child(left_drop)
+            .child(right_drop)
             .child(leading_indicator)
             .child(label_el)
             .child(
@@ -207,13 +232,21 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
         tab_strip = tab_strip.child(tab_el);
     }
 
+    let tab_count = app.tabs.len();
     let new_tab_btn = div()
+        .id("edda-new-tab-drop")
         .h_full()
         .px(px(6.0))
         .border_b_1()
         .border_color(t.border_hsla())
         .flex()
         .items_center()
+        .drag_over::<TabDrag>(move |style, _, _, _| {
+            style.border_l_2().border_color(t.accent_hsla())
+        })
+        .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
+            this.insert_tab_at(drag.0, tab_count, cx);
+        }))
         .child(
             div()
                 .id("edda-new-tab")
