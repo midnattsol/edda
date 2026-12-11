@@ -222,8 +222,11 @@ impl Theme {
         }
     }
 
-    /// Resolves `(fg, bg)` while enforcing WCAG AA contrast (>= 4.5:1) so text is always readable,
-    /// including pastel-on-pastel combinations like `LS_COLORS` world-writable directories.
+    /// Resolves `(fg, bg)` while protecting readability:
+    /// - Explicit colored backgrounds (`bg.is_some()`, e.g. `LS_COLORS` world-writable dirs)
+    ///   enforce WCAG AA contrast (`>= 4.5:1`).
+    /// - Default terminal background (`bg.is_none()`) preserves intentional muted/dim colors
+    ///   (TUI borders, comments, `fzf` gutters) and only rescues near-invisible text (`< 1.5:1`).
     pub fn resolve_span_colors(
         &self,
         fg: TermColor,
@@ -235,13 +238,17 @@ impl Theme {
         }
         let fg_rgb = self.resolve_rgb(fg);
         let bg_rgb = bg.map(|c| self.resolve_rgb(c));
-        let against_rgb = bg_rgb.unwrap_or(self.bg);
-        let safe_fg_rgb = ensure_contrast_rgb(fg_rgb, against_rgb);
+        let (against_rgb, min_ratio) = match bg_rgb {
+            Some(explicit_bg) => (explicit_bg, MIN_CONTRAST_RATIO_EXPLICIT_BG),
+            None => (self.bg, MIN_CONTRAST_RATIO_DEFAULT_BG),
+        };
+        let safe_fg_rgb = ensure_contrast_rgb(fg_rgb, against_rgb, min_ratio);
         (rgb(safe_fg_rgb).into(), bg_rgb.map(|c| rgb(c).into()))
     }
 }
 
-const MIN_CONTRAST_RATIO: f32 = 4.5;
+const MIN_CONTRAST_RATIO_EXPLICIT_BG: f32 = 4.5;
+const MIN_CONTRAST_RATIO_DEFAULT_BG: f32 = 1.5;
 
 fn srgb_lut() -> &'static [f32; 256] {
     static LUT: OnceLock<[f32; 256]> = OnceLock::new();
@@ -275,12 +282,12 @@ fn rel_luminance_u8(r: u8, g: u8, b: u8) -> f32 {
     0.2126 * lut[usize::from(r)] + 0.7152 * lut[usize::from(g)] + 0.0722 * lut[usize::from(b)]
 }
 
-fn ensure_contrast_rgb(fg_hex: u32, bg_hex: u32) -> u32 {
+fn ensure_contrast_rgb(fg_hex: u32, bg_hex: u32, min_ratio: f32) -> u32 {
     let (fr, fg, fb) = unpack_rgb(fg_hex);
     let (br, bg, bb) = unpack_rgb(bg_hex);
     let bg_lum = rel_luminance_u8(br, bg, bb);
     let fg_lum = rel_luminance_u8(fr, fg, fb);
-    if contrast_ratio(fg_lum, bg_lum) >= MIN_CONTRAST_RATIO {
+    if contrast_ratio(fg_lum, bg_lum) >= min_ratio {
         return fg_hex;
     }
 
@@ -298,7 +305,7 @@ fn ensure_contrast_rgb(fg_hex: u32, bg_hex: u32) -> u32 {
         }
         let (ur, ug, ub) = (to_u8(r), to_u8(g), to_u8(b));
         let lum = rel_luminance_u8(ur, ug, ub);
-        if contrast_ratio(lum, bg_lum) >= MIN_CONTRAST_RATIO {
+        if contrast_ratio(lum, bg_lum) >= min_ratio {
             return pack_rgb(ur, ug, ub);
         }
     }
@@ -344,7 +351,19 @@ mod tests {
             rel_luminance_u8(to_u8(fg_rgb.r), to_u8(fg_rgb.g), to_u8(fg_rgb.b)),
             rel_luminance_u8(to_u8(bg_rgb.r), to_u8(bg_rgb.g), to_u8(bg_rgb.b)),
         );
-        assert!(ratio >= MIN_CONTRAST_RATIO, "expected >= 4.5, got {ratio}");
+        assert!(
+            ratio >= MIN_CONTRAST_RATIO_EXPLICIT_BG,
+            "expected >= 4.5, got {ratio}"
+        );
+    }
+
+    #[test]
+    fn preserves_muted_tui_borders_on_default_bg() {
+        let mocha = THEMES[0];
+        let (fg, bg) = mocha.resolve_span_colors(TermColor::Ansi(238), None);
+        assert!(bg.is_none());
+        let expected: Hsla = rgb(xterm_256_hex(238)).into();
+        assert_eq!(fg, expected);
     }
 
     #[test]
@@ -357,7 +376,7 @@ mod tests {
                 rel_luminance_u8(br, bg, bb),
             );
             assert!(
-                ratio >= MIN_CONTRAST_RATIO,
+                ratio >= MIN_CONTRAST_RATIO_EXPLICIT_BG,
                 "theme {} default fg/bg contrast too low: {ratio}",
                 theme.id
             );
