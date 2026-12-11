@@ -904,7 +904,7 @@ impl EddaApp {
             }
             "up" => {
                 if let Some(st) = self.palette.as_mut() {
-                    let count = filtered_entries(&st.query).len().min(10);
+                    let count = filtered_entries(&st.query).len();
                     if count > 0 {
                         st.selected = (st.selected + count - 1) % count;
                     }
@@ -914,7 +914,7 @@ impl EddaApp {
             }
             "down" => {
                 if let Some(st) = self.palette.as_mut() {
-                    let count = filtered_entries(&st.query).len().min(10);
+                    let count = filtered_entries(&st.query).len();
                     if count > 0 {
                         st.selected = (st.selected + 1) % count;
                     }
@@ -1268,7 +1268,13 @@ impl Render for EddaApp {
             .text_color(t.fg_hsla())
             .flex()
             .flex_col()
-            .overflow_hidden()
+            .overflow_hidden();
+
+        if !window.is_maximized() {
+            root = root.border_1().border_color(t.border_hsla().opacity(0.7));
+        }
+
+        let mut root = root
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, _| {
                 let escaped: Vec<String> = paths
@@ -1430,7 +1436,7 @@ impl Render for EddaApp {
         }
 
         if let Some(palette) = &self.palette {
-            root = root.child(crate::ui::palette::render(palette, t, cx));
+            root = root.child(crate::ui::palette::render(self, palette, t, cx));
         }
 
         if let Some(menu) = self.context_menu {

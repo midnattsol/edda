@@ -491,22 +491,40 @@ fn render_terminal_pane(
             );
         }
 
-        if snap.display_offset > 0 {
-            pane = pane.child(
-                div()
-                    .absolute()
-                    .top(px(8.0))
-                    .right(px(12.0))
-                    .px(px(8.0))
-                    .py(px(2.0))
-                    .rounded(px(999.0))
-                    .bg(t.tab_active_hsla())
-                    .border_1()
-                    .border_color(t.accent_hsla())
-                    .text_size(px(11.0))
-                    .text_color(t.accent_hsla())
-                    .child(format!("↑ {}/{}", snap.display_offset, snap.history_size)),
-            );
+        if snap.display_offset > 0 && snap.history_size > 0 {
+            let total_lines = (snap.lines.len() + snap.history_size) as f32;
+            let visible_ratio = (snap.lines.len() as f32 / total_lines).clamp(0.08, 0.9);
+            let scroll_frac = 1.0 - (snap.display_offset as f32 / snap.history_size as f32).clamp(0.0, 1.0);
+            let track_h = (snap.lines.len() as f32 * line_h).max(40.0);
+            let thumb_h = (track_h * visible_ratio).max(20.0);
+            let thumb_top = pad_y + (track_h - thumb_h) * scroll_frac;
+
+            pane = pane
+                .child(
+                    div()
+                        .absolute()
+                        .right(px(3.0))
+                        .top(px(thumb_top))
+                        .w(px(4.0))
+                        .h(px(thumb_h))
+                        .rounded(px(999.0))
+                        .bg(t.accent_hsla().opacity(0.55)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(8.0))
+                        .right(px(14.0))
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(px(999.0))
+                        .bg(t.tab_active_hsla())
+                        .border_1()
+                        .border_color(t.accent_hsla())
+                        .text_size(px(11.0))
+                        .text_color(t.accent_hsla())
+                        .child(format!("↑ {}/{}", snap.display_offset, snap.history_size)),
+                );
         } else if snap.exited {
             pane = pane.child(
                 div()

@@ -8,6 +8,9 @@ use gpui::{
 use crate::app::{EddaApp, TITLEBAR_HEIGHT};
 use crate::pane::SplitAxis;
 use crate::theme::{THEMES, Theme};
+use crate::ui::shortcut_badge;
+
+const MAX_VISIBLE_ROWS: usize = 9;
 
 #[derive(Debug, Clone, Default)]
 pub struct PaletteState {
@@ -174,9 +177,24 @@ pub fn execute_action(
     }
 }
 
-pub fn render(state: &PaletteState, t: Theme, cx: &mut Context<EddaApp>) -> impl IntoElement {
+pub fn render(
+    app: &EddaApp,
+    state: &PaletteState,
+    t: Theme,
+    cx: &mut Context<EddaApp>,
+) -> impl IntoElement {
     let entries = filtered_entries(&state.query);
-    let selected = state.selected.min(entries.len().saturating_sub(1));
+    let total = entries.len();
+    let selected = state.selected.min(total.saturating_sub(1));
+    let mono_font: SharedString = app.config.font.family.clone().into();
+
+    // Sliding window so pressing Down scrolls smoothly through all commands & themes.
+    let window_start = if selected >= MAX_VISIBLE_ROWS {
+        selected + 1 - MAX_VISIBLE_ROWS
+    } else {
+        0
+    };
+    let window_end = (window_start + MAX_VISIBLE_ROWS).min(total);
 
     let query_display = if state.query.is_empty() {
         "Escribe un comando o tema...".to_owned()
@@ -184,63 +202,85 @@ pub fn render(state: &PaletteState, t: Theme, cx: &mut Context<EddaApp>) -> impl
         format!("{}│", state.query)
     };
 
-    let mut list = div().flex().flex_col().gap(px(2.0)).max_h(px(320.0)).overflow_hidden();
+    let mut list = div().flex().flex_col().gap(px(2.0)).overflow_hidden();
 
-    for (idx, entry) in entries.into_iter().take(10).enumerate() {
+    for (idx, entry) in entries
+        .into_iter()
+        .enumerate()
+        .skip(window_start)
+        .take(window_end - window_start)
+    {
         let is_sel = idx == selected;
         let action = entry.action;
-        list = list.child(
-            div()
-                .id(("edda-pal-item", idx))
-                .h(px(32.0))
-                .px(px(10.0))
-                .rounded(px(6.0))
-                .flex()
-                .items_center()
-                .justify_between()
-                .cursor_pointer()
-                .bg(if is_sel {
-                    t.border_hsla()
-                } else {
-                    hsla(0.0, 0.0, 0.0, 0.0)
-                })
-                .hover(move |s| s.bg(t.border_hsla()))
-                .text_size(px(13.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.fg_hsla())
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.palette = None;
-                        execute_action(this, action, window, cx);
-                        window.focus(&this.focus, cx);
-                    }),
-                )
-                .child(SharedString::from(entry.label))
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::NORMAL)
-                        .text_color(t.muted_hsla())
-                        .child(entry.hint),
-                ),
-        );
+        let mut row = div()
+            .id(("edda-pal-item", idx))
+            .h(px(34.0))
+            .px(px(10.0))
+            .rounded(px(6.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .cursor_pointer()
+            .bg(if is_sel {
+                t.border_hsla()
+            } else {
+                hsla(0.0, 0.0, 0.0, 0.0)
+            })
+            .border_l_2()
+            .border_color(if is_sel {
+                t.accent_hsla()
+            } else {
+                hsla(0.0, 0.0, 0.0, 0.0)
+            })
+            .hover(move |s| s.bg(t.border_hsla()))
+            .text_size(px(13.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(t.fg_hsla())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.palette = None;
+                    execute_action(this, action, window, cx);
+                    window.focus(&this.focus, cx);
+                }),
+            )
+            .child(SharedString::from(entry.label));
+
+        if !entry.hint.is_empty() {
+            row = row.child(shortcut_badge(entry.hint, mono_font.clone(), true, t));
+        }
+
+        list = list.child(row);
     }
+
+    let footer_text = if total == 0 {
+        "Sin resultados · Esc cerrar".to_owned()
+    } else {
+        format!("{}/{total} · ↑↓ navegar · Enter ejecutar · Esc cerrar", selected + 1)
+    };
 
     let modal = div()
         .id("edda-palette")
-        .w(px(460.0))
+        .w(px(480.0))
         .p(px(10.0))
         .rounded(px(12.0))
         .bg(t.tab_active_hsla())
         .border_1()
-        .border_color(t.accent_hsla())
+        .border_color(t.border_hsla())
         .shadow(vec![
             BoxShadow {
                 color: hsla(0.0, 0.0, 0.0, 0.55),
                 offset: point(px(0.0), px(14.0)),
                 blur_radius: px(32.0),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+            BoxShadow {
+                color: hsla(0.0, 0.0, 0.0, 0.28),
+                offset: point(px(0.0), px(2.0)),
+                blur_radius: px(6.0),
                 spread_radius: px(0.0),
                 inset: false,
             },
@@ -256,7 +296,7 @@ pub fn render(state: &PaletteState, t: Theme, cx: &mut Context<EddaApp>) -> impl
                 .rounded(px(7.0))
                 .bg(t.bar_hsla())
                 .border_1()
-                .border_color(t.border_hsla())
+                .border_color(t.accent_hsla().opacity(0.65))
                 .flex()
                 .items_center()
                 .text_size(px(13.5))
@@ -268,7 +308,17 @@ pub fn render(state: &PaletteState, t: Theme, cx: &mut Context<EddaApp>) -> impl
                 })
                 .child(SharedString::from(query_display)),
         )
-        .child(list);
+        .child(list)
+        .child(
+            div()
+                .pt(px(6.0))
+                .px(px(4.0))
+                .border_t_1()
+                .border_color(t.border_hsla())
+                .text_size(px(11.0))
+                .text_color(t.muted_hsla())
+                .child(SharedString::from(footer_text)),
+        );
 
     div()
         .id("edda-palette-backdrop")

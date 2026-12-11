@@ -9,6 +9,7 @@ use gpui::{
 use crate::app::{BroadcastMode, EddaApp, TITLEBAR_HEIGHT, group_color};
 use crate::pane::{PaneId, SplitAxis};
 use crate::theme::Theme;
+use crate::ui::shortcut_badge;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ContextMenuState {
@@ -75,11 +76,6 @@ pub fn render(
         } else {
             t.fg_hsla()
         };
-        let shortcut_fg = if enabled {
-            t.fg_hsla().opacity(0.62)
-        } else {
-            t.fg_hsla().opacity(0.25)
-        };
 
         let mut row = div()
             .id(id)
@@ -96,18 +92,7 @@ pub fn render(
             .child(label);
 
         if !shortcut.is_empty() {
-            row = row.child(
-                div()
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .rounded(px(4.0))
-                    .bg(t.bar_hsla().opacity(0.75))
-                    .font_family(mono_font.clone())
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::NORMAL)
-                    .text_color(shortcut_fg)
-                    .child(SharedString::from(shortcut)),
-            );
+            row = row.child(shortcut_badge(shortcut, mono_font.clone(), enabled, t));
         }
 
         if enabled {

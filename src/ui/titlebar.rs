@@ -217,7 +217,11 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
                     .items_center()
                     .justify_center()
                     .text_size(px(13.0))
-                    .text_color(t.muted_hsla())
+                    .text_color(if active {
+                        t.muted_hsla()
+                    } else {
+                        t.muted_hsla().opacity(0.4)
+                    })
                     .hover(move |s| s.bg(t.tab_hover_hsla()).text_color(t.danger_hsla()))
                     .on_mouse_down(
                         MouseButton::Left,
