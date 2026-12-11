@@ -261,9 +261,8 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(t.accent_hsla())
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.toggle_zoom();
+                    this.toggle_zoom(window, cx);
                     window.focus(&this.focus, cx);
-                    cx.notify();
                 }))
                 .child("ZOOM"),
         );
@@ -310,9 +309,8 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
             split_h_icon,
             t,
             cx.listener(|this, _, window, cx| {
-                this.split_active(SplitAxis::Horizontal);
+                this.split_active(SplitAxis::Horizontal, window, cx);
                 window.focus(&this.focus, cx);
-                cx.notify();
             }),
         ))
         .child(icon_btn(
@@ -320,9 +318,8 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
             split_v_icon,
             t,
             cx.listener(|this, _, window, cx| {
-                this.split_active(SplitAxis::Vertical);
+                this.split_active(SplitAxis::Vertical, window, cx);
                 window.focus(&this.focus, cx);
-                cx.notify();
             }),
         ));
 

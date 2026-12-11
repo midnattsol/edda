@@ -185,8 +185,8 @@ pub fn render(
             "Ctrl+Shift+O",
             true,
             false,
-            Box::new(|this, _, _| {
-                this.split_active(SplitAxis::Horizontal);
+            Box::new(|this, window, cx| {
+                this.split_active(SplitAxis::Horizontal, window, cx);
             }),
         ))
         .child(item(
@@ -195,8 +195,8 @@ pub fn render(
             "Ctrl+Shift+E",
             true,
             false,
-            Box::new(|this, _, _| {
-                this.split_active(SplitAxis::Vertical);
+            Box::new(|this, window, cx| {
+                this.split_active(SplitAxis::Vertical, window, cx);
             }),
         ))
         .child(item(
@@ -209,8 +209,8 @@ pub fn render(
             "Ctrl+Shift+Z",
             true,
             false,
-            Box::new(|this, _, _| {
-                this.toggle_zoom();
+            Box::new(|this, window, cx| {
+                this.toggle_zoom(window, cx);
             }),
         ))
         .child(item(
@@ -265,8 +265,8 @@ pub fn render(
             "Ctrl+Shift+W",
             true,
             true,
-            Box::new(move |this, window, _| {
-                this.close_pane(pane_id, window);
+            Box::new(move |this, window, cx| {
+                this.close_pane(pane_id, window, cx);
             }),
         ));
 

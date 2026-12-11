@@ -333,6 +333,7 @@ impl PtySession {
         let now = Instant::now();
         if let Ok(mut t) = self.timing.lock() {
             t.first_dirty_at.get_or_insert(now);
+            t.last_write_at = None;
             t.hold_until = Some(now + Duration::from_millis(REDRAW_GRACE_MS));
         }
         self.dirty.store(true, Ordering::Release);

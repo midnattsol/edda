@@ -249,7 +249,17 @@ impl EddaApp {
         window.focus(&self.focus, cx);
     }
 
-    pub fn split_active(&mut self, axis: SplitAxis) {
+    /// Single centralized commit point for all layout mutations (`split_active`, `close_pane`,
+    /// `toggle_zoom`). Resizes PTYs immediately (`SIGWINCH`); if any PTY resized, defers the
+    /// repaint to the centralized `publish_ready_snapshots()` loop so the new layout and the
+    /// shell's redrawn prompt land in the exact same frame with zero blink.
+    pub fn commit_layout_change(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.sync_pane_sizes(window) {
+            cx.notify();
+        }
+    }
+
+    pub fn split_active(&mut self, axis: SplitAxis, window: &Window, cx: &mut Context<Self>) {
         let Some(target) = self.active_pane_id() else {
             return;
         };
@@ -264,9 +274,10 @@ impl EddaApp {
             tab.focused_pane = new_pane;
             tab.zoomed = false;
         }
+        self.commit_layout_change(window, cx);
     }
 
-    pub fn toggle_zoom(&mut self) {
+    pub fn toggle_zoom(&mut self, window: &Window, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             if tab.root.leaves().len() > 1 {
                 tab.zoomed = !tab.zoomed;
@@ -274,6 +285,7 @@ impl EddaApp {
                 tab.zoomed = false;
             }
         }
+        self.commit_layout_change(window, cx);
     }
 
     pub fn toggle_broadcast(&mut self) {
@@ -327,7 +339,7 @@ impl EddaApp {
         cx.notify();
     }
 
-    pub fn close_pane(&mut self, pane_id: PaneId, window: &mut Window) {
+    pub fn close_pane(&mut self, pane_id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
         if self.selection.is_some_and(|s| s.pane_id == pane_id) {
             self.selection = None;
         }
@@ -362,11 +374,15 @@ impl EddaApp {
                     custom_title: old_tab.custom_title,
                 },
             );
+            self.commit_layout_change(window, cx);
         } else if self.tabs.is_empty() {
             window.remove_window();
             return;
-        } else if self.active_tab >= self.tabs.len() {
-            self.active_tab = self.tabs.len() - 1;
+        } else {
+            if self.active_tab >= self.tabs.len() {
+                self.active_tab = self.tabs.len() - 1;
+            }
+            self.commit_layout_change(window, cx);
         }
     }
 
@@ -448,12 +464,12 @@ impl EddaApp {
         any
     }
 
-    fn sync_pane_sizes(&mut self, window: &Window) {
+    fn sync_pane_sizes(&mut self, window: &Window) -> bool {
         let vp = window.viewport_size();
         let avail_w = f32::from(vp.width).max(200.0);
         let avail_h = (f32::from(vp.height) - TITLEBAR_HEIGHT).max(100.0);
         let Some(tab) = self.tabs.get(self.active_tab) else {
-            return;
+            return false;
         };
         let zoomed_pane = tab.zoomed.then_some(tab.focused_pane);
         let root = tab.root.clone();
@@ -461,13 +477,13 @@ impl EddaApp {
         self.pane_rects.clear();
         self.split_rects.clear();
         if let Some(pane_id) = zoomed_pane {
-            self.resize_leaf(pane_id, 0.0, TITLEBAR_HEIGHT, avail_w, avail_h);
+            self.resize_leaf(pane_id, 0.0, TITLEBAR_HEIGHT, avail_w, avail_h)
         } else {
-            self.resize_node(&root, 0.0, TITLEBAR_HEIGHT, avail_w, avail_h);
+            self.resize_node(&root, 0.0, TITLEBAR_HEIGHT, avail_w, avail_h)
         }
     }
 
-    fn resize_leaf(&mut self, id: PaneId, x: f32, y: f32, w: f32, h: f32) {
+    fn resize_leaf(&mut self, id: PaneId, x: f32, y: f32, w: f32, h: f32) -> bool {
         self.pane_rects.insert(id, (x, y, w, h));
         let inner_w = (w - self.config.window.padding_x * 2.0).max(40.0);
         let inner_h = (h - self.config.window.padding_y * 2.0 - 2.0).max(40.0);
@@ -476,11 +492,13 @@ impl EddaApp {
         let cols = (inner_w / cell_w).floor().clamp(10.0, 500.0) as u16;
         let rows = (inner_h / cell_h).floor().clamp(4.0, 200.0) as u16;
         if let Some(session) = self.panes.get_mut(&id) {
-            session.resize(cols, rows, cell_w.round() as u16, cell_h.round() as u16);
+            session.resize(cols, rows, cell_w.round() as u16, cell_h.round() as u16)
+        } else {
+            false
         }
     }
 
-    fn resize_node(&mut self, node: &PaneNode, x: f32, y: f32, w: f32, h: f32) {
+    fn resize_node(&mut self, node: &PaneNode, x: f32, y: f32, w: f32, h: f32) -> bool {
         match node {
             PaneNode::Leaf(id) => self.resize_leaf(*id, x, y, w, h),
             PaneNode::Split {
@@ -497,15 +515,17 @@ impl EddaApp {
                         let usable = (w - 5.0).max(160.0);
                         let w1 = usable * r;
                         let w2 = usable - w1;
-                        self.resize_node(first, x, y, w1, h);
-                        self.resize_node(second, x + w1 + 5.0, y, w2, h);
+                        let a = self.resize_node(first, x, y, w1, h);
+                        let b = self.resize_node(second, x + w1 + 5.0, y, w2, h);
+                        a || b
                     }
                     SplitAxis::Vertical => {
                         let usable = (h - 5.0).max(120.0);
                         let h1 = usable * r;
                         let h2 = usable - h1;
-                        self.resize_node(first, x, y, w, h1);
-                        self.resize_node(second, x, y + h1 + 5.0, w, h2);
+                        let a = self.resize_node(first, x, y, w, h1);
+                        let b = self.resize_node(second, x, y + h1 + 5.0, w, h2);
+                        a || b
                     }
                 }
             }
@@ -702,24 +722,20 @@ impl EddaApp {
         }
         if matches_shortcut(event, &kb.close_pane) {
             if let Some(id) = self.active_pane_id() {
-                self.close_pane(id, window);
-                cx.notify();
+                self.close_pane(id, window, cx);
             }
             return;
         }
         if matches_shortcut(event, &kb.split_right) {
-            self.split_active(SplitAxis::Horizontal);
-            cx.notify();
+            self.split_active(SplitAxis::Horizontal, window, cx);
             return;
         }
         if matches_shortcut(event, &kb.split_down) {
-            self.split_active(SplitAxis::Vertical);
-            cx.notify();
+            self.split_active(SplitAxis::Vertical, window, cx);
             return;
         }
         if matches_shortcut(event, &kb.toggle_zoom) {
-            self.toggle_zoom();
-            cx.notify();
+            self.toggle_zoom(window, cx);
             return;
         }
         if matches_shortcut(event, &kb.toggle_broadcast) {
@@ -883,8 +899,7 @@ impl EddaApp {
                 cx.notify();
             }
             if self.panes.get(&id).is_some_and(PtySession::is_exited) {
-                self.close_pane(id, window);
-                cx.notify();
+                self.close_pane(id, window, cx);
             } else {
                 self.write_to_active_targets(&bytes);
             }
