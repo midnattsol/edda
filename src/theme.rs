@@ -27,6 +27,7 @@ pub struct Theme {
     pub accent: u32,
     pub danger: u32,
     pub cursor: u32,
+    pub selection_bg: u32,
     pub ansi: [u32; 16],
 }
 
@@ -45,6 +46,7 @@ pub const THEMES: &[Theme] = &[
         accent: 0xCBA6F7,
         danger: 0xF38BA8,
         cursor: 0xF5E0DC,
+        selection_bg: 0x514B72,
         ansi: [
             0x45475A, 0xF38BA8, 0xA6E3A1, 0xF9E2AF, 0x89B4FA, 0xF5C2E7, 0x94E2D5, 0xBAC2DE,
             0x585B70, 0xF38BA8, 0xA6E3A1, 0xF9E2AF, 0x89B4FA, 0xF5C2E7, 0x94E2D5, 0xA6ADC8,
@@ -64,6 +66,7 @@ pub const THEMES: &[Theme] = &[
         accent: 0x7E9CD8,
         danger: 0xE82424,
         cursor: 0xC8C093,
+        selection_bg: 0x365978,
         ansi: [
             0x090618, 0xC34043, 0x76946A, 0xC0A36E, 0x7E9CD8, 0x957FB8, 0x6A9589, 0xC8C093,
             0x727169, 0xE82424, 0x98BB6C, 0xE6C384, 0x7FB4CA, 0x938AA9, 0x7AA89F, 0xDCD7BA,
@@ -83,6 +86,7 @@ pub const THEMES: &[Theme] = &[
         accent: 0x7AA2F7,
         danger: 0xF7768E,
         cursor: 0xC0CAF5,
+        selection_bg: 0x364A82,
         ansi: [
             0x15161E, 0xF7768E, 0x9ECE6A, 0xE0AF68, 0x7AA2F7, 0xBB9AF7, 0x7DCFFF, 0xA9B1D6,
             0x414868, 0xF7768E, 0x9ECE6A, 0xE0AF68, 0x7AA2F7, 0xBB9AF7, 0x7DCFFF, 0xC0CAF5,
@@ -102,6 +106,7 @@ pub const THEMES: &[Theme] = &[
         accent: 0x88C0D0,
         danger: 0xBF616A,
         cursor: 0xD8DEE9,
+        selection_bg: 0x4C566A,
         ansi: [
             0x3B4252, 0xBF616A, 0xA3BE8C, 0xEBCB8B, 0x81A1C1, 0xB48EAD, 0x88C0D0, 0xE5E9F0,
             0x4C566A, 0xBF616A, 0xA3BE8C, 0xEBCB8B, 0x81A1C1, 0xB48EAD, 0x8FBCBB, 0xECEFF4,
@@ -121,6 +126,7 @@ pub const THEMES: &[Theme] = &[
         accent: 0xC4A7E7,
         danger: 0xEB6F92,
         cursor: 0xEBBCBA,
+        selection_bg: 0x524F67,
         ansi: [
             0x26233A, 0xEB6F92, 0x31748F, 0xF6C177, 0x9CCFD8, 0xC4A7E7, 0xEBBCBA, 0xE0DEF4,
             0x6E6A86, 0xEB6F92, 0x31748F, 0xF6C177, 0x9CCFD8, 0xC4A7E7, 0xEBBCBA, 0xE0DEF4,
@@ -140,6 +146,7 @@ pub const THEMES: &[Theme] = &[
         accent: 0xFFC799,
         danger: 0xFF8080,
         cursor: 0xFFC799,
+        selection_bg: 0x4A3E33,
         ansi: [
             0x1C1C1C, 0xFF8080, 0x99FFE4, 0xFFC799, 0xA0A0A0, 0xFFC799, 0x99FFE4, 0xFFFFFF,
             0x505050, 0xFF8080, 0x99FFE4, 0xFFC799, 0xB8B8B8, 0xFFC799, 0x99FFE4, 0xFFFFFF,
@@ -197,6 +204,10 @@ impl Theme {
 
     pub fn cursor_hsla(&self) -> Hsla {
         rgb(self.cursor).into()
+    }
+
+    pub fn selection_bg_hsla(&self) -> Hsla {
+        rgb(self.selection_bg).into()
     }
 
     pub fn resolve_fg(&self, color: TermColor) -> Hsla {

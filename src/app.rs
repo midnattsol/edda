@@ -1287,7 +1287,7 @@ fn render_term_line(
                 } else if is_selected {
                     HighlightStyle {
                         color: Some(t.fg_hsla()),
-                        background_color: Some(t.border_hsla()),
+                        background_color: Some(t.selection_bg_hsla()),
                         ..base_style
                     }
                 } else {
