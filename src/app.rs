@@ -7,9 +7,10 @@ use std::time::Duration;
 
 use gpui::{
     AnyElement, ClipboardItem, Context, Div, FocusHandle, FontStyle, FontWeight, HighlightStyle,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
-    ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, StyledText,
-    UnderlineStyle, Window, WindowControlArea, div, px,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    ParentElement, Pixels, Point, Render, ScrollDelta, ScrollEvent, SharedString,
+    StatefulInteractiveElement, Styled, StyledText, UnderlineStyle, Window, WindowControlArea, div,
+    px,
 };
 use unicode_width::UnicodeWidthChar;
 
@@ -20,6 +21,7 @@ use crate::pty::{PtySession, TermSnapshot};
 use crate::theme::{THEMES, Theme};
 
 const TITLEBAR_HEIGHT: f32 = 38.0;
+const TITLEBAR_DRAG_SLOP: f32 = 4.0;
 const POLL_INTERVAL_MS: u64 = 16;
 
 struct Tab {
@@ -38,6 +40,7 @@ pub struct EddaApp {
     snapshots: HashMap<PaneId, TermSnapshot>,
     next_id: u64,
     focus: FocusHandle,
+    titlebar_drag_origin: Option<Point<Pixels>>,
 }
 
 impl EddaApp {
@@ -56,6 +59,7 @@ impl EddaApp {
             snapshots: HashMap::new(),
             next_id: 1,
             focus,
+            titlebar_drag_origin: None,
         };
 
         let start_dir = std::env::current_dir()
@@ -440,7 +444,6 @@ impl EddaApp {
     fn render_titlebar(&self, t: Theme, cx: &mut Context<Self>) -> Div {
         let mut tab_strip = div()
             .id("edda-tab-strip")
-            .flex_1()
             .min_w_0()
             .h_full()
             .flex()
@@ -556,43 +559,46 @@ impl EddaApp {
                 .child("+"),
         );
 
-        // Draggable spacer in titlebar
+        // Draggable empty space filling the rest of the titlebar
         let drag_space = div()
             .flex_1()
-            .min_w(px(24.0))
+            .min_w(px(32.0))
             .h_full()
             .window_control_area(WindowControlArea::Drag)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|_, event: &gpui::MouseDownEvent, window, _| {
+                cx.listener(|this, event: &MouseDownEvent, window, _| {
                     if event.click_count == 2 {
+                        this.titlebar_drag_origin = None;
                         window.zoom_window();
+                    } else {
+                        this.titlebar_drag_origin = Some(event.position);
                     }
                 }),
             );
 
-        // Quick split & theme controls
+        // Quick split controls (theme is changed via config.toml or Ctrl+Shift+L)
         let actions = div()
             .flex_shrink_0()
             .flex()
             .items_center()
             .gap(px(4.0))
-            .child(self.toolbar_pill("edda-split-h", "◫", t, cx.listener(|this, _, window, cx| {
-                this.split_active(SplitAxis::Horizontal);
-                window.focus(&this.focus, cx);
-                cx.notify();
-            })))
-            .child(self.toolbar_pill("edda-split-v", "⬓", t, cx.listener(|this, _, window, cx| {
-                this.split_active(SplitAxis::Vertical);
-                window.focus(&this.focus, cx);
-                cx.notify();
-            })))
             .child(self.toolbar_pill(
-                "edda-theme",
-                t.label,
+                "edda-split-h",
+                "◫",
                 t,
                 cx.listener(|this, _, window, cx| {
-                    this.cycle_theme();
+                    this.split_active(SplitAxis::Horizontal);
+                    window.focus(&this.focus, cx);
+                    cx.notify();
+                }),
+            ))
+            .child(self.toolbar_pill(
+                "edda-split-v",
+                "⬓",
+                t,
+                cx.listener(|this, _, window, cx| {
+                    this.split_active(SplitAxis::Vertical);
                     window.focus(&this.focus, cx);
                     cx.notify();
                 }),
@@ -974,6 +980,24 @@ impl Render for EddaApp {
             .flex_col()
             .overflow_hidden()
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, _| {
+                if let Some(origin) = this.titlebar_drag_origin {
+                    if event.pressed_button != Some(MouseButton::Left) {
+                        this.titlebar_drag_origin = None;
+                    } else if (f32::from(event.position.x - origin.x)).abs() >= TITLEBAR_DRAG_SLOP
+                        || (f32::from(event.position.y - origin.y)).abs() >= TITLEBAR_DRAG_SLOP
+                    {
+                        this.titlebar_drag_origin = None;
+                        window.start_window_move();
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.titlebar_drag_origin = None;
+                }),
+            )
             .child(self.render_titlebar(t, cx))
             .child(
                 div()
