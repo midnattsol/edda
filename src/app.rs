@@ -20,7 +20,7 @@ use crate::pane::{PaneId, PaneNode, SplitAxis};
 use crate::pty::{PtySession, TermSnapshot};
 use crate::theme::{THEMES, Theme};
 
-const TITLEBAR_HEIGHT: f32 = 38.0;
+const TITLEBAR_HEIGHT: f32 = 36.0;
 const TITLEBAR_DRAG_SLOP: f32 = 4.0;
 const POLL_INTERVAL_MS: u64 = 16;
 
@@ -447,12 +447,12 @@ impl EddaApp {
             .min_w_0()
             .h_full()
             .flex()
-            .items_center()
-            .gap(px(4.0))
+            .items_end()
             .overflow_x_scroll();
 
         for (idx, tab) in self.tabs.iter().enumerate() {
             let active = idx == self.active_tab;
+            let next_is_active = idx + 1 == self.active_tab;
             let pane_count = tab.root.leaves().len();
             let base_title = self
                 .snapshots
@@ -460,34 +460,23 @@ impl EddaApp {
                 .map(|s| s.title.as_str())
                 .unwrap_or("shell");
             let label = if pane_count > 1 {
-                format!("{base_title} ({pane_count})")
+                format!("{base_title} · {pane_count}")
             } else {
                 base_title.to_owned()
             };
 
-            let tab_el = div()
+            let mut tab_el = div()
                 .id(("edda-tab", tab.id))
-                .h(px(28.0))
-                .px(px(10.0))
-                .rounded(px(6.0))
+                .h_full()
+                .min_w(px(120.0))
+                .max_w(px(220.0))
+                .px(px(12.0))
                 .flex()
                 .items_center()
-                .gap(px(8.0))
+                .justify_between()
+                .gap(px(10.0))
                 .cursor_pointer()
-                .bg(if active { t.tab_active_hsla() } else { t.bar_hsla() })
-                .border_1()
-                .border_color(if active {
-                    t.border_hsla()
-                } else {
-                    t.bar_hsla()
-                })
-                .hover(move |s| s.bg(t.tab_hover_hsla()))
                 .text_size(px(12.0))
-                .text_color(if active {
-                    t.fg_hsla()
-                } else {
-                    t.muted_hsla()
-                })
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, window, cx| {
@@ -503,27 +492,62 @@ impl EddaApp {
                         this.close_tab(idx, window, cx);
                         cx.notify();
                     }),
-                )
+                );
+
+            if active {
+                tab_el = tab_el
+                    .bg(t.bg_hsla())
+                    .text_color(t.fg_hsla())
+                    .font_weight(FontWeight::MEDIUM)
+                    .border_r_1()
+                    .border_color(t.border_hsla())
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .h(px(2.0))
+                            .bg(t.accent_hsla()),
+                    );
+                if idx > 0 {
+                    tab_el = tab_el.border_l_1();
+                }
+            } else {
+                tab_el = tab_el
+                    .bg(t.bar_hsla())
+                    .text_color(t.muted_hsla())
+                    .border_b_1()
+                    .border_color(t.border_hsla())
+                    .hover(move |s| s.bg(t.tab_hover_hsla()).text_color(t.fg_hsla()));
+                if !next_is_active {
+                    tab_el = tab_el.border_r_1();
+                }
+            }
+
+            let tab_el = tab_el
+                .relative()
                 .child(
                     div()
-                        .w(px(6.0))
-                        .h(px(6.0))
-                        .rounded(px(999.0))
-                        .bg(if active {
-                            t.accent_hsla()
-                        } else {
-                            t.border_hsla()
-                        }),
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(SharedString::from(label)),
                 )
-                .child(SharedString::from(label))
                 .child(
                     div()
                         .id(("edda-tab-close", tab.id))
-                        .px(px(3.0))
+                        .w(px(18.0))
+                        .h(px(18.0))
                         .rounded(px(4.0))
-                        .text_size(px(11.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.0))
                         .text_color(t.muted_hsla())
-                        .hover(move |s| s.text_color(t.danger_hsla()))
+                        .hover(move |s| s.bg(t.tab_hover_hsla()).text_color(t.danger_hsla()))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, window, cx| {
@@ -537,33 +561,42 @@ impl EddaApp {
             tab_strip = tab_strip.child(tab_el);
         }
 
-        // New tab "+" button
-        tab_strip = tab_strip.child(
-            div()
-                .id("edda-new-tab")
-                .w(px(26.0))
-                .h(px(26.0))
-                .rounded(px(6.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .text_size(px(15.0))
-                .text_color(t.muted_hsla())
-                .hover(move |s| s.bg(t.tab_hover_hsla()).text_color(t.fg_hsla()))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.new_tab();
-                    window.focus(&this.focus, cx);
-                    cx.notify();
-                }))
-                .child("+"),
-        );
+        // New tab "+" button sitting flush in the bar
+        let new_tab_btn = div()
+            .h_full()
+            .px(px(6.0))
+            .border_b_1()
+            .border_color(t.border_hsla())
+            .flex()
+            .items_center()
+            .child(
+                div()
+                    .id("edda-new-tab")
+                    .w(px(26.0))
+                    .h(px(26.0))
+                    .rounded(px(5.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_size(px(15.0))
+                    .text_color(t.muted_hsla())
+                    .hover(move |s| s.bg(t.tab_hover_hsla()).text_color(t.fg_hsla()))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.new_tab();
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    }))
+                    .child("+"),
+            );
 
         // Draggable empty space filling the rest of the titlebar
         let drag_space = div()
             .flex_1()
             .min_w(px(32.0))
             .h_full()
+            .border_b_1()
+            .border_color(t.border_hsla())
             .window_control_area(WindowControlArea::Drag)
             .on_mouse_down(
                 MouseButton::Left,
@@ -580,6 +613,9 @@ impl EddaApp {
         // Quick split controls (theme is changed via config.toml or Ctrl+Shift+L)
         let actions = div()
             .flex_shrink_0()
+            .h_full()
+            .border_b_1()
+            .border_color(t.border_hsla())
             .flex()
             .items_center()
             .gap(px(4.0))
@@ -607,10 +643,14 @@ impl EddaApp {
         // Window controls (min / max / close)
         let win_controls = div()
             .flex_shrink_0()
+            .h_full()
+            .pr(px(8.0))
+            .pl(px(6.0))
+            .border_b_1()
+            .border_color(t.border_hsla())
             .flex()
             .items_center()
             .gap(px(2.0))
-            .pl(px(6.0))
             .child(
                 div()
                     .id("edda-win-min")
@@ -669,14 +709,11 @@ impl EddaApp {
         div()
             .h(px(TITLEBAR_HEIGHT))
             .w_full()
-            .px(px(10.0))
             .bg(t.bar_hsla())
-            .border_b_1()
-            .border_color(t.border_hsla())
             .flex()
             .items_center()
-            .gap(px(6.0))
             .child(tab_strip)
+            .child(new_tab_btn)
             .child(drag_space)
             .child(actions)
             .child(win_controls)
