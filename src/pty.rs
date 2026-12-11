@@ -184,11 +184,11 @@ impl PtySession {
         }
     }
 
-    pub fn resize(&mut self, cols: u16, rows: u16) {
+    pub fn resize(&mut self, cols: u16, rows: u16) -> bool {
         let cols = cols.clamp(10, 500);
         let rows = rows.clamp(4, 200);
         if self.last_size == (cols, rows) {
-            return;
+            return false;
         }
         self.last_size = (cols, rows);
         if let Ok(master) = self.master.lock() {
@@ -204,7 +204,7 @@ impl PtySession {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.resize(TermSize::new(usize::from(cols), usize::from(rows)));
-        self.dirty.store(true, Ordering::Release);
+        true
     }
 
     pub fn scroll_lines(&self, delta: i32) {
@@ -231,11 +231,9 @@ impl PtySession {
                 .term
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.clear_screen(ClearMode::All);
             guard.clear_screen(ClearMode::Saved);
-            guard.goto(0, 0);
         }
-        self.dirty.store(true, Ordering::Release);
+        // Let the shell handle clearing the visible screen + redrawing the prompt atomically.
         self.write_input(b"\x0c");
     }
 

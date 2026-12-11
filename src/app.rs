@@ -356,8 +356,11 @@ impl EddaApp {
                 let cell_h = self.line_height_px();
                 let cols = (inner_w / cell_w).floor().clamp(10.0, 500.0) as u16;
                 let rows = (inner_h / cell_h).floor().clamp(4.0, 200.0) as u16;
-                if let Some(session) = self.panes.get_mut(id) {
-                    session.resize(cols, rows);
+                if let Some(session) = self.panes.get_mut(id)
+                    && session.resize(cols, rows)
+                {
+                    let snap = session.snapshot();
+                    self.snapshots.insert(*id, snap);
                 }
             }
             PaneNode::Split {
@@ -382,16 +385,10 @@ impl EddaApp {
     /// Maps a window pixel position to a character boundary `(row, col)` using the exact measured cell width.
     fn point_to_cell(&self, pane_id: PaneId, pos: Point<Pixels>) -> Option<(usize, usize)> {
         let &(px_x, px_y, _, _) = self.pane_rects.get(&pane_id)?;
-        let multiple = self
-            .tabs
-            .get(self.active_tab)
-            .is_some_and(|t| t.root.leaves().len() > 1);
-        let top_border = if multiple { 2.0 } else { 0.0 };
         let cell_w = self.cell_width.max(4.0);
         let cell_h = self.line_height_px();
         let rel_x = (f32::from(pos.x) - px_x - self.config.window.padding_x).max(0.0);
-        let rel_y =
-            (f32::from(pos.y) - px_y - top_border - self.config.window.padding_y).max(0.0);
+        let rel_y = (f32::from(pos.y) - px_y - 2.0 - self.config.window.padding_y).max(0.0);
         let col = (rel_x / cell_w).round() as usize;
         let max_row = self
             .snapshots
@@ -1147,11 +1144,11 @@ impl EddaApp {
             }))
             .child(lines_col);
 
-        if multiple_panes && is_focused {
-            pane = pane.border_t_2().border_color(t.border_active_hsla());
-        } else if multiple_panes {
-            pane = pane.border_t_2().border_color(t.bg_hsla());
-        }
+        pane = pane.border_t_2().border_color(if multiple_panes && is_focused {
+            t.border_active_hsla()
+        } else {
+            t.bg_hsla()
+        });
 
         if let Some(snap) = snap {
             if snap.display_offset > 0 {
