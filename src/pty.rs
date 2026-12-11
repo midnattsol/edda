@@ -1,8 +1,9 @@
-//! Live PTY-backed terminal session built on `alacritty_terminal` and `portable-pty`.
+//! Live PTY-backed terminal session built on `rio-vt` (`Crosswords`) and `portable-pty`.
 //!
-//! Centralizes PTY I/O, bounded scrollback, resize (`SIGWINCH`), and frame coalescing so
-//! resize/clear/TUI redraw bursts never expose half-drawn intermediate frames to the UI.
+//! Provides standard Kitty Graphics Protocol, Sixel, and iTerm2 image support, DEC Mode 2026
+//! synchronized output, bounded scrollback, and centralized frame coalescing.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,13 +11,20 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use alacritty_terminal::event::VoidListener;
-use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Line, Point};
-use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::{Config as TermConfig, Term, TermMode, test::TermSize};
-use alacritty_terminal::vte::ansi::{ClearMode, Color, Handler, NamedColor, Processor};
+use gpui::RenderImage;
+use image::{Frame, RgbaImage};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use rio_graphics::{ColorType, GraphicData, atlas_image_key, kitty_image_key};
+use rio_vt::ansi::CursorShape;
+use rio_vt::config::colors::{AnsiColor, NamedColor};
+use rio_vt::crosswords::grid::Scroll;
+use rio_vt::crosswords::pos::{Column, Line, Pos};
+use rio_vt::crosswords::square::{ContentTag, Square};
+use rio_vt::crosswords::style::StyleFlags;
+use rio_vt::crosswords::{Crosswords, CrosswordsSize, Mode};
+use rio_vt::event::{EventListener, RioEvent, WindowId};
+use rio_vt::performer::handler::Processor;
+use smallvec::smallvec;
 
 use crate::theme::TermColor;
 
@@ -52,7 +60,18 @@ impl TermLine {
     }
 }
 
-#[derive(Debug, Clone)]
+/// A visible Kitty / Sixel / iTerm2 image placement ready for GPUI rendering.
+#[derive(Clone)]
+pub struct TermImagePlacement {
+    pub image: Arc<RenderImage>,
+    pub col: usize,
+    pub vis_row: f32,
+    pub cols: f32,
+    pub rows: f32,
+    pub z_index: i32,
+}
+
+#[derive(Clone)]
 pub struct TermSnapshot {
     pub title: String,
     pub cursor_col: usize,
@@ -62,6 +81,7 @@ pub struct TermSnapshot {
     pub history_size: usize,
     pub exited: bool,
     pub lines: Vec<TermLine>,
+    pub images: Vec<TermImagePlacement>,
 }
 
 #[derive(Default)]
@@ -71,16 +91,81 @@ struct SyncTiming {
     hold_until: Option<Instant>,
 }
 
+/// Bridges `rio-vt` protocol events (`PtyWrite` responses & `UpdateGraphics` textures) to Edda.
+#[derive(Clone)]
+struct EddaEventListener {
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    textures: Arc<Mutex<HashMap<u64, Arc<RenderImage>>>>,
+    dirty: Arc<AtomicBool>,
+}
+
+impl EventListener for EddaEventListener {
+    fn send_event(&self, event: RioEvent, _window: WindowId) {
+        match event {
+            RioEvent::PtyWrite(_route, text) => {
+                if let Ok(mut w) = self.writer.lock() {
+                    let _ = w.write_all(text.as_bytes());
+                    let _ = w.flush();
+                }
+            }
+            RioEvent::UpdateGraphics { queues, .. } => {
+                if let Ok(mut map) = self.textures.lock() {
+                    for key in &queues.remove_queue {
+                        map.remove(key);
+                    }
+                    for (image_id, data) in &queues.pending_images {
+                        if let Some(img) = graphic_to_render_image(data) {
+                            map.insert(kitty_image_key(*image_id), img);
+                        }
+                    }
+                    for data in &queues.pending {
+                        if let Some(img) = graphic_to_render_image(data) {
+                            map.insert(atlas_image_key(data.id.0), img);
+                        }
+                    }
+                }
+                self.dirty.store(true, Ordering::Release);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn graphic_to_render_image(data: &GraphicData) -> Option<Arc<RenderImage>> {
+    let w = u32::try_from(data.width).ok()?;
+    let h = u32::try_from(data.height).ok()?;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    // GPUI's RenderImage expects BGRA8 pixel order.
+    let mut bgra = Vec::with_capacity((w as usize).checked_mul(h as usize)?.checked_mul(4)?);
+    match data.color_type {
+        ColorType::Rgba => {
+            for px in data.pixels.chunks_exact(4) {
+                bgra.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+            }
+        }
+        ColorType::Rgb => {
+            for px in data.pixels.chunks_exact(3) {
+                bgra.extend_from_slice(&[px[2], px[1], px[0], 255]);
+            }
+        }
+    }
+    let rgba_img = RgbaImage::from_raw(w, h, bgra)?;
+    Some(Arc::new(RenderImage::new(smallvec![Frame::new(rgba_img)])))
+}
+
 pub struct PtySession {
     title: String,
-    term: Arc<Mutex<Term<VoidListener>>>,
+    term: Arc<Mutex<Crosswords<EddaEventListener>>>,
+    textures: Arc<Mutex<HashMap<u64, Arc<RenderImage>>>>,
     dirty: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
     timing: Arc<Mutex<SyncTiming>>,
-    writer: Mutex<Box<dyn Write + Send>>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
-    last_size: (u16, u16),
+    last_size: (u16, u16, u16, u16),
     shell_pid: Option<u32>,
 }
 
@@ -98,19 +183,25 @@ impl PtySession {
         cwd: &Path,
         cols: u16,
         rows: u16,
+        cell_w: u16,
+        cell_h: u16,
         scrollback_lines: usize,
         shell_override: Option<&str>,
     ) -> Result<Self, String> {
         let cols = cols.clamp(10, 500);
         let rows = rows.clamp(4, 200);
+        let cell_w = cell_w.max(4);
+        let cell_h = cell_h.max(8);
+        let width_px = cols.saturating_mul(cell_w);
+        let height_px = rows.saturating_mul(cell_h);
 
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
                 rows,
                 cols,
-                pixel_width: 0,
-                pixel_height: 0,
+                pixel_width: width_px,
+                pixel_height: height_px,
             })
             .map_err(|e| format!("openpty failed: {e}"))?;
 
@@ -142,20 +233,40 @@ impl PtySession {
             .master
             .try_clone_reader()
             .map_err(|e| format!("clone pty reader failed: {e}"))?;
-        let writer = pair
-            .master
-            .take_writer()
-            .map_err(|e| format!("take pty writer failed: {e}"))?;
+        let writer = Arc::new(Mutex::new(
+            pair.master
+                .take_writer()
+                .map_err(|e| format!("take pty writer failed: {e}"))?,
+        ));
 
-        let mut term_cfg = TermConfig::default();
-        term_cfg.scrolling_history = scrollback_lines;
-
-        let term_size = TermSize::new(usize::from(cols), usize::from(rows));
-        let term = Arc::new(Mutex::new(Term::new(term_cfg, &term_size, VoidListener)));
         let dirty = Arc::new(AtomicBool::new(true));
         let exited = Arc::new(AtomicBool::new(false));
         let timing = Arc::new(Mutex::new(SyncTiming::default()));
+        let textures = Arc::new(Mutex::new(HashMap::new()));
         let child = Arc::new(Mutex::new(child));
+
+        let listener = EddaEventListener {
+            writer: Arc::clone(&writer),
+            textures: Arc::clone(&textures),
+            dirty: Arc::clone(&dirty),
+        };
+
+        let cw_size = CrosswordsSize::new_with_dimensions(
+            usize::from(cols),
+            usize::from(rows),
+            u32::from(width_px),
+            u32::from(height_px),
+            u32::from(cell_w),
+            u32::from(cell_h),
+        );
+        let term = Arc::new(Mutex::new(Crosswords::new(
+            cw_size,
+            CursorShape::Block,
+            listener,
+            WindowId::from(0),
+            0,
+            scrollback_lines,
+        )));
 
         let term_bg = Arc::clone(&term);
         let dirty_bg = Arc::clone(&dirty);
@@ -165,7 +276,7 @@ impl PtySession {
         thread::Builder::new()
             .name("edda-pty-reader".to_owned())
             .spawn(move || {
-                let mut parser: Processor = Processor::new();
+                let mut parser = Processor::default();
                 let mut buf = [0u8; 32 * 1024];
                 loop {
                     match reader.read(&mut buf) {
@@ -176,6 +287,7 @@ impl PtySession {
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                                 parser.advance(&mut *guard, &buf[..n]);
+                                guard.send_graphics_updates();
                             }
                             let now = Instant::now();
                             if let Ok(mut t) = timing_bg.lock() {
@@ -196,19 +308,18 @@ impl PtySession {
         Ok(Self {
             title,
             term,
+            textures,
             dirty,
             exited,
             timing,
-            writer: Mutex::new(writer),
+            writer,
             master: Mutex::new(pair.master),
             child,
-            last_size: (cols, rows),
+            last_size: (cols, rows, cell_w, cell_h),
             shell_pid,
         })
     }
 
-    /// Arms a short grace window so asynchronous shell redraws (`SIGWINCH`, `Ctrl+L`)
-    /// finish before the UI publishes an intermediate half-drawn frame.
     fn arm_redraw_grace(&self) {
         let now = Instant::now();
         if let Ok(mut t) = self.timing.lock() {
@@ -223,7 +334,7 @@ impl PtySession {
             return;
         }
         if let Ok(mut guard) = self.term.lock()
-            && guard.grid().display_offset() > 0
+            && guard.display_offset() > 0
         {
             guard.scroll_display(Scroll::Bottom);
             self.dirty.store(true, Ordering::Release);
@@ -234,21 +345,24 @@ impl PtySession {
         }
     }
 
-    /// Resizes both the OS PTY (`SIGWINCH`) and `alacritty_terminal` grid, arming the
-    /// centralized redraw grace window so the UI waits briefly for the shell to repaint.
-    pub fn resize(&mut self, cols: u16, rows: u16) -> bool {
+    pub fn resize(&mut self, cols: u16, rows: u16, cell_w: u16, cell_h: u16) -> bool {
         let cols = cols.clamp(10, 500);
         let rows = rows.clamp(4, 200);
-        if self.last_size == (cols, rows) {
+        let cell_w = cell_w.max(4);
+        let cell_h = cell_h.max(8);
+        if self.last_size == (cols, rows, cell_w, cell_h) {
             return false;
         }
-        self.last_size = (cols, rows);
+        self.last_size = (cols, rows, cell_w, cell_h);
+        let width_px = cols.saturating_mul(cell_w);
+        let height_px = rows.saturating_mul(cell_h);
+
         if let Ok(master) = self.master.lock() {
             let _ = master.resize(PtySize {
                 rows,
                 cols,
-                pixel_width: 0,
-                pixel_height: 0,
+                pixel_width: width_px,
+                pixel_height: height_px,
             });
         }
         {
@@ -256,7 +370,15 @@ impl PtySession {
                 .term
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.resize(TermSize::new(usize::from(cols), usize::from(rows)));
+            let cw_size = CrosswordsSize::new_with_dimensions(
+                usize::from(cols),
+                usize::from(rows),
+                u32::from(width_px),
+                u32::from(height_px),
+                u32::from(cell_w),
+                u32::from(cell_h),
+            );
+            guard.resize(cw_size);
         }
         self.arm_redraw_grace();
         true
@@ -286,40 +408,48 @@ impl PtySession {
                 .term
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.clear_screen(ClearMode::Saved);
+            guard.clear_saved_history();
+            guard.graphics.clear_all_kitty_state();
         }
         self.arm_redraw_grace();
         self.write_input(b"\x0c");
     }
 
-    /// Centralized frame gate: returns `true` only when new output is ready AND any
-    /// in-flight burst or `SIGWINCH`/clear redraw has settled (or exceeded the cap).
+    /// Centralized frame gate: honors DEC Mode 2026 (`synchronized_output`) and burst/redraw coalescing.
     pub fn take_ready_snapshot(&self) -> Option<TermSnapshot> {
         if !self.dirty.load(Ordering::Acquire) {
             return None;
         }
 
         let exited = self.exited.load(Ordering::Acquire);
-        if !exited && let Ok(mut t) = self.timing.lock() {
-            let now = Instant::now();
-            if let Some(until) = t.hold_until {
-                // Once the shell actually writes AND settles for BURST_SETTLE_MS, or `until` elapses, publish.
-                let settled = t
-                    .last_write_at
-                    .is_some_and(|w| now.duration_since(w) >= Duration::from_millis(BURST_SETTLE_MS));
-                if now < until && !settled {
-                    return None;
-                }
-                t.hold_until = None;
-            } else if let (Some(first), Some(last)) = (t.first_dirty_at, t.last_write_at) {
-                let quiet = now.duration_since(last) >= Duration::from_millis(BURST_SETTLE_MS);
-                let capped = now.duration_since(first) >= Duration::from_millis(MAX_COALESCE_MS);
-                if !quiet && !capped {
-                    return None;
-                }
+        if !exited {
+            if let Ok(guard) = self.term.try_lock()
+                && guard.synchronized_output()
+                && !guard.sync_update_expired(Instant::now())
+            {
+                return None;
             }
-            t.first_dirty_at = None;
-            t.last_write_at = None;
+
+            if let Ok(mut t) = self.timing.lock() {
+                let now = Instant::now();
+                if let Some(until) = t.hold_until {
+                    let settled = t.last_write_at.is_some_and(|w| {
+                        now.duration_since(w) >= Duration::from_millis(BURST_SETTLE_MS)
+                    });
+                    if now < until && !settled {
+                        return None;
+                    }
+                    t.hold_until = None;
+                } else if let (Some(first), Some(last)) = (t.first_dirty_at, t.last_write_at) {
+                    let quiet = now.duration_since(last) >= Duration::from_millis(BURST_SETTLE_MS);
+                    let capped = now.duration_since(first) >= Duration::from_millis(MAX_COALESCE_MS);
+                    if !quiet && !capped {
+                        return None;
+                    }
+                }
+                t.first_dirty_at = None;
+                t.last_write_at = None;
+            }
         }
 
         self.dirty.store(false, Ordering::Release);
@@ -330,7 +460,6 @@ impl PtySession {
         self.exited.load(Ordering::Acquire)
     }
 
-    /// Best-effort current working directory of the shell process on Linux.
     pub fn current_cwd(&self) -> Option<PathBuf> {
         #[cfg(target_os = "linux")]
         if let Some(pid) = self.shell_pid {
@@ -339,32 +468,9 @@ impl PtySession {
         None
     }
 
-    /// Captures the visible viewport text as plain text.
     pub fn visible_plain_text(&self) -> String {
-        let guard = self
-            .term
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let rows = guard.screen_lines();
-        let cols = guard.columns();
-        let grid = guard.grid();
-        let offset = grid.display_offset() as i32;
-        let mut lines = Vec::with_capacity(rows);
-        for row in 0..rows {
-            let line_idx = Line(row as i32 - offset);
-            let mut s = String::with_capacity(cols);
-            for col in 0..cols {
-                let cell = &grid[Point::new(line_idx, Column(col))];
-                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
-                    continue;
-                }
-                s.push(if cell.c == '\0' { ' ' } else { cell.c });
-                if let Some(zw) = cell.zerowidth() {
-                    s.extend(zw);
-                }
-            }
-            lines.push(s.trim_end().to_owned());
-        }
+        let snap = self.snapshot();
+        let mut lines: Vec<String> = snap.lines.iter().map(TermLine::plain_text).collect();
         while lines.last().is_some_and(String::is_empty) {
             lines.pop();
         }
@@ -380,19 +486,63 @@ impl PtySession {
 
         let cols = guard.columns();
         let rows = guard.screen_lines();
-        let grid = guard.grid();
-        let display_offset = grid.display_offset();
-        let history_size = grid.history_size();
-        let cursor = grid.cursor.point;
+        let display_offset = guard.display_offset();
+        let history_size = guard.history_size();
+        let cursor = guard.grid.cursor.pos;
         let cursor_visible =
-            display_offset == 0 && !exited && guard.mode().contains(TermMode::SHOW_CURSOR);
+            display_offset == 0 && !exited && guard.mode().contains(Mode::SHOW_CURSOR);
 
         let mut lines = Vec::with_capacity(rows);
         let offset_i32 = display_offset as i32;
         for row in 0..rows {
             let line_idx = Line(row as i32 - offset_i32);
-            lines.push(extract_line(grid, line_idx, cols));
+            lines.push(extract_line(&guard, line_idx, cols));
         }
+
+        // Collect visible Kitty & Sixel/iTerm2 image placements in stable absolute row space.
+        let viewport_top_abs =
+            guard.lines_evicted() as i64 + history_size as i64 - display_offset as i64;
+        let mut images = Vec::new();
+        if let Ok(tex_map) = self.textures.lock() {
+            for p in guard.graphics.kitty_placements.values() {
+                let key = kitty_image_key(p.image_id);
+                let Some(img) = tex_map.get(&key) else {
+                    continue;
+                };
+                let vis_row = (p.dest_row - viewport_top_abs) as f32;
+                let span_rows = p.rows.max(1) as f32;
+                if vis_row + span_rows <= 0.0 || vis_row >= rows as f32 {
+                    continue;
+                }
+                images.push(TermImagePlacement {
+                    image: Arc::clone(img),
+                    col: p.dest_col,
+                    vis_row,
+                    cols: p.columns.max(1) as f32,
+                    rows: span_rows,
+                    z_index: p.z_index,
+                });
+            }
+            for p in &guard.graphics.atlas_placements {
+                let Some(img) = tex_map.get(&p.image_key) else {
+                    continue;
+                };
+                let vis_row = (p.abs_row - viewport_top_abs) as f32;
+                let span_rows = p.rows.max(1) as f32;
+                if vis_row + span_rows <= 0.0 || vis_row >= rows as f32 {
+                    continue;
+                }
+                images.push(TermImagePlacement {
+                    image: Arc::clone(img),
+                    col: p.col,
+                    vis_row,
+                    cols: p.columns.max(1) as f32,
+                    rows: span_rows,
+                    z_index: 0,
+                });
+            }
+        }
+        images.sort_by_key(|p| p.z_index);
 
         let title = self
             .current_cwd()
@@ -402,39 +552,74 @@ impl PtySession {
 
         TermSnapshot {
             title,
-            cursor_col: cursor.column.0,
-            cursor_row: cursor.line.0.max(0) as usize,
+            cursor_col: cursor.col.0,
+            cursor_row: cursor.row.0.max(0) as usize,
             cursor_visible,
             display_offset,
             history_size,
             exited,
             lines,
+            images,
         }
     }
 }
 
-fn extract_line(
-    grid: &alacritty_terminal::grid::Grid<alacritty_terminal::term::cell::Cell>,
-    line_idx: Line,
-    cols: usize,
-) -> TermLine {
+fn extract_line<T: EventListener>(term: &Crosswords<T>, line_idx: Line, cols: usize) -> TermLine {
     let mut spans: Vec<TermSpan> = Vec::new();
+    let grid = &term.grid;
+
     for col in 0..cols {
-        let cell = &grid[Point::new(line_idx, Column(col))];
-        if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+        let sq: Square = grid[Pos::new(line_idx, Column(col))];
+        if sq.is_spacer() || sq.is_leading_spacer() {
             continue;
         }
-        let inverse = cell.flags.contains(Flags::INVERSE);
-        let raw_fg = map_color(cell.fg);
-        let raw_bg = map_color(cell.bg);
-        let (fg, bg) = if inverse {
-            (raw_bg, Some(raw_fg))
-        } else {
-            (raw_fg, (raw_bg != TermColor::DefaultBg).then_some(raw_bg))
+
+        let (fg, bg, bold, italic, underline, ch) = match sq.content_tag() {
+            ContentTag::BgPalette => (
+                TermColor::DefaultFg,
+                Some(TermColor::Ansi(sq.bg_palette_index())),
+                false,
+                false,
+                false,
+                ' ',
+            ),
+            ContentTag::BgRgb => {
+                let (r, g, b) = sq.bg_rgb();
+                (
+                    TermColor::DefaultFg,
+                    Some(TermColor::Rgb(r, g, b)),
+                    false,
+                    false,
+                    false,
+                    ' ',
+                )
+            }
+            ContentTag::Codepoint => {
+                let style = grid
+                    .styles()
+                    .get(usize::from(sq.style_id()))
+                    .copied()
+                    .unwrap_or_default();
+                let inverse = style.flags.contains(StyleFlags::INVERSE);
+                let raw_fg = map_color(style.fg);
+                let raw_bg = map_color(style.bg);
+                let (fg, bg) = if inverse {
+                    (raw_bg, Some(raw_fg))
+                } else {
+                    (raw_fg, (raw_bg != TermColor::DefaultBg).then_some(raw_bg))
+                };
+                let bold = style.flags.contains(StyleFlags::BOLD);
+                let italic = style.flags.contains(StyleFlags::ITALIC);
+                let underline = style.flags.intersects(StyleFlags::ALL_UNDERLINES);
+                let c = sq.c();
+                (fg, bg, bold, italic, underline, if c == '\0' { ' ' } else { c })
+            }
         };
-        let bold = cell.flags.contains(Flags::BOLD);
-        let italic = cell.flags.contains(Flags::ITALIC);
-        let underline = cell.flags.contains(Flags::UNDERLINE);
+
+        let zerowidth = sq
+            .extras_id_checked()
+            .and_then(|eid| grid.extras_table.get(eid))
+            .map(|ex| ex.zerowidth.as_slice());
 
         if let Some(last) = spans.last_mut()
             && last.fg == fg
@@ -443,11 +628,18 @@ fn extract_line(
             && last.italic == italic
             && last.underline == underline
         {
-            push_cell_chars(&mut last.text, cell);
+            last.text.push(ch);
+            if let Some(zw) = zerowidth {
+                last.text.extend(zw.iter().copied());
+            }
             continue;
         }
+
         let mut text = String::new();
-        push_cell_chars(&mut text, cell);
+        text.push(ch);
+        if let Some(zw) = zerowidth {
+            text.extend(zw.iter().copied());
+        }
         spans.push(TermSpan {
             text,
             fg,
@@ -460,13 +652,6 @@ fn extract_line(
 
     trim_trailing_spaces(&mut spans);
     TermLine { spans }
-}
-
-fn push_cell_chars(out: &mut String, cell: &alacritty_terminal::term::cell::Cell) {
-    out.push(if cell.c == '\0' { ' ' } else { cell.c });
-    if let Some(zw) = cell.zerowidth() {
-        out.extend(zw);
-    }
 }
 
 fn trim_trailing_spaces(spans: &mut Vec<TermSpan>) {
@@ -484,12 +669,14 @@ fn trim_trailing_spaces(spans: &mut Vec<TermSpan>) {
     }
 }
 
-fn map_color(color: Color) -> TermColor {
+fn map_color(color: AnsiColor) -> TermColor {
     match color {
-        Color::Named(NamedColor::Foreground | NamedColor::BrightForeground) => TermColor::DefaultFg,
-        Color::Named(NamedColor::Background) => TermColor::DefaultBg,
-        Color::Named(named) => TermColor::Ansi(named as u8),
-        Color::Indexed(idx) => TermColor::Ansi(idx),
-        Color::Spec(rgb) => TermColor::Rgb(rgb.r, rgb.g, rgb.b),
+        AnsiColor::Named(NamedColor::Foreground | NamedColor::LightForeground) => {
+            TermColor::DefaultFg
+        }
+        AnsiColor::Named(NamedColor::Background) => TermColor::DefaultBg,
+        AnsiColor::Named(named) => TermColor::Ansi(named as u8),
+        AnsiColor::Indexed(idx) => TermColor::Ansi(idx),
+        AnsiColor::Spec(rgb) => TermColor::Rgb(rgb.r, rgb.g, rgb.b),
     }
 }

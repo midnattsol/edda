@@ -1,11 +1,12 @@
 # Edda
 
-Fast, lightweight Rust terminal manager built on **`alacritty_terminal`**, **`portable-pty`**, and **GPUI**.
+Fast, lightweight Rust terminal manager built on **`rio-vt`**, **`portable-pty`**, and **GPUI**.
 
 ## Features
 - Native-feeling integrated titlebar + full-height connected tabs (draggable on Wayland)
 - Unlimited horizontal and vertical split panes per tab with spatial `Alt+Arrow` navigation
-- Bounded scrollback per pane (prevents runaway RAM growth)
+- Standard **Kitty Graphics Protocol**, **Sixel**, and **iTerm2** image rendering via `rio-vt` + `gpui::img`
+- DEC Mode 2026 synchronized output + bounded scrollback per pane (prevents runaway RAM growth)
 - Automatic WCAG AA contrast enforcement (`>= 4.5:1`) so terminal text is always readable
 - 6 built-in themes (`catppuccin-mocha`, `kanagawa-wave`, `tokyo-night`, `nord`, `rose-pine`, `vesper`)
 - Sectioned TOML config at `~/.config/edda/config.toml` with live reload (`Ctrl+Shift+,`)

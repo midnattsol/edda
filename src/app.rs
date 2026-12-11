@@ -126,6 +126,10 @@ impl EddaApp {
             .max(10.0)
     }
 
+    pub fn cell_width_px(&self) -> f32 {
+        self.cell_width.max(4.0)
+    }
+
     fn alloc_id(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
@@ -150,10 +154,14 @@ impl EddaApp {
 
     fn spawn_pane(&mut self, cwd: &PathBuf) -> Option<PaneId> {
         let pane_id = PaneId(self.alloc_id());
+        let cell_w = self.cell_width_px().round() as u16;
+        let cell_h = self.line_height_px().round() as u16;
         match PtySession::spawn(
             cwd,
             100,
             30,
+            cell_w,
+            cell_h,
             self.config.terminal.scrollback_lines,
             self.config.terminal.shell.as_deref(),
         ) {
@@ -341,7 +349,7 @@ impl EddaApp {
                 let rows = (inner_h / cell_h).floor().clamp(4.0, 200.0) as u16;
                 // Resize arms the centralized redraw grace window; snapshot publishes once settled.
                 if let Some(session) = self.panes.get_mut(id) {
-                    session.resize(cols, rows);
+                    session.resize(cols, rows, cell_w.round() as u16, cell_h.round() as u16);
                 }
             }
             PaneNode::Split {

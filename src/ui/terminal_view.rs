@@ -4,8 +4,9 @@ use std::ops::Range;
 
 use gpui::{
     AnyElement, Context, CursorStyle, Div, FontStyle, FontWeight, HighlightStyle,
-    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, ScrollDelta,
-    ScrollEvent, SharedString, Styled, StyledText, UnderlineStyle, div, px,
+    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ObjectFit, ParentElement,
+    ScrollDelta, ScrollEvent, SharedString, Styled, StyledImage, StyledText, UnderlineStyle, div,
+    img, px,
 };
 use unicode_width::UnicodeWidthChar;
 
@@ -199,6 +200,31 @@ fn render_terminal_pane(
         .child(lines_col);
 
     if let Some(snap) = snap {
+        let cell_w = app.cell_width_px();
+        let pad_x = app.config.window.padding_x;
+        let pad_y = app.config.window.padding_y;
+        for placement in &snap.images {
+            let left = pad_x + placement.col as f32 * cell_w;
+            let top = pad_y + placement.vis_row * line_h;
+            let width = placement.cols * cell_w;
+            let height = placement.rows * line_h;
+            pane = pane.child(
+                div()
+                    .absolute()
+                    .left(px(left))
+                    .top(px(top))
+                    .w(px(width))
+                    .h(px(height))
+                    .overflow_hidden()
+                    .child(
+                        img(placement.image.clone())
+                            .w(px(width))
+                            .h(px(height))
+                            .object_fit(ObjectFit::Contain),
+                    ),
+            );
+        }
+
         if snap.display_offset > 0 {
             pane = pane.child(
                 div()
