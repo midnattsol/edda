@@ -6,11 +6,11 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, ClipboardItem, Context, Div, FocusHandle, FontStyle, FontWeight, HighlightStyle,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ParentElement, Pixels, Point, Render, ScrollDelta, ScrollEvent, SharedString,
+    AnyElement, App, ClipboardItem, Context, CursorStyle, Div, FocusHandle, FontStyle, FontWeight,
+    HighlightStyle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ParentElement, Pixels, Point, Render, ScrollDelta, ScrollEvent, SharedString,
     StatefulInteractiveElement, Styled, StyledText, UnderlineStyle, Window, WindowControlArea, div,
-    px,
+    font, px,
 };
 use unicode_width::UnicodeWidthChar;
 
@@ -51,6 +51,7 @@ impl TextSelection {
         self.anchor != self.head
     }
 
+    /// Returns the half-open column range `[start_col, end_col)` selected on `row`.
     fn row_range(self, row: usize) -> Option<(usize, usize)> {
         if !self.is_non_empty() {
             return None;
@@ -61,7 +62,7 @@ impl TextSelection {
         }
         let start_col = if row == sr { sc } else { 0 };
         let end_col = if row == er { ec } else { usize::MAX };
-        Some((start_col, end_col))
+        (start_col < end_col).then_some((start_col, end_col))
     }
 }
 
@@ -69,6 +70,7 @@ pub struct EddaApp {
     config: EddaConfig,
     theme_idx: usize,
     font_size: f32,
+    cell_width: f32,
     tabs: Vec<Tab>,
     active_tab: usize,
     panes: HashMap<PaneId, PtySession>,
@@ -81,16 +83,30 @@ pub struct EddaApp {
     titlebar_drag_origin: Option<Point<Pixels>>,
 }
 
+fn measure_cell_width(family: &str, size_px: f32, cx: &App) -> f32 {
+    let font_id = cx
+        .text_system()
+        .resolve_font(&font(SharedString::from(family.to_owned())));
+    cx.text_system()
+        .advance(font_id, px(size_px), 'M')
+        .ok()
+        .map(|sz| f32::from(sz.width))
+        .filter(|&w| w > 3.0 && w < 40.0)
+        .unwrap_or(size_px * 0.6)
+}
+
 impl EddaApp {
     pub fn new(config: EddaConfig, cx: &mut Context<Self>) -> Self {
         let theme_idx = Theme::index_by_name(&config.theme);
         let font_size = config.font.size;
+        let cell_width = measure_cell_width(&config.font.family, font_size, cx);
         let focus = cx.focus_handle();
 
         let mut app = Self {
             config,
             theme_idx,
             font_size,
+            cell_width,
             tabs: Vec::new(),
             active_tab: 0,
             panes: HashMap::new(),
@@ -270,11 +286,22 @@ impl EddaApp {
         self.theme_idx = (self.theme_idx + 1) % THEMES.len();
     }
 
-    fn reload_config(&mut self) {
+    fn line_height_px(&self) -> f32 {
+        (self.font_size * self.config.font.line_height)
+            .round()
+            .max(10.0)
+    }
+
+    fn update_cell_width(&mut self, cx: &App) {
+        self.cell_width = measure_cell_width(&self.config.font.family, self.font_size, cx);
+    }
+
+    fn reload_config(&mut self, cx: &App) {
         let cfg = EddaConfig::load_or_create();
         self.theme_idx = Theme::index_by_name(&cfg.theme);
         self.font_size = cfg.font.size;
         self.config = cfg;
+        self.update_cell_width(cx);
     }
 
     fn focus_direction(&mut self, dir: Direction) {
@@ -317,8 +344,8 @@ impl EddaApp {
                 self.pane_rects.insert(*id, (x, y, w, h));
                 let inner_w = (w - self.config.window.padding_x * 2.0).max(40.0);
                 let inner_h = (h - self.config.window.padding_y * 2.0).max(40.0);
-                let cell_w = (self.font_size * 0.602).max(4.0);
-                let cell_h = (self.font_size * self.config.font.line_height).max(8.0);
+                let cell_w = self.cell_width.max(4.0);
+                let cell_h = self.line_height_px();
                 let cols = (inner_w / cell_w).floor().clamp(10.0, 500.0) as u16;
                 let rows = (inner_h / cell_h).floor().clamp(4.0, 200.0) as u16;
                 if let Some(session) = self.panes.get_mut(id) {
@@ -344,14 +371,26 @@ impl EddaApp {
         }
     }
 
+    /// Maps a window pixel position to a character boundary `(row, col)` using the exact measured cell width.
     fn point_to_cell(&self, pane_id: PaneId, pos: Point<Pixels>) -> Option<(usize, usize)> {
         let &(px_x, px_y, _, _) = self.pane_rects.get(&pane_id)?;
-        let cell_w = (self.font_size * 0.602).max(4.0);
-        let cell_h = (self.font_size * self.config.font.line_height).max(8.0);
+        let multiple = self
+            .tabs
+            .get(self.active_tab)
+            .is_some_and(|t| t.root.leaves().len() > 1);
+        let top_border = if multiple { 2.0 } else { 0.0 };
+        let cell_w = self.cell_width.max(4.0);
+        let cell_h = self.line_height_px();
         let rel_x = (f32::from(pos.x) - px_x - self.config.window.padding_x).max(0.0);
-        let rel_y = (f32::from(pos.y) - px_y - self.config.window.padding_y).max(0.0);
-        let col = (rel_x / cell_w).floor() as usize;
-        let row = (rel_y / cell_h).floor() as usize;
+        let rel_y =
+            (f32::from(pos.y) - px_y - top_border - self.config.window.padding_y).max(0.0);
+        let col = (rel_x / cell_w).round() as usize;
+        let max_row = self
+            .snapshots
+            .get(&pane_id)
+            .map(|s| s.lines.len().saturating_sub(1))
+            .unwrap_or(0);
+        let row = ((rel_y / cell_h).floor() as usize).min(max_row);
         Some((row, col))
     }
 
@@ -370,7 +409,7 @@ impl EddaApp {
             for ch in line_str.chars() {
                 let w = ch.width().unwrap_or(1);
                 let in_start = row > sr || col >= sc;
-                let in_end = row < er || col <= ec;
+                let in_end = row < er || col < ec;
                 if in_start && in_end {
                     row_out.push(ch);
                 }
@@ -502,7 +541,7 @@ impl EddaApp {
             return;
         }
         if matches_shortcut(event, &kb.reload_config) {
-            self.reload_config();
+            self.reload_config(cx);
             cx.notify();
             return;
         }
@@ -536,16 +575,19 @@ impl EddaApp {
                 }
                 "=" | "+" => {
                     self.font_size = (self.font_size + 1.0).min(36.0);
+                    self.update_cell_width(cx);
                     cx.notify();
                     return;
                 }
                 "-" => {
                     self.font_size = (self.font_size - 1.0).max(8.0);
+                    self.update_cell_width(cx);
                     cx.notify();
                     return;
                 }
                 "0" => {
                     self.font_size = self.config.font.size;
+                    self.update_cell_width(cx);
                     cx.notify();
                     return;
                 }
@@ -962,7 +1004,7 @@ impl EddaApp {
         t: Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let line_h = self.font_size * self.config.font.line_height;
+        let line_h = self.line_height_px();
         let font_family: SharedString = self.config.font.family.clone().into();
         let snap = self.snapshots.get(&pane_id);
 
@@ -1003,6 +1045,7 @@ impl EddaApp {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
+            .cursor(CursorStyle::IBeam)
             .bg(t.bg_hsla())
             .px(px(self.config.window.padding_x))
             .py(px(self.config.window.padding_y))
@@ -1177,7 +1220,26 @@ fn word_bounds_at(line: &str, target_col: usize) -> Option<(usize, usize)> {
     while end + 1 < chars.len() && is_word(chars[end + 1].1) {
         end += 1;
     }
-    Some((chars[start].0, chars[end].0))
+    let end_width = chars[end].1.width().unwrap_or(1);
+    Some((chars[start].0, chars[end].0 + end_width))
+}
+
+fn push_merged_highlight(
+    highlights: &mut Vec<(Range<usize>, HighlightStyle)>,
+    range: Range<usize>,
+    style: HighlightStyle,
+) {
+    if range.start >= range.end || style == HighlightStyle::default() {
+        return;
+    }
+    if let Some((last_range, last_style)) = highlights.last_mut()
+        && last_range.end == range.start
+        && *last_style == style
+    {
+        last_range.end = range.end;
+        return;
+    }
+    highlights.push((range, style));
 }
 
 fn render_term_line(
@@ -1215,37 +1277,30 @@ fn render_term_line(
                 let end = text.len();
                 let is_cursor = cursor_col == Some(current_col);
                 let is_selected =
-                    sel_range.is_some_and(|(sc, ec)| current_col >= sc && current_col <= ec);
-                if is_cursor {
-                    highlights.push((
-                        start..end,
-                        HighlightStyle {
-                            color: Some(t.bg_hsla()),
-                            background_color: Some(t.cursor_hsla()),
-                            ..base_style
-                        },
-                    ));
+                    sel_range.is_some_and(|(sc, ec)| current_col >= sc && current_col < ec);
+                let style = if is_cursor {
+                    HighlightStyle {
+                        color: Some(t.bg_hsla()),
+                        background_color: Some(t.cursor_hsla()),
+                        ..base_style
+                    }
                 } else if is_selected {
-                    highlights.push((
-                        start..end,
-                        HighlightStyle {
-                            color: Some(t.bg_hsla()),
-                            background_color: Some(t.accent_hsla()),
-                            ..base_style
-                        },
-                    ));
-                } else if base_style != HighlightStyle::default() {
-                    highlights.push((start..end, base_style));
-                }
+                    HighlightStyle {
+                        color: Some(t.fg_hsla()),
+                        background_color: Some(t.border_hsla()),
+                        ..base_style
+                    }
+                } else {
+                    base_style
+                };
+                push_merged_highlight(&mut highlights, start..end, style);
                 current_col += w;
             }
         } else {
             let start = text.len();
             text.push_str(&span.text);
             let end = text.len();
-            if start < end && base_style != HighlightStyle::default() {
-                highlights.push((start..end, base_style));
-            }
+            push_merged_highlight(&mut highlights, start..end, base_style);
             for ch in span.text.chars() {
                 current_col += ch.width().unwrap_or(1);
             }
