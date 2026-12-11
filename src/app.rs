@@ -19,6 +19,7 @@ use crate::pty::{PaneActivity, PtySession, TermSnapshot};
 use crate::selection::TextSelection;
 use crate::theme::{THEMES, Theme};
 use crate::ui::context_menu::ContextMenuState;
+use crate::ui::history::HistoryOverlayState;
 use crate::ui::palette::{PaletteState, execute_action};
 use crate::ui::search_bar::SearchState;
 
@@ -82,6 +83,7 @@ pub struct EddaApp {
     pub selection: Option<TextSelection>,
     pub context_menu: Option<ContextMenuState>,
     pub search: Option<SearchState>,
+    pub history: Option<HistoryOverlayState>,
     pub palette: Option<PaletteState>,
     pub pending_close: Option<PendingClose>,
     pub toast: Option<(String, Instant)>,
@@ -145,6 +147,7 @@ impl EddaApp {
             selection: None,
             context_menu: None,
             search: None,
+            history: None,
             palette: None,
             pending_close: None,
             toast: None,
@@ -1207,6 +1210,152 @@ impl EddaApp {
         true
     }
 
+    pub fn open_history(&mut self, cx: &mut Context<Self>) {
+        self.palette = None;
+        self.search = None;
+        self.history = Some(HistoryOverlayState::open());
+        cx.notify();
+    }
+
+    pub fn apply_history_command(
+        &mut self,
+        cmd: &str,
+        execute: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.history = None;
+        if let Some(id) = self.active_pane_id() {
+            self.paste_text_to_pane(id, cmd);
+            if execute {
+                self.write_to_active_targets(b"\r");
+            }
+        }
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn handle_history_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.history.is_none() {
+            return false;
+        }
+        let ks = &event.keystroke;
+        if ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform {
+            match ks.key.as_str() {
+                "p" | "k" => {
+                    if let Some(st) = self.history.as_mut()
+                        && st.move_selection(-1, true)
+                    {
+                        cx.notify();
+                    }
+                    return true;
+                }
+                "n" | "j" | "r" => {
+                    if let Some(st) = self.history.as_mut()
+                        && st.move_selection(1, true)
+                    {
+                        cx.notify();
+                    }
+                    return true;
+                }
+                "u" | "w" => {
+                    if let Some(st) = self.history.as_mut() {
+                        st.clear_query();
+                    }
+                    cx.notify();
+                    return true;
+                }
+                "c" | "g" => {
+                    self.history = None;
+                    cx.notify();
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        match ks.key.as_str() {
+            "escape" => {
+                self.history = None;
+                cx.notify();
+                return true;
+            }
+            "up" => {
+                if let Some(st) = self.history.as_mut()
+                    && st.move_selection(-1, true)
+                {
+                    cx.notify();
+                }
+                return true;
+            }
+            "down" => {
+                if let Some(st) = self.history.as_mut()
+                    && st.move_selection(1, true)
+                {
+                    cx.notify();
+                }
+                return true;
+            }
+            "pageup" => {
+                if let Some(st) = self.history.as_mut()
+                    && st.move_selection(-8, false)
+                {
+                    cx.notify();
+                }
+                return true;
+            }
+            "pagedown" => {
+                if let Some(st) = self.history.as_mut()
+                    && st.move_selection(8, false)
+                {
+                    cx.notify();
+                }
+                return true;
+            }
+            "enter" | "tab" => {
+                let execute = ks.key == "enter" && ks.modifiers.control;
+                let cmd = self
+                    .history
+                    .as_ref()
+                    .and_then(|st| st.selected_command().map(str::to_owned));
+                if let Some(cmd) = cmd {
+                    self.apply_history_command(&cmd, execute, window, cx);
+                } else {
+                    self.history = None;
+                    cx.notify();
+                }
+                return true;
+            }
+            "backspace" => {
+                if let Some(st) = self.history.as_mut() {
+                    st.pop_query();
+                }
+                cx.notify();
+                return true;
+            }
+            _ => {}
+        }
+
+        if let Some(text) = &ks.key_char
+            && !text.is_empty()
+            && !text.chars().any(char::is_control)
+            && !ks.modifiers.control
+            && !ks.modifiers.platform
+        {
+            if let Some(st) = self.history.as_mut() {
+                st.push_query(text);
+            }
+            cx.notify();
+            return true;
+        }
+        true
+    }
+
     fn finish_tui_mouse_up(&mut self, event: &MouseUpEvent) {
         if let Some((pane_id, btn)) = self.tui_mouse_down.take()
             && let Some(session) = self.panes.get(&pane_id)
@@ -1262,6 +1411,7 @@ impl EddaApp {
                 self.palette = None;
             } else {
                 self.search = None;
+                self.history = None;
                 self.palette = Some(PaletteState::new(&self.config.keybindings));
             }
             cx.notify();
@@ -1270,6 +1420,21 @@ impl EddaApp {
 
         if self.handle_palette_key(event, window, cx) {
             return;
+        }
+
+        if self.handle_history_key(event, window, cx) {
+            return;
+        }
+
+        if matches_shortcut(event, &self.config.keybindings.history_search) {
+            let in_alt_screen = self
+                .active_pane_id()
+                .and_then(|id| self.panes.get(&id))
+                .is_some_and(PtySession::is_alt_screen);
+            if !in_alt_screen {
+                self.open_history(cx);
+                return;
+            }
         }
 
         if matches_shortcut(event, &self.config.keybindings.search) {
@@ -1633,6 +1798,10 @@ impl Render for EddaApp {
 
         if let Some(palette) = &self.palette {
             root = root.child(crate::ui::palette::render(self, palette, t, cx));
+        }
+
+        if let Some(history) = &self.history {
+            root = root.child(crate::ui::history::render(self, history, t, cx));
         }
 
         if let Some(menu) = self.context_menu {

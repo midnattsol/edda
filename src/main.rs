@@ -3,6 +3,7 @@
 mod app;
 mod config;
 mod gpu;
+mod history;
 mod keys;
 mod llm;
 mod pane;

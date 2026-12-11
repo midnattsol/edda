@@ -217,9 +217,31 @@ impl Theme {
             TermColor::DefaultFg => self.fg,
             TermColor::DefaultBg => self.bg,
             TermColor::Ansi(code) if code < 16 => self.ansi[usize::from(code)],
+            TermColor::Ansi(code) if code >= 232 => self.themed_xterm_gray(code),
             TermColor::Ansi(code) => xterm_256_hex(code),
             TermColor::Rgb(r, g, b) => pack_rgb(r, g, b),
         }
+    }
+
+    /// Harmonizes the xterm-256 grayscale ramp (`232..=255`) toward the active theme's
+    /// `(bg -> fg)` chromatic tint while preserving each step's perceived brightness.
+    /// This keeps 256-color TUIs (`fzf`, `vim`, `htop`, `git`) cohesive with every theme.
+    fn themed_xterm_gray(&self, code: u8) -> u32 {
+        let step = f32::from(code.saturating_sub(232));
+        let u = (step / 23.0).clamp(0.0, 1.0);
+        let level = 8.0 + step * 10.0;
+
+        let (br, bg, bb) = unpack_rgb(self.bg);
+        let (fr, fg, fb) = unpack_rgb(self.fg);
+        let tr = f32::from(br) + (f32::from(fr) - f32::from(br)) * u;
+        let tg = f32::from(bg) + (f32::from(fg) - f32::from(bg)) * u;
+        let tb = f32::from(bb) + (f32::from(fb) - f32::from(bb)) * u;
+        let t_mean = (tr + tg + tb) / 3.0;
+
+        let r = (level + (tr - t_mean)).clamp(0.0, 255.0).round() as u8;
+        let g = (level + (tg - t_mean)).clamp(0.0, 255.0).round() as u8;
+        let b = (level + (tb - t_mean)).clamp(0.0, 255.0).round() as u8;
+        pack_rgb(r, g, b)
     }
 
     /// Resolves `(fg, bg)` while protecting readability:
@@ -362,8 +384,18 @@ mod tests {
         let mocha = THEMES[0];
         let (fg, bg) = mocha.resolve_span_colors(TermColor::Ansi(238), None);
         assert!(bg.is_none());
-        let expected: Hsla = rgb(xterm_256_hex(238)).into();
+        let expected: Hsla = rgb(mocha.themed_xterm_gray(238)).into();
         assert_eq!(fg, expected);
+    }
+
+    #[test]
+    fn harmonizes_xterm_grays_with_theme_tint() {
+        let mocha = THEMES[0];
+        let (r, g, b) = unpack_rgb(mocha.themed_xterm_gray(237));
+        assert!(b > r && b > g, "mocha gray 237 should keep cool blue tint: ({r},{g},{b})");
+        let vesper = THEMES.iter().find(|t| t.id == "vesper").expect("vesper");
+        let (vr, vg, vb) = unpack_rgb(vesper.themed_xterm_gray(237));
+        assert_eq!((vr, vg, vb), (58, 58, 58), "neutral theme stays neutral gray");
     }
 
     #[test]

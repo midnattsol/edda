@@ -34,6 +34,7 @@ pub enum PaletteAction {
     CopyForLlm,
     PasteRedacted,
     OpenSearch,
+    OpenHistory,
     ClearTerminal,
     ReloadConfig,
     MoveTabLeft,
@@ -124,6 +125,11 @@ impl PaletteState {
                 "Buscar en scrollback",
                 format_shortcut(&kb.search),
                 PaletteAction::OpenSearch,
+            ),
+            PaletteEntry::new(
+                "Buscar en historial (fuzzy)",
+                format_shortcut(&kb.history_search),
+                PaletteAction::OpenHistory,
             ),
             PaletteEntry::new("Limpiar terminal", "", PaletteAction::ClearTerminal),
             PaletteEntry::new(
@@ -252,6 +258,9 @@ pub fn execute_action(
         }
         PaletteAction::OpenSearch => {
             app.open_search(cx);
+        }
+        PaletteAction::OpenHistory => {
+            app.open_history(cx);
         }
         PaletteAction::ClearTerminal => {
             if let Some(id) = app.active_pane_id() {
