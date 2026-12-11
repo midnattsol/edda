@@ -14,9 +14,9 @@ use gpui::{
 };
 use unicode_width::UnicodeWidthChar;
 
-use crate::config::EddaConfig;
+use crate::config::{EddaConfig, matches_shortcut};
 use crate::keys::key_event_to_bytes;
-use crate::pane::{PaneId, PaneNode, SplitAxis};
+use crate::pane::{Direction, PaneId, PaneNode, SplitAxis};
 use crate::pty::{PtySession, TermSnapshot};
 use crate::theme::{THEMES, Theme};
 
@@ -46,7 +46,7 @@ pub struct EddaApp {
 impl EddaApp {
     pub fn new(config: EddaConfig, cx: &mut Context<Self>) -> Self {
         let theme_idx = Theme::index_by_name(&config.theme);
-        let font_size = config.font_size;
+        let font_size = config.font.size;
         let focus = cx.focus_handle();
 
         let mut app = Self {
@@ -123,8 +123,8 @@ impl EddaApp {
             cwd,
             100,
             30,
-            self.config.scrollback_lines,
-            self.config.shell.as_deref(),
+            self.config.terminal.scrollback_lines,
+            self.config.terminal.shell.as_deref(),
         ) {
             Ok(session) => {
                 let snap = session.snapshot();
@@ -231,6 +231,21 @@ impl EddaApp {
         self.theme_idx = (self.theme_idx + 1) % THEMES.len();
     }
 
+    fn reload_config(&mut self) {
+        let cfg = EddaConfig::load_or_create();
+        self.theme_idx = Theme::index_by_name(&cfg.theme);
+        self.font_size = cfg.font.size;
+        self.config = cfg;
+    }
+
+    fn focus_direction(&mut self, dir: Direction) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab)
+            && let Some(next) = tab.root.navigate(tab.focused_pane, dir)
+        {
+            tab.focused_pane = next;
+        }
+    }
+
     fn refresh_dirty_panes(&mut self) -> bool {
         let mut any_dirty = false;
         let ids: Vec<PaneId> = self.panes.keys().copied().collect();
@@ -259,10 +274,10 @@ impl EddaApp {
     fn resize_node(&mut self, node: &PaneNode, w: f32, h: f32) {
         match node {
             PaneNode::Leaf(id) => {
-                let inner_w = (w - self.config.padding_x * 2.0).max(40.0);
-                let inner_h = (h - self.config.padding_y * 2.0).max(40.0);
+                let inner_w = (w - self.config.window.padding_x * 2.0).max(40.0);
+                let inner_h = (h - self.config.window.padding_y * 2.0).max(40.0);
                 let cell_w = (self.font_size * 0.602).max(4.0);
-                let cell_h = (self.font_size * self.config.line_height).max(8.0);
+                let cell_h = (self.font_size * self.config.font.line_height).max(8.0);
                 let cols = (inner_w / cell_w).floor().clamp(10.0, 500.0) as u16;
                 let rows = (inner_h / cell_h).floor().clamp(4.0, 200.0) as u16;
                 if let Some(session) = self.panes.get_mut(id) {
@@ -294,76 +309,116 @@ impl EddaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let kb = self.config.keybindings.clone();
+
+        if matches_shortcut(event, &kb.new_window) {
+            cx.defer(|cx| crate::open_window(cx));
+            return;
+        }
+        if matches_shortcut(event, &kb.new_tab) {
+            self.new_tab();
+            cx.notify();
+            return;
+        }
+        if matches_shortcut(event, &kb.close_pane) {
+            if let Some(id) = self.active_pane_id() {
+                self.close_pane(id, window, cx);
+                cx.notify();
+            }
+            return;
+        }
+        if matches_shortcut(event, &kb.split_right) {
+            self.split_active(SplitAxis::Horizontal);
+            cx.notify();
+            return;
+        }
+        if matches_shortcut(event, &kb.split_down) {
+            self.split_active(SplitAxis::Vertical);
+            cx.notify();
+            return;
+        }
+        if matches_shortcut(event, &kb.focus_left) {
+            self.focus_direction(Direction::Left);
+            cx.notify();
+            return;
+        }
+        if matches_shortcut(event, &kb.focus_right) {
+            self.focus_direction(Direction::Right);
+            cx.notify();
+            return;
+        }
+        if matches_shortcut(event, &kb.focus_up) {
+            self.focus_direction(Direction::Up);
+            cx.notify();
+            return;
+        }
+        if matches_shortcut(event, &kb.focus_down) {
+            self.focus_direction(Direction::Down);
+            cx.notify();
+            return;
+        }
+        if matches_shortcut(event, &kb.next_tab) {
+            if !self.tabs.is_empty() {
+                self.active_tab = (self.active_tab + 1) % self.tabs.len();
+                cx.notify();
+            }
+            return;
+        }
+        if matches_shortcut(event, &kb.prev_tab) {
+            if !self.tabs.is_empty() {
+                self.active_tab = (self.active_tab + self.tabs.len() - 1) % self.tabs.len();
+                cx.notify();
+            }
+            return;
+        }
+        if matches_shortcut(event, &kb.copy) {
+            if let Some(id) = self.active_pane_id()
+                && let Some(session) = self.panes.get(&id)
+            {
+                let text = session.visible_plain_text();
+                if !text.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+            }
+            return;
+        }
+        if matches_shortcut(event, &kb.paste) {
+            if let Some(item) = cx.read_from_clipboard()
+                && let Some(text) = item.text()
+                && let Some(id) = self.active_pane_id()
+                && let Some(session) = self.panes.get(&id)
+            {
+                session.write_input(text.as_bytes());
+            }
+            return;
+        }
+        if matches_shortcut(event, &kb.reload_config) {
+            self.reload_config();
+            cx.notify();
+            return;
+        }
+        if matches_shortcut(event, &kb.cycle_theme) {
+            self.cycle_theme();
+            cx.notify();
+            return;
+        }
+
         let ks = &event.keystroke;
         let ctrl = ks.modifiers.control;
         let shift = ks.modifiers.shift;
         let alt = ks.modifiers.alt;
 
-        // App shortcuts
-        if ctrl && shift && !alt {
-            match ks.key.to_ascii_lowercase().as_str() {
-                "t" => {
-                    self.new_tab();
-                    cx.notify();
-                    return;
-                }
-                "w" => {
-                    if let Some(id) = self.active_pane_id() {
-                        self.close_pane(id, window, cx);
-                        cx.notify();
-                    }
-                    return;
-                }
-                "d" => {
-                    self.split_active(SplitAxis::Horizontal);
-                    cx.notify();
-                    return;
-                }
-                "e" => {
-                    self.split_active(SplitAxis::Vertical);
-                    cx.notify();
-                    return;
-                }
-                "l" => {
-                    self.cycle_theme();
-                    cx.notify();
-                    return;
-                }
-                "c" => {
-                    if let Some(id) = self.active_pane_id()
-                        && let Some(session) = self.panes.get(&id)
-                    {
-                        let text = session.visible_plain_text();
-                        if !text.is_empty() {
-                            cx.write_to_clipboard(ClipboardItem::new_string(text));
-                        }
-                    }
-                    return;
-                }
-                "v" => {
-                    if let Some(item) = cx.read_from_clipboard()
-                        && let Some(text) = item.text()
-                        && let Some(id) = self.active_pane_id()
-                        && let Some(session) = self.panes.get(&id)
-                    {
-                        session.write_input(text.as_bytes());
-                    }
-                    return;
-                }
-                "tab" => {
+        // Font zoom & Ctrl+PageUp/PageDown tab switching (Ghostty defaults)
+        if ctrl && !shift && !alt {
+            match ks.key.as_str() {
+                "pageup" => {
                     if !self.tabs.is_empty() {
                         self.active_tab = (self.active_tab + self.tabs.len() - 1) % self.tabs.len();
                         cx.notify();
                     }
                     return;
                 }
-                _ => {}
-            }
-        }
-
-        if ctrl && !shift && !alt {
-            match ks.key.as_str() {
-                "tab" => {
+                "pagedown" => {
                     if !self.tabs.is_empty() {
                         self.active_tab = (self.active_tab + 1) % self.tabs.len();
                         cx.notify();
@@ -381,7 +436,7 @@ impl EddaApp {
                     return;
                 }
                 "0" => {
-                    self.font_size = self.config.font_size;
+                    self.font_size = self.config.font.size;
                     cx.notify();
                     return;
                 }
@@ -789,8 +844,8 @@ impl EddaApp {
         t: Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let line_h = self.font_size * self.config.line_height;
-        let font_family: SharedString = self.config.font_family.clone().into();
+        let line_h = self.font_size * self.config.font.line_height;
+        let font_family: SharedString = self.config.font.family.clone().into();
         let snap = self.snapshots.get(&pane_id);
 
         let mut lines_col = div()
@@ -827,8 +882,8 @@ impl EddaApp {
             .min_h_0()
             .overflow_hidden()
             .bg(t.bg_hsla())
-            .px(px(self.config.padding_x))
-            .py(px(self.config.padding_y))
+            .px(px(self.config.window.padding_x))
+            .py(px(self.config.window.padding_y))
             .flex()
             .flex_col()
             .on_mouse_down(

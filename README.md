@@ -3,25 +3,32 @@
 Fast, lightweight Rust terminal manager built on **`alacritty_terminal`**, **`portable-pty`**, and **GPUI**.
 
 ## Features
-- Native-feeling integrated titlebar + tab bar (custom CSD, no generic winit grey border)
-- Unlimited horizontal and vertical split panes per tab
+- Native-feeling integrated titlebar + full-height connected tabs (draggable on Wayland)
+- Unlimited horizontal and vertical split panes per tab with spatial `Alt+Arrow` navigation
 - Bounded scrollback per pane (prevents runaway RAM growth)
-- 6 built-in themes (`catppuccin-mocha`, `kanagawa-wave`, `tokyo-night`, `nord`, `rose-pine`, `vesper`) switchable live
-- TOML config auto-created at `~/.config/edda/config.toml` (defaults to **Catppuccin Mocha** + **MesloLGS NF**)
+- Automatic WCAG AA contrast enforcement (`>= 4.5:1`) so terminal text is always readable
+- 6 built-in themes (`catppuccin-mocha`, `kanagawa-wave`, `tokyo-night`, `nord`, `rose-pine`, `vesper`)
+- Sectioned TOML config at `~/.config/edda/config.toml` with live reload (`Ctrl+Shift+,`)
 - Hybrid-GPU Vulkan ICD startup optimization on Linux
 
-## Keybindings
+## Default Keybindings (Ghostty-style)
+
+All shortcuts can be customized under `[keybindings]` in `~/.config/edda/config.toml`.
 
 | Shortcut | Action |
 |---|---|
+| `Ctrl+Shift+N` | New window |
 | `Ctrl+Shift+T` | New tab (inherits current directory) |
 | `Ctrl+Shift+W` | Close active pane / tab |
-| `Ctrl+Shift+D` | Split horizontally |
-| `Ctrl+Shift+E` | Split vertically |
+| `Ctrl+Shift+O` | Split right (horizontal) |
+| `Ctrl+Shift+E` | Split down (vertical) |
+| `Alt+← / → / ↑ / ↓` | Move focus between split panes |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
+| `Ctrl+PageUp` / `Ctrl+PageDown` | Previous / next tab |
 | `Alt+1..9` | Jump to tab 1–9 |
-| `Ctrl+Shift+L` | Cycle theme live |
 | `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy / paste |
+| `Ctrl+Shift+,` | Reload `~/.config/edda/config.toml` live |
+| `Ctrl+Shift+L` | Cycle theme live |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom font in / out / reset |
 | `Shift+PageUp` / `Shift+PageDown` / Wheel | Scrollback |
 

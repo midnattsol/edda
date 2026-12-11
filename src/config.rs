@@ -1,55 +1,138 @@
-//! TOML configuration loader for Edda (`~/.config/edda/config.toml`).
+//! Sectioned TOML configuration (`~/.config/edda/config.toml`) and keybinding matcher.
 
 use std::path::PathBuf;
 
-use directories::ProjectDirs;
+use gpui::KeyDownEvent;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EddaConfig {
-    /// Theme preset name: "catppuccin-mocha", "kanagawa-wave", "tokyo-night", "nord", "rose-pine", "vesper".
+    /// Theme preset: catppuccin-mocha, kanagawa-wave, tokyo-night, nord, rose-pine, vesper.
     pub theme: String,
-    /// Monospace font family name.
-    pub font_family: String,
-    /// Base font size in pixels.
-    pub font_size: f32,
-    /// Line height multiplier.
+    pub font: FontConfig,
+    pub window: WindowConfig,
+    pub terminal: TerminalConfig,
+    pub keybindings: KeybindingsConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FontConfig {
+    pub family: String,
+    pub size: f32,
     pub line_height: f32,
-    /// Maximum scrollback lines per terminal pane (keeps memory strictly bounded).
-    pub scrollback_lines: usize,
-    /// Horizontal terminal viewport padding in pixels.
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowConfig {
+    pub width: f32,
+    pub height: f32,
     pub padding_x: f32,
-    /// Vertical terminal viewport padding in pixels.
     pub padding_y: f32,
-    /// Initial window width in pixels.
-    pub window_width: f32,
-    /// Initial window height in pixels.
-    pub window_height: f32,
-    /// Optional shell executable override (defaults to `$SHELL`).
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TerminalConfig {
+    pub scrollback_lines: usize,
     pub shell: Option<String>,
+}
+
+/// Ghostty-inspired Linux defaults, plus Alt+Arrow split navigation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeybindingsConfig {
+    pub new_window: String,
+    pub new_tab: String,
+    pub close_pane: String,
+    pub split_right: String,
+    pub split_down: String,
+    pub focus_left: String,
+    pub focus_right: String,
+    pub focus_up: String,
+    pub focus_down: String,
+    pub next_tab: String,
+    pub prev_tab: String,
+    pub copy: String,
+    pub paste: String,
+    pub reload_config: String,
+    pub cycle_theme: String,
+}
+
+impl Default for FontConfig {
+    fn default() -> Self {
+        Self {
+            family: "MesloLGS NF".to_owned(),
+            size: 13.5,
+            line_height: 1.18,
+        }
+    }
+}
+
+impl Default for WindowConfig {
+    fn default() -> Self {
+        Self {
+            width: 1180.0,
+            height: 760.0,
+            padding_x: 12.0,
+            padding_y: 8.0,
+        }
+    }
+}
+
+impl Default for TerminalConfig {
+    fn default() -> Self {
+        Self {
+            scrollback_lines: 5_000,
+            shell: None,
+        }
+    }
+}
+
+impl Default for KeybindingsConfig {
+    fn default() -> Self {
+        Self {
+            new_window: "ctrl+shift+n".to_owned(),
+            new_tab: "ctrl+shift+t".to_owned(),
+            close_pane: "ctrl+shift+w".to_owned(),
+            split_right: "ctrl+shift+o".to_owned(),
+            split_down: "ctrl+shift+e".to_owned(),
+            focus_left: "alt+left".to_owned(),
+            focus_right: "alt+right".to_owned(),
+            focus_up: "alt+up".to_owned(),
+            focus_down: "alt+down".to_owned(),
+            next_tab: "ctrl+tab".to_owned(),
+            prev_tab: "ctrl+shift+tab".to_owned(),
+            copy: "ctrl+shift+c".to_owned(),
+            paste: "ctrl+shift+v".to_owned(),
+            reload_config: "ctrl+shift+,".to_owned(),
+            cycle_theme: "ctrl+shift+l".to_owned(),
+        }
+    }
 }
 
 impl Default for EddaConfig {
     fn default() -> Self {
         Self {
             theme: "catppuccin-mocha".to_owned(),
-            font_family: "MesloLGS NF".to_owned(),
-            font_size: 13.5,
-            line_height: 1.18,
-            scrollback_lines: 5_000,
-            padding_x: 12.0,
-            padding_y: 8.0,
-            window_width: 1180.0,
-            window_height: 760.0,
-            shell: None,
+            font: FontConfig::default(),
+            window: WindowConfig::default(),
+            terminal: TerminalConfig::default(),
+            keybindings: KeybindingsConfig::default(),
         }
     }
 }
 
 impl EddaConfig {
     pub fn config_path() -> Option<PathBuf> {
-        ProjectDirs::from("", "", "edda").map(|dirs| dirs.config_dir().join("config.toml"))
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+            && !xdg.is_empty()
+        {
+            return Some(PathBuf::from(xdg).join("edda").join("config.toml"));
+        }
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/edda/config.toml"))
     }
 
     pub fn load_or_create() -> Self {
@@ -72,21 +155,131 @@ impl EddaConfig {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if let Ok(serialized) = toml::to_string_pretty(&default) {
-            let header = "# Edda terminal configuration\n\
-                          # Themes: catppuccin-mocha, kanagawa-wave, tokyo-night, nord, rose-pine, vesper\n\n";
-            let _ = std::fs::write(&path, format!("{header}{serialized}"));
-        }
+        let _ = std::fs::write(&path, default.to_commented_toml());
         default
     }
 
+    pub fn to_commented_toml(&self) -> String {
+        let body = toml::to_string_pretty(self).unwrap_or_default();
+        format!(
+            "# Edda terminal configuration (~/.config/edda/config.toml)\n\
+             # Reload live with Ctrl+Shift+,\n\
+             # Themes: catppuccin-mocha, kanagawa-wave, tokyo-night, nord, rose-pine, vesper\n\n\
+             {body}"
+        )
+    }
+
     fn clamp(&mut self) {
-        self.font_size = self.font_size.clamp(8.0, 40.0);
-        self.line_height = self.line_height.clamp(0.9, 2.0);
-        self.scrollback_lines = self.scrollback_lines.clamp(100, 100_000);
-        self.padding_x = self.padding_x.clamp(0.0, 64.0);
-        self.padding_y = self.padding_y.clamp(0.0, 64.0);
-        self.window_width = self.window_width.clamp(480.0, 4096.0);
-        self.window_height = self.window_height.clamp(320.0, 2160.0);
+        self.font.size = self.font.size.clamp(8.0, 40.0);
+        self.font.line_height = self.font.line_height.clamp(0.9, 2.0);
+        self.terminal.scrollback_lines = self.terminal.scrollback_lines.clamp(100, 100_000);
+        self.window.padding_x = self.window.padding_x.clamp(0.0, 64.0);
+        self.window.padding_y = self.window.padding_y.clamp(0.0, 64.0);
+        self.window.width = self.window.width.clamp(480.0, 4096.0);
+        self.window.height = self.window.height.clamp(320.0, 2160.0);
+    }
+}
+
+/// Checks whether a GPUI [`KeyDownEvent`] matches a shortcut string like `"ctrl+shift+o"` or `"alt+left"`.
+pub fn matches_shortcut(event: &KeyDownEvent, spec: &str) -> bool {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return false;
+    }
+
+    let mut want_ctrl = false;
+    let mut want_shift = false;
+    let mut want_alt = false;
+    let mut want_super = false;
+    let mut want_key: Option<String> = None;
+
+    for raw_part in spec.split('+') {
+        let part = raw_part.trim().to_ascii_lowercase();
+        match part.as_str() {
+            "ctrl" | "control" => want_ctrl = true,
+            "shift" => want_shift = true,
+            "alt" | "opt" | "option" => want_alt = true,
+            "super" | "cmd" | "meta" | "win" => want_super = true,
+            "" => {}
+            other => want_key = Some(other.to_owned()),
+        }
+    }
+
+    let Some(expected_key) = want_key else {
+        return false;
+    };
+
+    let ks = &event.keystroke;
+    if ks.modifiers.control != want_ctrl
+        || ks.modifiers.shift != want_shift
+        || ks.modifiers.alt != want_alt
+        || ks.modifiers.platform != want_super
+    {
+        return false;
+    }
+
+    let actual = ks.key.to_ascii_lowercase();
+    if actual == expected_key {
+        return true;
+    }
+    // Handle shifted punctuation aliases like "," vs "<" on some layouts.
+    if expected_key == "," && (actual == "comma" || actual == "<") {
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Keystroke, Modifiers};
+
+    use super::*;
+
+    fn mk(key: &str, modifiers: Modifiers) -> KeyDownEvent {
+        KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers,
+                key: key.to_owned(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        }
+    }
+
+    #[test]
+    fn parses_default_toml_and_matches_shortcuts() {
+        let cfg = EddaConfig::default();
+        let raw = cfg.to_commented_toml();
+        let parsed: EddaConfig = toml::from_str(&raw).expect("valid toml");
+        assert_eq!(parsed.font.family, "MesloLGS NF");
+        assert_eq!(parsed.keybindings.focus_left, "alt+left");
+        assert_eq!(parsed.keybindings.new_window, "ctrl+shift+n");
+
+        let alt_left = mk(
+            "left",
+            Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+        );
+        assert!(matches_shortcut(&alt_left, &parsed.keybindings.focus_left));
+        assert!(!matches_shortcut(
+            &alt_left,
+            &parsed.keybindings.focus_right
+        ));
+
+        let ctrl_shift_n = mk(
+            "n",
+            Modifiers {
+                control: true,
+                shift: true,
+                ..Default::default()
+            },
+        );
+        assert!(matches_shortcut(
+            &ctrl_shift_n,
+            &parsed.keybindings.new_window
+        ));
     }
 }

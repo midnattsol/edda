@@ -7,7 +7,6 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 alacritty_terminal = "0.26"
-directories = "6"
 gpui = { package = "gpui-pre", version = "0.3.15" }
 libc = "0.2"
 portable-pty = "0.9"

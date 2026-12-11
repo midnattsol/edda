@@ -16,18 +16,12 @@ use gpui::{
 use crate::app::EddaApp;
 use crate::config::EddaConfig;
 
-fn open_main_window(cx: &mut App) {
-    cx.on_window_closed(|cx, _| {
-        if cx.windows().is_empty() {
-            cx.quit();
-        }
-    })
-    .detach();
-
+/// Opens a new Edda terminal window using the current `~/.config/edda/config.toml`.
+pub fn open_window(cx: &mut App) {
     let config = EddaConfig::load_or_create();
     let bounds = Bounds::centered(
         None,
-        size(px(config.window_width), px(config.window_height)),
+        size(px(config.window.width), px(config.window.height)),
         cx,
     );
 
@@ -54,7 +48,17 @@ fn open_main_window(cx: &mut App) {
     cx.activate(true);
 }
 
+fn boot(cx: &mut App) {
+    cx.on_window_closed(|cx, _| {
+        if cx.windows().is_empty() {
+            cx.quit();
+        }
+    })
+    .detach();
+    open_window(cx);
+}
+
 fn main() {
     gpu::prefer_integrated_vulkan_icd();
-    gpui_platform::application().run(open_main_window);
+    gpui_platform::application().run(boot);
 }
