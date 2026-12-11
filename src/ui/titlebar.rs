@@ -95,14 +95,13 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
             } else {
                 t.bar_hsla()
             };
+            let is_compact_swatch = !is_renaming_group && pill_label.is_empty() && !group.collapsed;
 
             let mut pill = div()
                 .id(("edda-tab-group-pill", gid))
-                .h(px(20.0))
-                .px(px(8.0))
-                .rounded(px(5.0))
                 .flex()
                 .items_center()
+                .justify_center()
                 .gap(px(5.0))
                 .cursor_pointer()
                 .bg(pill_bg)
@@ -120,6 +119,10 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
                     MouseButton::Left,
                     cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
+                        if is_renaming_group {
+                            return;
+                        }
+                        this.commit_rename(cx);
                         if event.click_count == 2 {
                             this.start_group_rename(gid, cx);
                         } else {
@@ -131,6 +134,7 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
                     MouseButton::Right,
                     cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
+                        this.commit_rename(cx);
                         this.context_menu = Some(ContextMenuState {
                             target: ContextMenuTarget::TabGroup(gid),
                             position: event.position,
@@ -139,8 +143,14 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
                     }),
                 );
 
+            if is_compact_swatch {
+                pill = pill.w(px(14.0)).h(px(14.0)).rounded(px(4.0));
+            } else {
+                pill = pill.h(px(20.0)).px(px(8.0)).rounded(px(5.0));
+            }
+
             if is_renaming_group {
-                pill = pill.border_1().border_color(g_color);
+                pill = pill.min_w(px(48.0)).border_1().border_color(g_color);
             }
             if group.collapsed && (any_attention || any_working) {
                 let alert_color: gpui::Hsla = if any_attention {
@@ -158,22 +168,28 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
                         .border_color(t.bar_hsla()),
                 );
             }
-            pill = pill.child(SharedString::from(pill_label));
+            if !pill_label.is_empty() {
+                pill = pill.child(SharedString::from(pill_label));
+            }
             if group.collapsed && !is_renaming_group {
-                pill = pill.child(
-                    div()
-                        .px(px(4.5))
-                        .h(px(14.0))
-                        .rounded(px(4.0))
-                        .bg(t.bar_hsla().opacity(0.22))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(t.bar_hsla())
-                        .child(SharedString::from(count.to_string())),
-                );
+                if group.name.is_empty() {
+                    pill = pill.child(SharedString::from(count.to_string()));
+                } else {
+                    pill = pill.child(
+                        div()
+                            .px(px(4.5))
+                            .h(px(14.0))
+                            .rounded(px(4.0))
+                            .bg(t.bar_hsla().opacity(0.22))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(t.bar_hsla())
+                            .child(SharedString::from(count.to_string())),
+                    );
+                }
             }
 
             let mut pill_slot = div()
@@ -283,6 +299,7 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
+                    this.commit_rename(cx);
                     this.context_menu = Some(ContextMenuState {
                         target: ContextMenuTarget::Tab(idx),
                         position: event.position,

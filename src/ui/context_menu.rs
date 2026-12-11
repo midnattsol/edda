@@ -159,7 +159,7 @@ pub fn render(
                 false,
                 false,
                 Box::new(move |this, _, cx| {
-                    this.create_tab_group_for_tab(tab_idx, true, cx);
+                    this.create_tab_group_for_tab(tab_idx, false, cx);
                 }),
             ));
 
@@ -169,7 +169,11 @@ pub fn render(
                 }
                 let gid = g.id;
                 let g_color = tab_group_color(g.color_idx, t);
-                let g_name = SharedString::from(format!("Mover a: {}", g.name));
+                let g_name = SharedString::from(if g.name.is_empty() {
+                    "Mover a grupo".to_owned()
+                } else {
+                    format!("Mover a: {}", g.name)
+                });
                 popup = popup.child(
                     div()
                         .id(("ctx-tab-join-group", gid))

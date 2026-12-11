@@ -295,7 +295,7 @@ pub fn execute_action(
             app.move_active_tab(1, cx);
         }
         PaletteAction::GroupActiveTab => {
-            app.create_tab_group_for_tab(app.active_tab, true, cx);
+            app.create_tab_group_for_tab(app.active_tab, false, cx);
         }
         PaletteAction::ToggleActiveGroupCollapsed => {
             if let Some(gid) = app.tabs.get(app.active_tab).and_then(|t| t.group_id) {

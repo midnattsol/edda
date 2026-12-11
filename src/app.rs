@@ -380,16 +380,15 @@ impl EddaApp {
         }
         let id = self.alloc_id();
         let color_idx = (self.tab_groups.len() as u8) % TAB_GROUP_COLOR_COUNT;
-        let name = format!("Grupo {}", self.tab_groups.len() + 1);
         self.tab_groups.push(TabGroup {
             id,
-            name: name.clone(),
+            name: String::new(),
             color_idx,
             collapsed: false,
         });
         self.assign_tab_to_group(tab_idx, Some(id), cx);
         if start_rename {
-            self.renaming = Some((RenameTarget::Group(id), name));
+            self.renaming = Some((RenameTarget::Group(id), String::new()));
             cx.notify();
         }
     }
@@ -719,7 +718,7 @@ impl EddaApp {
             }
             self.selection = None;
             self.search = None;
-            self.renaming = None;
+            self.commit_rename(cx);
             self.refresh_visible_snapshots();
             window.focus(&self.focus, cx);
             self.commit_layout_change(window, cx);
@@ -807,7 +806,28 @@ impl EddaApp {
         cx.notify();
     }
 
+    pub fn commit_rename(&mut self, cx: &mut Context<Self>) {
+        let Some((target, buf)) = self.renaming.take() else {
+            return;
+        };
+        let trimmed = buf.trim().to_owned();
+        match target {
+            RenameTarget::Tab(idx) => {
+                if let Some(tab) = self.tabs.get_mut(idx) {
+                    tab.custom_title = (!trimmed.is_empty()).then_some(trimmed);
+                }
+            }
+            RenameTarget::Group(gid) => {
+                if let Some(g) = self.tab_groups.iter_mut().find(|g| g.id == gid) {
+                    g.name = trimmed;
+                }
+            }
+        }
+        cx.notify();
+    }
+
     pub fn focus_pane(&mut self, pane_id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_rename(cx);
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             tab.focused_pane = pane_id;
         }
@@ -1407,24 +1427,8 @@ impl EddaApp {
                 return true;
             }
             "enter" => {
-                let trimmed = buf.trim().to_owned();
-                match target {
-                    RenameTarget::Tab(idx) => {
-                        if let Some(tab) = self.tabs.get_mut(idx) {
-                            tab.custom_title = (!trimmed.is_empty()).then_some(trimmed);
-                        }
-                    }
-                    RenameTarget::Group(gid) => {
-                        if let Some(g) = self.tab_groups.iter_mut().find(|g| g.id == gid) {
-                            g.name = if trimmed.is_empty() {
-                                "Grupo".to_owned()
-                            } else {
-                                trimmed
-                            };
-                        }
-                    }
-                }
-                cx.notify();
+                self.renaming = Some((target, buf));
+                self.commit_rename(cx);
                 return true;
             }
             "backspace" => {
@@ -2017,6 +2021,18 @@ impl Render for EddaApp {
         }
 
         let mut root = root
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.commit_rename(cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.commit_rename(cx);
+                }),
+            )
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, _| {
                 let escaped: Vec<String> = paths
