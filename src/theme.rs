@@ -218,6 +218,93 @@ impl Theme {
             TermColor::Rgb(r, g, b) => rgb_hex(r, g, b),
         }
     }
+
+    /// Resolves `(fg, bg)` while enforcing WCAG AA contrast (>= 4.5:1) so text is always readable,
+    /// including pastel-on-pastel combinations like `LS_COLORS` world-writable directories.
+    pub fn resolve_span_colors(
+        &self,
+        fg: TermColor,
+        bg: Option<TermColor>,
+    ) -> (Hsla, Option<Hsla>) {
+        let raw_fg = self.resolve_fg(fg);
+        let bg_hsla = bg.map(|c| self.resolve_bg(c));
+        let against = bg_hsla.unwrap_or_else(|| self.bg_hsla());
+        let safe_fg = ensure_contrast(raw_fg, against);
+        (safe_fg, bg_hsla)
+    }
+}
+
+const MIN_CONTRAST_RATIO: f32 = 4.5;
+
+fn ensure_contrast(fg: Hsla, bg: Hsla) -> Hsla {
+    let fg_rgb = fg.to_rgb();
+    let bg_rgb = bg.to_rgb();
+    let bg_lum = rel_luminance(bg_rgb.r, bg_rgb.g, bg_rgb.b);
+    let fg_lum = rel_luminance(fg_rgb.r, fg_rgb.g, fg_rgb.b);
+    if contrast_ratio(fg_lum, bg_lum) >= MIN_CONTRAST_RATIO {
+        return fg;
+    }
+
+    let (mut r, mut g, mut b) = (fg_rgb.r, fg_rgb.g, fg_rgb.b);
+    let lighten = bg_lum <= 0.179;
+    for _ in 0..18 {
+        if lighten {
+            r += (1.0 - r) * 0.28;
+            g += (1.0 - g) * 0.28;
+            b += (1.0 - b) * 0.28;
+        } else {
+            r *= 0.68;
+            g *= 0.68;
+            b *= 0.68;
+        }
+        let lum = rel_luminance(r, g, b);
+        if contrast_ratio(lum, bg_lum) >= MIN_CONTRAST_RATIO {
+            return rgb_hex(to_u8(r), to_u8(g), to_u8(b));
+        }
+    }
+    if lighten {
+        rgb(0xFFFFFF).into()
+    } else {
+        rgb(0x11111B).into()
+    }
+}
+
+fn rel_luminance(r: f32, g: f32, b: f32) -> f32 {
+    let lin = |c: f32| {
+        if c <= 0.03928 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+}
+
+fn contrast_ratio(l1: f32, l2: f32) -> f32 {
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn to_u8(c: f32) -> u8 {
+    (c.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enforces_wcag_contrast_for_blue_on_green_ls_colors() {
+        let mocha = THEMES[0];
+        let (fg, bg) = mocha.resolve_span_colors(TermColor::Ansi(4), Some(TermColor::Ansi(2)));
+        let fg_rgb = fg.to_rgb();
+        let bg_rgb = bg.expect("bg").to_rgb();
+        let ratio = contrast_ratio(
+            rel_luminance(fg_rgb.r, fg_rgb.g, fg_rgb.b),
+            rel_luminance(bg_rgb.r, bg_rgb.g, bg_rgb.b),
+        );
+        assert!(ratio >= MIN_CONTRAST_RATIO, "expected >= 4.5, got {ratio}");
+    }
 }
 
 fn rgb_hex(r: u8, g: u8, b: u8) -> Hsla {

@@ -527,6 +527,7 @@ impl EddaApp {
 
             let tab_el = tab_el
                 .relative()
+                .child(div().w(px(18.0)).flex_shrink_0())
                 .child(
                     div()
                         .flex_1()
@@ -534,6 +535,7 @@ impl EddaApp {
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
+                        .text_center()
                         .child(SharedString::from(label)),
                 )
                 .child(
@@ -913,8 +915,7 @@ fn render_term_line(
     let mut current_col = 0usize;
 
     for span in &line.spans {
-        let fg = t.resolve_fg(span.fg);
-        let bg = span.bg.map(|c| t.resolve_bg(c));
+        let (fg, bg) = t.resolve_span_colors(span.fg, span.bg);
         let base_style = HighlightStyle {
             color: Some(fg),
             background_color: bg,
