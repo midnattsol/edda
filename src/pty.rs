@@ -34,8 +34,6 @@ const BURST_SETTLE_MS: u64 = 4;
 const MAX_COALESCE_MS: u64 = 16;
 /// Grace window after `SIGWINCH` / `Ctrl+L` so the shell finishes redrawing before we repaint.
 const REDRAW_GRACE_MS: u64 = 35;
-/// Minimum interval between `/proc/<pid>/cwd` syscalls for tab title updates.
-const CWD_CACHE_MS: u64 = 300;
 /// Output within this window counts as actively streaming/working.
 const WORKING_WINDOW_MS: u64 = 600;
 /// Minimum continuous output duration to treat a burst without a foreground child as "working"
@@ -121,12 +119,6 @@ struct SyncTiming {
     substantial_work: bool,
 }
 
-#[derive(Default)]
-struct CwdCache {
-    last_check: Option<Instant>,
-    title: Option<String>,
-}
-
 /// Bridges `rio-vt` protocol events (`PtyWrite`, `UpdateGraphics`, `Bell`) to Edda.
 #[derive(Clone)]
 struct EddaEventListener {
@@ -206,7 +198,6 @@ fn graphic_to_render_image(data: &GraphicData) -> Option<Arc<RenderImage>> {
 
 pub struct PtySession {
     title: String,
-    cwd_cache: Mutex<CwdCache>,
     term: Arc<Mutex<Crosswords<EddaEventListener>>>,
     textures: Arc<Mutex<HashMap<u64, Arc<RenderImage>>>>,
     dirty: Arc<AtomicBool>,
@@ -380,7 +371,6 @@ impl PtySession {
 
         Ok(Self {
             title,
-            cwd_cache: Mutex::new(CwdCache::default()),
             term,
             textures,
             dirty,
@@ -859,23 +849,11 @@ impl PtySession {
         snap.map(|s| self.finish_snapshot(s))
     }
 
-    fn cached_title(&self) -> String {
-        if let Ok(mut cache) = self.cwd_cache.lock() {
-            let stale = cache
-                .last_check
-                .is_none_or(|t| t.elapsed() >= Duration::from_millis(CWD_CACHE_MS));
-            if stale {
-                cache.last_check = Some(Instant::now());
-                cache.title = self
-                    .current_cwd()
-                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                    .filter(|s| !s.is_empty());
-            }
-            if let Some(title) = &cache.title {
-                return title.clone();
-            }
-        }
-        self.title.clone()
+    fn live_title(&self) -> String {
+        self.current_cwd()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.title.clone())
     }
 
     /// Resolves a URL at visible `(row, col)` from either native OSC 8 hyperlinks or `http(s)://` text.
@@ -905,7 +883,7 @@ impl PtySession {
     }
 
     fn finish_snapshot(&self, mut snap: TermSnapshot) -> TermSnapshot {
-        snap.title = self.cached_title();
+        snap.title = self.live_title();
         snap
     }
 
