@@ -40,7 +40,7 @@ pub fn render(
 ) -> impl IntoElement {
     let vp = window.viewport_size();
     let menu_w = 290.0f32;
-    let menu_h = 516.0f32;
+    let menu_h = 548.0f32;
     let max_x = (f32::from(vp.width) - menu_w - 10.0).max(10.0);
     let max_y = (f32::from(vp.height) - menu_h - 10.0).max(TITLEBAR_HEIGHT + 6.0);
     let x = f32::from(menu.position.x).clamp(10.0, max_x);
@@ -184,6 +184,17 @@ pub fn render(
             true,
             Box::new(move |this, _, cx| {
                 this.paste_clipboard(pane_id, cx);
+            }),
+        ))
+        .child(item(
+            "ctx-paste-redacted",
+            "Pegar redactado",
+            format_shortcut(&kb.paste_redacted),
+            true,
+            false,
+            false,
+            Box::new(move |this, _, cx| {
+                this.paste_redacted(pane_id, cx);
             }),
         ))
         .child(item(

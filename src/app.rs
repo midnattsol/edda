@@ -13,7 +13,7 @@ use gpui::{
 
 use crate::config::{EddaConfig, matches_shortcut};
 use crate::keys::key_event_to_bytes;
-use crate::llm::format_for_llm;
+use crate::llm::{format_for_llm, redact_secrets};
 use crate::pane::{Direction, PaneId, PaneNode, SplitAxis, SplitId};
 use crate::pty::{PaneActivity, PtySession, TermSnapshot};
 use crate::selection::TextSelection;
@@ -1003,6 +1003,27 @@ impl EddaApp {
         }
     }
 
+    /// Pastes from clipboard after running Secret Shield redaction (works for any clipboard source).
+    pub fn paste_redacted(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
+        if let Some(item) = cx.read_from_clipboard()
+            && let Some(text) = item.text()
+            && !text.is_empty()
+        {
+            let (redacted, count) = redact_secrets(&text);
+            if self.is_pane_broadcast_target(pane_id) {
+                self.write_paste_to_active_targets(&redacted);
+            } else if let Some(session) = self.panes.get(&pane_id) {
+                session.write_paste(&redacted);
+            }
+            let msg = if count > 0 {
+                format!("Pegado · {count} secreto(s) redactado(s)")
+            } else {
+                "Pegado (sin secretos detectados)".to_owned()
+            };
+            self.show_toast(msg, cx);
+        }
+    }
+
     fn handle_tab_rename_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
         let Some((idx, mut buf)) = self.renaming_tab.take() else {
             return false;
@@ -1306,6 +1327,12 @@ impl EddaApp {
         if matches_shortcut(event, &kb.paste) {
             if let Some(id) = self.active_pane_id() {
                 self.paste_clipboard(id, cx);
+            }
+            return;
+        }
+        if matches_shortcut(event, &kb.paste_redacted) {
+            if let Some(id) = self.active_pane_id() {
+                self.paste_redacted(id, cx);
             }
             return;
         }

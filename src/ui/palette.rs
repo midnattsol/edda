@@ -29,6 +29,7 @@ pub enum PaletteAction {
     ToggleBroadcastAll,
     JumpAttention,
     CopyForLlm,
+    PasteRedacted,
     OpenSearch,
     ClearTerminal,
     ReloadConfig,
@@ -84,6 +85,11 @@ pub fn filtered_entries(query: &str) -> Vec<PaletteEntry> {
             label: "Copiar para LLM (Secret Shield)".to_owned(),
             hint: "Ctrl+Shift+Y",
             action: PaletteAction::CopyForLlm,
+        },
+        PaletteEntry {
+            label: "Pegar redactado (Secret Shield)".to_owned(),
+            hint: "Ctrl+Alt+V",
+            action: PaletteAction::PasteRedacted,
         },
         PaletteEntry {
             label: "Ir a pestaña esperando (Agent Radar)".to_owned(),
@@ -170,6 +176,11 @@ pub fn execute_action(
         }
         PaletteAction::CopyForLlm => {
             app.copy_for_llm(cx);
+        }
+        PaletteAction::PasteRedacted => {
+            if let Some(id) = app.active_pane_id_pub() {
+                app.paste_redacted(id, cx);
+            }
         }
         PaletteAction::OpenSearch => {
             app.open_search(cx);
