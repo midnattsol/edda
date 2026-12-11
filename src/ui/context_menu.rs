@@ -9,26 +9,14 @@ use gpui::{
 use crate::app::{BroadcastMode, EddaApp, TITLEBAR_HEIGHT, group_color};
 use crate::pane::{PaneId, SplitAxis};
 use crate::theme::Theme;
-use crate::ui::shortcut_badge;
+use crate::ui::{format_shortcut, shortcut_badge};
+
+type MenuAction = Box<dyn Fn(&mut EddaApp, &mut Window, &mut Context<EddaApp>)>;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ContextMenuState {
     pub pane_id: PaneId,
     pub position: Point<Pixels>,
-}
-
-fn format_shortcut(spec: &str) -> String {
-    spec.split('+')
-        .map(|part| {
-            let p = part.trim();
-            let mut chars = p.chars();
-            match chars.next() {
-                None => String::new(),
-                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("+")
 }
 
 pub fn render(
@@ -68,7 +56,7 @@ pub fn render(
                 enabled: bool,
                 danger: bool,
                 auto_notify: bool,
-                on_click: Box<dyn Fn(&mut EddaApp, &mut Window, &mut Context<EddaApp>)>| {
+                on_click: MenuAction| {
         let fg = if !enabled {
             t.fg_hsla().opacity(0.35)
         } else if danger {
@@ -258,9 +246,9 @@ pub fn render(
             format_shortcut(&kb.toggle_broadcast),
             true,
             false,
-            true,
-            Box::new(|this, _, _| {
-                this.toggle_broadcast();
+            false,
+            Box::new(|this, _, cx| {
+                this.toggle_broadcast(cx);
             }),
         ))
         .child(item(
@@ -273,9 +261,9 @@ pub fn render(
             String::new(),
             true,
             false,
-            true,
-            Box::new(|this, _, _| {
-                this.toggle_broadcast_all();
+            false,
+            Box::new(|this, _, cx| {
+                this.toggle_broadcast_all(cx);
             }),
         ))
         .child({
@@ -377,9 +365,9 @@ pub fn render(
             format_shortcut(&kb.new_tab),
             true,
             false,
-            true,
-            Box::new(|this, _, _| {
-                this.new_tab();
+            false,
+            Box::new(|this, window, cx| {
+                this.new_tab(window, cx);
             }),
         ))
         .child(item(
@@ -390,7 +378,7 @@ pub fn render(
             false,
             true,
             Box::new(|_, _, cx| {
-                cx.defer(|cx| crate::open_window(cx));
+                cx.defer(crate::open_window);
             }),
         ))
         .child(divider())

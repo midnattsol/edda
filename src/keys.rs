@@ -80,7 +80,7 @@ fn csi_cursor(final_byte: u8, shift: bool, alt: bool, ctrl: bool) -> Vec<u8> {
     if modifier == 1 {
         vec![0x1b, b'[', final_byte]
     } else {
-        format!("\x1b[1;{}{}", modifier, final_byte as char).into_bytes()
+        vec![0x1b, b'[', b'1', b';', b'0' + modifier, final_byte]
     }
 }
 
@@ -118,6 +118,19 @@ mod tests {
         assert_eq!(
             key_event_to_bytes(&mk("2", Some("@"), altgr)),
             Some(b"@".to_vec())
+        );
+
+        let shift_up = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            key_event_to_bytes(&mk("up", None, shift_up)),
+            Some(b"\x1b[1;2A".to_vec())
+        );
+        assert_eq!(
+            key_event_to_bytes(&mk("up", None, Modifiers::default())),
+            Some(b"\x1b[A".to_vec())
         );
     }
 }

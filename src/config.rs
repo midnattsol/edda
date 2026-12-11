@@ -5,6 +5,11 @@ use std::path::PathBuf;
 use gpui::KeyDownEvent;
 use serde::{Deserialize, Serialize};
 
+const MIN_WINDOW_WIDTH: f32 = 480.0;
+const MAX_WINDOW_WIDTH: f32 = 4096.0;
+const MIN_WINDOW_HEIGHT: f32 = 320.0;
+const MAX_WINDOW_HEIGHT: f32 = 2160.0;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EddaConfig {
@@ -181,7 +186,10 @@ impl EddaConfig {
 
     pub fn load_window_size(&self) -> (f32, f32) {
         if let Some(st) = Self::load_state() {
-            return (st.width.clamp(480.0, 4096.0), st.height.clamp(320.0, 2160.0));
+            return (
+                st.width.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH),
+                st.height.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT),
+            );
         }
         (self.window.width, self.window.height)
     }
@@ -194,25 +202,17 @@ impl EddaConfig {
     }
 
     pub fn save_window_size(width: f32, height: f32) {
-        if width < 480.0 || height < 320.0 {
+        if width < MIN_WINDOW_WIDTH || height < MIN_WINDOW_HEIGHT {
             return;
         }
-        let mut st = Self::load_state().unwrap_or(WindowState {
-            width: 1180.0,
-            height: 760.0,
-            theme: None,
-        });
+        let mut st = Self::load_state().unwrap_or_default();
         st.width = width.round();
         st.height = height.round();
         Self::write_state(&st);
     }
 
     pub fn save_theme(theme_id: &str) {
-        let mut st = Self::load_state().unwrap_or(WindowState {
-            width: 1180.0,
-            height: 760.0,
-            theme: None,
-        });
+        let mut st = Self::load_state().unwrap_or_default();
         st.theme = Some(theme_id.to_owned());
         Self::write_state(&st);
     }
@@ -251,8 +251,11 @@ impl EddaConfig {
         self.terminal.scrollback_lines = self.terminal.scrollback_lines.clamp(100, 100_000);
         self.window.padding_x = self.window.padding_x.clamp(0.0, 64.0);
         self.window.padding_y = self.window.padding_y.clamp(0.0, 64.0);
-        self.window.width = self.window.width.clamp(480.0, 4096.0);
-        self.window.height = self.window.height.clamp(320.0, 2160.0);
+        self.window.width = self.window.width.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH);
+        self.window.height = self
+            .window
+            .height
+            .clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT);
     }
 }
 
@@ -262,6 +265,17 @@ struct WindowState {
     height: f32,
     #[serde(default)]
     theme: Option<String>,
+}
+
+impl Default for WindowState {
+    fn default() -> Self {
+        let defaults = WindowConfig::default();
+        Self {
+            width: defaults.width,
+            height: defaults.height,
+            theme: None,
+        }
+    }
 }
 
 /// Checks whether a GPUI [`KeyDownEvent`] matches a shortcut string like `"ctrl+shift+o"` or `"alt+left"`.
@@ -275,17 +289,30 @@ pub fn matches_shortcut(event: &KeyDownEvent, spec: &str) -> bool {
     let mut want_shift = false;
     let mut want_alt = false;
     let mut want_super = false;
-    let mut want_key: Option<String> = None;
+    let mut want_key: Option<&str> = None;
 
     for raw_part in spec.split('+') {
-        let part = raw_part.trim().to_ascii_lowercase();
-        match part.as_str() {
-            "ctrl" | "control" => want_ctrl = true,
-            "shift" => want_shift = true,
-            "alt" | "opt" | "option" => want_alt = true,
-            "super" | "cmd" | "meta" | "win" => want_super = true,
-            "" => {}
-            other => want_key = Some(other.to_owned()),
+        let part = raw_part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if part.eq_ignore_ascii_case("ctrl") || part.eq_ignore_ascii_case("control") {
+            want_ctrl = true;
+        } else if part.eq_ignore_ascii_case("shift") {
+            want_shift = true;
+        } else if part.eq_ignore_ascii_case("alt")
+            || part.eq_ignore_ascii_case("opt")
+            || part.eq_ignore_ascii_case("option")
+        {
+            want_alt = true;
+        } else if part.eq_ignore_ascii_case("super")
+            || part.eq_ignore_ascii_case("cmd")
+            || part.eq_ignore_ascii_case("meta")
+            || part.eq_ignore_ascii_case("win")
+        {
+            want_super = true;
+        } else {
+            want_key = Some(part);
         }
     }
 
@@ -302,15 +329,11 @@ pub fn matches_shortcut(event: &KeyDownEvent, spec: &str) -> bool {
         return false;
     }
 
-    let actual = ks.key.to_ascii_lowercase();
-    if actual == expected_key {
+    if ks.key.eq_ignore_ascii_case(expected_key) {
         return true;
     }
     // Handle shifted punctuation aliases like "," vs "<" on some layouts.
-    if expected_key == "," && (actual == "comma" || actual == "<") {
-        return true;
-    }
-    false
+    expected_key == "," && (ks.key.eq_ignore_ascii_case("comma") || ks.key == "<")
 }
 
 #[cfg(test)]
@@ -364,6 +387,21 @@ mod tests {
         assert!(matches_shortcut(
             &ctrl_shift_n,
             &parsed.keybindings.new_window
+        ));
+        assert!(matches_shortcut(&ctrl_shift_n, " CTRL + SHIFT + N "));
+        assert!(!matches_shortcut(&ctrl_shift_n, ""));
+
+        let shifted_comma = mk(
+            "<",
+            Modifiers {
+                control: true,
+                shift: true,
+                ..Default::default()
+            },
+        );
+        assert!(matches_shortcut(
+            &shifted_comma,
+            &parsed.keybindings.reload_config
         ));
     }
 }

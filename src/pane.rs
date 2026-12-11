@@ -127,10 +127,37 @@ impl PaneNode {
         }
     }
 
-    pub fn leaves(&self) -> Vec<PaneId> {
-        let mut out = Vec::new();
-        self.collect_leaves(&mut out);
-        out
+    pub fn leaf_count(&self) -> usize {
+        match self {
+            PaneNode::Leaf(_) => 1,
+            PaneNode::Split { first, second, .. } => first.leaf_count() + second.leaf_count(),
+        }
+    }
+
+    pub fn contains(&self, target: PaneId) -> bool {
+        match self {
+            PaneNode::Leaf(id) => *id == target,
+            PaneNode::Split { first, second, .. } => {
+                first.contains(target) || second.contains(target)
+            }
+        }
+    }
+
+    pub fn first_leaf(&self) -> PaneId {
+        match self {
+            PaneNode::Leaf(id) => *id,
+            PaneNode::Split { first, .. } => first.first_leaf(),
+        }
+    }
+
+    pub fn for_each_leaf(&self, f: &mut impl FnMut(PaneId)) {
+        match self {
+            PaneNode::Leaf(id) => f(*id),
+            PaneNode::Split { first, second, .. } => {
+                first.for_each_leaf(f);
+                second.for_each_leaf(f);
+            }
+        }
     }
 
     /// Finds the nearest neighboring pane in the given spatial `direction`.
@@ -154,56 +181,41 @@ impl PaneNode {
             if id == from {
                 continue;
             }
-            let (in_dir, primary_gap, secondary_dist) = match direction {
-                Direction::Right => {
-                    let ok = r.x >= cur.x + cur.w - eps;
-                    let overlap = r.y.max(cur.y) < (r.y + r.h).min(cur.y + cur.h) - eps;
-                    let gap = (r.x - (cur.x + cur.w)).max(0.0);
-                    let sec = if overlap {
-                        (r.cy() - cur.cy()).abs() * 0.1
-                    } else {
-                        (r.cy() - cur.cy()).abs() + 10.0
-                    };
-                    (ok, gap, sec)
-                }
-                Direction::Left => {
-                    let ok = r.x + r.w <= cur.x + eps;
-                    let overlap = r.y.max(cur.y) < (r.y + r.h).min(cur.y + cur.h) - eps;
-                    let gap = (cur.x - (r.x + r.w)).max(0.0);
-                    let sec = if overlap {
-                        (r.cy() - cur.cy()).abs() * 0.1
-                    } else {
-                        (r.cy() - cur.cy()).abs() + 10.0
-                    };
-                    (ok, gap, sec)
-                }
-                Direction::Down => {
-                    let ok = r.y >= cur.y + cur.h - eps;
-                    let overlap = r.x.max(cur.x) < (r.x + r.w).min(cur.x + cur.w) - eps;
-                    let gap = (r.y - (cur.y + cur.h)).max(0.0);
-                    let sec = if overlap {
-                        (r.cx() - cur.cx()).abs() * 0.1
-                    } else {
-                        (r.cx() - cur.cx()).abs() + 10.0
-                    };
-                    (ok, gap, sec)
-                }
-                Direction::Up => {
-                    let ok = r.y + r.h <= cur.y + eps;
-                    let overlap = r.x.max(cur.x) < (r.x + r.w).min(cur.x + cur.w) - eps;
-                    let gap = (cur.y - (r.y + r.h)).max(0.0);
-                    let sec = if overlap {
-                        (r.cx() - cur.cx()).abs() * 0.1
-                    } else {
-                        (r.cx() - cur.cx()).abs() + 10.0
-                    };
-                    (ok, gap, sec)
-                }
+            let (in_dir, primary_gap, overlap, sec_delta) = match direction {
+                Direction::Right => (
+                    r.x >= cur.x + cur.w - eps,
+                    (r.x - (cur.x + cur.w)).max(0.0),
+                    r.y.max(cur.y) < (r.y + r.h).min(cur.y + cur.h) - eps,
+                    (r.cy() - cur.cy()).abs(),
+                ),
+                Direction::Left => (
+                    r.x + r.w <= cur.x + eps,
+                    (cur.x - (r.x + r.w)).max(0.0),
+                    r.y.max(cur.y) < (r.y + r.h).min(cur.y + cur.h) - eps,
+                    (r.cy() - cur.cy()).abs(),
+                ),
+                Direction::Down => (
+                    r.y >= cur.y + cur.h - eps,
+                    (r.y - (cur.y + cur.h)).max(0.0),
+                    r.x.max(cur.x) < (r.x + r.w).min(cur.x + cur.w) - eps,
+                    (r.cx() - cur.cx()).abs(),
+                ),
+                Direction::Up => (
+                    r.y + r.h <= cur.y + eps,
+                    (cur.y - (r.y + r.h)).max(0.0),
+                    r.x.max(cur.x) < (r.x + r.w).min(cur.x + cur.w) - eps,
+                    (r.cx() - cur.cx()).abs(),
+                ),
             };
 
             if !in_dir {
                 continue;
             }
+            let secondary_dist = if overlap {
+                sec_delta * 0.1
+            } else {
+                sec_delta + 10.0
+            };
             let score = primary_gap * 100.0 + secondary_dist;
             if best.is_none_or(|(_, b)| score < b) {
                 best = Some((id, score));
@@ -211,16 +223,6 @@ impl PaneNode {
         }
 
         best.map(|(id, _)| id)
-    }
-
-    fn collect_leaves(&self, out: &mut Vec<PaneId>) {
-        match self {
-            PaneNode::Leaf(id) => out.push(*id),
-            PaneNode::Split { first, second, .. } => {
-                first.collect_leaves(out);
-                second.collect_leaves(out);
-            }
-        }
     }
 
     fn collect_rects(&self, rect: Rect, out: &mut Vec<(PaneId, Rect)>) {
@@ -278,13 +280,23 @@ mod tests {
         assert!(root.split(PaneId(1), SplitAxis::Horizontal, SplitId(10), PaneId(2)));
         assert!(root.split(PaneId(2), SplitAxis::Vertical, SplitId(11), PaneId(3)));
         assert!(root.set_ratio(SplitId(10), 0.7));
-        assert_eq!(root.leaves(), vec![PaneId(1), PaneId(2), PaneId(3)]);
+        assert_eq!(root.leaf_count(), 3);
+        assert!(root.contains(PaneId(2)));
+        assert!(!root.contains(PaneId(99)));
+        assert_eq!(root.first_leaf(), PaneId(1));
+
+        let collect = |node: &PaneNode| {
+            let mut visited = Vec::new();
+            node.for_each_leaf(&mut |id| visited.push(id));
+            visited
+        };
+        assert_eq!(collect(&root), vec![PaneId(1), PaneId(2), PaneId(3)]);
 
         let root = root.remove(PaneId(2)).expect("still has 2 panes");
-        assert_eq!(root.leaves(), vec![PaneId(1), PaneId(3)]);
+        assert_eq!(collect(&root), vec![PaneId(1), PaneId(3)]);
 
         let root = root.remove(PaneId(1)).expect("still has 1 pane");
-        assert_eq!(root.leaves(), vec![PaneId(3)]);
+        assert_eq!(collect(&root), vec![PaneId(3)]);
 
         assert!(root.remove(PaneId(3)).is_none());
     }

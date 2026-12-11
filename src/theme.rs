@@ -1,5 +1,7 @@
 //! Built-in color themes and ANSI/256/RGB color resolver.
 
+use std::sync::OnceLock;
+
 use gpui::{Hsla, rgb};
 
 /// Color value stored in a terminal cell snapshot.
@@ -210,23 +212,13 @@ impl Theme {
         rgb(self.selection_bg).into()
     }
 
-    pub fn resolve_fg(&self, color: TermColor) -> Hsla {
+    fn resolve_rgb(&self, color: TermColor) -> u32 {
         match color {
-            TermColor::DefaultFg => self.fg_hsla(),
-            TermColor::DefaultBg => self.bg_hsla(),
-            TermColor::Ansi(code) if code < 16 => rgb(self.ansi[usize::from(code)]).into(),
-            TermColor::Ansi(code) => rgb(xterm_256_hex(code)).into(),
-            TermColor::Rgb(r, g, b) => rgb_hex(r, g, b),
-        }
-    }
-
-    pub fn resolve_bg(&self, color: TermColor) -> Hsla {
-        match color {
-            TermColor::DefaultBg => self.bg_hsla(),
-            TermColor::DefaultFg => self.fg_hsla(),
-            TermColor::Ansi(code) if code < 16 => rgb(self.ansi[usize::from(code)]).into(),
-            TermColor::Ansi(code) => rgb(xterm_256_hex(code)).into(),
-            TermColor::Rgb(r, g, b) => rgb_hex(r, g, b),
+            TermColor::DefaultFg => self.fg,
+            TermColor::DefaultBg => self.bg,
+            TermColor::Ansi(code) if code < 16 => self.ansi[usize::from(code)],
+            TermColor::Ansi(code) => xterm_256_hex(code),
+            TermColor::Rgb(r, g, b) => pack_rgb(r, g, b),
         }
     }
 
@@ -237,26 +229,62 @@ impl Theme {
         fg: TermColor,
         bg: Option<TermColor>,
     ) -> (Hsla, Option<Hsla>) {
-        let raw_fg = self.resolve_fg(fg);
-        let bg_hsla = bg.map(|c| self.resolve_bg(c));
-        let against = bg_hsla.unwrap_or_else(|| self.bg_hsla());
-        let safe_fg = ensure_contrast(raw_fg, against);
-        (safe_fg, bg_hsla)
+        // Fast path: all built-in themes guarantee high contrast (> 10:1) for default fg on default bg.
+        if fg == TermColor::DefaultFg && bg.is_none() {
+            return (self.fg_hsla(), None);
+        }
+        let fg_rgb = self.resolve_rgb(fg);
+        let bg_rgb = bg.map(|c| self.resolve_rgb(c));
+        let against_rgb = bg_rgb.unwrap_or(self.bg);
+        let safe_fg_rgb = ensure_contrast_rgb(fg_rgb, against_rgb);
+        (rgb(safe_fg_rgb).into(), bg_rgb.map(|c| rgb(c).into()))
     }
 }
 
 const MIN_CONTRAST_RATIO: f32 = 4.5;
 
-fn ensure_contrast(fg: Hsla, bg: Hsla) -> Hsla {
-    let fg_rgb = fg.to_rgb();
-    let bg_rgb = bg.to_rgb();
-    let bg_lum = rel_luminance(bg_rgb.r, bg_rgb.g, bg_rgb.b);
-    let fg_lum = rel_luminance(fg_rgb.r, fg_rgb.g, fg_rgb.b);
+fn srgb_lut() -> &'static [f32; 256] {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = [0.0f32; 256];
+        for (i, slot) in table.iter_mut().enumerate() {
+            let c = i as f32 / 255.0;
+            *slot = if c <= 0.03928 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            };
+        }
+        table
+    })
+}
+
+#[inline]
+fn unpack_rgb(hex: u32) -> (u8, u8, u8) {
+    (((hex >> 16) & 0xFF) as u8, ((hex >> 8) & 0xFF) as u8, (hex & 0xFF) as u8)
+}
+
+#[inline]
+fn pack_rgb(r: u8, g: u8, b: u8) -> u32 {
+    (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)
+}
+
+#[inline]
+fn rel_luminance_u8(r: u8, g: u8, b: u8) -> f32 {
+    let lut = srgb_lut();
+    0.2126 * lut[usize::from(r)] + 0.7152 * lut[usize::from(g)] + 0.0722 * lut[usize::from(b)]
+}
+
+fn ensure_contrast_rgb(fg_hex: u32, bg_hex: u32) -> u32 {
+    let (fr, fg, fb) = unpack_rgb(fg_hex);
+    let (br, bg, bb) = unpack_rgb(bg_hex);
+    let bg_lum = rel_luminance_u8(br, bg, bb);
+    let fg_lum = rel_luminance_u8(fr, fg, fb);
     if contrast_ratio(fg_lum, bg_lum) >= MIN_CONTRAST_RATIO {
-        return fg;
+        return fg_hex;
     }
 
-    let (mut r, mut g, mut b) = (fg_rgb.r, fg_rgb.g, fg_rgb.b);
+    let (mut r, mut g, mut b) = (f32::from(fr) / 255.0, f32::from(fg) / 255.0, f32::from(fb) / 255.0);
     let lighten = bg_lum <= 0.179;
     for _ in 0..18 {
         if lighten {
@@ -268,27 +296,13 @@ fn ensure_contrast(fg: Hsla, bg: Hsla) -> Hsla {
             g *= 0.68;
             b *= 0.68;
         }
-        let lum = rel_luminance(r, g, b);
+        let (ur, ug, ub) = (to_u8(r), to_u8(g), to_u8(b));
+        let lum = rel_luminance_u8(ur, ug, ub);
         if contrast_ratio(lum, bg_lum) >= MIN_CONTRAST_RATIO {
-            return rgb_hex(to_u8(r), to_u8(g), to_u8(b));
+            return pack_rgb(ur, ug, ub);
         }
     }
-    if lighten {
-        rgb(0xFFFFFF).into()
-    } else {
-        rgb(0x11111B).into()
-    }
-}
-
-fn rel_luminance(r: f32, g: f32, b: f32) -> f32 {
-    let lin = |c: f32| {
-        if c <= 0.03928 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+    if lighten { 0xFFFFFF } else { 0x11111B }
 }
 
 fn contrast_ratio(l1: f32, l2: f32) -> f32 {
@@ -298,29 +312,6 @@ fn contrast_ratio(l1: f32, l2: f32) -> f32 {
 
 fn to_u8(c: f32) -> u8 {
     (c.clamp(0.0, 1.0) * 255.0).round() as u8
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn enforces_wcag_contrast_for_blue_on_green_ls_colors() {
-        let mocha = THEMES[0];
-        let (fg, bg) = mocha.resolve_span_colors(TermColor::Ansi(4), Some(TermColor::Ansi(2)));
-        let fg_rgb = fg.to_rgb();
-        let bg_rgb = bg.expect("bg").to_rgb();
-        let ratio = contrast_ratio(
-            rel_luminance(fg_rgb.r, fg_rgb.g, fg_rgb.b),
-            rel_luminance(bg_rgb.r, bg_rgb.g, bg_rgb.b),
-        );
-        assert!(ratio >= MIN_CONTRAST_RATIO, "expected >= 4.5, got {ratio}");
-    }
-}
-
-fn rgb_hex(r: u8, g: u8, b: u8) -> Hsla {
-    let hex = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
-    rgb(hex).into()
 }
 
 fn xterm_256_hex(code: u8) -> u32 {
@@ -337,4 +328,39 @@ fn xterm_256_hex(code: u8) -> u32 {
     }
     let gray = 8 + u32::from(code - 232) * 10;
     (gray << 16) | (gray << 8) | gray
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enforces_wcag_contrast_for_blue_on_green_ls_colors() {
+        let mocha = THEMES[0];
+        let (fg, bg) = mocha.resolve_span_colors(TermColor::Ansi(4), Some(TermColor::Ansi(2)));
+        let fg_rgb = fg.to_rgb();
+        let bg_rgb = bg.expect("bg").to_rgb();
+        let ratio = contrast_ratio(
+            rel_luminance_u8(to_u8(fg_rgb.r), to_u8(fg_rgb.g), to_u8(fg_rgb.b)),
+            rel_luminance_u8(to_u8(bg_rgb.r), to_u8(bg_rgb.g), to_u8(bg_rgb.b)),
+        );
+        assert!(ratio >= MIN_CONTRAST_RATIO, "expected >= 4.5, got {ratio}");
+    }
+
+    #[test]
+    fn all_builtin_themes_pass_default_fg_on_bg_contrast() {
+        for theme in THEMES {
+            let (fr, fg, fb) = unpack_rgb(theme.fg);
+            let (br, bg, bb) = unpack_rgb(theme.bg);
+            let ratio = contrast_ratio(
+                rel_luminance_u8(fr, fg, fb),
+                rel_luminance_u8(br, bg, bb),
+            );
+            assert!(
+                ratio >= MIN_CONTRAST_RATIO,
+                "theme {} default fg/bg contrast too low: {ratio}",
+                theme.id
+            );
+        }
+    }
 }

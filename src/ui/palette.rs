@@ -6,16 +6,19 @@ use gpui::{
 };
 
 use crate::app::{EddaApp, TITLEBAR_HEIGHT};
+use crate::config::KeybindingsConfig;
 use crate::pane::SplitAxis;
 use crate::theme::{THEMES, Theme};
-use crate::ui::shortcut_badge;
+use crate::ui::{format_shortcut, shortcut_badge};
 
 const MAX_VISIBLE_ROWS: usize = 9;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct PaletteState {
     pub query: String,
     pub selected: usize,
+    entries: Vec<PaletteEntry>,
+    filtered: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -38,106 +41,174 @@ pub enum PaletteAction {
     SetTheme(usize),
 }
 
+#[derive(Debug, Clone)]
 pub struct PaletteEntry {
-    pub label: String,
-    pub hint: &'static str,
+    pub label: SharedString,
+    pub hint: SharedString,
+    search_key: String,
     pub action: PaletteAction,
 }
 
-pub fn filtered_entries(query: &str) -> Vec<PaletteEntry> {
-    let mut all = vec![
-        PaletteEntry {
-            label: "Nueva pestaña".to_owned(),
-            hint: "Ctrl+Shift+T",
-            action: PaletteAction::NewTab,
-        },
-        PaletteEntry {
-            label: "Nueva ventana".to_owned(),
-            hint: "Ctrl+Shift+N",
-            action: PaletteAction::NewWindow,
-        },
-        PaletteEntry {
-            label: "Dividir a la derecha".to_owned(),
-            hint: "Ctrl+Shift+O",
-            action: PaletteAction::SplitRight,
-        },
-        PaletteEntry {
-            label: "Dividir abajo".to_owned(),
-            hint: "Ctrl+Shift+E",
-            action: PaletteAction::SplitDown,
-        },
-        PaletteEntry {
-            label: "Zoom / Restaurar panel".to_owned(),
-            hint: "Ctrl+Shift+Z",
-            action: PaletteAction::ToggleZoom,
-        },
-        PaletteEntry {
-            label: "Broadcast (grupo / splits)".to_owned(),
-            hint: "Ctrl+Shift+B",
-            action: PaletteAction::ToggleBroadcast,
-        },
-        PaletteEntry {
-            label: "Broadcast a toda la ventana".to_owned(),
-            hint: "",
-            action: PaletteAction::ToggleBroadcastAll,
-        },
-        PaletteEntry {
-            label: "Copiar para LLM (Secret Shield)".to_owned(),
-            hint: "Ctrl+Shift+Y",
-            action: PaletteAction::CopyForLlm,
-        },
-        PaletteEntry {
-            label: "Pegar redactado (Secret Shield)".to_owned(),
-            hint: "Ctrl+Alt+V",
-            action: PaletteAction::PasteRedacted,
-        },
-        PaletteEntry {
-            label: "Ir a pestaña esperando (Agent Radar)".to_owned(),
-            hint: "Ctrl+Shift+Space",
-            action: PaletteAction::JumpAttention,
-        },
-        PaletteEntry {
-            label: "Buscar en scrollback".to_owned(),
-            hint: "Ctrl+Shift+F",
-            action: PaletteAction::OpenSearch,
-        },
-        PaletteEntry {
-            label: "Limpiar terminal".to_owned(),
-            hint: "",
-            action: PaletteAction::ClearTerminal,
-        },
-        PaletteEntry {
-            label: "Mover pestaña a la izquierda".to_owned(),
-            hint: "Ctrl+Shift+PgUp",
-            action: PaletteAction::MoveTabLeft,
-        },
-        PaletteEntry {
-            label: "Mover pestaña a la derecha".to_owned(),
-            hint: "Ctrl+Shift+PgDn",
-            action: PaletteAction::MoveTabRight,
-        },
-        PaletteEntry {
-            label: "Recargar configuración".to_owned(),
-            hint: "Ctrl+Shift+,",
-            action: PaletteAction::ReloadConfig,
-        },
-    ];
+impl PaletteEntry {
+    fn new(label: impl Into<String>, hint: impl Into<String>, action: PaletteAction) -> Self {
+        let label = label.into();
+        let hint = hint.into();
+        let mut search_key = String::with_capacity(label.len() + hint.len() + 1);
+        search_key.push_str(&label.to_lowercase());
+        search_key.push('\0');
+        search_key.push_str(&hint.to_lowercase());
+        Self {
+            label: SharedString::from(label),
+            hint: SharedString::from(hint),
+            search_key,
+            action,
+        }
+    }
+}
 
-    for (idx, theme) in THEMES.iter().enumerate() {
-        all.push(PaletteEntry {
-            label: format!("Tema: {}", theme.label),
-            hint: theme.id,
-            action: PaletteAction::SetTheme(idx),
-        });
+impl PaletteState {
+    pub fn new(kb: &KeybindingsConfig) -> Self {
+        let mut entries = Vec::with_capacity(15 + THEMES.len());
+        entries.extend([
+            PaletteEntry::new(
+                "Nueva pestaña",
+                format_shortcut(&kb.new_tab),
+                PaletteAction::NewTab,
+            ),
+            PaletteEntry::new(
+                "Nueva ventana",
+                format_shortcut(&kb.new_window),
+                PaletteAction::NewWindow,
+            ),
+            PaletteEntry::new(
+                "Dividir a la derecha",
+                format_shortcut(&kb.split_right),
+                PaletteAction::SplitRight,
+            ),
+            PaletteEntry::new(
+                "Dividir abajo",
+                format_shortcut(&kb.split_down),
+                PaletteAction::SplitDown,
+            ),
+            PaletteEntry::new(
+                "Zoom / Restaurar panel",
+                format_shortcut(&kb.toggle_zoom),
+                PaletteAction::ToggleZoom,
+            ),
+            PaletteEntry::new(
+                "Broadcast (grupo / splits)",
+                format_shortcut(&kb.toggle_broadcast),
+                PaletteAction::ToggleBroadcast,
+            ),
+            PaletteEntry::new(
+                "Broadcast a toda la ventana",
+                "",
+                PaletteAction::ToggleBroadcastAll,
+            ),
+            PaletteEntry::new(
+                "Copiar para LLM (Secret Shield)",
+                format_shortcut(&kb.copy_for_llm),
+                PaletteAction::CopyForLlm,
+            ),
+            PaletteEntry::new(
+                "Pegar redactado (Secret Shield)",
+                format_shortcut(&kb.paste_redacted),
+                PaletteAction::PasteRedacted,
+            ),
+            PaletteEntry::new(
+                "Ir a pestaña esperando (Agent Radar)",
+                format_shortcut(&kb.jump_attention),
+                PaletteAction::JumpAttention,
+            ),
+            PaletteEntry::new(
+                "Buscar en scrollback",
+                format_shortcut(&kb.search),
+                PaletteAction::OpenSearch,
+            ),
+            PaletteEntry::new("Limpiar terminal", "", PaletteAction::ClearTerminal),
+            PaletteEntry::new(
+                "Mover pestaña a la izquierda",
+                "Ctrl+Shift+PgUp",
+                PaletteAction::MoveTabLeft,
+            ),
+            PaletteEntry::new(
+                "Mover pestaña a la derecha",
+                "Ctrl+Shift+PgDn",
+                PaletteAction::MoveTabRight,
+            ),
+            PaletteEntry::new(
+                "Recargar configuración",
+                format_shortcut(&kb.reload_config),
+                PaletteAction::ReloadConfig,
+            ),
+        ]);
+
+        for (idx, theme) in THEMES.iter().enumerate() {
+            entries.push(PaletteEntry::new(
+                format!("Tema: {}", theme.label),
+                theme.id,
+                PaletteAction::SetTheme(idx),
+            ));
+        }
+
+        let filtered = (0..entries.len()).collect();
+        Self {
+            query: String::new(),
+            selected: 0,
+            entries,
+            filtered,
+        }
     }
 
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
-        return all;
+    pub fn push_query(&mut self, text: &str) {
+        self.query.push_str(text);
+        self.refilter();
     }
-    all.into_iter()
-        .filter(|e| e.label.to_lowercase().contains(&q) || e.hint.to_lowercase().contains(&q))
-        .collect()
+
+    pub fn pop_query(&mut self) {
+        self.query.pop();
+        self.refilter();
+    }
+
+    fn refilter(&mut self) {
+        self.filtered.clear();
+        let q = self.query.trim().to_lowercase();
+        if q.is_empty() {
+            self.filtered.extend(0..self.entries.len());
+        } else {
+            for (idx, entry) in self.entries.iter().enumerate() {
+                if entry.search_key.contains(&q) {
+                    self.filtered.push(idx);
+                }
+            }
+        }
+        self.selected = 0;
+    }
+
+    pub fn move_selection(&mut self, delta: isize, wrap: bool) -> bool {
+        let count = self.filtered.len();
+        if count == 0 || delta == 0 {
+            return false;
+        }
+        let next = if wrap {
+            (self.selected as isize + delta).rem_euclid(count as isize) as usize
+        } else {
+            (self.selected as isize + delta).clamp(0, (count - 1) as isize) as usize
+        };
+        if next != self.selected {
+            self.selected = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn selected_action(&self) -> Option<PaletteAction> {
+        let idx = *self
+            .filtered
+            .get(self.selected.min(self.filtered.len().saturating_sub(1)))?;
+        self.entries.get(idx).map(|e| e.action)
+    }
 }
 
 pub fn execute_action(
@@ -148,11 +219,10 @@ pub fn execute_action(
 ) {
     match action {
         PaletteAction::NewTab => {
-            app.new_tab();
-            cx.notify();
+            app.new_tab(window, cx);
         }
         PaletteAction::NewWindow => {
-            cx.defer(|cx| crate::open_window(cx));
+            cx.defer(crate::open_window);
         }
         PaletteAction::SplitRight => {
             app.split_active(SplitAxis::Horizontal, window, cx);
@@ -164,12 +234,10 @@ pub fn execute_action(
             app.toggle_zoom(window, cx);
         }
         PaletteAction::ToggleBroadcast => {
-            app.toggle_broadcast();
-            cx.notify();
+            app.toggle_broadcast(cx);
         }
         PaletteAction::ToggleBroadcastAll => {
-            app.toggle_broadcast_all();
-            cx.notify();
+            app.toggle_broadcast_all(cx);
         }
         PaletteAction::JumpAttention => {
             app.jump_to_next_attention(window, cx);
@@ -178,7 +246,7 @@ pub fn execute_action(
             app.copy_for_llm(cx);
         }
         PaletteAction::PasteRedacted => {
-            if let Some(id) = app.active_pane_id_pub() {
+            if let Some(id) = app.active_pane_id() {
                 app.paste_redacted(id, cx);
             }
         }
@@ -186,13 +254,12 @@ pub fn execute_action(
             app.open_search(cx);
         }
         PaletteAction::ClearTerminal => {
-            if let Some(id) = app.active_pane_id_pub() {
+            if let Some(id) = app.active_pane_id() {
                 app.clear_pane(id);
             }
         }
         PaletteAction::ReloadConfig => {
-            app.reload_config_pub(cx);
-            cx.notify();
+            app.reload_config(window, cx);
         }
         PaletteAction::MoveTabLeft => {
             app.move_active_tab(-1, cx);
@@ -212,8 +279,7 @@ pub fn render(
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> impl IntoElement {
-    let entries = filtered_entries(&state.query);
-    let total = entries.len();
+    let total = state.filtered.len();
     let selected = state.selected.min(total.saturating_sub(1));
     let mono_font: SharedString = app.config.font.family.clone().into();
 
@@ -233,12 +299,12 @@ pub fn render(
 
     let mut list = div().flex().flex_col().gap(px(2.0)).overflow_hidden();
 
-    for (idx, entry) in entries
-        .into_iter()
+    for (vis_idx, &entry_idx) in state.filtered[window_start..window_end]
+        .iter()
         .enumerate()
-        .skip(window_start)
-        .take(window_end - window_start)
     {
+        let idx = window_start + vis_idx;
+        let entry = &state.entries[entry_idx];
         let is_sel = idx == selected;
         let action = entry.action;
         let mut row = div()
@@ -275,10 +341,10 @@ pub fn render(
                     window.focus(&this.focus, cx);
                 }),
             )
-            .child(SharedString::from(entry.label));
+            .child(entry.label.clone());
 
         if !entry.hint.is_empty() {
-            row = row.child(shortcut_badge(entry.hint, mono_font.clone(), true, t));
+            row = row.child(shortcut_badge(entry.hint.clone(), mono_font.clone(), true, t));
         }
 
         list = list.child(row);
@@ -326,13 +392,9 @@ pub fn render(
             };
             if delta != 0
                 && let Some(st) = this.palette.as_mut()
+                && st.move_selection(delta, false)
             {
-                let total = filtered_entries(&st.query).len();
-                if total > 0 {
-                    st.selected =
-                        (st.selected as isize + delta).clamp(0, (total - 1) as isize) as usize;
-                    cx.notify();
-                }
+                cx.notify();
             }
         }))
         .child(
@@ -383,4 +445,32 @@ pub fn render(
             }),
         )
         .child(modal)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn palette_uses_dynamic_keybindings_and_caches_filter() {
+        let kb = KeybindingsConfig {
+            new_tab: "alt+t".to_owned(),
+            ..Default::default()
+        };
+        let mut st = PaletteState::new(&kb);
+        assert!(st.entries.iter().any(|e| e.hint.as_ref() == "Alt+T"));
+
+        st.push_query("alt+t");
+        assert_eq!(st.filtered.len(), 1);
+        assert!(matches!(st.selected_action(), Some(PaletteAction::NewTab)));
+
+        st.pop_query();
+        st.pop_query();
+        st.pop_query();
+        st.pop_query();
+        st.pop_query();
+        assert_eq!(st.filtered.len(), st.entries.len());
+        assert!(st.move_selection(-1, true));
+        assert_eq!(st.selected, st.entries.len() - 1);
+    }
 }

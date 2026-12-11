@@ -1,13 +1,26 @@
 //! LLM-friendly clipboard formatter and Secret Shield automatic redaction.
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::OnceLock;
 
-use regex::Regex;
+use regex::{Captures, Regex, Replacer};
 
 struct SecretRule {
     regex: Regex,
     replacement: &'static str,
+}
+
+struct CountingReplacer<'a> {
+    replacement: &'a str,
+    count: &'a mut usize,
+}
+
+impl Replacer for CountingReplacer<'_> {
+    fn replace_append(&mut self, caps: &Captures<'_>, dst: &mut String) {
+        *self.count += 1;
+        self.replacement.replace_append(caps, dst);
+    }
 }
 
 fn secret_rules() -> &'static [SecretRule] {
@@ -67,21 +80,24 @@ fn secret_rules() -> &'static [SecretRule] {
 /// Redacts common API keys, tokens, JWTs, DB passwords, and secret env vars.
 /// Returns `(redacted_text, total_redactions)`.
 pub fn redact_secrets(input: &str) -> (String, usize) {
-    let mut current = input.to_owned();
+    let mut current = Cow::Borrowed(input);
     let mut count = 0usize;
 
     for rule in secret_rules() {
-        let matches = rule.regex.find_iter(&current).count();
-        if matches > 0 {
-            count += matches;
-            current = rule
-                .regex
-                .replace_all(&current, rule.replacement)
-                .into_owned();
+        let before = count;
+        let replaced = rule.regex.replace_all(
+            &current,
+            CountingReplacer {
+                replacement: rule.replacement,
+                count: &mut count,
+            },
+        );
+        if count > before {
+            current = Cow::Owned(replaced.into_owned());
         }
     }
 
-    (current, count)
+    (current.into_owned(), count)
 }
 
 /// Formats terminal output into a clean, redacted Markdown code block ready to paste into an LLM.

@@ -42,28 +42,36 @@ impl TextSelection {
 
     /// Extracts the plain text covered by this selection from `snap`.
     pub fn extract_text(self, snap: &TermSnapshot) -> Option<String> {
-        if !self.is_non_empty() {
+        if !self.is_non_empty() || snap.lines.is_empty() {
             return None;
         }
         let ((sr, sc), (er, ec)) = self.ordered();
-        let mut out = Vec::new();
-        for row in sr..=er.min(snap.lines.len().saturating_sub(1)) {
-            let line_str = snap.lines[row].plain_text();
-            let mut row_out = String::new();
-            let mut col = 0usize;
-            for ch in line_str.chars() {
-                let w = ch.width().unwrap_or(1);
-                let in_start = row > sr || col >= sc;
-                let in_end = row < er || col < ec;
-                if in_start && in_end {
-                    row_out.push(ch);
-                }
-                col += w;
-            }
-            out.push(row_out.trim_end().to_owned());
+        if sr >= snap.lines.len() {
+            return None;
         }
-        let joined = out.join("\n");
-        (!joined.is_empty()).then_some(joined)
+        let last_row = er.min(snap.lines.len() - 1);
+        let mut out = String::new();
+        for (row, line) in snap.lines.iter().enumerate().take(last_row + 1).skip(sr) {
+            if row > sr {
+                out.push('\n');
+            }
+            let row_start = out.len();
+            let mut col = 0usize;
+            for span in &line.spans {
+                for ch in span.text.chars() {
+                    let w = ch.width().unwrap_or(1);
+                    let in_start = row > sr || col >= sc;
+                    let in_end = row < er || col < ec;
+                    if in_start && in_end {
+                        out.push(ch);
+                    }
+                    col += w;
+                }
+            }
+            let trimmed_len = out[row_start..].trim_end().len();
+            out.truncate(row_start + trimmed_len);
+        }
+        (!out.is_empty()).then_some(out)
     }
 }
 
@@ -72,39 +80,91 @@ pub fn word_bounds_at(line: &str, target_col: usize) -> Option<(usize, usize)> {
     let mut chars = Vec::new();
     let mut col = 0usize;
     for ch in line.chars() {
-        chars.push((col, ch));
-        col += ch.width().unwrap_or(1);
+        let w = ch.width().unwrap_or(1);
+        chars.push((col, w, ch));
+        col += w;
     }
     if chars.is_empty() {
         return None;
     }
     let idx = chars
         .iter()
-        .position(|(c, _)| *c >= target_col)
+        .position(|&(c, w, _)| c + w > target_col)
         .unwrap_or(chars.len() - 1);
     let is_word = |ch: char| !ch.is_whitespace();
-    if !is_word(chars[idx].1) {
+    if !is_word(chars[idx].2) {
         return None;
     }
     let mut start = idx;
-    while start > 0 && is_word(chars[start - 1].1) {
+    while start > 0 && is_word(chars[start - 1].2) {
         start -= 1;
     }
     let mut end = idx;
-    while end + 1 < chars.len() && is_word(chars[end + 1].1) {
+    while end + 1 < chars.len() && is_word(chars[end + 1].2) {
         end += 1;
     }
-    let end_width = chars[end].1.width().unwrap_or(1);
-    Some((chars[start].0, chars[end].0 + end_width))
+    Some((chars[start].0, chars[end].0 + chars[end].1))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pty::{TermLine, TermSpan};
+    use crate::theme::TermColor;
+
+    fn snap_with_lines(rows: &[&str]) -> TermSnapshot {
+        TermSnapshot {
+            title: String::new(),
+            cursor_col: 0,
+            cursor_row: 0,
+            cursor_visible: false,
+            display_offset: 0,
+            history_size: 0,
+            viewport_top_abs: 0,
+            exited: false,
+            lines: rows
+                .iter()
+                .map(|s| TermLine {
+                    spans: vec![TermSpan {
+                        text: (*s).to_owned(),
+                        fg: TermColor::DefaultFg,
+                        bg: None,
+                        bold: false,
+                        italic: false,
+                        underline: false,
+                    }],
+                })
+                .collect(),
+            images: Vec::new(),
+        }
+    }
 
     #[test]
     fn word_bounds_finds_non_whitespace_span() {
         assert_eq!(word_bounds_at("cargo build --release", 7), Some((6, 11)));
         assert_eq!(word_bounds_at("cargo build", 5), None);
+        // Second cell of wide CJK character still selects the word.
+        assert_eq!(word_bounds_at("a中b x", 2), Some((0, 4)));
+    }
+
+    #[test]
+    fn extract_text_handles_empty_and_multiline_selections() {
+        let empty = snap_with_lines(&[]);
+        let sel = TextSelection {
+            pane_id: PaneId(1),
+            anchor: (0, 0),
+            head: (0, 5),
+            dragging: false,
+        };
+        assert_eq!(sel.extract_text(&empty), None);
+
+        let snap = snap_with_lines(&["hello world   ", "second line"]);
+        let multi = TextSelection {
+            pane_id: PaneId(1),
+            anchor: (0, 6),
+            head: (1, 6),
+            dragging: false,
+        };
+        assert_eq!(multi.extract_text(&snap).as_deref(), Some("world\nsecond"));
     }
 }

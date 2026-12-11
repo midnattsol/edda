@@ -227,6 +227,11 @@ fn render_terminal_pane(
         .line_height(px(line_h));
 
     if let Some(snap) = snap {
+        let mut match_cursor = if search_matches.is_empty() {
+            0
+        } else {
+            search_matches.partition_point(|m| m.abs_row < snap.viewport_top_abs)
+        };
         for (row_idx, line) in snap.lines.iter().enumerate() {
             let cursor_col = if snap.cursor_visible && is_focused && row_idx == snap.cursor_row {
                 Some(snap.cursor_col)
@@ -235,13 +240,27 @@ fn render_terminal_pane(
             };
             let sel_range = active_sel.and_then(|s| s.row_range(row_idx));
             let abs_row = snap.viewport_top_abs + row_idx as i64;
+            while match_cursor < search_matches.len()
+                && search_matches[match_cursor].abs_row < abs_row
+            {
+                match_cursor += 1;
+            }
+            let row_match_start = match_cursor;
+            while match_cursor < search_matches.len()
+                && search_matches[match_cursor].abs_row == abs_row
+            {
+                match_cursor += 1;
+            }
+            let row_matches = &search_matches[row_match_start..match_cursor];
+            let row_active_match = active_match
+                .filter(|m| m.abs_row == abs_row)
+                .map(|m| (m.start_col, m.end_col));
             lines_col = lines_col.child(render_term_line(
                 line,
                 cursor_col,
                 sel_range,
-                abs_row,
-                search_matches,
-                active_match,
+                row_matches,
+                row_active_match,
                 line_h,
                 t,
             ));
@@ -285,34 +304,19 @@ fn render_terminal_pane(
                 this.focus_pane(pane_id, window, cx);
                 if let Some((row, col)) = this.point_to_cell(pane_id, event.position) {
                     // Ctrl + Left-click opens URL / OSC 8 hyperlink
-                    if event.modifiers.control {
-                        if let Some(url) = this
+                    if event.modifiers.control
+                        && let Some(url) = this
                             .panes
                             .get(&pane_id)
                             .and_then(|s| s.url_at(row, col))
-                        {
-                            open_external_url(&url);
-                            return;
-                        }
+                    {
+                        open_external_url(&url);
+                        return;
                     }
 
                     // Forward mouse clicks to TUI apps (nvim, btop, yazi) unless Shift is held to select text
-                    if !event.modifiers.shift
-                        && let Some(session) = this.panes.get(&pane_id)
-                        && session.mouse_reporting_active()
-                    {
+                    if try_forward_tui_mouse_down(this, pane_id, 0, row, col, event) {
                         this.selection = None;
-                        this.tui_mouse_down = Some((pane_id, 0));
-                        session.send_mouse_event(
-                            0,
-                            col,
-                            row,
-                            true,
-                            false,
-                            event.modifiers.shift,
-                            event.modifiers.alt,
-                            event.modifiers.control,
-                        );
                         return;
                     }
 
@@ -353,22 +357,9 @@ fn render_terminal_pane(
             MouseButton::Right,
             cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                 this.focus_pane(pane_id, window, cx);
-                if !event.modifiers.shift
-                    && let Some(session) = this.panes.get(&pane_id)
-                    && session.mouse_reporting_active()
-                    && let Some((row, col)) = this.point_to_cell(pane_id, event.position)
+                if let Some((row, col)) = this.point_to_cell(pane_id, event.position)
+                    && try_forward_tui_mouse_down(this, pane_id, 2, row, col, event)
                 {
-                    this.tui_mouse_down = Some((pane_id, 2));
-                    session.send_mouse_event(
-                        2,
-                        col,
-                        row,
-                        true,
-                        false,
-                        event.modifiers.shift,
-                        event.modifiers.alt,
-                        event.modifiers.control,
-                    );
                     return;
                 }
                 this.context_menu = Some(ContextMenuState {
@@ -383,22 +374,9 @@ fn render_terminal_pane(
             cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                 this.context_menu = None;
                 this.focus_pane(pane_id, window, cx);
-                if !event.modifiers.shift
-                    && let Some(session) = this.panes.get(&pane_id)
-                    && session.mouse_reporting_active()
-                    && let Some((row, col)) = this.point_to_cell(pane_id, event.position)
+                if let Some((row, col)) = this.point_to_cell(pane_id, event.position)
+                    && try_forward_tui_mouse_down(this, pane_id, 1, row, col, event)
                 {
-                    this.tui_mouse_down = Some((pane_id, 1));
-                    session.send_mouse_event(
-                        1,
-                        col,
-                        row,
-                        true,
-                        false,
-                        event.modifiers.shift,
-                        event.modifiers.alt,
-                        event.modifiers.control,
-                    );
                     return;
                 }
                 this.paste_primary(pane_id, cx);
@@ -547,6 +525,37 @@ fn render_terminal_pane(
     pane
 }
 
+fn try_forward_tui_mouse_down(
+    app: &mut EddaApp,
+    pane_id: PaneId,
+    button: u8,
+    row: usize,
+    col: usize,
+    event: &MouseDownEvent,
+) -> bool {
+    if event.modifiers.shift {
+        return false;
+    }
+    let Some(session) = app.panes.get(&pane_id) else {
+        return false;
+    };
+    if !session.mouse_reporting_active() {
+        return false;
+    }
+    app.tui_mouse_down = Some((pane_id, button));
+    session.send_mouse_event(
+        button,
+        col,
+        row,
+        true,
+        false,
+        event.modifiers.shift,
+        event.modifiers.alt,
+        event.modifiers.control,
+    );
+    true
+}
+
 fn open_external_url(url: &str) {
     #[cfg(target_os = "linux")]
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
@@ -572,22 +581,26 @@ fn push_merged_highlight(
     highlights.push((range, style));
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_term_line(
     line: &TermLine,
     cursor_col: Option<usize>,
     sel_range: Option<(usize, usize)>,
-    abs_row: i64,
-    search_matches: &[SearchMatch],
-    active_match: Option<SearchMatch>,
+    row_matches: &[SearchMatch],
+    row_active_match: Option<(usize, usize)>,
     line_h: f32,
     t: Theme,
 ) -> Div {
-    let mut text = String::new();
-    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    if line.spans.is_empty() && cursor_col.is_none() {
+        return div().h(px(line_h)).w_full().flex_shrink_0();
+    }
+
+    let text_cap: usize = line.spans.iter().map(|s| s.text.len()).sum();
+    let mut text = String::with_capacity(text_cap);
+    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::with_capacity(line.spans.len());
     let mut current_col = 0usize;
-    let has_row_match = search_matches.iter().any(|m| m.abs_row == abs_row);
+    let has_row_match = !row_matches.is_empty();
     let needs_per_char = cursor_col.is_some() || sel_range.is_some() || has_row_match;
+    let mut row_match_idx = 0usize;
 
     for span in &line.spans {
         let (fg, bg) = t.resolve_span_colors(span.fg, span.bg);
@@ -613,16 +626,17 @@ fn render_term_line(
                 let is_cursor = cursor_col == Some(current_col);
                 let is_selected =
                     sel_range.is_some_and(|(sc, ec)| current_col >= sc && current_col < ec);
-                let is_active_match = active_match.is_some_and(|m| {
-                    m.abs_row == abs_row && current_col >= m.start_col && current_col < m.end_col
-                });
+                let is_active_match =
+                    row_active_match.is_some_and(|(sc, ec)| current_col >= sc && current_col < ec);
+                while row_match_idx < row_matches.len()
+                    && row_matches[row_match_idx].end_col <= current_col
+                {
+                    row_match_idx += 1;
+                }
                 let is_any_match = !is_active_match
-                    && has_row_match
-                    && search_matches.iter().any(|m| {
-                        m.abs_row == abs_row
-                            && current_col >= m.start_col
-                            && current_col < m.end_col
-                    });
+                    && row_matches
+                        .get(row_match_idx)
+                        .is_some_and(|m| current_col >= m.start_col && current_col < m.end_col);
 
                 let style = if is_cursor {
                     HighlightStyle {
@@ -636,13 +650,7 @@ fn render_term_line(
                         background_color: Some(t.accent_hsla()),
                         ..base_style
                     }
-                } else if is_any_match {
-                    HighlightStyle {
-                        color: Some(t.fg_hsla()),
-                        background_color: Some(t.selection_bg_hsla()),
-                        ..base_style
-                    }
-                } else if is_selected {
+                } else if is_any_match || is_selected {
                     HighlightStyle {
                         color: Some(t.fg_hsla()),
                         background_color: Some(t.selection_bg_hsla()),
@@ -659,9 +667,6 @@ fn render_term_line(
             text.push_str(&span.text);
             let end = text.len();
             push_merged_highlight(&mut highlights, start..end, base_style);
-            for ch in span.text.chars() {
-                current_col += ch.width().unwrap_or(1);
-            }
         }
     }
 

@@ -2,7 +2,7 @@
 //! inline tab rename, clipboard, shortcuts, layout).
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -19,7 +19,7 @@ use crate::pty::{PaneActivity, PtySession, TermSnapshot};
 use crate::selection::TextSelection;
 use crate::theme::{THEMES, Theme};
 use crate::ui::context_menu::ContextMenuState;
-use crate::ui::palette::{PaletteState, execute_action, filtered_entries};
+use crate::ui::palette::{PaletteState, execute_action};
 use crate::ui::search_bar::SearchState;
 
 pub const TITLEBAR_HEIGHT: f32 = 36.0;
@@ -75,6 +75,8 @@ pub struct EddaApp {
     pub broadcast: BroadcastMode,
     pane_rects: HashMap<PaneId, (f32, f32, f32, f32)>,
     split_rects: HashMap<SplitId, (f32, f32, f32, f32)>,
+    layout_version: u64,
+    last_synced_layout: Option<(u64, u32, u32)>,
     pub split_drag: Option<SplitDragState>,
     pub tui_mouse_down: Option<(PaneId, u8)>,
     pub selection: Option<TextSelection>,
@@ -136,6 +138,8 @@ impl EddaApp {
             broadcast: BroadcastMode::Off,
             pane_rects: HashMap::new(),
             split_rects: HashMap::new(),
+            layout_version: 1,
+            last_synced_layout: None,
             split_drag: None,
             tui_mouse_down: None,
             selection: None,
@@ -252,16 +256,12 @@ impl EddaApp {
         self.cell_width = measure_cell_width(&self.config.font.family, self.font_size, cx);
     }
 
-    fn active_pane_id(&self) -> Option<PaneId> {
+    fn bump_layout_version(&mut self) {
+        self.layout_version = self.layout_version.wrapping_add(1);
+    }
+
+    pub fn active_pane_id(&self) -> Option<PaneId> {
         self.tabs.get(self.active_tab).map(|t| t.focused_pane)
-    }
-
-    pub fn active_pane_id_pub(&self) -> Option<PaneId> {
-        self.active_pane_id()
-    }
-
-    pub fn reload_config_pub(&mut self, cx: &App) {
-        self.reload_config(cx);
     }
 
     pub fn set_theme_index(&mut self, idx: usize, cx: &mut Context<Self>) {
@@ -281,6 +281,7 @@ impl EddaApp {
         if target != self.active_tab {
             self.tabs.swap(self.active_tab, target);
             self.active_tab = target;
+            self.renaming_tab = None;
             cx.notify();
         }
     }
@@ -299,6 +300,7 @@ impl EddaApp {
         };
         self.tabs.insert(target, tab);
         self.active_tab = target;
+        self.renaming_tab = None;
         cx.notify();
     }
 
@@ -312,7 +314,7 @@ impl EddaApp {
 
     fn spawn_pane(
         &mut self,
-        cwd: &PathBuf,
+        cwd: &Path,
         command: Option<(&str, &[String])>,
     ) -> Option<PaneId> {
         let pane_id = PaneId(self.alloc_id());
@@ -342,11 +344,11 @@ impl EddaApp {
         }
     }
 
-    fn spawn_tab_at(&mut self, cwd: &PathBuf) {
+    fn spawn_tab_at(&mut self, cwd: &Path) {
         self.spawn_tab_with_command(cwd, None);
     }
 
-    fn spawn_tab_with_command(&mut self, cwd: &PathBuf, command: Option<(&str, &[String])>) {
+    fn spawn_tab_with_command(&mut self, cwd: &Path, command: Option<(&str, &[String])>) {
         let Some(pane_id) = self.spawn_pane(cwd, command) else {
             return;
         };
@@ -363,24 +365,31 @@ impl EddaApp {
         self.active_tab = self.tabs.len() - 1;
     }
 
-    pub fn new_tab(&mut self) {
+    pub fn new_tab(&mut self, window: &Window, cx: &mut Context<Self>) {
         let cwd = self.active_cwd();
         self.spawn_tab_at(&cwd);
+        self.commit_layout_change(window, cx);
+    }
+
+    pub fn select_tab_relative(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let len = self.tabs.len();
+        if len < 2 {
+            return;
+        }
+        let target = (self.active_tab as isize + delta).rem_euclid(len as isize) as usize;
+        self.select_tab(target, window, cx);
     }
 
     pub fn select_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         if idx < self.tabs.len() {
             self.active_tab = idx;
-            let leaves = if let Some(tab) = self.tabs.get_mut(idx) {
+            if let Some(tab) = self.tabs.get_mut(idx) {
                 tab.needs_attention = false;
-                tab.root.leaves()
-            } else {
-                Vec::new()
-            };
-            for id in leaves {
-                if let Some(session) = self.panes.get(&id) {
-                    session.acknowledge_attention();
-                }
+                tab.root.for_each_leaf(&mut |id| {
+                    if let Some(session) = self.panes.get(&id) {
+                        session.acknowledge_attention();
+                    }
+                });
             }
             self.selection = None;
             self.search = None;
@@ -479,11 +488,13 @@ impl EddaApp {
         window.focus(&self.focus, cx);
     }
 
-    /// Single centralized commit point for all layout mutations (`split_active`, `close_pane`,
-    /// `toggle_zoom`). Resizes PTYs immediately (`SIGWINCH`); if any PTY resized, defers the
-    /// repaint to the centralized `publish_ready_snapshots()` loop so the new layout and the
-    /// shell's redrawn prompt land in the exact same frame with zero blink.
+    /// Single centralized commit point for all layout mutations (`new_tab`, `select_tab`,
+    /// `split_active`, `close_pane`, `close_tab`, `toggle_zoom`, `reload_config`, `set_font_size`).
+    /// Resizes PTYs immediately (`SIGWINCH`); if any PTY resized, defers the repaint to the
+    /// centralized `publish_ready_snapshots()` loop so the new layout and the shell's redrawn
+    /// prompt land in the exact same frame with zero blink.
     pub fn commit_layout_change(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.bump_layout_version();
         if !self.sync_pane_sizes(window) {
             cx.notify();
         }
@@ -509,7 +520,7 @@ impl EddaApp {
 
     pub fn toggle_zoom(&mut self, window: &Window, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-            if tab.root.leaves().len() > 1 {
+            if matches!(tab.root, PaneNode::Split { .. }) {
                 tab.zoomed = !tab.zoomed;
             } else {
                 tab.zoomed = false;
@@ -518,9 +529,10 @@ impl EddaApp {
         self.commit_layout_change(window, cx);
     }
 
-    pub fn toggle_broadcast(&mut self) {
+    pub fn toggle_broadcast(&mut self, cx: &mut Context<Self>) {
         if self.broadcast != BroadcastMode::Off {
             self.broadcast = BroadcastMode::Off;
+            cx.notify();
             return;
         }
         if let Some(id) = self.active_pane_id()
@@ -530,14 +542,23 @@ impl EddaApp {
         } else {
             self.broadcast = BroadcastMode::Tab;
         }
+        cx.notify();
     }
 
-    pub fn toggle_broadcast_all(&mut self) {
+    pub fn toggle_broadcast_all(&mut self, cx: &mut Context<Self>) {
         self.broadcast = if self.broadcast == BroadcastMode::All {
             BroadcastMode::Off
         } else {
             BroadcastMode::All
         };
+        cx.notify();
+    }
+
+    pub fn disable_broadcast(&mut self, cx: &mut Context<Self>) {
+        if self.broadcast != BroadcastMode::Off {
+            self.broadcast = BroadcastMode::Off;
+            cx.notify();
+        }
     }
 
     pub fn set_pane_group(&mut self, pane_id: PaneId, group: Option<u8>) {
@@ -559,7 +580,7 @@ impl EddaApp {
             BroadcastMode::Tab => self
                 .tabs
                 .get(self.active_tab)
-                .is_some_and(|t| t.root.leaves().contains(&pane_id)),
+                .is_some_and(|t| t.root.contains(pane_id)),
             BroadcastMode::Group(g) => self.pane_groups.get(&pane_id) == Some(&g),
         }
     }
@@ -639,20 +660,19 @@ impl EddaApp {
         let Some(tab_idx) = self
             .tabs
             .iter()
-            .position(|t| t.root.leaves().contains(&pane_id))
+            .position(|t| t.root.contains(pane_id))
         else {
             return;
         };
 
         let old_tab = self.tabs.remove(tab_idx);
         if let Some(new_root) = old_tab.root.remove(pane_id) {
-            let remaining = new_root.leaves();
             let next_focus = if old_tab.focused_pane == pane_id {
-                remaining.first().copied().unwrap_or(pane_id)
+                new_root.first_leaf()
             } else {
                 old_tab.focused_pane
             };
-            let has_splits = remaining.len() > 1;
+            let has_splits = matches!(new_root, PaneNode::Split { .. });
             self.tabs.insert(
                 tab_idx,
                 Tab {
@@ -668,52 +688,78 @@ impl EddaApp {
             self.commit_layout_change(window, cx);
         } else if self.tabs.is_empty() {
             window.remove_window();
-            return;
         } else {
-            if self.active_tab >= self.tabs.len() {
+            if tab_idx < self.active_tab {
+                self.active_tab -= 1;
+            } else if self.active_tab >= self.tabs.len() {
                 self.active_tab = self.tabs.len() - 1;
             }
+            self.renaming_tab = None;
             self.commit_layout_change(window, cx);
         }
     }
 
-    pub fn close_tab(&mut self, tab_idx: usize, window: &mut Window) {
+    pub fn close_tab(&mut self, tab_idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         if tab_idx >= self.tabs.len() {
             return;
         }
         if self.config.window.confirm_close_running {
-            let has_active = self.tabs[tab_idx].root.leaves().iter().any(|id| {
-                self.panes
-                    .get(id)
-                    .is_some_and(PtySession::has_running_child)
+            let mut has_active = false;
+            self.tabs[tab_idx].root.for_each_leaf(&mut |id| {
+                if !has_active
+                    && self
+                        .panes
+                        .get(&id)
+                        .is_some_and(PtySession::has_running_child)
+                {
+                    has_active = true;
+                }
             });
             if has_active {
                 self.pending_close = Some(PendingClose::Tab(tab_idx));
+                cx.notify();
                 return;
             }
         }
-        self.force_close_tab(tab_idx, window);
+        self.force_close_tab(tab_idx, window, cx);
     }
 
-    fn force_close_tab(&mut self, tab_idx: usize, window: &mut Window) {
+    fn force_close_tab(&mut self, tab_idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         if tab_idx >= self.tabs.len() {
             return;
         }
         let removed = self.tabs.remove(tab_idx);
-        for pane_id in removed.root.leaves() {
+        removed.root.for_each_leaf(&mut |pane_id| {
             if self.selection.is_some_and(|s| s.pane_id == pane_id) {
                 self.selection = None;
             }
             self.pane_groups.remove(&pane_id);
             self.panes.remove(&pane_id);
             self.snapshots.remove(&pane_id);
-        }
+        });
         if self.tabs.is_empty() {
             window.remove_window();
             return;
         }
-        if self.active_tab >= self.tabs.len() {
+        if tab_idx == self.active_tab {
+            self.search = None;
+        }
+        if tab_idx < self.active_tab {
+            self.active_tab -= 1;
+        } else if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
+        }
+        self.renaming_tab = None;
+        self.commit_layout_change(window, cx);
+    }
+
+    fn confirm_pending_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_close.take() else {
+            return;
+        };
+        match pending {
+            PendingClose::Pane(id) => self.force_close_pane(id, window, cx),
+            PendingClose::Tab(idx) => self.force_close_tab(idx, window, cx),
         }
     }
 
@@ -743,17 +789,23 @@ impl EddaApp {
         }
     }
 
-    fn cycle_theme(&mut self) {
-        self.theme_idx = (self.theme_idx + 1) % THEMES.len();
-        EddaConfig::save_theme(THEMES[self.theme_idx].id);
+    fn cycle_theme(&mut self, cx: &mut Context<Self>) {
+        self.set_theme_index((self.theme_idx + 1) % THEMES.len(), cx);
     }
 
-    fn reload_config(&mut self, cx: &App) {
+    pub fn reload_config(&mut self, window: &Window, cx: &mut Context<Self>) {
         let cfg = EddaConfig::load_or_create();
         self.theme_idx = Theme::index_by_name(&cfg.theme);
         self.font_size = cfg.font.size;
         self.config = cfg;
         self.update_cell_width(cx);
+        self.commit_layout_change(window, cx);
+    }
+
+    fn set_font_size(&mut self, size: f32, window: &Window, cx: &mut Context<Self>) {
+        self.font_size = size;
+        self.update_cell_width(cx);
+        self.commit_layout_change(window, cx);
     }
 
     fn focus_direction(&mut self, dir: Direction) {
@@ -765,23 +817,21 @@ impl EddaApp {
         }
     }
 
-    fn visible_pane_ids(&self) -> Vec<PaneId> {
+    fn refresh_visible_snapshots(&mut self) {
         let Some(tab) = self.tabs.get(self.active_tab) else {
-            return Vec::new();
+            return;
+        };
+        let panes = &self.panes;
+        let snapshots = &mut self.snapshots;
+        let mut refresh_one = |id: PaneId| {
+            if let Some(session) = panes.get(&id) {
+                snapshots.insert(id, session.snapshot());
+            }
         };
         if tab.zoomed {
-            vec![tab.focused_pane]
+            refresh_one(tab.focused_pane);
         } else {
-            tab.root.leaves()
-        }
-    }
-
-    fn refresh_visible_snapshots(&mut self) {
-        for id in self.visible_pane_ids() {
-            if let Some(session) = self.panes.get(&id) {
-                let snap = session.snapshot();
-                self.snapshots.insert(id, snap);
-            }
+            tab.root.for_each_leaf(&mut refresh_one);
         }
     }
 
@@ -823,9 +873,11 @@ impl EddaApp {
         for (tab_idx, tab) in self.tabs.iter_mut().enumerate() {
             let mut tab_working = false;
             let mut tab_attention = tab.needs_attention;
-            for pane_id in tab.root.leaves() {
-                if let Some(session) = self.panes.get(&pane_id) {
-                    if session.take_bell() && tab_idx != self.active_tab {
+            let active_tab = self.active_tab;
+            let panes = &self.panes;
+            tab.root.for_each_leaf(&mut |pane_id| {
+                if let Some(session) = panes.get(&pane_id) {
+                    if session.take_bell() && tab_idx != active_tab {
                         tab_attention = true;
                     }
                     match session.activity_state() {
@@ -834,7 +886,7 @@ impl EddaApp {
                             any_working = true;
                         }
                         PaneActivity::NeedsAttention => {
-                            if tab_idx != self.active_tab {
+                            if tab_idx != active_tab {
                                 tab_attention = true;
                             } else {
                                 session.acknowledge_attention();
@@ -843,8 +895,8 @@ impl EddaApp {
                         PaneActivity::Idle => {}
                     }
                 }
-            }
-            if tab_idx == self.active_tab {
+            });
+            if tab_idx == active_tab {
                 tab_attention = false;
             }
             if tab.is_working != tab_working || tab.needs_attention != tab_attention {
@@ -854,14 +906,23 @@ impl EddaApp {
             }
         }
 
-        for id in self.visible_pane_ids() {
-            if let Some(session) = self.panes.get(&id) {
-                if let Some(snap) = session.take_ready_snapshot() {
-                    self.snapshots.insert(id, snap);
-                    published = true;
-                } else if session.is_dirty() {
-                    still_pending = true;
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            let panes = &self.panes;
+            let snapshots = &mut self.snapshots;
+            let mut publish_one = |id: PaneId| {
+                if let Some(session) = panes.get(&id) {
+                    if let Some(snap) = session.take_ready_snapshot() {
+                        snapshots.insert(id, snap);
+                        published = true;
+                    } else if session.is_dirty() {
+                        still_pending = true;
+                    }
                 }
+            };
+            if tab.zoomed {
+                publish_one(tab.focused_pane);
+            } else {
+                tab.root.for_each_leaf(&mut publish_one);
             }
         }
         (published, still_pending, any_working || self.toast.is_some())
@@ -869,69 +930,55 @@ impl EddaApp {
 
     fn sync_pane_sizes(&mut self, window: &Window) -> bool {
         let vp = window.viewport_size();
-        let avail_w = f32::from(vp.width).max(200.0);
-        let avail_h = (f32::from(vp.height) - TITLEBAR_HEIGHT).max(100.0);
+        let vp_w = f32::from(vp.width);
+        let vp_h = f32::from(vp.height);
+        let sync_key = (self.layout_version, vp_w.to_bits(), vp_h.to_bits());
+        if self.last_synced_layout == Some(sync_key) {
+            return false;
+        }
+        self.last_synced_layout = Some(sync_key);
+
+        let avail_w = vp_w.max(200.0);
+        let avail_h = (vp_h - TITLEBAR_HEIGHT).max(100.0);
         let Some(tab) = self.tabs.get(self.active_tab) else {
             return false;
         };
-        let zoomed_pane = tab.zoomed.then_some(tab.focused_pane);
-        let root = tab.root.clone();
+        let pad_x = self.config.window.padding_x;
+        let pad_y = self.config.window.padding_y;
+        let cell_w = self.cell_width_px();
+        let cell_h = self.line_height_px();
 
         self.pane_rects.clear();
         self.split_rects.clear();
-        if let Some(pane_id) = zoomed_pane {
-            self.resize_leaf(pane_id, 0.0, TITLEBAR_HEIGHT, avail_w, avail_h)
+        if tab.zoomed {
+            resize_leaf_into(
+                tab.focused_pane,
+                0.0,
+                TITLEBAR_HEIGHT,
+                avail_w,
+                avail_h,
+                &mut self.pane_rects,
+                &mut self.panes,
+                pad_x,
+                pad_y,
+                cell_w,
+                cell_h,
+            )
         } else {
-            self.resize_node(&root, 0.0, TITLEBAR_HEIGHT, avail_w, avail_h)
-        }
-    }
-
-    fn resize_leaf(&mut self, id: PaneId, x: f32, y: f32, w: f32, h: f32) -> bool {
-        self.pane_rects.insert(id, (x, y, w, h));
-        let inner_w = (w - self.config.window.padding_x * 2.0).max(40.0);
-        let inner_h = (h - self.config.window.padding_y * 2.0 - 2.0).max(40.0);
-        let cell_w = self.cell_width_px();
-        let cell_h = self.line_height_px();
-        let cols = (inner_w / cell_w).floor().clamp(10.0, 500.0) as u16;
-        let rows = (inner_h / cell_h).floor().clamp(4.0, 200.0) as u16;
-        if let Some(session) = self.panes.get_mut(&id) {
-            session.resize(cols, rows, cell_w.round() as u16, cell_h.round() as u16)
-        } else {
-            false
-        }
-    }
-
-    fn resize_node(&mut self, node: &PaneNode, x: f32, y: f32, w: f32, h: f32) -> bool {
-        match node {
-            PaneNode::Leaf(id) => self.resize_leaf(*id, x, y, w, h),
-            PaneNode::Split {
-                id,
-                axis,
-                ratio,
-                first,
-                second,
-            } => {
-                self.split_rects.insert(*id, (x, y, w, h));
-                let r = (*ratio).clamp(0.15, 0.85);
-                match axis {
-                    SplitAxis::Horizontal => {
-                        let usable = (w - 5.0).max(160.0);
-                        let w1 = usable * r;
-                        let w2 = usable - w1;
-                        let a = self.resize_node(first, x, y, w1, h);
-                        let b = self.resize_node(second, x + w1 + 5.0, y, w2, h);
-                        a || b
-                    }
-                    SplitAxis::Vertical => {
-                        let usable = (h - 5.0).max(120.0);
-                        let h1 = usable * r;
-                        let h2 = usable - h1;
-                        let a = self.resize_node(first, x, y, w, h1);
-                        let b = self.resize_node(second, x, y + h1 + 5.0, w, h2);
-                        a || b
-                    }
-                }
-            }
+            resize_node_into(
+                &tab.root,
+                0.0,
+                TITLEBAR_HEIGHT,
+                avail_w,
+                avail_h,
+                &mut self.pane_rects,
+                &mut self.split_rects,
+                &mut self.panes,
+                pad_x,
+                pad_y,
+                cell_w,
+                cell_h,
+            )
         }
     }
 
@@ -975,6 +1022,14 @@ impl EddaApp {
         false
     }
 
+    fn paste_text_to_pane(&self, pane_id: PaneId, text: &str) {
+        if self.is_pane_broadcast_target(pane_id) {
+            self.write_paste_to_active_targets(text);
+        } else if let Some(session) = self.panes.get(&pane_id) {
+            session.write_paste(text);
+        }
+    }
+
     pub fn paste_primary(&self, pane_id: PaneId, cx: &mut Context<Self>) {
         let text = cx
             .read_from_primary()
@@ -983,11 +1038,7 @@ impl EddaApp {
             .or_else(|| self.last_primary.clone())
             .or_else(|| cx.read_from_clipboard().and_then(|item| item.text()));
         if let Some(text) = text {
-            if self.is_pane_broadcast_target(pane_id) {
-                self.write_paste_to_active_targets(&text);
-            } else if let Some(session) = self.panes.get(&pane_id) {
-                session.write_paste(&text);
-            }
+            self.paste_text_to_pane(pane_id, &text);
         }
     }
 
@@ -995,11 +1046,7 @@ impl EddaApp {
         if let Some(item) = cx.read_from_clipboard()
             && let Some(text) = item.text()
         {
-            if self.is_pane_broadcast_target(pane_id) {
-                self.write_paste_to_active_targets(&text);
-            } else if let Some(session) = self.panes.get(&pane_id) {
-                session.write_paste(&text);
-            }
+            self.paste_text_to_pane(pane_id, &text);
         }
     }
 
@@ -1010,11 +1057,7 @@ impl EddaApp {
             && !text.is_empty()
         {
             let (redacted, count) = redact_secrets(&text);
-            if self.is_pane_broadcast_target(pane_id) {
-                self.write_paste_to_active_targets(&redacted);
-            } else if let Some(session) = self.panes.get(&pane_id) {
-                session.write_paste(&redacted);
-            }
+            self.paste_text_to_pane(pane_id, &redacted);
             let msg = if count > 0 {
                 format!("Pegado · {count} secreto(s) redactado(s)")
             } else {
@@ -1115,31 +1158,25 @@ impl EddaApp {
                 return true;
             }
             "up" => {
-                if let Some(st) = self.palette.as_mut() {
-                    let count = filtered_entries(&st.query).len();
-                    if count > 0 {
-                        st.selected = (st.selected + count - 1) % count;
-                    }
+                if let Some(st) = self.palette.as_mut()
+                    && st.move_selection(-1, true)
+                {
+                    cx.notify();
                 }
-                cx.notify();
                 return true;
             }
             "down" => {
-                if let Some(st) = self.palette.as_mut() {
-                    let count = filtered_entries(&st.query).len();
-                    if count > 0 {
-                        st.selected = (st.selected + 1) % count;
-                    }
+                if let Some(st) = self.palette.as_mut()
+                    && st.move_selection(1, true)
+                {
+                    cx.notify();
                 }
-                cx.notify();
                 return true;
             }
             "enter" => {
                 if let Some(st) = self.palette.take() {
-                    let entries = filtered_entries(&st.query);
-                    if let Some(entry) = entries.get(st.selected.min(entries.len().saturating_sub(1)))
-                    {
-                        execute_action(self, entry.action, window, cx);
+                    if let Some(action) = st.selected_action() {
+                        execute_action(self, action, window, cx);
                     } else {
                         cx.notify();
                     }
@@ -1148,8 +1185,7 @@ impl EddaApp {
             }
             "backspace" => {
                 if let Some(st) = self.palette.as_mut() {
-                    st.query.pop();
-                    st.selected = 0;
+                    st.pop_query();
                 }
                 cx.notify();
                 return true;
@@ -1163,13 +1199,30 @@ impl EddaApp {
             && !ks.modifiers.platform
         {
             if let Some(st) = self.palette.as_mut() {
-                st.query.push_str(text);
-                st.selected = 0;
+                st.push_query(text);
             }
             cx.notify();
             return true;
         }
         true
+    }
+
+    fn finish_tui_mouse_up(&mut self, event: &MouseUpEvent) {
+        if let Some((pane_id, btn)) = self.tui_mouse_down.take()
+            && let Some(session) = self.panes.get(&pane_id)
+            && let Some((row, col)) = self.point_to_cell(pane_id, event.position)
+        {
+            session.send_mouse_event(
+                btn,
+                col,
+                row,
+                false,
+                false,
+                event.modifiers.shift,
+                event.modifiers.alt,
+                event.modifiers.control,
+            );
+        }
     }
 
     fn handle_key_down(
@@ -1178,21 +1231,14 @@ impl EddaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(pending) = self.pending_close {
+        if self.pending_close.is_some() {
             match event.keystroke.key.as_str() {
                 "escape" => {
                     self.pending_close = None;
                     cx.notify();
                 }
                 "enter" => {
-                    self.pending_close = None;
-                    match pending {
-                        PendingClose::Pane(id) => self.force_close_pane(id, window, cx),
-                        PendingClose::Tab(idx) => {
-                            self.force_close_tab(idx, window);
-                            cx.notify();
-                        }
-                    }
+                    self.confirm_pending_close(window, cx);
                 }
                 _ => {}
             }
@@ -1211,14 +1257,12 @@ impl EddaApp {
             return;
         }
 
-        let kb = self.config.keybindings.clone();
-
-        if matches_shortcut(event, &kb.command_palette) {
+        if matches_shortcut(event, &self.config.keybindings.command_palette) {
             if self.palette.is_some() {
                 self.palette = None;
             } else {
                 self.search = None;
-                self.palette = Some(PaletteState::default());
+                self.palette = Some(PaletteState::new(&self.config.keybindings));
             }
             cx.notify();
             return;
@@ -1228,7 +1272,7 @@ impl EddaApp {
             return;
         }
 
-        if matches_shortcut(event, &kb.search) {
+        if matches_shortcut(event, &self.config.keybindings.search) {
             self.open_search(cx);
             return;
         }
@@ -1237,113 +1281,68 @@ impl EddaApp {
             return;
         }
 
-        if matches_shortcut(event, &kb.new_window) {
-            cx.defer(|cx| crate::open_window(cx));
-            return;
-        }
-        if matches_shortcut(event, &kb.new_tab) {
-            self.new_tab();
-            cx.notify();
-            return;
-        }
-        if matches_shortcut(event, &kb.close_pane) {
-            if let Some(id) = self.active_pane_id() {
-                self.close_pane(id, window, cx);
-            }
-            return;
-        }
-        if matches_shortcut(event, &kb.split_right) {
-            self.split_active(SplitAxis::Horizontal, window, cx);
-            return;
-        }
-        if matches_shortcut(event, &kb.split_down) {
-            self.split_active(SplitAxis::Vertical, window, cx);
-            return;
-        }
-        if matches_shortcut(event, &kb.toggle_zoom) {
-            self.toggle_zoom(window, cx);
-            return;
-        }
-        if matches_shortcut(event, &kb.toggle_broadcast) {
-            self.toggle_broadcast();
-            cx.notify();
-            return;
-        }
-        if matches_shortcut(event, &kb.jump_attention) {
-            self.jump_to_next_attention(window, cx);
-            return;
-        }
-        if matches_shortcut(event, &kb.copy_for_llm) {
-            self.copy_for_llm(cx);
-            return;
-        }
-        if matches_shortcut(event, &kb.focus_left) {
-            self.focus_direction(Direction::Left);
-            cx.notify();
-            return;
-        }
-        if matches_shortcut(event, &kb.focus_right) {
-            self.focus_direction(Direction::Right);
-            cx.notify();
-            return;
-        }
-        if matches_shortcut(event, &kb.focus_up) {
-            self.focus_direction(Direction::Up);
-            cx.notify();
-            return;
-        }
-        if matches_shortcut(event, &kb.focus_down) {
-            self.focus_direction(Direction::Down);
-            cx.notify();
-            return;
-        }
-        if matches_shortcut(event, &kb.next_tab) {
-            if !self.tabs.is_empty() {
-                let next = (self.active_tab + 1) % self.tabs.len();
-                self.select_tab(next, window, cx);
-            }
-            return;
-        }
-        if matches_shortcut(event, &kb.prev_tab) {
-            if !self.tabs.is_empty() {
-                let prev = (self.active_tab + self.tabs.len() - 1) % self.tabs.len();
-                self.select_tab(prev, window, cx);
-            }
-            return;
-        }
-        if matches_shortcut(event, &kb.copy) {
-            if self.copy_selection_to_clipboard(cx) {
-                cx.notify();
-            } else if let Some(id) = self.active_pane_id()
-                && let Some(session) = self.panes.get(&id)
-            {
-                let text = session.visible_plain_text();
-                if !text.is_empty() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+        if let Some(action) = resolve_shortcut(event, &self.config.keybindings) {
+            match action {
+                ShortcutAction::NewWindow => cx.defer(crate::open_window),
+                ShortcutAction::NewTab => self.new_tab(window, cx),
+                ShortcutAction::ClosePane => {
+                    if let Some(id) = self.active_pane_id() {
+                        self.close_pane(id, window, cx);
+                    }
                 }
+                ShortcutAction::SplitRight => {
+                    self.split_active(SplitAxis::Horizontal, window, cx);
+                }
+                ShortcutAction::SplitDown => {
+                    self.split_active(SplitAxis::Vertical, window, cx);
+                }
+                ShortcutAction::ToggleZoom => self.toggle_zoom(window, cx),
+                ShortcutAction::ToggleBroadcast => self.toggle_broadcast(cx),
+                ShortcutAction::JumpAttention => self.jump_to_next_attention(window, cx),
+                ShortcutAction::CopyForLlm => self.copy_for_llm(cx),
+                ShortcutAction::FocusLeft => {
+                    self.focus_direction(Direction::Left);
+                    cx.notify();
+                }
+                ShortcutAction::FocusRight => {
+                    self.focus_direction(Direction::Right);
+                    cx.notify();
+                }
+                ShortcutAction::FocusUp => {
+                    self.focus_direction(Direction::Up);
+                    cx.notify();
+                }
+                ShortcutAction::FocusDown => {
+                    self.focus_direction(Direction::Down);
+                    cx.notify();
+                }
+                ShortcutAction::NextTab => self.select_tab_relative(1, window, cx),
+                ShortcutAction::PrevTab => self.select_tab_relative(-1, window, cx),
+                ShortcutAction::Copy => {
+                    if self.copy_selection_to_clipboard(cx) {
+                        cx.notify();
+                    } else if let Some(id) = self.active_pane_id()
+                        && let Some(session) = self.panes.get(&id)
+                    {
+                        let text = session.visible_plain_text();
+                        if !text.is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        }
+                    }
+                }
+                ShortcutAction::Paste => {
+                    if let Some(id) = self.active_pane_id() {
+                        self.paste_clipboard(id, cx);
+                    }
+                }
+                ShortcutAction::PasteRedacted => {
+                    if let Some(id) = self.active_pane_id() {
+                        self.paste_redacted(id, cx);
+                    }
+                }
+                ShortcutAction::ReloadConfig => self.reload_config(window, cx),
+                ShortcutAction::CycleTheme => self.cycle_theme(cx),
             }
-            return;
-        }
-        if matches_shortcut(event, &kb.paste) {
-            if let Some(id) = self.active_pane_id() {
-                self.paste_clipboard(id, cx);
-            }
-            return;
-        }
-        if matches_shortcut(event, &kb.paste_redacted) {
-            if let Some(id) = self.active_pane_id() {
-                self.paste_redacted(id, cx);
-            }
-            return;
-        }
-        if matches_shortcut(event, &kb.reload_config) {
-            self.reload_config(cx);
-            cx.notify();
-            return;
-        }
-        if matches_shortcut(event, &kb.cycle_theme) {
-            self.cycle_theme();
-            cx.notify();
             return;
         }
 
@@ -1390,35 +1389,26 @@ impl EddaApp {
         if ctrl && !shift && !alt {
             match ks.key.as_str() {
                 "pageup" => {
-                    if !self.tabs.is_empty() {
-                        let prev = (self.active_tab + self.tabs.len() - 1) % self.tabs.len();
-                        self.select_tab(prev, window, cx);
-                    }
+                    self.select_tab_relative(-1, window, cx);
                     return;
                 }
                 "pagedown" => {
-                    if !self.tabs.is_empty() {
-                        let next = (self.active_tab + 1) % self.tabs.len();
-                        self.select_tab(next, window, cx);
-                    }
+                    self.select_tab_relative(1, window, cx);
                     return;
                 }
                 "=" | "+" => {
-                    self.font_size = (self.font_size + 1.0).min(36.0);
-                    self.update_cell_width(cx);
-                    cx.notify();
+                    let next = (self.font_size + 1.0).min(36.0);
+                    self.set_font_size(next, window, cx);
                     return;
                 }
                 "-" => {
-                    self.font_size = (self.font_size - 1.0).max(8.0);
-                    self.update_cell_width(cx);
-                    cx.notify();
+                    let next = (self.font_size - 1.0).max(8.0);
+                    self.set_font_size(next, window, cx);
                     return;
                 }
                 "0" => {
-                    self.font_size = self.config.font.size;
-                    self.update_cell_width(cx);
-                    cx.notify();
+                    let default_size = self.config.font.size;
+                    self.set_font_size(default_size, window, cx);
                     return;
                 }
                 _ => {}
@@ -1492,7 +1482,7 @@ impl Render for EddaApp {
                     cx,
                 )
             } else {
-                let multiple = tab.root.leaves().len() > 1;
+                let multiple = matches!(tab.root, PaneNode::Split { .. });
                 crate::ui::terminal_view::render_pane_node(
                     self,
                     &tab.root,
@@ -1572,6 +1562,7 @@ impl Render for EddaApp {
                         if let Some(tab) = this.tabs.get_mut(this.active_tab)
                             && tab.root.set_ratio(drag.split_id, ratio)
                         {
+                            this.bump_layout_version();
                             cx.notify();
                         }
                     }
@@ -1597,21 +1588,7 @@ impl Render for EddaApp {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseUpEvent, _, cx| {
-                    if let Some((pane_id, btn)) = this.tui_mouse_down.take()
-                        && let Some(session) = this.panes.get(&pane_id)
-                        && let Some((row, col)) = this.point_to_cell(pane_id, event.position)
-                    {
-                        session.send_mouse_event(
-                            btn,
-                            col,
-                            row,
-                            false,
-                            false,
-                            event.modifiers.shift,
-                            event.modifiers.alt,
-                            event.modifiers.control,
-                        );
-                    }
+                    this.finish_tui_mouse_up(event);
                     this.titlebar_drag_origin = None;
                     this.split_drag = None;
                     if let Some(sel) = this.selection.as_mut()
@@ -1630,41 +1607,13 @@ impl Render for EddaApp {
             .on_mouse_up(
                 MouseButton::Right,
                 cx.listener(|this, event: &MouseUpEvent, _, _| {
-                    if let Some((pane_id, btn)) = this.tui_mouse_down.take()
-                        && let Some(session) = this.panes.get(&pane_id)
-                        && let Some((row, col)) = this.point_to_cell(pane_id, event.position)
-                    {
-                        session.send_mouse_event(
-                            btn,
-                            col,
-                            row,
-                            false,
-                            false,
-                            event.modifiers.shift,
-                            event.modifiers.alt,
-                            event.modifiers.control,
-                        );
-                    }
+                    this.finish_tui_mouse_up(event);
                 }),
             )
             .on_mouse_up(
                 MouseButton::Middle,
                 cx.listener(|this, event: &MouseUpEvent, _, _| {
-                    if let Some((pane_id, btn)) = this.tui_mouse_down.take()
-                        && let Some(session) = this.panes.get(&pane_id)
-                        && let Some((row, col)) = this.point_to_cell(pane_id, event.position)
-                    {
-                        session.send_mouse_event(
-                            btn,
-                            col,
-                            row,
-                            false,
-                            false,
-                            event.modifiers.shift,
-                            event.modifiers.alt,
-                            event.modifiers.control,
-                        );
-                    }
+                    this.finish_tui_mouse_up(event);
                 }),
             )
             .child(crate::ui::titlebar::render(self, t, cx))
@@ -1814,16 +1763,7 @@ fn render_close_confirm(
                             MouseButton::Left,
                             cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                this.pending_close = None;
-                                match pending {
-                                    PendingClose::Pane(id) => {
-                                        this.force_close_pane(id, window, cx);
-                                    }
-                                    PendingClose::Tab(idx) => {
-                                        this.force_close_tab(idx, window);
-                                        cx.notify();
-                                    }
-                                }
+                                this.confirm_pending_close(window, cx);
                                 window.focus(&this.focus, cx);
                             }),
                         )
@@ -1857,5 +1797,171 @@ fn shell_escape_path(path: &str) -> String {
         path.to_owned()
     } else {
         format!("'{}'", path.replace('\'', "'\\''"))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ShortcutAction {
+    NewWindow,
+    NewTab,
+    ClosePane,
+    SplitRight,
+    SplitDown,
+    ToggleZoom,
+    ToggleBroadcast,
+    JumpAttention,
+    CopyForLlm,
+    FocusLeft,
+    FocusRight,
+    FocusUp,
+    FocusDown,
+    NextTab,
+    PrevTab,
+    Copy,
+    Paste,
+    PasteRedacted,
+    ReloadConfig,
+    CycleTheme,
+}
+
+fn resolve_shortcut(
+    event: &KeyDownEvent,
+    kb: &crate::config::KeybindingsConfig,
+) -> Option<ShortcutAction> {
+    let table = [
+        (&kb.new_window, ShortcutAction::NewWindow),
+        (&kb.new_tab, ShortcutAction::NewTab),
+        (&kb.close_pane, ShortcutAction::ClosePane),
+        (&kb.split_right, ShortcutAction::SplitRight),
+        (&kb.split_down, ShortcutAction::SplitDown),
+        (&kb.toggle_zoom, ShortcutAction::ToggleZoom),
+        (&kb.toggle_broadcast, ShortcutAction::ToggleBroadcast),
+        (&kb.jump_attention, ShortcutAction::JumpAttention),
+        (&kb.copy_for_llm, ShortcutAction::CopyForLlm),
+        (&kb.focus_left, ShortcutAction::FocusLeft),
+        (&kb.focus_right, ShortcutAction::FocusRight),
+        (&kb.focus_up, ShortcutAction::FocusUp),
+        (&kb.focus_down, ShortcutAction::FocusDown),
+        (&kb.next_tab, ShortcutAction::NextTab),
+        (&kb.prev_tab, ShortcutAction::PrevTab),
+        (&kb.copy, ShortcutAction::Copy),
+        (&kb.paste, ShortcutAction::Paste),
+        (&kb.paste_redacted, ShortcutAction::PasteRedacted),
+        (&kb.reload_config, ShortcutAction::ReloadConfig),
+        (&kb.cycle_theme, ShortcutAction::CycleTheme),
+    ];
+    for (spec, action) in table {
+        if matches_shortcut(event, spec) {
+            return Some(action);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resize_leaf_into(
+    id: PaneId,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    pane_rects: &mut HashMap<PaneId, (f32, f32, f32, f32)>,
+    panes: &mut HashMap<PaneId, PtySession>,
+    pad_x: f32,
+    pad_y: f32,
+    cell_w: f32,
+    cell_h: f32,
+) -> bool {
+    pane_rects.insert(id, (x, y, w, h));
+    let inner_w = (w - pad_x * 2.0).max(40.0);
+    let inner_h = (h - pad_y * 2.0 - 2.0).max(40.0);
+    let cols = (inner_w / cell_w).floor().clamp(10.0, 500.0) as u16;
+    let rows = (inner_h / cell_h).floor().clamp(4.0, 200.0) as u16;
+    if let Some(session) = panes.get_mut(&id) {
+        session.resize(cols, rows, cell_w.round() as u16, cell_h.round() as u16)
+    } else {
+        false
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resize_node_into(
+    node: &PaneNode,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    pane_rects: &mut HashMap<PaneId, (f32, f32, f32, f32)>,
+    split_rects: &mut HashMap<SplitId, (f32, f32, f32, f32)>,
+    panes: &mut HashMap<PaneId, PtySession>,
+    pad_x: f32,
+    pad_y: f32,
+    cell_w: f32,
+    cell_h: f32,
+) -> bool {
+    match node {
+        PaneNode::Leaf(id) => resize_leaf_into(
+            *id, x, y, w, h, pane_rects, panes, pad_x, pad_y, cell_w, cell_h,
+        ),
+        PaneNode::Split {
+            id,
+            axis,
+            ratio,
+            first,
+            second,
+        } => {
+            split_rects.insert(*id, (x, y, w, h));
+            let r = (*ratio).clamp(0.15, 0.85);
+            match axis {
+                SplitAxis::Horizontal => {
+                    let usable = (w - 5.0).max(160.0);
+                    let w1 = usable * r;
+                    let w2 = usable - w1;
+                    let a = resize_node_into(
+                        first, x, y, w1, h, pane_rects, split_rects, panes, pad_x, pad_y, cell_w,
+                        cell_h,
+                    );
+                    let b = resize_node_into(
+                        second,
+                        x + w1 + 5.0,
+                        y,
+                        w2,
+                        h,
+                        pane_rects,
+                        split_rects,
+                        panes,
+                        pad_x,
+                        pad_y,
+                        cell_w,
+                        cell_h,
+                    );
+                    a || b
+                }
+                SplitAxis::Vertical => {
+                    let usable = (h - 5.0).max(120.0);
+                    let h1 = usable * r;
+                    let h2 = usable - h1;
+                    let a = resize_node_into(
+                        first, x, y, w, h1, pane_rects, split_rects, panes, pad_x, pad_y, cell_w,
+                        cell_h,
+                    );
+                    let b = resize_node_into(
+                        second,
+                        x,
+                        y + h1 + 5.0,
+                        w,
+                        h2,
+                        pane_rects,
+                        split_rects,
+                        panes,
+                        pad_x,
+                        pad_y,
+                        cell_w,
+                        cell_h,
+                    );
+                    a || b
+                }
+            }
+        }
     }
 }

@@ -47,7 +47,7 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
     for (idx, tab) in app.tabs.iter().enumerate() {
         let active = idx == app.active_tab;
         let next_is_active = idx + 1 == app.active_tab;
-        let pane_count = tab.root.leaves().len();
+        let pane_count = tab.root.leaf_count();
         let is_renaming = app
             .renaming_tab
             .as_ref()
@@ -102,8 +102,7 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
                 MouseButton::Middle,
                 cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
-                    this.close_tab(idx, window);
-                    cx.notify();
+                    this.close_tab(idx, window, cx);
                 }),
             );
 
@@ -249,8 +248,7 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
-                            this.close_tab(idx, window);
-                            cx.notify();
+                            this.close_tab(idx, window, cx);
                         }),
                     )
                     .child("×"),
@@ -287,9 +285,8 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
                 .text_color(t.fg_hsla().opacity(0.75))
                 .hover(move |s| s.bg(t.tab_hover_hsla()).text_color(t.fg_hsla()))
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.new_tab();
+                    this.new_tab(window, cx);
                     window.focus(&this.focus, cx);
-                    cx.notify();
                 }))
                 .child("+"),
         );
@@ -389,9 +386,8 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(color)
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.broadcast = BroadcastMode::Off;
+                    this.disable_broadcast(cx);
                     window.focus(&this.focus, cx);
-                    cx.notify();
                 }))
                 .child(SharedString::from(label)),
         );

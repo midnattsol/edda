@@ -4,10 +4,10 @@
 //! synchronized output, bounded scrollback, and centralized frame coalescing.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,7 +18,7 @@ use rio_graphics::{ColorType, GraphicData, atlas_image_key, kitty_image_key};
 use rio_vt::ansi::CursorShape;
 use rio_vt::config::colors::{AnsiColor, NamedColor};
 use rio_vt::crosswords::grid::Scroll;
-use rio_vt::crosswords::pos::{Column, Line, Pos};
+use rio_vt::crosswords::pos::{Column, Line};
 use rio_vt::crosswords::square::{ContentTag, Square};
 use rio_vt::crosswords::style::StyleFlags;
 use rio_vt::crosswords::{Crosswords, CrosswordsSize, Mode};
@@ -65,7 +65,8 @@ pub struct TermLine {
 
 impl TermLine {
     pub fn plain_text(&self) -> String {
-        let mut out = String::new();
+        let cap: usize = self.spans.iter().map(|s| s.text.len()).sum();
+        let mut out = String::with_capacity(cap);
         for span in &self.spans {
             out.push_str(&span.text);
         }
@@ -147,19 +148,25 @@ impl EventListener for EddaEventListener {
                 let _ = self.wake_tx.try_send(());
             }
             RioEvent::UpdateGraphics { queues, .. } => {
+                // Convert pixel buffers before locking `textures` so we don't block UI snapshots.
+                let mut updates =
+                    Vec::with_capacity(queues.pending_images.len() + queues.pending.len());
+                for (image_id, data) in &queues.pending_images {
+                    if let Some(img) = graphic_to_render_image(data) {
+                        updates.push((kitty_image_key(*image_id), img));
+                    }
+                }
+                for data in &queues.pending {
+                    if let Some(img) = graphic_to_render_image(data) {
+                        updates.push((atlas_image_key(data.id.0), img));
+                    }
+                }
                 if let Ok(mut map) = self.textures.lock() {
                     for key in &queues.remove_queue {
                         map.remove(key);
                     }
-                    for (image_id, data) in &queues.pending_images {
-                        if let Some(img) = graphic_to_render_image(data) {
-                            map.insert(kitty_image_key(*image_id), img);
-                        }
-                    }
-                    for data in &queues.pending {
-                        if let Some(img) = graphic_to_render_image(data) {
-                            map.insert(atlas_image_key(data.id.0), img);
-                        }
+                    for (key, img) in updates {
+                        map.insert(key, img);
                     }
                 }
                 self.dirty.store(true, Ordering::Release);
@@ -180,12 +187,12 @@ fn graphic_to_render_image(data: &GraphicData) -> Option<Arc<RenderImage>> {
     let mut bgra = Vec::with_capacity((w as usize).checked_mul(h as usize)?.checked_mul(4)?);
     match data.color_type {
         ColorType::Rgba => {
-            for px in data.pixels.chunks_exact(4) {
+            for px in data.pixels.as_chunks::<4>().0 {
                 bgra.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
             }
         }
         ColorType::Rgb => {
-            for px in data.pixels.chunks_exact(3) {
+            for px in data.pixels.as_chunks::<3>().0 {
                 bgra.extend_from_slice(&[px[2], px[1], px[0], 255]);
             }
         }
@@ -233,12 +240,8 @@ impl PtySession {
         command: Option<(&str, &[String])>,
         wake_tx: async_channel::Sender<()>,
     ) -> Result<Self, String> {
-        let cols = cols.clamp(10, 500);
-        let rows = rows.clamp(4, 200);
-        let cell_w = cell_w.max(4);
-        let cell_h = cell_h.max(8);
-        let width_px = cols.saturating_mul(cell_w);
-        let height_px = rows.saturating_mul(cell_h);
+        let (cols, rows, cell_w, cell_h, width_px, height_px) =
+            normalize_size(cols, rows, cell_w, cell_h);
 
         let pty_system = native_pty_system();
         let pair = pty_system
@@ -308,14 +311,7 @@ impl PtySession {
             wake_tx: wake_tx.clone(),
         };
 
-        let cw_size = CrosswordsSize::new_with_dimensions(
-            usize::from(cols),
-            usize::from(rows),
-            u32::from(width_px),
-            u32::from(height_px),
-            u32::from(cell_w),
-            u32::from(cell_h),
-        );
+        let cw_size = make_crosswords_size(cols, rows, width_px, height_px, cell_w, cell_h);
         let term = Arc::new(Mutex::new(Crosswords::new(
             cw_size,
             CursorShape::Block,
@@ -397,6 +393,12 @@ impl PtySession {
         })
     }
 
+    fn lock_term(&self) -> MutexGuard<'_, Crosswords<EddaEventListener>> {
+        self.term
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn arm_redraw_grace(&self) {
         let now = Instant::now();
         if let Ok(mut t) = self.timing.lock() {
@@ -448,20 +450,20 @@ impl PtySession {
 
     /// Captures the last command + its output (up to 200 lines) cleanly for LLM pasting.
     pub fn capture_last_command_block(&self) -> String {
-        let guard = self
-            .term
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cols = guard.columns();
-        let rows = guard.screen_lines();
-        let hist = guard.history_size().min(200);
-        let mut lines = Vec::with_capacity(hist + rows);
-        let mut buf = String::with_capacity(cols);
+        let mut lines = {
+            let guard = self.lock_term();
+            let cols = guard.columns();
+            let rows = guard.screen_lines();
+            let hist = guard.history_size().min(200);
+            let mut lines = Vec::with_capacity(hist + rows);
+            let mut buf = String::with_capacity(cols);
 
-        for line_i32 in -(hist as i32)..(rows as i32) {
-            extract_plain_line(&guard, Line(line_i32), cols, &mut buf);
-            lines.push(buf.clone());
-        }
+            for line_i32 in -(hist as i32)..(rows as i32) {
+                extract_plain_line(&guard, Line(line_i32), cols, &mut buf);
+                lines.push(buf.clone());
+            }
+            lines
+        };
 
         // Trim trailing blank lines.
         while lines.last().is_some_and(String::is_empty) {
@@ -478,12 +480,9 @@ impl PtySession {
         {
             lines.pop();
             if let Some(prev) = lines.last()
-                && (prev.starts_with("~/") || prev.starts_with('/'))
-                && !prev.contains(' ')
-            {
-                lines.pop();
-            } else if let Some(prev) = lines.last()
-                && (prev.starts_with("~/") || prev.contains(" on "))
+                && (prev.starts_with("~/")
+                    || (prev.starts_with('/') && !prev.contains(' '))
+                    || prev.contains(" on "))
             {
                 lines.pop();
             }
@@ -529,11 +528,7 @@ impl PtySession {
         if text.is_empty() || self.exited.load(Ordering::Acquire) {
             return;
         }
-        let bracketed = self
-            .term
-            .lock()
-            .map(|g| g.mode().contains(Mode::BRACKETED_PASTE))
-            .unwrap_or(false);
+        let bracketed = self.lock_term().mode().contains(Mode::BRACKETED_PASTE);
         if bracketed {
             let safe = text.replace("\x1b[201~", "");
             let mut buf = Vec::with_capacity(safe.len() + 12);
@@ -586,8 +581,12 @@ impl PtySession {
         let cy = row + 1;
         if mode.contains(Mode::SGR_MOUSE) {
             let suffix = if pressed { 'M' } else { 'm' };
-            let seq = format!("\x1b[<{cb};{cx};{cy}{suffix}");
-            self.write_input(seq.as_bytes());
+            let mut buf = [0u8; 32];
+            let mut cursor = Cursor::new(&mut buf[..]);
+            if write!(cursor, "\x1b[<{cb};{cx};{cy}{suffix}").is_ok() {
+                let len = cursor.position() as usize;
+                self.write_input(&buf[..len]);
+            }
         } else if cx <= 223 && cy <= 223 {
             let b = if pressed { cb } else { 3 };
             let bytes = [0x1b, b'[', b'M', b.saturating_add(32), (cx as u8) + 32, (cy as u8) + 32];
@@ -597,26 +596,25 @@ impl PtySession {
 
     /// Jumps to the previous (`forward = false`) or next (`forward = true`) OSC 133 shell prompt.
     pub fn scroll_to_prompt(&self, forward: bool) -> TermSnapshot {
-        {
-            let mut guard = self
-                .term
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let snap = {
+            let mut guard = self.lock_term();
             guard.scroll_to_prompt(forward);
-        }
-        self.dirty.store(false, Ordering::Release);
-        self.snapshot()
+            self.dirty.store(false, Ordering::Release);
+            self.snapshot_locked(&guard)
+        };
+        self.finish_snapshot(snap)
     }
 
     pub fn write_input(&self, bytes: &[u8]) {
         if bytes.is_empty() || self.exited.load(Ordering::Acquire) {
             return;
         }
-        if let Ok(mut guard) = self.term.lock()
-            && guard.display_offset() > 0
         {
-            guard.scroll_display(Scroll::Bottom);
-            self.dirty.store(true, Ordering::Release);
+            let mut guard = self.lock_term();
+            if guard.display_offset() > 0 {
+                guard.scroll_display(Scroll::Bottom);
+                self.dirty.store(true, Ordering::Release);
+            }
         }
         if let Ok(mut w) = self.writer.lock() {
             let _ = w.write_all(bytes);
@@ -625,16 +623,12 @@ impl PtySession {
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16, cell_w: u16, cell_h: u16) -> bool {
-        let cols = cols.clamp(10, 500);
-        let rows = rows.clamp(4, 200);
-        let cell_w = cell_w.max(4);
-        let cell_h = cell_h.max(8);
+        let (cols, rows, cell_w, cell_h, width_px, height_px) =
+            normalize_size(cols, rows, cell_w, cell_h);
         if self.last_size == (cols, rows, cell_w, cell_h) {
             return false;
         }
         self.last_size = (cols, rows, cell_w, cell_h);
-        let width_px = cols.saturating_mul(cell_w);
-        let height_px = rows.saturating_mul(cell_h);
 
         if let Ok(master) = self.master.lock() {
             let _ = master.resize(PtySize {
@@ -645,54 +639,38 @@ impl PtySession {
             });
         }
         {
-            let mut guard = self
-                .term
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let cw_size = CrosswordsSize::new_with_dimensions(
-                usize::from(cols),
-                usize::from(rows),
-                u32::from(width_px),
-                u32::from(height_px),
-                u32::from(cell_w),
-                u32::from(cell_h),
-            );
-            guard.resize(cw_size);
+            let mut guard = self.lock_term();
+            guard.resize(make_crosswords_size(
+                cols, rows, width_px, height_px, cell_w, cell_h,
+            ));
         }
         self.arm_redraw_grace();
         true
     }
 
     pub fn scroll_lines(&self, delta: i32) -> TermSnapshot {
-        {
-            let mut guard = self
-                .term
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let snap = {
+            let mut guard = self.lock_term();
             guard.scroll_display(Scroll::Delta(delta));
-        }
-        self.dirty.store(false, Ordering::Release);
-        self.snapshot()
+            self.dirty.store(false, Ordering::Release);
+            self.snapshot_locked(&guard)
+        };
+        self.finish_snapshot(snap)
     }
 
     pub fn scroll_page(&self, up: bool) -> TermSnapshot {
-        {
-            let mut guard = self
-                .term
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let snap = {
+            let mut guard = self.lock_term();
             guard.scroll_display(if up { Scroll::PageUp } else { Scroll::PageDown });
-        }
-        self.dirty.store(false, Ordering::Release);
-        self.snapshot()
+            self.dirty.store(false, Ordering::Release);
+            self.snapshot_locked(&guard)
+        };
+        self.finish_snapshot(snap)
     }
 
     pub fn clear_screen(&self) {
         {
-            let mut guard = self
-                .term
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut guard = self.lock_term();
             guard.clear_saved_history();
             guard.graphics.clear_all_kitty_state();
         }
@@ -754,12 +732,11 @@ impl PtySession {
             return false;
         }
         #[cfg(target_os = "linux")]
-        if let Some(pid) = self.shell_pid {
-            if let Ok(children) =
+        if let Some(pid) = self.shell_pid
+            && let Ok(children) =
                 std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
-            {
-                return !children.trim().is_empty();
-            }
+        {
+            return !children.trim().is_empty();
         }
         false
     }
@@ -773,8 +750,19 @@ impl PtySession {
     }
 
     pub fn visible_plain_text(&self) -> String {
-        let snap = self.snapshot();
-        let mut lines: Vec<String> = snap.lines.iter().map(TermLine::plain_text).collect();
+        let mut lines = {
+            let guard = self.lock_term();
+            let cols = guard.columns();
+            let rows = guard.screen_lines();
+            let offset_i32 = guard.display_offset() as i32;
+            let mut lines = Vec::with_capacity(rows);
+            let mut buf = String::with_capacity(cols);
+            for row in 0..rows {
+                extract_plain_line(&guard, Line(row as i32 - offset_i32), cols, &mut buf);
+                lines.push(buf.clone());
+            }
+            lines
+        };
         while lines.last().is_some_and(String::is_empty) {
             lines.pop();
         }
@@ -782,40 +770,54 @@ impl PtySession {
     }
 
     /// Searches case-insensitively across the entire scrollback + visible grid without building styles.
+    /// Returned matches are guaranteed sorted by `(abs_row, start_col)`.
     pub fn search_all(&self, query: &str) -> Vec<SearchMatch> {
         let q = query.trim().to_lowercase();
         if q.is_empty() {
             return Vec::new();
         }
-        let guard = self
-            .term
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let q_chars = q.chars().count();
+        let guard = self.lock_term();
         let cols = guard.columns();
         let rows = guard.screen_lines();
         let hist = guard.history_size();
         let base_abs = guard.lines_evicted() as i64 + hist as i64;
         let mut matches = Vec::new();
         let mut buf = String::with_capacity(cols);
+        let mut lower_buf = String::with_capacity(cols);
 
         for line_i32 in -(hist as i32)..(rows as i32) {
             extract_plain_line(&guard, Line(line_i32), cols, &mut buf);
             if buf.is_empty() {
                 continue;
             }
-            let lower = buf.to_lowercase();
+            let haystack: &str = if buf.is_ascii() {
+                buf.make_ascii_lowercase();
+                &buf
+            } else {
+                lower_buf.clear();
+                for ch in buf.chars() {
+                    for lc in ch.to_lowercase() {
+                        lower_buf.push(lc);
+                    }
+                }
+                &lower_buf
+            };
             let abs_row = base_abs + i64::from(line_i32);
             let mut search_from = 0usize;
-            while let Some(rel) = lower[search_from..].find(&q) {
+            let mut char_col = 0usize;
+            while let Some(rel) = haystack[search_from..].find(&q) {
                 let byte_start = search_from + rel;
                 let byte_end = byte_start + q.len();
-                let start_col = lower[..byte_start].chars().count();
-                let end_col = start_col + q.chars().count();
+                char_col += haystack[search_from..byte_start].chars().count();
+                let start_col = char_col;
+                let end_col = start_col + q_chars;
                 matches.push(SearchMatch {
                     abs_row,
                     start_col,
                     end_col,
                 });
+                char_col = end_col;
                 search_from = byte_end;
             }
         }
@@ -824,11 +826,8 @@ impl PtySession {
 
     /// Scrolls the viewport so `abs_row` is visible near the center and returns the fresh snapshot.
     pub fn scroll_to_abs_row(&self, abs_row: i64) -> Option<TermSnapshot> {
-        let changed = {
-            let mut guard = self
-                .term
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let snap = {
+            let mut guard = self.lock_term();
             let hist = guard.history_size() as i64;
             let rows = guard.screen_lines() as i64;
             let base_abs = guard.lines_evicted() as i64 + hist;
@@ -837,17 +836,13 @@ impl PtySession {
             let delta = desired_offset as i32 - current_offset as i32;
             if delta != 0 {
                 guard.scroll_display(Scroll::Delta(delta));
-                true
+                self.dirty.store(false, Ordering::Release);
+                Some(self.snapshot_locked(&guard))
             } else {
-                false
+                None
             }
         };
-        if changed {
-            self.dirty.store(false, Ordering::Release);
-            Some(self.snapshot())
-        } else {
-            None
-        }
+        snap.map(|s| self.finish_snapshot(s))
     }
 
     fn cached_title(&self) -> String {
@@ -871,29 +866,37 @@ impl PtySession {
 
     /// Resolves a URL at visible `(row, col)` from either native OSC 8 hyperlinks or `http(s)://` text.
     pub fn url_at(&self, vis_row: usize, col: usize) -> Option<String> {
-        let guard = self
-            .term
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let offset = guard.display_offset() as i32;
-        let line_idx = Line(vis_row as i32 - offset);
-        if let Some(hl) = guard.cell_hyperlink(line_idx, Column(col)) {
-            let uri = hl.uri();
-            if !uri.is_empty() {
-                return Some(uri.to_owned());
+        let mut buf = String::new();
+        {
+            let guard = self.lock_term();
+            let offset = guard.display_offset() as i32;
+            let line_idx = Line(vis_row as i32 - offset);
+            if let Some(hl) = guard.cell_hyperlink(line_idx, Column(col)) {
+                let uri = hl.uri();
+                if !uri.is_empty() {
+                    return Some(uri.to_owned());
+                }
             }
+            extract_plain_line(&guard, line_idx, guard.columns(), &mut buf);
         }
-        let line = extract_line(&guard, line_idx, guard.columns());
-        find_url_at_col(&line.plain_text(), col)
+        find_url_at_col(&buf, col)
     }
 
     pub fn snapshot(&self) -> TermSnapshot {
-        let exited = self.exited.load(Ordering::Acquire);
-        let guard = self
-            .term
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let snap = {
+            let guard = self.lock_term();
+            self.snapshot_locked(&guard)
+        };
+        self.finish_snapshot(snap)
+    }
 
+    fn finish_snapshot(&self, mut snap: TermSnapshot) -> TermSnapshot {
+        snap.title = self.cached_title();
+        snap
+    }
+
+    fn snapshot_locked(&self, guard: &Crosswords<EddaEventListener>) -> TermSnapshot {
+        let exited = self.exited.load(Ordering::Acquire);
         let cols = guard.columns();
         let rows = guard.screen_lines();
         let display_offset = guard.display_offset();
@@ -906,7 +909,7 @@ impl PtySession {
         let offset_i32 = display_offset as i32;
         for row in 0..rows {
             let line_idx = Line(row as i32 - offset_i32);
-            lines.push(extract_line(&guard, line_idx, cols));
+            lines.push(extract_line(guard, line_idx, cols));
         }
 
         // Collect visible Kitty & Sixel/iTerm2 image placements in stable absolute row space.
@@ -954,10 +957,8 @@ impl PtySession {
         }
         images.sort_by_key(|p| p.z_index);
 
-        let title = self.cached_title();
-
         TermSnapshot {
-            title,
+            title: String::new(),
             cursor_col: cursor.col.0,
             cursor_row: cursor.row.0.max(0) as usize,
             cursor_visible,
@@ -971,6 +972,34 @@ impl PtySession {
     }
 }
 
+fn normalize_size(cols: u16, rows: u16, cell_w: u16, cell_h: u16) -> (u16, u16, u16, u16, u16, u16) {
+    let cols = cols.clamp(10, 500);
+    let rows = rows.clamp(4, 200);
+    let cell_w = cell_w.max(4);
+    let cell_h = cell_h.max(8);
+    let width_px = cols.saturating_mul(cell_w);
+    let height_px = rows.saturating_mul(cell_h);
+    (cols, rows, cell_w, cell_h, width_px, height_px)
+}
+
+fn make_crosswords_size(
+    cols: u16,
+    rows: u16,
+    width_px: u16,
+    height_px: u16,
+    cell_w: u16,
+    cell_h: u16,
+) -> CrosswordsSize {
+    CrosswordsSize::new_with_dimensions(
+        usize::from(cols),
+        usize::from(rows),
+        u32::from(width_px),
+        u32::from(height_px),
+        u32::from(cell_w),
+        u32::from(cell_h),
+    )
+}
+
 fn extract_plain_line<T: EventListener>(
     term: &Crosswords<T>,
     line_idx: Line,
@@ -979,8 +1008,10 @@ fn extract_plain_line<T: EventListener>(
 ) {
     out.clear();
     let grid = &term.grid;
-    for col in 0..cols {
-        let sq: Square = grid[Pos::new(line_idx, Column(col))];
+    let row = &grid[line_idx];
+    let limit = cols.min(row.len());
+    for col in 0..limit {
+        let sq: Square = row[Column(col)];
         if sq.is_spacer() || sq.is_leading_spacer() {
             continue;
         }
@@ -1001,11 +1032,44 @@ fn extract_plain_line<T: EventListener>(
 }
 
 fn extract_line<T: EventListener>(term: &Crosswords<T>, line_idx: Line, cols: usize) -> TermLine {
-    let mut spans: Vec<TermSpan> = Vec::new();
     let grid = &term.grid;
+    let row = &grid[line_idx];
+    let styles = grid.styles();
 
-    for col in 0..cols {
-        let sq: Square = grid[Pos::new(line_idx, Column(col))];
+    // Trim trailing default-bg blank cells up front so empty lines do zero allocations.
+    let mut effective_cols = cols.min(row.len());
+    while effective_cols > 0 {
+        let sq = row[Column(effective_cols - 1)];
+        if sq.is_spacer() || sq.is_leading_spacer() {
+            effective_cols -= 1;
+            continue;
+        }
+        if matches!(sq.content_tag(), ContentTag::Codepoint)
+            && matches!(sq.c(), ' ' | '\0')
+            && sq.extras_id_checked().is_none()
+        {
+            let has_bg = styles
+                .get(usize::from(sq.style_id()))
+                .is_some_and(|s| {
+                    s.flags.contains(StyleFlags::INVERSE)
+                        || map_color(s.bg) != TermColor::DefaultBg
+                });
+            if !has_bg {
+                effective_cols -= 1;
+                continue;
+            }
+        }
+        break;
+    }
+    if effective_cols == 0 {
+        return TermLine { spans: Vec::new() };
+    }
+
+    let mut spans: Vec<TermSpan> = Vec::new();
+    let mut cached_style: Option<(u16, TermColor, Option<TermColor>, bool, bool, bool)> = None;
+
+    for col in 0..effective_cols {
+        let sq: Square = row[Column(col)];
         if sq.is_spacer() || sq.is_leading_spacer() {
             continue;
         }
@@ -1031,22 +1095,28 @@ fn extract_line<T: EventListener>(term: &Crosswords<T>, line_idx: Line, cols: us
                 )
             }
             ContentTag::Codepoint => {
-                let style = grid
-                    .styles()
-                    .get(usize::from(sq.style_id()))
-                    .copied()
-                    .unwrap_or_default();
-                let inverse = style.flags.contains(StyleFlags::INVERSE);
-                let raw_fg = map_color(style.fg);
-                let raw_bg = map_color(style.bg);
-                let (fg, bg) = if inverse {
-                    (raw_bg, Some(raw_fg))
-                } else {
-                    (raw_fg, (raw_bg != TermColor::DefaultBg).then_some(raw_bg))
+                let sid = sq.style_id();
+                let (fg, bg, bold, italic, underline) = match cached_style {
+                    Some((prev_sid, fg, bg, bold, italic, underline)) if prev_sid == sid => {
+                        (fg, bg, bold, italic, underline)
+                    }
+                    _ => {
+                        let style = styles.get(usize::from(sid)).copied().unwrap_or_default();
+                        let inverse = style.flags.contains(StyleFlags::INVERSE);
+                        let raw_fg = map_color(style.fg);
+                        let raw_bg = map_color(style.bg);
+                        let (fg, bg) = if inverse {
+                            (raw_bg, Some(raw_fg))
+                        } else {
+                            (raw_fg, (raw_bg != TermColor::DefaultBg).then_some(raw_bg))
+                        };
+                        let bold = style.flags.contains(StyleFlags::BOLD);
+                        let italic = style.flags.contains(StyleFlags::ITALIC);
+                        let underline = style.flags.intersects(StyleFlags::ALL_UNDERLINES);
+                        cached_style = Some((sid, fg, bg, bold, italic, underline));
+                        (fg, bg, bold, italic, underline)
+                    }
                 };
-                let bold = style.flags.contains(StyleFlags::BOLD);
-                let italic = style.flags.contains(StyleFlags::ITALIC);
-                let underline = style.flags.intersects(StyleFlags::ALL_UNDERLINES);
                 let c = sq.c();
                 (fg, bg, bold, italic, underline, if c == '\0' { ' ' } else { c })
             }
@@ -1086,23 +1156,7 @@ fn extract_line<T: EventListener>(term: &Crosswords<T>, line_idx: Line, cols: us
         });
     }
 
-    trim_trailing_spaces(&mut spans);
     TermLine { spans }
-}
-
-fn trim_trailing_spaces(spans: &mut Vec<TermSpan>) {
-    while let Some(last) = spans.last_mut() {
-        if last.bg.is_some() {
-            break;
-        }
-        let trimmed = last.text.trim_end_matches(' ');
-        if trimmed.is_empty() {
-            spans.pop();
-        } else {
-            last.text.truncate(trimmed.len());
-            break;
-        }
-    }
 }
 
 fn is_empty_prompt_line(line: &str) -> bool {
@@ -1168,6 +1222,11 @@ pub fn find_url_at_col(line: &str, target_col: usize) -> Option<String> {
 mod tests {
     use super::*;
 
+    struct DummyListener;
+    impl EventListener for DummyListener {
+        fn send_event(&self, _event: RioEvent, _window: WindowId) {}
+    }
+
     #[test]
     fn extracts_url_at_column() {
         let line = "see https://github.com/raphamorim/rio, thanks!";
@@ -1176,5 +1235,48 @@ mod tests {
             Some("https://github.com/raphamorim/rio")
         );
         assert_eq!(find_url_at_col(line, 1), None);
+    }
+
+    #[test]
+    fn extract_line_trims_blank_lines_and_coalesces_styles() {
+        let cw_size = make_crosswords_size(40, 4, 320, 64, 8, 16);
+        let mut term = Crosswords::new(
+            cw_size,
+            CursorShape::Block,
+            DummyListener,
+            WindowId::from(0),
+            0,
+            100,
+        );
+        let mut parser = Processor::default();
+        parser.advance(&mut term, b"hello \x1b[1;31mred\x1b[0m   \r\n\x1b[42m  \x1b[0m");
+
+        // Row 0: "hello " (default) + "red" (bold red), trailing default spaces trimmed.
+        let row0 = extract_line(&term, Line(0), 40);
+        assert_eq!(row0.plain_text(), "hello red");
+        assert_eq!(row0.spans.len(), 2);
+        assert!(!row0.spans[0].bold);
+        assert!(row0.spans[1].bold);
+        assert_eq!(row0.spans[1].text, "red");
+
+        // Row 1: trailing spaces WITH green background must be preserved.
+        let row1 = extract_line(&term, Line(1), 40);
+        assert_eq!(row1.spans.len(), 1);
+        assert_eq!(row1.spans[0].text, "  ");
+        assert!(row1.spans[0].bg.is_some());
+
+        // Row 2: completely blank row produces zero spans.
+        let row2 = extract_line(&term, Line(2), 40);
+        assert!(row2.spans.is_empty());
+
+        let mut plain = String::new();
+        extract_plain_line(&term, Line(0), 40, &mut plain);
+        assert_eq!(plain, "hello red");
+    }
+
+    #[test]
+    fn normalize_size_clamps_bounds() {
+        let (cols, rows, cw, ch, wpx, hpx) = normalize_size(2, 1, 1, 2);
+        assert_eq!((cols, rows, cw, ch, wpx, hpx), (10, 4, 4, 8, 40, 32));
     }
 }

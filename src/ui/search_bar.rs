@@ -9,6 +9,8 @@ use crate::app::{EddaApp, TITLEBAR_HEIGHT};
 use crate::pty::SearchMatch;
 use crate::theme::Theme;
 
+type SearchNavAction = Box<dyn Fn(&mut EddaApp, &mut Context<EddaApp>)>;
+
 #[derive(Debug, Clone, Default)]
 pub struct SearchState {
     pub query: String,
@@ -31,9 +33,7 @@ pub fn render(state: &SearchState, t: Theme, cx: &mut Context<EddaApp>) -> impl 
         format!("{}│", state.query)
     };
 
-    let nav_btn = |id: &'static str,
-                   glyph: &'static str,
-                   on_click: Box<dyn Fn(&mut EddaApp, &mut Context<EddaApp>)>| {
+    let nav_btn = |id: &'static str, glyph: &'static str, on_click: SearchNavAction| {
         div()
             .id(id)
             .w(px(24.0))
