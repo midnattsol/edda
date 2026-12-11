@@ -375,8 +375,8 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
                         .rounded_full()
                         .bg(gpui::rgb(t.ansi[3])),
                 )
-        } else if tab.is_working {
-            // Green/cyan dot: actively streaming / working
+        } else if tab.is_working && !active {
+            // Green/cyan dot: background tab actively streaming / working
             div()
                 .w(px(18.0))
                 .flex_shrink_0()
