@@ -16,7 +16,7 @@ use crate::control::{ControlRequest, ControlResponse, ControlServer, PendingCont
 use crate::keys::key_event_to_bytes;
 use crate::llm::{format_for_llm, redact_secrets};
 use crate::pane::{Direction, PaneId, PaneNode, SplitAxis, SplitId};
-use crate::pty::{PaneActivity, PtySession, TermLine, TermSnapshot};
+use crate::pty::{PaneActivity, PtySession, TermSnapshot};
 use crate::selection::TextSelection;
 use crate::theme::{THEMES, Theme};
 use crate::ui::context_menu::{ContextMenuState, ContextMenuTarget};
@@ -74,6 +74,20 @@ pub struct LaunchArgs {
     pub command: Option<(String, Vec<String>)>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiffRow {
+    Same(String),
+    Removed(String),
+    Added(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct DiffModalState {
+    pub rows: Vec<DiffRow>,
+    pub added: usize,
+    pub removed: usize,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum PendingClose {
     Pane(PaneId),
@@ -115,6 +129,7 @@ pub struct EddaApp {
     pub live_filter: Option<LiveFilterState>,
     pub history: Option<HistoryOverlayState>,
     pub palette: Option<PaletteState>,
+    pub diff_modal: Option<DiffModalState>,
     pub pending_close: Option<PendingClose>,
     pub toast: Option<(String, Instant)>,
     pub renaming: Option<(RenameTarget, TextInput)>,
@@ -201,6 +216,7 @@ impl EddaApp {
             live_filter: None,
             history: None,
             palette: None,
+            diff_modal: None,
             pending_close: None,
             toast: None,
             renaming: None,
@@ -1374,13 +1390,14 @@ impl EddaApp {
         }
     }
 
-    /// Closes all transient UI overlays (`context_menu`, `search`, `live_filter`, `history`, `palette`).
+    /// Closes all transient UI overlays (`context_menu`, `search`, `live_filter`, `history`, `palette`, `diff_modal`).
     pub fn close_overlays(&mut self) {
         self.context_menu = None;
         self.search = None;
         self.live_filter = None;
         self.history = None;
         self.palette = None;
+        self.diff_modal = None;
     }
 
     pub fn open_context_menu(
@@ -1481,19 +1498,48 @@ impl EddaApp {
         false
     }
 
-    /// Freezes (or clears) a Before/After visual diff reference snapshot for `pane_id`.
+    /// Before/After Diff on `pane_id`:
+    /// - 1st call: captures the last command output block as the "Before" reference.
+    /// - 2nd call: captures the new command output block and opens a real `-`/`+` diff modal.
     pub fn toggle_pane_diff_baseline(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
-        if self.pane_diff_baselines.remove(&pane_id).is_some() {
-            self.show_toast("Referencia Diff quitada".to_owned(), cx);
+        let Some(session) = self.panes.get(&pane_id) else {
+            return;
+        };
+        let current: Vec<String> = session
+            .capture_last_command_block()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+
+        if let Some(before) = self.pane_diff_baselines.remove(&pane_id) {
+            let rows = compute_line_diff(&before, &current);
+            let added = rows.iter().filter(|r| matches!(r, DiffRow::Added(_))).count();
+            let removed = rows.iter().filter(|r| matches!(r, DiffRow::Removed(_))).count();
+            self.close_overlays();
+            self.diff_modal = Some(DiffModalState {
+                rows,
+                added,
+                removed,
+            });
+            cx.notify();
             return;
         }
-        let baseline: Vec<String> = self
-            .snapshots
-            .get(&pane_id)
-            .map(|s| s.lines.iter().map(TermLine::plain_text).collect())
-            .unwrap_or_default();
-        self.pane_diff_baselines.insert(pane_id, baseline);
-        self.show_toast("Referencia Diff congelada (Antes / Después)".to_owned(), cx);
+
+        if current.is_empty() {
+            self.show_toast("Ejecuta un comando primero para guardar referencia".to_owned(), cx);
+            return;
+        }
+        self.pane_diff_baselines.insert(pane_id, current);
+        self.show_toast(
+            "Referencia guardada · ejecuta el 2º comando y pulsa Ctrl+Shift+D".to_owned(),
+            cx,
+        );
+    }
+
+    pub fn clear_pane_diff_baseline(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
+        if self.pane_diff_baselines.remove(&pane_id).is_some() {
+            cx.notify();
+        }
     }
 
     /// Toggles Live Split Diff across splits in the active tab.
@@ -2405,6 +2451,14 @@ impl EddaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.diff_modal.is_some() {
+            if event.keystroke.key == "escape" {
+                self.diff_modal = None;
+                cx.notify();
+            }
+            return;
+        }
+
         if self.pending_close.is_some() {
             match event.keystroke.key.as_str() {
                 "escape" => {
@@ -2880,6 +2934,10 @@ impl Render for EddaApp {
             );
         }
 
+        if let Some(diff) = &self.diff_modal {
+            root = root.child(render_diff_modal(diff, self.font_family.clone(), t, cx));
+        }
+
         if let Some(pending) = self.pending_close {
             root = root.child(render_close_confirm(pending, t, cx));
         }
@@ -3013,6 +3071,173 @@ fn render_close_confirm(
             }),
         )
         .on_scroll(|_, _, cx| cx.stop_propagation())
+        .child(dialog)
+}
+
+fn compute_line_diff(before: &[String], after: &[String]) -> Vec<DiffRow> {
+    let n = before.len().min(200);
+    let m = after.len().min(200);
+    let a = &before[before.len() - n..];
+    let b = &after[after.len() - m..];
+
+    let mut dp = vec![vec![0u16; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if a[i] == b[j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+
+    let mut out = Vec::with_capacity(n + m);
+    let (mut i, mut j) = (0, 0);
+    while i < n && j < m {
+        if a[i] == b[j] {
+            out.push(DiffRow::Same(a[i].clone()));
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            out.push(DiffRow::Removed(a[i].clone()));
+            i += 1;
+        } else {
+            out.push(DiffRow::Added(b[j].clone()));
+            j += 1;
+        }
+    }
+    while i < n {
+        out.push(DiffRow::Removed(a[i].clone()));
+        i += 1;
+    }
+    while j < m {
+        out.push(DiffRow::Added(b[j].clone()));
+        j += 1;
+    }
+    out
+}
+
+fn render_diff_modal(
+    diff: &DiffModalState,
+    mono_font: SharedString,
+    t: Theme,
+    cx: &mut Context<EddaApp>,
+) -> impl IntoElement {
+    let green: gpui::Hsla = gpui::rgb(t.ansi[2]).into();
+    let red: gpui::Hsla = gpui::rgb(t.ansi[1]).into();
+
+    let mut list = div()
+        .max_h(px(460.0))
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .gap(px(1.0))
+        .font_family(mono_font)
+        .text_size(px(12.0));
+
+    if diff.added == 0 && diff.removed == 0 {
+        list = list.child(
+            div()
+                .py(px(14.0))
+                .px(px(10.0))
+                .text_color(t.muted_hsla())
+                .child("Sin diferencias entre la referencia y el último comando."),
+        );
+    } else {
+        for row in diff.rows.iter().take(40) {
+            let (prefix, line, bg, fg) = match row {
+                DiffRow::Removed(s) => ("- ", s.as_str(), red.opacity(0.16), red),
+                DiffRow::Added(s) => ("+ ", s.as_str(), green.opacity(0.16), green),
+                DiffRow::Same(s) => ("  ", s.as_str(), hsla(0.0, 0.0, 0.0, 0.0), t.muted_hsla()),
+            };
+            list = list.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .rounded(px(3.0))
+                    .bg(bg)
+                    .text_color(fg)
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .child(SharedString::from(format!("{prefix}{line}"))),
+            );
+        }
+    }
+
+    let summary = format!("Diff Antes / Después  (+{} / -{})", diff.added, diff.removed);
+    let dialog = div()
+        .id("edda-diff-modal")
+        .w(px(760.0))
+        .p(px(12.0))
+        .rounded(px(12.0))
+        .bg(t.tab_active_hsla())
+        .border_1()
+        .border_color(t.border_hsla())
+        .shadow(vec![BoxShadow {
+            color: hsla(0.0, 0.0, 0.0, 0.55),
+            offset: point(px(0.0), px(14.0)),
+            blur_radius: px(32.0),
+            spread_radius: px(0.0),
+            inset: false,
+        }])
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.fg_hsla())
+                        .child(SharedString::from(summary)),
+                )
+                .child(
+                    div()
+                        .id("edda-diff-close")
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(5.0))
+                        .bg(t.border_hsla())
+                        .cursor_pointer()
+                        .text_size(px(11.5))
+                        .text_color(t.fg_hsla())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.diff_modal = None;
+                                window.focus(&this.focus, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .child("Esc cerrar"),
+                ),
+        )
+        .child(list);
+
+    div()
+        .id("edda-diff-backdrop")
+        .absolute()
+        .inset_0()
+        .bg(hsla(0.0, 0.0, 0.0, 0.40))
+        .flex()
+        .items_start()
+        .justify_center()
+        .pt(px(56.0))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, window, cx| {
+                this.diff_modal = None;
+                window.focus(&this.focus, cx);
+                cx.notify();
+            }),
+        )
         .child(dialog)
 }
 

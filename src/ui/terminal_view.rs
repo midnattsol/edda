@@ -282,7 +282,6 @@ fn render_terminal_pane(
         } else {
             search_matches.partition_point(|m| m.abs_row < snap.viewport_top_abs)
         };
-        let diff_green: gpui::Hsla = gpui::rgb(t.ansi[2]).into();
         let diff_amber: gpui::Hsla = gpui::rgb(t.ansi[3]).into();
 
         for (row_idx, line) in snap.lines.iter().enumerate() {
@@ -319,23 +318,13 @@ fn render_terminal_pane(
                 t,
             );
 
-            let diff_tint = if let Some(base) = diff_baseline {
-                let prev_plain = base.get(row_idx).map(String::as_str).unwrap_or("");
-                if !term_line_eq_str(line, prev_plain) {
-                    Some(diff_green)
-                } else {
-                    None
-                }
-            } else if let Some(ref_snap) = split_diff_ref_snap {
-                let differs = match ref_snap.lines.get(row_idx) {
-                    Some(ref_line) => !term_line_eq_line(line, ref_line),
-                    None => !term_line_eq_str(line, ""),
-                };
-                if differs {
-                    Some(diff_amber)
-                } else {
-                    None
-                }
+            // Live Split Diff: highlight lines in this split whose content does not appear
+            // in the reference split (immune to scroll offset / prompt height differences).
+            let diff_tint = if let Some(ref_snap) = split_diff_ref_snap
+                && !line.spans.is_empty()
+                && !ref_snap.lines.iter().any(|r| term_line_eq_line(line, r))
+            {
+                Some(diff_amber)
             } else {
                 None
             };
@@ -570,10 +559,10 @@ fn render_terminal_pane(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.toggle_pane_diff_baseline(pane_id, cx);
+                            this.clear_pane_diff_baseline(pane_id, cx);
                         }),
                     )
-                    .child("DIFF ×"),
+                    .child("DIFF listo ×"),
             );
         }
         if has_split_diff {
@@ -937,6 +926,7 @@ fn render_term_line(
 }
 
 /// Zero-allocation check whether `line`'s concatenated plain text equals `other`.
+#[cfg(test)]
 fn term_line_eq_str(line: &TermLine, other: &str) -> bool {
     let mut rest = other;
     for span in &line.spans {
