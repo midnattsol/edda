@@ -2,6 +2,7 @@
 
 mod app;
 mod config;
+mod control;
 mod gpu;
 mod history;
 mod keys;
@@ -23,7 +24,17 @@ use crate::app::{EddaApp, LaunchArgs};
 use crate::config::EddaConfig;
 
 fn parse_cli_args() -> Result<LaunchArgs, i32> {
-    let mut args = std::env::args().skip(1);
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(first) = raw_args.first().map(String::as_str) {
+        if first == "ctl" {
+            return Err(control::run_ctl_cli(&raw_args[1..]));
+        }
+        if first == "mcp" {
+            return Err(control::run_mcp_stdio(&raw_args[1..]));
+        }
+    }
+
+    let mut args = raw_args.into_iter();
     let mut out = LaunchArgs::default();
 
     while let Some(arg) = args.next() {
@@ -31,7 +42,10 @@ fn parse_cli_args() -> Result<LaunchArgs, i32> {
             "-h" | "--help" => {
                 println!(
                     "Edda {} — fast Rust terminal manager (rio-vt + GPUI)\n\n\
-                     USAGE:\n  edda [OPTIONS]\n\n\
+                     USAGE:\n  \
+                       edda [OPTIONS]\n  \
+                       edda ctl <COMMAND>        Control a running Edda window over local Unix socket\n  \
+                       edda mcp                  Run stdio MCP server for AI agents\n\n\
                      OPTIONS:\n  \
                        -w, --working-dir <DIR>   Start in the given working directory\n  \
                        -e, --command <CMD...>    Run command instead of default shell (must be last)\n  \

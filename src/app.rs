@@ -1,7 +1,7 @@
 //! Core Edda application state and centralized actions (tabs, splits, broadcast, zoom, search,
 //! inline tab rename, clipboard, shortcuts, layout).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -11,7 +11,8 @@ use gpui::{
     ParentElement, Pixels, Point, Render, SharedString, Styled, Window, div, font, hsla, point, px,
 };
 
-use crate::config::{EddaConfig, matches_shortcut};
+use crate::config::{ControlScope, EddaConfig, matches_shortcut};
+use crate::control::{ControlRequest, ControlResponse, ControlServer, PendingControlRequest};
 use crate::keys::key_event_to_bytes;
 use crate::llm::{format_for_llm, redact_secrets};
 use crate::pane::{Direction, PaneId, PaneNode, SplitAxis, SplitId};
@@ -96,6 +97,8 @@ pub struct EddaApp {
     pub panes: HashMap<PaneId, PtySession>,
     pub snapshots: HashMap<PaneId, TermSnapshot>,
     pub pane_groups: HashMap<PaneId, u8>,
+    pub shared_panes: HashSet<PaneId>,
+    control_server: Option<ControlServer>,
     pub broadcast: BroadcastMode,
     pane_rects: HashMap<PaneId, (f32, f32, f32, f32)>,
     split_rects: HashMap<SplitId, (f32, f32, f32, f32)>,
@@ -178,6 +181,8 @@ impl EddaApp {
             panes: HashMap::new(),
             snapshots: HashMap::new(),
             pane_groups: HashMap::new(),
+            shared_panes: HashSet::new(),
+            control_server: None,
             broadcast: BroadcastMode::Off,
             pane_rects: HashMap::new(),
             split_rects: HashMap::new(),
@@ -199,6 +204,25 @@ impl EddaApp {
             focus,
             titlebar_drag_origin: None,
         };
+
+        if app.config.control.enabled {
+            let (ctrl_tx, ctrl_rx) = async_channel::bounded::<PendingControlRequest>(32);
+            match ControlServer::start(ctrl_tx) {
+                Ok(server) => {
+                    app.control_server = Some(server);
+                    cx.spawn(async move |this, cx| {
+                        while let Ok(pending) = ctrl_rx.recv().await {
+                            let resp = this
+                                .update(cx, |app, cx| app.handle_control_request(pending.request, cx))
+                                .unwrap_or_else(|_| ControlResponse::err("edda window closed"));
+                            let _ = pending.reply.send(resp);
+                        }
+                    })
+                    .detach();
+                }
+                Err(err) => eprintln!("edda: control server disabled: {err}"),
+            }
+        }
 
         let start_dir = launch
             .working_dir
@@ -608,6 +632,7 @@ impl EddaApp {
                 self.selection = None;
             }
             self.pane_groups.remove(&pane_id);
+            self.shared_panes.remove(&pane_id);
             self.panes.remove(&pane_id);
             self.snapshots.remove(&pane_id);
         });
@@ -710,6 +735,12 @@ impl EddaApp {
         let pane_id = PaneId(self.alloc_id());
         let cell_w = self.cell_width_px().round() as u16;
         let cell_h = self.line_height_px().round() as u16;
+        let mut owned_env: Vec<(&'static str, String)> = Vec::new();
+        if let Some(server) = &self.control_server {
+            owned_env.push(("EDDA_SOCKET", server.socket_path.to_string_lossy().into_owned()));
+            owned_env.push(("EDDA_PANE_ID", pane_id.0.to_string()));
+        }
+        let extra_env: Vec<(&str, &str)> = owned_env.iter().map(|(k, v)| (*k, v.as_str())).collect();
         match PtySession::spawn(
             cwd,
             100,
@@ -719,6 +750,7 @@ impl EddaApp {
             self.config.terminal.scrollback_lines,
             self.config.terminal.shell.as_deref(),
             command,
+            &extra_env,
             self.wake_tx.clone(),
         ) {
             Ok(session) => {
@@ -976,6 +1008,282 @@ impl EddaApp {
         }
     }
 
+    pub fn toggle_pane_shared(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
+        if self.shared_panes.remove(&pane_id) {
+            self.show_toast("Panel privado (oculto a agentes)".to_owned(), cx);
+        } else {
+            self.shared_panes.insert(pane_id);
+            self.show_toast("Panel compartido con agentes (MCP)".to_owned(), cx);
+        }
+    }
+
+    fn can_read_pane(&self, pane_id: PaneId) -> bool {
+        match self.config.control.allow_read {
+            ControlScope::None => false,
+            ControlScope::Shared => self.shared_panes.contains(&pane_id),
+            ControlScope::All => true,
+        }
+    }
+
+    fn can_send_pane(&self, pane_id: PaneId) -> bool {
+        match self.config.control.allow_send {
+            ControlScope::None => false,
+            ControlScope::Shared => self.shared_panes.contains(&pane_id),
+            ControlScope::All => true,
+        }
+    }
+
+    fn handle_control_request(
+        &mut self,
+        req: ControlRequest,
+        cx: &mut Context<Self>,
+    ) -> ControlResponse {
+        use serde_json::json;
+
+        match req {
+            ControlRequest::List => {
+                let mut accessible = Vec::new();
+                let mut private_count = 0usize;
+                for (tab_idx, tab) in self.tabs.iter().enumerate() {
+                    let group_name = tab
+                        .group_id
+                        .and_then(|gid| self.tab_group(gid))
+                        .map(|g| g.name.clone());
+                    let mut pane_ids = Vec::new();
+                    tab.root.for_each_leaf(&mut |id| pane_ids.push(id));
+                    for pane_id in pane_ids {
+                        if !self.can_read_pane(pane_id) && !self.can_send_pane(pane_id) {
+                            private_count += 1;
+                            continue;
+                        }
+                        let title = self
+                            .snapshots
+                            .get(&pane_id)
+                            .map(|s| s.title.clone())
+                            .unwrap_or_default();
+                        let cwd = self
+                            .panes
+                            .get(&pane_id)
+                            .and_then(PtySession::current_cwd)
+                            .map(|p| p.to_string_lossy().into_owned());
+                        let activity = self.panes.get(&pane_id).map_or("idle", |s| {
+                            match s.activity_state() {
+                                PaneActivity::Idle => "idle",
+                                PaneActivity::Working => "working",
+                                PaneActivity::NeedsAttention => "needs_attention",
+                            }
+                        });
+                        accessible.push(json!({
+                            "pane_id": pane_id.0,
+                            "tab_index": tab_idx,
+                            "active": tab_idx == self.active_tab && tab.focused_pane == pane_id,
+                            "title": title,
+                            "cwd": cwd,
+                            "group": group_name,
+                            "shared": self.shared_panes.contains(&pane_id),
+                            "activity": activity,
+                        }));
+                    }
+                }
+                ControlResponse::ok(json!({
+                    "panes": accessible,
+                    "private_panes": private_count,
+                }))
+            }
+            ControlRequest::Read {
+                pane_id,
+                lines,
+                redact,
+            } => {
+                let Some(target) = pane_id.map(PaneId).or_else(|| self.active_pane_id()) else {
+                    return ControlResponse::err("no active pane");
+                };
+                if !self.can_read_pane(target) {
+                    return ControlResponse::err(format!(
+                        "pane {} is private (right-click pane -> 'Compartir con agentes (MCP)' to grant access)",
+                        target.0
+                    ));
+                }
+                let Some(session) = self.panes.get(&target) else {
+                    return ControlResponse::err(format!("pane {} not found", target.0));
+                };
+                let raw = session.recent_plain_text(lines);
+                let (text, redacted_count) = if redact {
+                    redact_secrets(&raw)
+                } else {
+                    (raw, 0)
+                };
+                ControlResponse::ok(json!({
+                    "pane_id": target.0,
+                    "text": text,
+                    "redacted_secrets": redacted_count,
+                }))
+            }
+            ControlRequest::Send { pane_id, text } => {
+                let target = PaneId(pane_id);
+                if !self.can_send_pane(target) {
+                    return ControlResponse::err(format!(
+                        "pane {} is private (right-click pane -> 'Compartir con agentes (MCP)' to grant input)",
+                        target.0
+                    ));
+                }
+                let Some(session) = self.panes.get(&target) else {
+                    return ControlResponse::err(format!("pane {} not found", target.0));
+                };
+                session.write_input(text.as_bytes());
+                ControlResponse::ok(json!({ "pane_id": target.0, "bytes": text.len() }))
+            }
+            ControlRequest::SpawnTab {
+                group,
+                color,
+                cwd,
+                cmd,
+                share,
+            } => {
+                if !self.config.control.allow_spawn {
+                    return ControlResponse::err("spawning tabs is disabled in [control]");
+                }
+                let dir = cwd
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_dir())
+                    .unwrap_or_else(|| self.active_cwd());
+                let Some(pane_id) = self.spawn_pane(&dir, None) else {
+                    return ControlResponse::err("failed to spawn PTY");
+                };
+                if share {
+                    self.shared_panes.insert(pane_id);
+                }
+                let group_id = group.map(|name| {
+                    if let Some(existing) = self.tab_groups.iter().find(|g| g.name == name) {
+                        existing.id
+                    } else {
+                        let gid = self.alloc_id();
+                        let color_idx = color
+                            .unwrap_or((self.tab_groups.len() as u8) % TAB_GROUP_COLOR_COUNT)
+                            % TAB_GROUP_COLOR_COUNT;
+                        self.tab_groups.push(TabGroup {
+                            id: gid,
+                            name,
+                            color_idx,
+                            collapsed: false,
+                        });
+                        gid
+                    }
+                });
+                if let Some(gid) = group_id
+                    && let Some(g) = self.tab_groups.iter_mut().find(|g| g.id == gid)
+                {
+                    g.collapsed = false;
+                }
+                let tab_id = self.alloc_id();
+                let insert_at = group_id
+                    .and_then(|gid| self.tabs.iter().rposition(|t| t.group_id == Some(gid)))
+                    .map_or(self.tabs.len(), |last| last + 1);
+                self.tabs.insert(
+                    insert_at,
+                    Tab {
+                        id: tab_id,
+                        root: PaneNode::Leaf(pane_id),
+                        focused_pane: pane_id,
+                        zoomed: false,
+                        is_working: false,
+                        needs_attention: false,
+                        custom_title: None,
+                        group_id,
+                    },
+                );
+                self.active_tab = insert_at;
+                if let Some(cmd_str) = cmd
+                    && !cmd_str.trim().is_empty()
+                    && let Some(session) = self.panes.get(&pane_id)
+                {
+                    let mut line = cmd_str;
+                    if !line.ends_with('\n') && !line.ends_with('\r') {
+                        line.push('\r');
+                    }
+                    session.write_input(line.as_bytes());
+                }
+                self.bump_layout_version();
+                cx.notify();
+                ControlResponse::ok(json!({
+                    "pane_id": pane_id.0,
+                    "tab_index": insert_at,
+                    "shared": share,
+                }))
+            }
+            ControlRequest::SpawnSplit {
+                axis,
+                pane_id,
+                cwd,
+                cmd,
+                share,
+            } => {
+                if !self.config.control.allow_spawn {
+                    return ControlResponse::err("spawning splits is disabled in [control]");
+                }
+                let split_axis = match axis.as_str() {
+                    "down" | "vertical" => SplitAxis::Vertical,
+                    _ => SplitAxis::Horizontal,
+                };
+                let Some(target) = pane_id.map(PaneId).or_else(|| self.active_pane_id()) else {
+                    return ControlResponse::err("no active pane to split");
+                };
+                let Some(tab_idx) = self.tabs.iter().position(|t| t.root.contains(target)) else {
+                    return ControlResponse::err(format!("pane {} not found", target.0));
+                };
+                let dir = cwd
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_dir())
+                    .or_else(|| self.panes.get(&target).and_then(PtySession::current_cwd))
+                    .unwrap_or_else(|| self.active_cwd());
+                let split_id = SplitId(self.alloc_id());
+                let Some(new_pane) = self.spawn_pane(&dir, None) else {
+                    return ControlResponse::err("failed to spawn PTY");
+                };
+                if share {
+                    self.shared_panes.insert(new_pane);
+                }
+                if let Some(tab) = self.tabs.get_mut(tab_idx)
+                    && tab.root.split(target, split_axis, split_id, new_pane)
+                {
+                    tab.focused_pane = new_pane;
+                    tab.zoomed = false;
+                }
+                if let Some(cmd_str) = cmd
+                    && !cmd_str.trim().is_empty()
+                    && let Some(session) = self.panes.get(&new_pane)
+                {
+                    let mut line = cmd_str;
+                    if !line.ends_with('\n') && !line.ends_with('\r') {
+                        line.push('\r');
+                    }
+                    session.write_input(line.as_bytes());
+                }
+                self.bump_layout_version();
+                cx.notify();
+                ControlResponse::ok(json!({
+                    "pane_id": new_pane.0,
+                    "tab_index": tab_idx,
+                    "shared": share,
+                }))
+            }
+            ControlRequest::Notify { pane_id, message } => {
+                if let Some(pid) = pane_id.map(PaneId)
+                    && let Some((idx, tab)) = self
+                        .tabs
+                        .iter_mut()
+                        .enumerate()
+                        .find(|(_, t)| t.root.contains(pid))
+                    && idx != self.active_tab
+                {
+                    tab.needs_attention = true;
+                }
+                self.show_toast(message, cx);
+                ControlResponse::ok(json!({ "notified": true }))
+            }
+        }
+    }
+
     pub fn set_pane_group(&mut self, pane_id: PaneId, group: Option<u8>) {
         match group {
             Some(g) => {
@@ -1103,6 +1411,7 @@ impl EddaApp {
             self.selection = None;
         }
         self.pane_groups.remove(&pane_id);
+        self.shared_panes.remove(&pane_id);
         self.panes.remove(&pane_id);
         self.snapshots.remove(&pane_id);
 

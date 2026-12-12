@@ -38,7 +38,7 @@ pub fn render(
 ) -> impl IntoElement {
     let vp = window.viewport_size();
     let (menu_w, menu_h) = match menu.target {
-        ContextMenuTarget::Pane(_) => (290.0f32, 556.0f32),
+        ContextMenuTarget::Pane(_) => (290.0f32, 592.0f32),
         ContextMenuTarget::Tab(tab_idx) => {
             let Some(tab) = app.tabs.get(tab_idx) else {
                 return div().id("edda-context-backdrop");
@@ -616,6 +616,21 @@ pub fn render(
             true,
             Box::new(|_, _, cx| {
                 cx.defer(crate::open_window);
+            }),
+        ))
+        .child(item(
+            "ctx-share-mcp",
+            if app.shared_panes.contains(&pane_id) {
+                "Dejar de compartir (MCP)"
+            } else {
+                "Compartir con agentes (MCP)"
+            },
+            String::new(),
+            true,
+            false,
+            false,
+            Box::new(move |this, _, cx| {
+                this.toggle_pane_shared(pane_id, cx);
             }),
         ))
         .child(divider())

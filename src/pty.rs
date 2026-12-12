@@ -265,6 +265,7 @@ impl PtySession {
         scrollback_lines: usize,
         shell_override: Option<&str>,
         command: Option<(&str, &[String])>,
+        extra_env: &[(&str, &str)],
         wake_tx: async_channel::Sender<()>,
     ) -> Result<Self, String> {
         let (cols, rows, cell_w, cell_h, width_px, height_px) =
@@ -305,6 +306,9 @@ impl PtySession {
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("TERM_PROGRAM", "edda");
+        for &(k, v) in extra_env {
+            cmd.env(k, v);
+        }
 
         let child = pair
             .slave
@@ -506,6 +510,31 @@ impl PtySession {
             t.acknowledge();
         }
         self.bell.store(false, Ordering::Release);
+    }
+
+    /// Returns up to `max_lines` of recent scrollback + visible terminal text (trimmed).
+    pub fn recent_plain_text(&self, max_lines: usize) -> String {
+        let cap = max_lines.clamp(1, 500);
+        let mut lines = {
+            let guard = self.lock_term();
+            let cols = guard.columns();
+            let rows = guard.screen_lines();
+            let hist = guard.history_size();
+            let total = hist + rows;
+            let skip = total.saturating_sub(cap);
+            let start_line = -(hist as i32) + skip as i32;
+            let mut lines = Vec::with_capacity(cap.min(total));
+            let mut buf = String::with_capacity(cols);
+            for line_i32 in start_line..(rows as i32) {
+                extract_plain_line(&guard, Line(line_i32), cols, &mut buf);
+                lines.push(buf.clone());
+            }
+            lines
+        };
+        while lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+        lines.join("\n")
     }
 
     /// Captures the last command + its output (up to 200 lines) cleanly for LLM pasting.

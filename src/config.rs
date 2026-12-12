@@ -18,7 +18,40 @@ pub struct EddaConfig {
     pub font: FontConfig,
     pub window: WindowConfig,
     pub terminal: TerminalConfig,
+    pub control: ControlConfig,
     pub keybindings: KeybindingsConfig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ControlScope {
+    None,
+    Shared,
+    All,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ControlConfig {
+    /// Enables the local Unix socket (`edda ctl` / `edda mcp`). Disabled by default for security.
+    pub enabled: bool,
+    /// Allows `edda ctl` / `edda mcp` to open new tabs and splits (automatically shared).
+    pub allow_spawn: bool,
+    /// Which panes can be read: `"none"`, `"shared"` (default, opt-in per pane), or `"all"`.
+    pub allow_read: ControlScope,
+    /// Which panes can receive input: `"none"`, `"shared"` (default, opt-in per pane), or `"all"`.
+    pub allow_send: ControlScope,
+}
+
+impl Default for ControlConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            allow_spawn: true,
+            allow_read: ControlScope::Shared,
+            allow_send: ControlScope::Shared,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -143,6 +176,7 @@ impl Default for EddaConfig {
             font: FontConfig::default(),
             window: WindowConfig::default(),
             terminal: TerminalConfig::default(),
+            control: ControlConfig::default(),
             keybindings: KeybindingsConfig::default(),
         }
     }

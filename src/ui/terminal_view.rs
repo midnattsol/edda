@@ -424,24 +424,48 @@ fn render_terminal_pane(
         }))
         .child(lines_col);
 
-    if let Some(group) = pane_group {
-        let g_color = group_color(group, t);
-        pane = pane.child(
-            div()
-                .absolute()
-                .top(px(6.0))
-                .right(px(10.0))
-                .px(px(6.0))
-                .py(px(1.0))
-                .rounded(px(4.0))
-                .bg(g_color.opacity(if is_broadcast_target { 0.28 } else { 0.14 }))
-                .border_1()
-                .border_color(g_color.opacity(if is_broadcast_target { 1.0 } else { 0.55 }))
-                .text_size(px(10.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(g_color)
-                .child(SharedString::from(format!("G{group}"))),
-        );
+    let is_shared = app.shared_panes.contains(&pane_id);
+    if pane_group.is_some() || is_shared {
+        let mut badges = div()
+            .absolute()
+            .top(px(6.0))
+            .right(px(10.0))
+            .flex()
+            .items_center()
+            .gap(px(4.0));
+        if is_shared {
+            let ai_color = t.accent_hsla();
+            badges = badges.child(
+                div()
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(ai_color.opacity(0.20))
+                    .border_1()
+                    .border_color(ai_color.opacity(0.75))
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(ai_color)
+                    .child("AI"),
+            );
+        }
+        if let Some(group) = pane_group {
+            let g_color = group_color(group, t);
+            badges = badges.child(
+                div()
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(g_color.opacity(if is_broadcast_target { 0.28 } else { 0.14 }))
+                    .border_1()
+                    .border_color(g_color.opacity(if is_broadcast_target { 1.0 } else { 0.55 }))
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(g_color)
+                    .child(SharedString::from(format!("G{group}"))),
+            );
+        }
+        pane = pane.child(badges);
     }
 
     if let Some(snap) = snap {

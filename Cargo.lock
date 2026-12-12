@@ -1179,6 +1179,7 @@ dependencies = [
  "rio-graphics",
  "rio-vt",
  "serde",
+ "serde_json",
  "smallvec",
  "toml 0.8.23",
  "unicode-width",
