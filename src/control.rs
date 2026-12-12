@@ -39,6 +39,19 @@ pub enum ControlRequest {
         #[serde(default)]
         max_bytes: Option<usize>,
     },
+    /// Queries live pane status (`idle`, `working`, `needs_input`, `failed`) for `wait` loops.
+    Status {
+        pane_id: Option<u64>,
+    },
+    /// Blocks on the control worker until `until` (`idle`, `needs_input`, or `match:<text>`) matches
+    /// or `timeout_secs` elapses — eliminates agent polling loops.
+    Wait {
+        pane_id: Option<u64>,
+        #[serde(default = "default_wait_until")]
+        until: String,
+        #[serde(default = "default_wait_timeout")]
+        timeout_secs: u64,
+    },
     Send {
         pane_id: u64,
         text: String,
@@ -90,6 +103,14 @@ pub fn edda_manifest() -> skald::Manifest {
                 requires_write: false,
             },
             skald::OpSpec {
+                op: "wait".to_owned(),
+                usage: "wait [pane_id] [--until idle|needs_input|match:<pat>] [--timeout S]"
+                    .to_owned(),
+                summary: "Block with 0 tokens until pane becomes idle, needs input, or matches"
+                    .to_owned(),
+                requires_write: false,
+            },
+            skald::OpSpec {
                 op: "send".to_owned(),
                 usage: "send <pane_id> <text>".to_owned(),
                 summary: "Write text to a shared pane".to_owned(),
@@ -125,6 +146,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_wait_until() -> String {
+    "idle".to_owned()
+}
+
+fn default_wait_timeout() -> u64 {
+    30
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ControlResponse {
@@ -151,6 +180,7 @@ pub struct PendingControlRequest {
 pub struct ControlServer {
     pub socket_path: PathBuf,
     symlink_path: Option<PathBuf>,
+    discovery_link: Option<PathBuf>,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -161,6 +191,11 @@ impl Drop for ControlServer {
         let _ = UnixStream::connect(&self.socket_path);
         let _ = std::fs::remove_file(&self.socket_path);
         if let Some(link) = &self.symlink_path
+            && std::fs::read_link(link).ok().as_ref() == Some(&self.socket_path)
+        {
+            let _ = std::fs::remove_file(link);
+        }
+        if let Some(link) = &self.discovery_link
             && std::fs::read_link(link).ok().as_ref() == Some(&self.socket_path)
         {
             let _ = std::fs::remove_file(link);
@@ -262,6 +297,21 @@ impl ControlServer {
             let _ = std::fs::remove_file(&tmp_link);
         }
 
+        // Also register in `$XDG_RUNTIME_DIR/skald/edda-<pid>.sock` for `skald::discover_services()`.
+        let discovery_dir = skald::skald_runtime_dir();
+        let discovery_link = if std::fs::create_dir_all(&discovery_dir).is_ok() {
+            let _ = std::fs::set_permissions(&discovery_dir, std::fs::Permissions::from_mode(0o700));
+            let dlink = discovery_dir.join(format!("edda-{pid}.sock"));
+            let _ = std::fs::remove_file(&dlink);
+            if std::os::unix::fs::symlink(&socket_path, &dlink).is_ok() {
+                Some(dlink)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_bg = Arc::clone(&shutdown);
         let active_clients = Arc::new(AtomicUsize::new(0));
@@ -319,6 +369,7 @@ impl ControlServer {
         Ok(Self {
             socket_path,
             symlink_path: symlink_ok.then_some(symlink_path),
+            discovery_link,
             shutdown,
         })
     }
@@ -340,6 +391,22 @@ fn skald_to_control_request(req: &skald::Request) -> Result<ControlRequest, Stri
             max_bytes: req
                 .max_bytes
                 .or_else(|| p.get("max_bytes").and_then(Value::as_u64).map(|n| n as usize)),
+        }),
+        "status" => Ok(ControlRequest::Status {
+            pane_id: p.get("pane_id").and_then(Value::as_u64),
+        }),
+        "wait" => Ok(ControlRequest::Wait {
+            pane_id: p.get("pane_id").and_then(Value::as_u64),
+            until: p
+                .get("until")
+                .and_then(Value::as_str)
+                .unwrap_or("idle")
+                .to_owned(),
+            timeout_secs: p
+                .get("timeout_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(30)
+                .clamp(1, 300),
         }),
         "send" => {
             let pane_id = p
@@ -411,76 +478,141 @@ fn control_to_skald_response(resp: ControlResponse, req_id: Option<u64>) -> skal
     }
 }
 
-fn handle_connection(stream: UnixStream, tx: &async_channel::Sender<PendingControlRequest>) {
-    let _ = stream.set_read_timeout(Some(CLIENT_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(CLIENT_TIMEOUT));
-
-    let line = match read_bounded_line(&stream, MAX_REQUEST_BYTES) {
-        Ok(BoundedRead::Eof) => return,
-        Ok(BoundedRead::TooLarge) => {
-            write_response(&stream, &ControlResponse::err("request too large"));
-            return;
-        }
-        Ok(BoundedRead::Line(l)) => l,
-        Err(err) => {
-            write_response(&stream, &ControlResponse::err(format!("read error: {err}")));
-            return;
-        }
-    };
-
-    let trimmed = line.trim();
-    // Native `skald/1` envelope detection (has `"params"` field): reply with native `skald::Response`.
-    if let Ok(raw_val) = serde_json::from_str::<Value>(trimmed)
-        && raw_val.get("params").is_some()
-        && let Ok(skald_req) = serde_json::from_value::<skald::Request>(raw_val)
+fn dispatch_to_ui(
+    request: ControlRequest,
+    tx: &async_channel::Sender<PendingControlRequest>,
+) -> ControlResponse {
+    if let ControlRequest::Wait {
+        pane_id,
+        until,
+        timeout_secs,
+    } = request
     {
-        let req_id = skald_req.id;
-        let skald_resp = match skald_to_control_request(&skald_req) {
-            Ok(request) => {
-                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-                let ctrl_resp = if tx
-                    .send_blocking(PendingControlRequest {
-                        request,
-                        reply: reply_tx,
-                    })
-                    .is_err()
-                {
-                    ControlResponse::err("edda window closed")
+        return execute_wait_loop(pane_id, &until, timeout_secs.clamp(1, 300), tx);
+    }
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    if tx
+        .send_blocking(PendingControlRequest {
+            request,
+            reply: reply_tx,
+        })
+        .is_err()
+    {
+        ControlResponse::err("edda window closed")
+    } else {
+        reply_rx
+            .recv_timeout(CLIENT_TIMEOUT)
+            .unwrap_or_else(|_| ControlResponse::err("request timed out"))
+    }
+}
+
+fn execute_wait_loop(
+    pane_id: Option<u64>,
+    until: &str,
+    timeout_secs: u64,
+    tx: &async_channel::Sender<PendingControlRequest>,
+) -> ControlResponse {
+    let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
+    let match_pat = until.strip_prefix("match:").map(str::to_ascii_lowercase);
+    loop {
+        let resp = dispatch_to_ui(ControlRequest::Status { pane_id }, tx);
+        match resp {
+            ControlResponse::Error { error } => return ControlResponse::err(error),
+            ControlResponse::Ok { data } => {
+                let status = data
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("idle");
+                let tail = data.get("tail").and_then(Value::as_str).unwrap_or("");
+                let matched = if let Some(ref pat) = match_pat {
+                    tail.to_ascii_lowercase().contains(pat)
+                } else if until.eq_ignore_ascii_case("needs_input") {
+                    status == "needs_input"
                 } else {
-                    reply_rx
-                        .recv_timeout(CLIENT_TIMEOUT)
-                        .unwrap_or_else(|_| ControlResponse::err("request timed out"))
+                    status != "working"
                 };
-                control_to_skald_response(ctrl_resp, req_id)
+                if matched {
+                    return ControlResponse::ok(json!({
+                        "pane_id": data.get("pane_id"),
+                        "matched": true,
+                        "status": status,
+                        "tail": tail,
+                    }));
+                }
+                if std::time::Instant::now() >= deadline {
+                    return ControlResponse::ok(json!({
+                        "pane_id": data.get("pane_id"),
+                        "matched": false,
+                        "timed_out": true,
+                        "status": status,
+                        "tail": tail,
+                    }));
+                }
+                thread::sleep(Duration::from_millis(150));
             }
-            Err(e) => skald::Response::err(skald::ErrorCode::InvalidRequest, e).with_id(req_id),
-        };
-        let mut s = &stream;
-        let _ = skald::write_frame(&mut s, &skald_resp);
+        }
+    }
+}
+
+fn handle_connection(stream: UnixStream, tx: &async_channel::Sender<PendingControlRequest>) {
+    if let Err(e) = skald::verify_peer_credentials(&stream) {
+        write_response(&stream, &ControlResponse::err(format!("peer denied: {e}")));
         return;
     }
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(35)));
+    let _ = stream.set_write_timeout(Some(CLIENT_TIMEOUT));
 
-    let resp = match serde_json::from_str::<ControlRequest>(trimmed) {
-        Ok(request) => {
-            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-            if tx
-                .send_blocking(PendingControlRequest {
-                    request,
-                    reply: reply_tx,
-                })
-                .is_err()
-            {
-                ControlResponse::err("edda window closed")
-            } else {
-                reply_rx
-                    .recv_timeout(CLIENT_TIMEOUT)
-                    .unwrap_or_else(|_| ControlResponse::err("request timed out"))
-            }
-        }
-        Err(err) => ControlResponse::err(format!("invalid request: {err}")),
+    let Ok(writer_stream) = stream.try_clone() else {
+        return;
     };
+    let mut reader = BufReader::new(stream);
 
-    write_response(&stream, &resp);
+    loop {
+        let line = match skald::read_bounded_line(&mut reader, MAX_REQUEST_BYTES) {
+            Ok(Some(l)) => l,
+            Ok(None) => return,
+            Err(skald::TransportError::FrameTooLarge(_)) => {
+                write_response(&writer_stream, &ControlResponse::err("request too large"));
+                return;
+            }
+            Err(_) => return,
+        };
+
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        // Native `skald/1` envelope (has `"params"` field): keep session open for persistent calls!
+        if let Ok(raw_val) = serde_json::from_str::<Value>(trimmed)
+            && raw_val.get("params").is_some()
+            && let Ok(skald_req) = serde_json::from_value::<skald::Request>(raw_val)
+        {
+            let req_id = skald_req.id;
+            let skald_resp = match skald_to_control_request(&skald_req) {
+                Ok(request) => {
+                    let ctrl_resp = dispatch_to_ui(request, tx);
+                    control_to_skald_response(ctrl_resp, req_id)
+                }
+                Err(e) => {
+                    skald::Response::err(skald::ErrorCode::InvalidRequest, e).with_id(req_id)
+                }
+            };
+            let mut s = &writer_stream;
+            if skald::write_frame(&mut s, &skald_resp).is_err() {
+                return;
+            }
+            continue;
+        }
+
+        // Legacy single-shot `ControlRequest` framing.
+        let resp = match serde_json::from_str::<ControlRequest>(trimmed) {
+            Ok(request) => dispatch_to_ui(request, tx),
+            Err(err) => ControlResponse::err(format!("invalid request: {err}")),
+        };
+        write_response(&writer_stream, &resp);
+        return;
+    }
 }
 
 /// Sends a single `ControlRequest` to a running Edda instance over its Unix socket.
@@ -658,6 +790,37 @@ fn parse_ctl_request(sub: &str, args: &[String]) -> Result<ControlRequest, Strin
                 redact,
                 cursor,
                 max_bytes,
+            })
+        }
+        "wait" => {
+            let mut pane_id = env_pane_id();
+            let mut until = "idle".to_owned();
+            let mut timeout_secs = 30u64;
+            let mut i = 0;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--until" => {
+                        until = args.get(i + 1).ok_or("--until requires a condition")?.clone();
+                        i += 2;
+                    }
+                    "--timeout" => {
+                        let val = args.get(i + 1).ok_or("--timeout requires seconds")?;
+                        timeout_secs = val.parse().map_err(|_| "invalid --timeout seconds")?;
+                        i += 2;
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!("unknown flag: {other}"));
+                    }
+                    other => {
+                        pane_id = Some(other.parse().map_err(|_| "invalid pane_id")?);
+                        i += 1;
+                    }
+                }
+            }
+            Ok(ControlRequest::Wait {
+                pane_id,
+                until,
+                timeout_secs,
             })
         }
         "send" => {

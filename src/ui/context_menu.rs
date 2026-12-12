@@ -638,21 +638,54 @@ pub fn render(
                 });
 
             if app.config.control.enabled {
-                popup = popup.child(item(
-                    "ctx-share-mcp",
-                    if app.shared_panes.contains(&pane_id) {
-                        "Dejar de compartir (MCP)"
-                    } else {
-                        "Compartir con agentes (MCP)"
-                    },
-                    String::new(),
-                    true,
-                    false,
-                    false,
-                    Box::new(move |this, _, cx| {
-                        this.toggle_pane_shared(pane_id, cx);
-                    }),
-                ));
+                let grant_scope = app.pane_grant_scope(pane_id);
+                if grant_scope != skald::CapabilityScope::None {
+                    popup = popup.child(item(
+                        "ctx-share-revoke",
+                        "Revocar acceso a agentes (AI)",
+                        String::new(),
+                        true,
+                        false,
+                        false,
+                        Box::new(move |this, _, cx| {
+                            this.set_pane_grant(pane_id, skald::CapabilityScope::None, None, cx);
+                        }),
+                    ));
+                } else {
+                    popup = popup
+                        .child(item(
+                            "ctx-share-ro",
+                            "Compartir · Solo lectura (15m)",
+                            String::new(),
+                            true,
+                            false,
+                            false,
+                            Box::new(move |this, _, cx| {
+                                this.set_pane_grant(
+                                    pane_id,
+                                    skald::CapabilityScope::ReadOnly,
+                                    Some(15 * 60),
+                                    cx,
+                                );
+                            }),
+                        ))
+                        .child(item(
+                            "ctx-share-rw",
+                            "Compartir · Lectura y escritura",
+                            String::new(),
+                            true,
+                            false,
+                            false,
+                            Box::new(move |this, _, cx| {
+                                this.set_pane_grant(
+                                    pane_id,
+                                    skald::CapabilityScope::ReadWrite,
+                                    None,
+                                    cx,
+                                );
+                            }),
+                        ));
+                }
             }
 
             // 5. Destructive action at bottom

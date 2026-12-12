@@ -495,7 +495,8 @@ fn render_terminal_pane(
         }))
         .child(lines_col);
 
-    let is_shared = app.shared_panes.contains(&pane_id);
+    let grant_scope = app.pane_grant_scope(pane_id);
+    let is_shared = grant_scope != skald::CapabilityScope::None;
     let has_diff_baseline = diff_baseline.is_some();
     if pane_group.is_some() || is_shared || has_diff_baseline {
         let mut badges = div()
@@ -531,7 +532,10 @@ fn render_terminal_pane(
             );
         }
         if is_shared {
-            let ai_color = t.accent_hsla();
+            let (ai_label, ai_color): (&'static str, gpui::Hsla) = match grant_scope {
+                skald::CapabilityScope::ReadOnly => ("AI RO", gpui::rgb(t.ansi[6]).into()),
+                _ => ("AI RW", t.accent_hsla()),
+            };
             badges = badges.child(
                 div()
                     .px(px(6.0))
@@ -543,7 +547,7 @@ fn render_terminal_pane(
                     .text_size(px(10.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(ai_color)
-                    .child("AI"),
+                    .child(ai_label),
             );
         }
         if let Some(group) = pane_group {

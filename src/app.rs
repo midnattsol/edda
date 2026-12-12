@@ -181,7 +181,7 @@ pub struct EddaApp {
     pub panes: HashMap<PaneId, PtySession>,
     pub snapshots: HashMap<PaneId, TermSnapshot>,
     pub pane_groups: HashMap<PaneId, u8>,
-    pub shared_panes: HashSet<PaneId>,
+    pub pane_grants: skald::GrantTable,
     pub pane_diff_baselines: HashMap<PaneId, Vec<String>>,
     control_server: Option<ControlServer>,
     pub broadcast: BroadcastMode,
@@ -274,7 +274,7 @@ impl EddaApp {
             panes: HashMap::new(),
             snapshots: HashMap::new(),
             pane_groups: HashMap::new(),
-            shared_panes: HashSet::new(),
+            pane_grants: skald::GrantTable::default(),
             pane_diff_baselines: HashMap::new(),
             control_server: None,
             broadcast: BroadcastMode::Off,
@@ -722,7 +722,7 @@ impl EddaApp {
             self.tui_mouse_down = None;
         }
         self.pane_groups.remove(&pane_id);
-        self.shared_panes.remove(&pane_id);
+        self.pane_grants.revoke(&pane_id.0.to_string());
         self.pane_diff_baselines.remove(&pane_id);
         if self.live_filter.as_ref().is_some_and(|f| f.pane_id == pane_id) {
             self.live_filter = None;
@@ -1155,12 +1155,43 @@ impl EddaApp {
         }
     }
 
-    pub fn toggle_pane_shared(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
-        if self.shared_panes.remove(&pane_id) {
-            self.show_toast("Panel privado (oculto a agentes)".to_owned(), cx);
-        } else {
-            self.shared_panes.insert(pane_id);
-            self.show_toast("Panel compartido con agentes (MCP)".to_owned(), cx);
+    pub fn pane_grant_scope(&self, pane_id: PaneId) -> skald::CapabilityScope {
+        self.pane_grants.scope_for(&pane_id.0.to_string())
+    }
+
+    pub fn set_pane_grant(
+        &mut self,
+        pane_id: PaneId,
+        scope: skald::CapabilityScope,
+        ttl_secs: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = pane_id.0.to_string();
+        match scope {
+            skald::CapabilityScope::None => {
+                self.pane_grants.revoke(&key);
+                self.show_toast("Panel privado (acceso revocado)".to_owned(), cx);
+            }
+            skald::CapabilityScope::ReadOnly => {
+                let grant = match ttl_secs {
+                    Some(secs) => skald::Grant::with_ttl_secs(scope, secs),
+                    None => skald::Grant::permanent(scope),
+                };
+                self.pane_grants.set(key, grant);
+                let msg = match ttl_secs {
+                    Some(secs) => format!("Panel compartido · Solo lectura ({} min)", secs / 60),
+                    None => "Panel compartido · Solo lectura".to_owned(),
+                };
+                self.show_toast(msg, cx);
+            }
+            skald::CapabilityScope::ReadWrite => {
+                let grant = match ttl_secs {
+                    Some(secs) => skald::Grant::with_ttl_secs(scope, secs),
+                    None => skald::Grant::permanent(scope),
+                };
+                self.pane_grants.set(key, grant);
+                self.show_toast("Panel compartido · Lectura y escritura".to_owned(), cx);
+            }
         }
     }
 
@@ -1189,7 +1220,7 @@ impl EddaApp {
     fn can_read_pane(&self, pane_id: PaneId) -> bool {
         match self.config.control.allow_read {
             ControlScope::None => false,
-            ControlScope::Shared => self.shared_panes.contains(&pane_id),
+            ControlScope::Shared => self.pane_grants.allows_read(&pane_id.0.to_string()),
             ControlScope::All => true,
         }
     }
@@ -1197,7 +1228,7 @@ impl EddaApp {
     fn can_send_pane(&self, pane_id: PaneId) -> bool {
         match self.config.control.allow_send {
             ControlScope::None => false,
-            ControlScope::Shared => self.shared_panes.contains(&pane_id),
+            ControlScope::Shared => self.pane_grants.allows_write(&pane_id.0.to_string()),
             ControlScope::All => true,
         }
     }
@@ -1256,7 +1287,8 @@ impl EddaApp {
                             "title": title,
                             "cwd": cwd,
                             "group": group_name,
-                            "shared": self.shared_panes.contains(&pane_id),
+                            "shared": self.pane_grant_scope(pane_id) != skald::CapabilityScope::None,
+                            "scope": self.pane_grant_scope(pane_id),
                             "activity": activity,
                         }));
                     }
@@ -1311,6 +1343,35 @@ impl EddaApp {
                     "redacted_secrets": redacted_count,
                 }))
             }
+            ControlRequest::Status { pane_id } => {
+                let Some(target) = pane_id.map(PaneId).or_else(|| self.active_pane_id()) else {
+                    return ControlResponse::err("no active pane");
+                };
+                if !self.can_read_pane(target) {
+                    return ControlResponse::err(format!("pane {} is private", target.0));
+                }
+                let Some(session) = self.panes.get(&target) else {
+                    return ControlResponse::err(format!("pane {} not found", target.0));
+                };
+                let snap = self.snapshots.get(&target);
+                let live = session.live_status(snap, false);
+                let status_str = match live {
+                    crate::pty::PaneLiveStatus::Working { .. } => "working",
+                    crate::pty::PaneLiveStatus::NeedsInput { .. } => "needs_input",
+                    crate::pty::PaneLiveStatus::Failed { .. } => "failed",
+                    crate::pty::PaneLiveStatus::Done => "done",
+                    crate::pty::PaneLiveStatus::Idle => "idle",
+                };
+                let (tail, _) = redact_secrets(&session.recent_plain_text(12));
+                ControlResponse::ok(json!({
+                    "pane_id": target.0,
+                    "status": status_str,
+                    "tail": tail,
+                }))
+            }
+            ControlRequest::Wait { .. } => {
+                ControlResponse::err("wait is handled on the control worker")
+            }
             ControlRequest::Send { pane_id, text } => {
                 let target = PaneId(pane_id);
                 if !self.can_send_pane(target) {
@@ -1343,7 +1404,10 @@ impl EddaApp {
                     return ControlResponse::err("failed to spawn PTY");
                 };
                 if share {
-                    self.shared_panes.insert(pane_id);
+                    self.pane_grants.set(
+                        pane_id.0.to_string(),
+                        skald::Grant::permanent(skald::CapabilityScope::ReadWrite),
+                    );
                 }
                 let group = group
                     .map(|name| name.trim().to_owned())
@@ -1444,7 +1508,10 @@ impl EddaApp {
                     return ControlResponse::err("failed to spawn PTY");
                 };
                 if share {
-                    self.shared_panes.insert(new_pane);
+                    self.pane_grants.set(
+                        new_pane.0.to_string(),
+                        skald::Grant::permanent(skald::CapabilityScope::ReadWrite),
+                    );
                 }
                 let split_ok = self
                     .tabs
@@ -1461,7 +1528,7 @@ impl EddaApp {
                 if !split_ok {
                     self.panes.remove(&new_pane);
                     self.snapshots.remove(&new_pane);
-                    self.shared_panes.remove(&new_pane);
+                    self.pane_grants.revoke(&new_pane.0.to_string());
                     return ControlResponse::err(format!("failed to split pane {}", target.0));
                 }
                 if let Some(cmd_str) = cmd
