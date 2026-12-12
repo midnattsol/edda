@@ -38,7 +38,10 @@ pub fn render(
 ) -> impl IntoElement {
     let vp = window.viewport_size();
     let (menu_w, menu_h) = match menu.target {
-        ContextMenuTarget::Pane(_) => (290.0f32, 660.0f32),
+        ContextMenuTarget::Pane(_) => {
+            let base = if app.config.control.enabled { 564.0f32 } else { 530.0f32 };
+            (286.0f32, base)
+        }
         ContextMenuTarget::Tab(tab_idx) => {
             let Some(tab) = app.tabs.get(tab_idx) else {
                 return div().id("edda-context-backdrop");
@@ -372,316 +375,297 @@ pub fn render(
         ContextMenuTarget::Pane(pane_id) => {
             let has_sel = app.selected_text().is_some();
             let is_broadcast = app.broadcast != BroadcastMode::Off;
-            let is_broadcast_all = app.broadcast == BroadcastMode::All;
             let is_zoomed = app.tabs.get(app.active_tab).is_some_and(|tb| tb.zoomed);
             let current_group = app.pane_groups.get(&pane_id).copied();
             let kb = &app.config.keybindings;
 
+            // 1. Clipboard
             popup = popup
-        .child(item(
-            "ctx-copy",
-            "Copiar",
-            format_shortcut(&kb.copy),
-            has_sel,
-            false,
-            true,
-            Box::new(|this, _, cx| {
-                this.copy_selection_to_clipboard(cx);
-            }),
-        ))
-        .child(item(
-            "ctx-copy-llm",
-            "Copiar para LLM (redactado)",
-            format_shortcut(&kb.copy_for_llm),
-            true,
-            false,
-            true,
-            Box::new(|this, _, cx| {
-                this.copy_for_llm(cx);
-            }),
-        ))
-        .child(item(
-            "ctx-paste",
-            "Pegar",
-            format_shortcut(&kb.paste),
-            true,
-            false,
-            true,
-            Box::new(move |this, _, cx| {
-                this.paste_clipboard(pane_id, cx);
-            }),
-        ))
-        .child(item(
-            "ctx-paste-redacted",
-            "Pegar redactado",
-            format_shortcut(&kb.paste_redacted),
-            true,
-            false,
-            false,
-            Box::new(move |this, _, cx| {
-                this.paste_redacted(pane_id, cx);
-            }),
-        ))
-        .child(item(
-            "ctx-search",
-            "Buscar en scrollback",
-            format_shortcut(&kb.search),
-            true,
-            false,
-            false,
-            Box::new(|this, _, cx| {
-                this.open_search(cx);
-            }),
-        ))
-        .child(divider())
-        .child(item(
-            "ctx-split-h",
-            "Dividir a la derecha",
-            format_shortcut(&kb.split_right),
-            true,
-            false,
-            false,
-            Box::new(|this, window, cx| {
-                this.split_active(SplitAxis::Horizontal, window, cx);
-            }),
-        ))
-        .child(item(
-            "ctx-split-v",
-            "Dividir abajo",
-            format_shortcut(&kb.split_down),
-            true,
-            false,
-            false,
-            Box::new(|this, window, cx| {
-                this.split_active(SplitAxis::Vertical, window, cx);
-            }),
-        ))
-        .child(item(
-            "ctx-zoom",
-            if is_zoomed {
-                "Restaurar splits"
-            } else {
-                "Zoom de panel"
-            },
-            format_shortcut(&kb.toggle_zoom),
-            true,
-            false,
-            false,
-            Box::new(|this, window, cx| {
-                this.toggle_zoom(window, cx);
-            }),
-        ))
-        .child(item(
-            "ctx-broadcast",
-            if is_broadcast {
-                "Desactivar Broadcast"
-            } else if current_group.is_some() {
-                "Broadcast al grupo"
-            } else {
-                "Broadcast a splits"
-            },
-            format_shortcut(&kb.toggle_broadcast),
-            true,
-            false,
-            false,
-            Box::new(|this, _, cx| {
-                this.toggle_broadcast(cx);
-            }),
-        ))
-        .child(item(
-            "ctx-broadcast-all",
-            if is_broadcast_all {
-                "Desactivar Broadcast total"
-            } else {
-                "Broadcast a toda la ventana"
-            },
-            String::new(),
-            true,
-            false,
-            false,
-            Box::new(|this, _, cx| {
-                this.toggle_broadcast_all(cx);
-            }),
-        ))
-        .child({
-            let mut row = div()
-                .h(px(32.0))
-                .px(px(10.0))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.muted_hsla())
-                        .child("Grupo"),
-                );
-
-            let mut pills = div().flex().items_center().gap(px(4.0));
-            // None ("—") button
-            let none_active = current_group.is_none();
-            pills = pills.child(
-                div()
-                    .id("ctx-grp-none")
-                    .h(px(22.0))
-                    .px(px(7.0))
-                    .rounded(px(5.0))
-                    .bg(if none_active {
-                        t.border_hsla()
+                .child(item(
+                    "ctx-copy",
+                    "Copiar",
+                    format_shortcut(&kb.copy),
+                    has_sel,
+                    false,
+                    true,
+                    Box::new(|this, _, cx| {
+                        this.copy_selection_to_clipboard(cx);
+                    }),
+                ))
+                .child(item(
+                    "ctx-paste",
+                    "Pegar",
+                    format_shortcut(&kb.paste),
+                    true,
+                    false,
+                    true,
+                    Box::new(move |this, _, cx| {
+                        this.paste_clipboard(pane_id, cx);
+                    }),
+                ))
+                .child(item(
+                    "ctx-paste-redacted",
+                    "Pegar redactado",
+                    format_shortcut(&kb.paste_redacted),
+                    true,
+                    false,
+                    false,
+                    Box::new(move |this, _, cx| {
+                        this.paste_redacted(pane_id, cx);
+                    }),
+                ))
+                .child(item(
+                    "ctx-copy-llm",
+                    "Copiar para LLM",
+                    format_shortcut(&kb.copy_for_llm),
+                    true,
+                    false,
+                    true,
+                    Box::new(|this, _, cx| {
+                        this.copy_for_llm(cx);
+                    }),
+                ))
+                .child(divider())
+                // 2. Output / Inspection
+                .child(item(
+                    "ctx-search",
+                    "Buscar en scrollback",
+                    format_shortcut(&kb.search),
+                    true,
+                    false,
+                    false,
+                    Box::new(|this, _, cx| {
+                        this.open_search(cx);
+                    }),
+                ))
+                .child(item(
+                    "ctx-live-filter",
+                    "Filtrar salida en vivo",
+                    format_shortcut(&kb.live_filter),
+                    true,
+                    false,
+                    false,
+                    Box::new(|this, _, cx| {
+                        this.open_live_filter(cx);
+                    }),
+                ))
+                .child(item(
+                    "ctx-pane-diff",
+                    if app.pane_diff_baselines.contains_key(&pane_id) {
+                        "Quitar referencia Diff"
                     } else {
-                        t.bar_hsla().opacity(0.6)
-                    })
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .text_size(px(11.0))
-                    .text_color(if none_active {
-                        t.fg_hsla()
+                        "Diff Antes / Después"
+                    },
+                    format_shortcut(&kb.toggle_diff),
+                    true,
+                    false,
+                    false,
+                    Box::new(move |this, _, cx| {
+                        this.toggle_pane_diff_baseline(pane_id, cx);
+                    }),
+                ))
+                .child(item(
+                    "ctx-clear",
+                    "Limpiar terminal",
+                    String::new(),
+                    true,
+                    false,
+                    true,
+                    Box::new(move |this, _, _| {
+                        this.clear_pane(pane_id);
+                    }),
+                ))
+                .child(divider())
+                // 3. Layout (splits & tabs)
+                .child(item(
+                    "ctx-split-h",
+                    "Dividir a la derecha",
+                    format_shortcut(&kb.split_right),
+                    true,
+                    false,
+                    false,
+                    Box::new(|this, window, cx| {
+                        this.split_active(SplitAxis::Horizontal, window, cx);
+                    }),
+                ))
+                .child(item(
+                    "ctx-split-v",
+                    "Dividir abajo",
+                    format_shortcut(&kb.split_down),
+                    true,
+                    false,
+                    false,
+                    Box::new(|this, window, cx| {
+                        this.split_active(SplitAxis::Vertical, window, cx);
+                    }),
+                ))
+                .child(item(
+                    "ctx-zoom",
+                    if is_zoomed {
+                        "Restaurar splits"
                     } else {
-                        t.muted_hsla()
-                    })
-                    .hover(move |s| s.bg(t.border_hsla()).text_color(t.fg_hsla()))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.context_menu = None;
-                            this.set_pane_group(pane_id, None);
-                            window.focus(&this.focus, cx);
-                            cx.notify();
-                        }),
-                    )
-                    .child("—"),
-            );
-
-            for g in 1u8..=4 {
-                let g_col = group_color(g, t);
-                let active = current_group == Some(g);
-                pills = pills.child(
-                    div()
-                        .id(("ctx-grp", u64::from(g)))
-                        .h(px(22.0))
-                        .px(px(7.0))
-                        .rounded(px(5.0))
-                        .bg(g_col.opacity(if active { 0.32 } else { 0.12 }))
-                        .border_1()
-                        .border_color(if active {
-                            g_col
-                        } else {
-                            g_col.opacity(0.35)
-                        })
+                        "Zoom de panel"
+                    },
+                    format_shortcut(&kb.toggle_zoom),
+                    true,
+                    false,
+                    false,
+                    Box::new(|this, window, cx| {
+                        this.toggle_zoom(window, cx);
+                    }),
+                ))
+                .child(item(
+                    "ctx-new-tab",
+                    "Nueva pestaña",
+                    format_shortcut(&kb.new_tab),
+                    true,
+                    false,
+                    false,
+                    Box::new(|this, window, cx| {
+                        this.new_tab(window, cx);
+                    }),
+                ))
+                .child(divider())
+                // 4. Broadcast & Agents
+                .child(item(
+                    "ctx-broadcast",
+                    if is_broadcast {
+                        "Desactivar Broadcast"
+                    } else if current_group.is_some() {
+                        "Broadcast al grupo"
+                    } else {
+                        "Broadcast a splits"
+                    },
+                    format_shortcut(&kb.toggle_broadcast),
+                    true,
+                    false,
+                    false,
+                    Box::new(|this, _, cx| {
+                        this.toggle_broadcast(cx);
+                    }),
+                ))
+                .child({
+                    let mut row = div()
+                        .h(px(32.0))
+                        .px(px(10.0))
                         .flex()
                         .items_center()
-                        .cursor_pointer()
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(g_col)
-                        .hover(move |s| s.bg(g_col.opacity(0.35)))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.context_menu = None;
-                                this.set_pane_group(pane_id, Some(g));
-                                window.focus(&this.focus, cx);
-                                cx.notify();
-                            }),
-                        )
-                        .child(SharedString::from(format!("G{g}"))),
-                );
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.muted_hsla())
+                                .child("Grupo Broadcast"),
+                        );
+
+                    let mut pills = div().flex().items_center().gap(px(4.0));
+                    let none_active = current_group.is_none();
+                    pills = pills.child(
+                        div()
+                            .id("ctx-grp-none")
+                            .h(px(22.0))
+                            .px(px(7.0))
+                            .rounded(px(5.0))
+                            .bg(if none_active {
+                                t.border_hsla()
+                            } else {
+                                t.bar_hsla().opacity(0.6)
+                            })
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(px(11.0))
+                            .text_color(if none_active {
+                                t.fg_hsla()
+                            } else {
+                                t.muted_hsla()
+                            })
+                            .hover(move |s| s.bg(t.border_hsla()).text_color(t.fg_hsla()))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.context_menu = None;
+                                    this.set_pane_group(pane_id, None);
+                                    window.focus(&this.focus, cx);
+                                    cx.notify();
+                                }),
+                            )
+                            .child("—"),
+                    );
+
+                    for g in 1u8..=4 {
+                        let g_col = group_color(g, t);
+                        let active = current_group == Some(g);
+                        pills = pills.child(
+                            div()
+                                .id(("ctx-grp", u64::from(g)))
+                                .h(px(22.0))
+                                .px(px(7.0))
+                                .rounded(px(5.0))
+                                .bg(g_col.opacity(if active { 0.32 } else { 0.12 }))
+                                .border_1()
+                                .border_color(if active {
+                                    g_col
+                                } else {
+                                    g_col.opacity(0.35)
+                                })
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(g_col)
+                                .hover(move |s| s.bg(g_col.opacity(0.35)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.context_menu = None;
+                                        this.set_pane_group(pane_id, Some(g));
+                                        window.focus(&this.focus, cx);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(SharedString::from(format!("G{g}"))),
+                        );
+                    }
+                    row = row.child(pills);
+                    row
+                });
+
+            if app.config.control.enabled {
+                popup = popup.child(item(
+                    "ctx-share-mcp",
+                    if app.shared_panes.contains(&pane_id) {
+                        "Dejar de compartir (MCP)"
+                    } else {
+                        "Compartir con agentes (MCP)"
+                    },
+                    String::new(),
+                    true,
+                    false,
+                    false,
+                    Box::new(move |this, _, cx| {
+                        this.toggle_pane_shared(pane_id, cx);
+                    }),
+                ));
             }
-            row = row.child(pills);
-            row
-        })
-        .child(divider())
-        .child(item(
-            "ctx-new-tab",
-            "Nueva pestaña",
-            format_shortcut(&kb.new_tab),
-            true,
-            false,
-            false,
-            Box::new(|this, window, cx| {
-                this.new_tab(window, cx);
-            }),
-        ))
-        .child(item(
-            "ctx-new-win",
-            "Nueva ventana",
-            format_shortcut(&kb.new_window),
-            true,
-            false,
-            true,
-            Box::new(|_, _, cx| {
-                cx.defer(crate::open_window);
-            }),
-        ))
-        .child(item(
-            "ctx-live-filter",
-            "Filtrar salida en vivo",
-            format_shortcut(&kb.live_filter),
-            true,
-            false,
-            false,
-            Box::new(|this, _, cx| {
-                this.open_live_filter(cx);
-            }),
-        ))
-        .child(item(
-            "ctx-pane-diff",
-            if app.pane_diff_baselines.contains_key(&pane_id) {
-                "Quitar referencia Diff"
-            } else {
-                "Congelar referencia (Diff)"
-            },
-            format_shortcut(&kb.toggle_diff),
-            true,
-            false,
-            false,
-            Box::new(move |this, _, cx| {
-                this.toggle_pane_diff_baseline(pane_id, cx);
-            }),
-        ))
-        .child(item(
-            "ctx-share-mcp",
-            if app.shared_panes.contains(&pane_id) {
-                "Dejar de compartir (MCP)"
-            } else {
-                "Compartir con agentes (MCP)"
-            },
-            String::new(),
-            true,
-            false,
-            false,
-            Box::new(move |this, _, cx| {
-                this.toggle_pane_shared(pane_id, cx);
-            }),
-        ))
-        .child(divider())
-        .child(item(
-            "ctx-clear",
-            "Limpiar terminal",
-            String::new(),
-            true,
-            false,
-            true,
-            Box::new(move |this, _, _| {
-                this.clear_pane(pane_id);
-            }),
-        ))
-        .child(item(
-            "ctx-close",
-            "Cerrar panel",
-            format_shortcut(&kb.close_pane),
-            true,
-            true,
-            false,
-            Box::new(move |this, window, cx| {
-                this.close_pane(pane_id, window, cx);
-            }),
-        ));
+
+            // 5. Destructive action at bottom
+            popup = popup.child(divider()).child(item(
+                "ctx-close",
+                "Cerrar panel",
+                format_shortcut(&kb.close_pane),
+                true,
+                true,
+                false,
+                Box::new(move |this, window, cx| {
+                    this.close_pane(pane_id, window, cx);
+                }),
+            ));
         }
     }
 
