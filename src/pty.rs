@@ -742,8 +742,32 @@ impl PtySession {
         if self.last_size == (cols, rows, cell_w, cell_h) {
             return false;
         }
+        let old_cols = self.last_size.0;
         self.last_size = (cols, rows, cell_w, cell_h);
 
+        let shrinking_at_prompt = cols < old_cols && !self.has_running_child();
+        {
+            let mut guard = self.lock_term();
+            // Prevent multi-line shell prompts with right-prompts (e.g. Starship / Powerlevel10k)
+            // from reflowing into an extra wrapped row right before zsh redraws on SIGWINCH,
+            // which otherwise leaves a duplicated prompt header line (e.g. `/tmp` twice).
+            if shrinking_at_prompt && !guard.mode().contains(Mode::ALT_SCREEN) {
+                let cursor_row = guard.grid.cursor.pos.row.0;
+                let new_cols = usize::from(cols);
+                let blank = Square::default();
+                let start_row = (cursor_row - 1).max(0);
+                for r in start_row..=cursor_row {
+                    let row = &mut guard.grid[Line(r)];
+                    let len = row.len();
+                    for c in new_cols..len {
+                        row[Column(c)] = blank;
+                    }
+                }
+            }
+            guard.resize(make_crosswords_size(
+                cols, rows, width_px, height_px, cell_w, cell_h,
+            ));
+        }
         if let Ok(master) = self.master.lock() {
             let _ = master.resize(PtySize {
                 rows,
@@ -751,12 +775,6 @@ impl PtySession {
                 pixel_width: width_px,
                 pixel_height: height_px,
             });
-        }
-        {
-            let mut guard = self.lock_term();
-            guard.resize(make_crosswords_size(
-                cols, rows, width_px, height_px, cell_w, cell_h,
-            ));
         }
         self.arm_redraw_grace();
         true
