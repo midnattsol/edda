@@ -243,7 +243,7 @@ pub fn render(
                 .child(item(
                     "ctx-tab-rename",
                     "Renombrar pestaña",
-                    String::new(),
+                    format_shortcut(&app.config.keybindings.rename_tab),
                     true,
                     false,
                     false,

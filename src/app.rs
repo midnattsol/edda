@@ -3469,6 +3469,17 @@ impl EddaApp {
             }
         }
 
+        if matches_shortcut(event, &self.config.keybindings.rename_tab) {
+            let in_alt_screen = self
+                .active_pane_id()
+                .and_then(|id| self.panes.get(&id))
+                .is_some_and(PtySession::alt_screen_active);
+            if !in_alt_screen {
+                self.start_tab_rename(self.active_tab, cx);
+                return;
+            }
+        }
+
         if matches_shortcut(event, &self.config.keybindings.live_filter) {
             self.open_live_filter(cx);
             return;

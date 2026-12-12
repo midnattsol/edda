@@ -110,6 +110,7 @@ pub struct KeybindingsConfig {
     pub jump_attention: String,
     pub mission_control: String,
     pub ssh_connect: String,
+    pub rename_tab: String,
     pub reload_config: String,
     pub cycle_theme: String,
 }
@@ -174,6 +175,7 @@ impl Default for KeybindingsConfig {
             jump_attention: "ctrl+shift+space".to_owned(),
             mission_control: "ctrl+shift+m".to_owned(),
             ssh_connect: "ctrl+shift+s".to_owned(),
+            rename_tab: "f2".to_owned(),
             reload_config: "ctrl+shift+,".to_owned(),
             cycle_theme: "ctrl+shift+l".to_owned(),
         }
