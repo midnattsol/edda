@@ -390,7 +390,7 @@ fn render_terminal_pane(
                     cx.notify();
                     return;
                 }
-                if let Some((row, col)) = this.point_to_cell(pane_id, event.position) {
+                if let Some((row, col)) = this.point_to_cell_click(pane_id, event.position) {
                     // Ctrl + Left-click opens URL / OSC 8 hyperlink
                     if event.modifiers.control
                         && let Some(url) = this
@@ -429,11 +429,13 @@ fn render_terminal_pane(
                             dragging: false,
                         });
                         this.commit_primary_selection(cx);
-                    } else {
+                    } else if let Some((drag_row, drag_col)) =
+                        this.point_to_cell(pane_id, event.position)
+                    {
                         this.selection = Some(TextSelection {
                             pane_id,
-                            anchor: (row, col),
-                            head: (row, col),
+                            anchor: (drag_row, drag_col),
+                            head: (drag_row, drag_col),
                             dragging: true,
                         });
                     }
@@ -916,6 +918,8 @@ fn render_term_line(
         .h(px(line_h))
         .w_full()
         .flex_shrink_0()
+        .flex()
+        .items_center()
         .whitespace_nowrap()
         .overflow_hidden()
         .text_color(t.fg_hsla())

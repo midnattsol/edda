@@ -106,7 +106,7 @@ pub struct EddaApp {
     pane_rects: HashMap<PaneId, (f32, f32, f32, f32)>,
     split_rects: HashMap<SplitId, (f32, f32, f32, f32)>,
     layout_version: u64,
-    last_synced_layout: Option<(u64, u32, u32)>,
+    last_synced_layout: Option<(u64, u32, u32, bool)>,
     pub split_drag: Option<SplitDragState>,
     pub tui_mouse_down: Option<(PaneId, u8)>,
     pub selection: Option<TextSelection>,
@@ -1939,14 +1939,16 @@ impl EddaApp {
         let vp = window.viewport_size();
         let vp_w = f32::from(vp.width);
         let vp_h = f32::from(vp.height);
-        let sync_key = (self.layout_version, vp_w.to_bits(), vp_h.to_bits());
+        let is_max = window.is_maximized();
+        let sync_key = (self.layout_version, vp_w.to_bits(), vp_h.to_bits(), is_max);
         if self.last_synced_layout == Some(sync_key) {
             return false;
         }
         self.last_synced_layout = Some(sync_key);
 
-        let avail_w = vp_w.max(200.0);
-        let avail_h = (vp_h - TITLEBAR_HEIGHT).max(100.0);
+        let border = if is_max { 0.0 } else { 1.0 };
+        let avail_w = (vp_w - border * 2.0).max(200.0);
+        let avail_h = (vp_h - TITLEBAR_HEIGHT - border * 2.0).max(100.0);
         let Some(tab) = self.tabs.get(self.active_tab) else {
             return false;
         };
@@ -1960,8 +1962,8 @@ impl EddaApp {
         if tab.zoomed {
             resize_leaf_into(
                 tab.focused_pane,
-                0.0,
-                TITLEBAR_HEIGHT,
+                border,
+                TITLEBAR_HEIGHT + border,
                 avail_w,
                 avail_h,
                 &mut self.pane_rects,
@@ -1974,8 +1976,8 @@ impl EddaApp {
         } else {
             resize_node_into(
                 &tab.root,
-                0.0,
-                TITLEBAR_HEIGHT,
+                border,
+                TITLEBAR_HEIGHT + border,
                 avail_w,
                 avail_h,
                 &mut self.pane_rects,
@@ -1990,12 +1992,35 @@ impl EddaApp {
     }
 
     pub fn point_to_cell(&self, pane_id: PaneId, pos: Point<Pixels>) -> Option<(usize, usize)> {
+        self.point_to_cell_mode(pane_id, pos, true)
+    }
+
+    /// Maps a click point to the exact cell under the cursor (flooring `col` so double-clicking
+    /// the right half of a word's last character still hits that character).
+    pub fn point_to_cell_click(
+        &self,
+        pane_id: PaneId,
+        pos: Point<Pixels>,
+    ) -> Option<(usize, usize)> {
+        self.point_to_cell_mode(pane_id, pos, false)
+    }
+
+    fn point_to_cell_mode(
+        &self,
+        pane_id: PaneId,
+        pos: Point<Pixels>,
+        round_col: bool,
+    ) -> Option<(usize, usize)> {
         let &(px_x, px_y, _, _) = self.pane_rects.get(&pane_id)?;
         let cell_w = self.cell_width_px();
         let cell_h = self.line_height_px();
         let rel_x = (f32::from(pos.x) - px_x - self.config.window.padding_x).max(0.0);
         let rel_y = (f32::from(pos.y) - px_y - 2.0 - self.config.window.padding_y).max(0.0);
-        let col = (rel_x / cell_w).round() as usize;
+        let col = if round_col {
+            (rel_x / cell_w).round() as usize
+        } else {
+            (rel_x / cell_w).floor() as usize
+        };
         let max_row = self
             .snapshots
             .get(&pane_id)
