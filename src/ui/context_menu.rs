@@ -453,7 +453,7 @@ pub fn render(
                 .child(item(
                     "ctx-pane-diff",
                     if app.pane_diff_baselines.contains_key(&pane_id) {
-                        "Quitar referencia Diff"
+                        "Comparar con referencia"
                     } else {
                         "Diff Antes / Después"
                     },

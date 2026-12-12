@@ -563,64 +563,29 @@ impl PtySession {
         recent_plain_text_locked(&guard, max_lines)
     }
 
-    /// Captures the last command + its output (up to 200 lines) cleanly for LLM pasting.
+    /// Captures the last command + its output (up to 200 lines) cleanly for LLM pasting and Diff.
     pub fn capture_last_command_block(&self) -> String {
-        let mut lines = {
+        let (history, screen) = {
             let guard = self.lock_term();
             let cols = guard.columns();
             let rows = guard.screen_lines();
             let hist = guard.history_size().min(200);
-            let mut lines = Vec::with_capacity(hist + rows);
+            let mut history = Vec::with_capacity(hist);
+            let mut screen = Vec::with_capacity(rows);
             let mut buf = String::with_capacity(cols);
 
-            for line_i32 in -(hist as i32)..(rows as i32) {
+            for line_i32 in -(hist as i32)..0 {
                 extract_plain_line(&guard, Line(line_i32), cols, &mut buf);
-                lines.push(buf.clone());
+                history.push(buf.clone());
             }
-            lines
+            for line_i32 in 0..(rows as i32) {
+                extract_plain_line(&guard, Line(line_i32), cols, &mut buf);
+                screen.push(buf.clone());
+            }
+            (history, screen)
         };
 
-        // Trim trailing blank lines.
-        while lines.last().is_some_and(String::is_empty) {
-            lines.pop();
-        }
-        if lines.is_empty() {
-            return String::new();
-        }
-
-        // Drop the current empty prompt at the bottom (e.g. Starship `❯` / `>` / `$` / `%`)
-        // and any single-line header immediately above it (like `~/code/oss/edda on master`).
-        if let Some(last) = lines.last()
-            && is_empty_prompt_line(last)
-        {
-            lines.pop();
-            if let Some(prev) = lines.last() {
-                let pt = prev.trim();
-                if pt == "~"
-                    || pt.starts_with("~/")
-                    || pt.starts_with("~ ")
-                    || pt.starts_with('/')
-                    || pt.contains(" on ")
-                {
-                    lines.pop();
-                }
-            }
-            while lines.last().is_some_and(String::is_empty) {
-                lines.pop();
-            }
-        }
-
-        // Walk backwards to find the start of the last command block (prompt line or max 100 lines).
-        let max_back = lines.len().saturating_sub(100);
-        let mut start = max_back;
-        for idx in (max_back..lines.len()).rev() {
-            if is_command_prompt_line(&lines[idx]) {
-                start = idx;
-                break;
-            }
-        }
-
-        lines[start..].join("\n")
+        extract_last_command_block_from_lines(history, screen)
     }
 
     pub fn mouse_reporting_active(&self) -> bool {
@@ -1422,6 +1387,71 @@ fn is_empty_prompt_line(line: &str) -> bool {
     matches!(t, "❯" | ">" | "$" | "%" | "#" | "λ")
 }
 
+fn is_prompt_header_or_clock_line(line: &str) -> bool {
+    let t = line.trim();
+    if t == "~"
+        || t.starts_with("~/")
+        || t.starts_with("~ ")
+        || t.starts_with('/')
+        || t.contains(" on ")
+    {
+        return true;
+    }
+    // Wrapped right-prompt clock fragments (e.g. `12:45:19`, ` 12:4`, `5:19`).
+    t.len() <= 20
+        && t.contains(':')
+        && t.chars()
+            .all(|c| c.is_ascii_digit() || c == ':' || c.is_whitespace() || !c.is_ascii())
+}
+
+fn strip_trailing_prompts(lines: &mut Vec<String>) {
+    loop {
+        while lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+        let Some(last) = lines.last() else {
+            break;
+        };
+        if !is_empty_prompt_line(last) {
+            break;
+        }
+        lines.pop();
+        for _ in 0..3 {
+            while lines.last().is_some_and(String::is_empty) {
+                lines.pop();
+            }
+            let Some(prev) = lines.last() else {
+                break;
+            };
+            if is_prompt_header_or_clock_line(prev) {
+                lines.pop();
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+fn extract_last_command_block_from_lines(mut history: Vec<String>, mut screen: Vec<String>) -> String {
+    strip_trailing_prompts(&mut screen);
+    if screen.is_empty() {
+        return String::new();
+    }
+    history.append(&mut screen);
+    let lines = history;
+
+    let max_back = lines.len().saturating_sub(100);
+    let mut start = max_back;
+    for idx in (max_back..lines.len()).rev() {
+        if is_command_prompt_line(&lines[idx]) {
+            start = idx;
+            break;
+        }
+    }
+
+    lines[start..].join("\n")
+}
+
 fn is_command_prompt_line(line: &str) -> bool {
     let t = line.trim_start();
     t.starts_with("❯ ")
@@ -1629,5 +1659,43 @@ mod tests {
         assert_eq!(re_matched.len(), 2);
         assert_eq!(re_matched[0].plain_text(), "ERROR one");
         assert_eq!(re_matched[1].plain_text(), "Error THREE");
+    }
+
+    #[test]
+    fn extract_last_command_block_ignores_cleared_history_and_wrapped_clocks() {
+        // Cleared screen with only an empty prompt must NOT resurrect old scrollback commands.
+        let history = vec![
+            "> ll".to_owned(),
+            "total 100K".to_owned(),
+            "~".to_owned(),
+            "                     12:4".to_owned(),
+            "5:19".to_owned(),
+            ">".to_owned(),
+        ];
+        let cleared_screen = vec![
+            "~                     12:45:29".to_owned(),
+            ">".to_owned(),
+            String::new(),
+        ];
+        assert_eq!(
+            extract_last_command_block_from_lines(history, cleared_screen),
+            ""
+        );
+
+        // Normal screen with wrapped clock above trailing prompt strips all prompt noise.
+        let screen = vec![
+            "~                     12:45:29".to_owned(),
+            "> free".to_owned(),
+            "Mem: 100 50".to_owned(),
+            String::new(),
+            "~".to_owned(),
+            "                     12:4".to_owned(),
+            "5:36".to_owned(),
+            ">".to_owned(),
+        ];
+        assert_eq!(
+            extract_last_command_block_from_lines(Vec::new(), screen),
+            "> free\nMem: 100 50"
+        );
     }
 }

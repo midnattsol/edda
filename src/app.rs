@@ -81,7 +81,7 @@ pub enum DiffRow {
     Added(String),
 }
 
-const DIFF_MODAL_VISIBLE_ROWS: usize = 30;
+const DIFF_MODAL_VISIBLE_ROWS: usize = 26;
 
 #[derive(Debug, Clone)]
 pub struct DiffModalState {
@@ -3246,13 +3246,14 @@ fn render_diff_modal(
     let red: gpui::Hsla = gpui::rgb(t.ansi[1]).into();
 
     let mut list = div()
-        .max_h(px(520.0))
+        .max_h(px(600.0))
         .overflow_hidden()
         .flex()
         .flex_col()
         .gap(px(1.0))
         .font_family(mono_font)
-        .text_size(px(12.0));
+        .text_size(px(12.0))
+        .line_height(px(18.0));
 
     let total_rows = diff.rows.len();
     if diff.added == 0 && diff.removed == 0 {
@@ -3277,13 +3278,14 @@ fn render_diff_modal(
             };
             list = list.child(
                 div()
+                    .flex_shrink_0()
                     .px(px(8.0))
                     .py(px(2.0))
                     .rounded(px(3.0))
                     .bg(bg)
                     .text_color(fg)
                     .whitespace_nowrap()
-                    .overflow_hidden()
+                    .overflow_x_hidden()
                     .child(SharedString::from(format!("{prefix}{line}"))),
             );
         }
