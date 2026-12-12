@@ -144,7 +144,7 @@ impl PaletteState {
                 PaletteAction::TogglePaneDiff,
             ),
             PaletteEntry::new(
-                "Diff en vivo entre paneles (Split Diff)",
+                "Comparar paneles (Split Diff)",
                 "",
                 PaletteAction::ToggleSplitDiff,
             ),

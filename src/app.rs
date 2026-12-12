@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use gpui::{
     App, BoxShadow, ClipboardItem, Context, ExternalPaths, FocusHandle, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Point, Render, SharedString, Styled, Window, div, font, hsla, point, px,
+    ParentElement, Pixels, Point, Render, ScrollEvent, SharedString, Styled, Window, div, font,
+    hsla, point, px,
 };
 
 use crate::config::{ControlScope, EddaConfig, matches_shortcut};
@@ -53,7 +54,6 @@ pub struct Tab {
     pub root: PaneNode,
     pub focused_pane: PaneId,
     pub zoomed: bool,
-    pub split_diff: bool,
     pub is_working: bool,
     pub needs_attention: bool,
     pub custom_title: Option<String>,
@@ -81,11 +81,58 @@ pub enum DiffRow {
     Added(String),
 }
 
+const DIFF_MODAL_VISIBLE_ROWS: usize = 30;
+
 #[derive(Debug, Clone)]
 pub struct DiffModalState {
+    pub title: String,
     pub rows: Vec<DiffRow>,
     pub added: usize,
     pub removed: usize,
+    pub scroll_offset: usize,
+}
+
+impl DiffModalState {
+    pub fn max_scroll(&self) -> usize {
+        self.rows.len().saturating_sub(DIFF_MODAL_VISIBLE_ROWS)
+    }
+
+    pub fn scroll_by(&mut self, delta: isize) -> bool {
+        let max = self.max_scroll();
+        let next = if delta < 0 {
+            self.scroll_offset.saturating_sub(delta.unsigned_abs())
+        } else {
+            self.scroll_offset.saturating_add(delta as usize).min(max)
+        };
+        if next != self.scroll_offset {
+            self.scroll_offset = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn to_unified_text(&self) -> String {
+        let mut out = String::new();
+        for row in &self.rows {
+            match row {
+                DiffRow::Removed(s) => {
+                    out.push_str("- ");
+                    out.push_str(s);
+                }
+                DiffRow::Added(s) => {
+                    out.push_str("+ ");
+                    out.push_str(s);
+                }
+                DiffRow::Same(s) => {
+                    out.push_str("  ");
+                    out.push_str(s);
+                }
+            }
+            out.push('\n');
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -554,7 +601,6 @@ impl EddaApp {
                 root: PaneNode::Leaf(pane_id),
                 focused_pane: pane_id,
                 zoomed: false,
-                split_diff: false,
                 is_working: false,
                 needs_attention: false,
                 custom_title: None,
@@ -800,7 +846,6 @@ impl EddaApp {
             root: PaneNode::Leaf(pane_id),
             focused_pane: pane_id,
             zoomed: false,
-            split_diff: false,
             is_working: false,
             needs_attention: false,
             custom_title: None,
@@ -1253,7 +1298,6 @@ impl EddaApp {
                         root: PaneNode::Leaf(pane_id),
                         focused_pane: pane_id,
                         zoomed: false,
-                        split_diff: false,
                         is_working: false,
                         needs_attention: false,
                         custom_title: None,
@@ -1517,9 +1561,11 @@ impl EddaApp {
             let removed = rows.iter().filter(|r| matches!(r, DiffRow::Removed(_))).count();
             self.close_overlays();
             self.diff_modal = Some(DiffModalState {
+                title: "Diff Antes / Después".to_owned(),
                 rows,
                 added,
                 removed,
+                scroll_offset: 0,
             });
             cx.notify();
             return;
@@ -1542,9 +1588,9 @@ impl EddaApp {
         }
     }
 
-    /// Toggles Live Split Diff across splits in the active tab.
+    /// Compares the last command block of two splits in the active tab using the standard `-`/`+` diff modal.
     pub fn toggle_split_diff(&mut self, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
             return;
         };
         if tab.root.leaf_count() < 2 {
@@ -1555,16 +1601,64 @@ impl EddaApp {
             self.show_toast("Restaura los splits para usar Split Diff".to_owned(), cx);
             return;
         }
-        tab.split_diff = !tab.split_diff;
-        let enabled = tab.split_diff;
-        self.show_toast(
-            if enabled {
-                "Split Diff en vivo activado".to_owned()
-            } else {
-                "Split Diff desactivado".to_owned()
-            },
-            cx,
-        );
+        let left_id = tab.root.first_leaf();
+        let mut right_id = if tab.focused_pane != left_id {
+            Some(tab.focused_pane)
+        } else {
+            None
+        };
+        if right_id.is_none() {
+            tab.root.for_each_leaf(&mut |id| {
+                if right_id.is_none() && id != left_id {
+                    right_id = Some(id);
+                }
+            });
+        }
+        let Some(right_id) = right_id else {
+            return;
+        };
+
+        let left_lines: Vec<String> = self
+            .panes
+            .get(&left_id)
+            .map(|s| s.capture_last_command_block().lines().map(str::to_owned).collect())
+            .unwrap_or_default();
+        let right_lines: Vec<String> = self
+            .panes
+            .get(&right_id)
+            .map(|s| s.capture_last_command_block().lines().map(str::to_owned).collect())
+            .unwrap_or_default();
+
+        if left_lines.is_empty() && right_lines.is_empty() {
+            self.show_toast("Ejecuta un comando en los paneles para comparar".to_owned(), cx);
+            return;
+        }
+
+        let left_title = self
+            .snapshots
+            .get(&left_id)
+            .map(|s| s.title.clone())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| "Panel 1".to_owned());
+        let right_title = self
+            .snapshots
+            .get(&right_id)
+            .map(|s| s.title.clone())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| "Panel 2".to_owned());
+
+        let rows = compute_line_diff(&left_lines, &right_lines);
+        let added = rows.iter().filter(|r| matches!(r, DiffRow::Added(_))).count();
+        let removed = rows.iter().filter(|r| matches!(r, DiffRow::Removed(_))).count();
+        self.close_overlays();
+        self.diff_modal = Some(DiffModalState {
+            title: format!("Split Diff  ({left_title} ↔ {right_title})"),
+            rows,
+            added,
+            removed,
+            scroll_offset: 0,
+        });
+        cx.notify();
     }
 
     /// Smart Diff shortcut (`Ctrl+Shift+D`): toggles Live Split Diff when 2+ unzoomed splits exist,
@@ -1685,7 +1779,6 @@ impl EddaApp {
                     root: new_root,
                     focused_pane: next_focus,
                     zoomed: old_tab.zoomed && has_splits,
-                    split_diff: old_tab.split_diff && has_splits,
                     is_working: old_tab.is_working,
                     needs_attention: old_tab.needs_attention,
                     custom_title: old_tab.custom_title,
@@ -2452,9 +2545,35 @@ impl EddaApp {
         cx: &mut Context<Self>,
     ) {
         if self.diff_modal.is_some() {
-            if event.keystroke.key == "escape" {
+            if event.keystroke.key == "escape"
+                || matches_shortcut(event, &self.config.keybindings.toggle_diff)
+            {
                 self.diff_modal = None;
                 cx.notify();
+                return;
+            }
+            if let Some(diff) = self.diff_modal.as_mut() {
+                let moved = match event.keystroke.key.as_str() {
+                    "up" | "k" => diff.scroll_by(-1),
+                    "down" | "j" => diff.scroll_by(1),
+                    "pageup" => diff.scroll_by(-(DIFF_MODAL_VISIBLE_ROWS as isize / 2)),
+                    "pagedown" => diff.scroll_by(DIFF_MODAL_VISIBLE_ROWS as isize / 2),
+                    "home" => {
+                        let was = diff.scroll_offset;
+                        diff.scroll_offset = 0;
+                        was != 0
+                    }
+                    "end" => {
+                        let max = diff.max_scroll();
+                        let was = diff.scroll_offset;
+                        diff.scroll_offset = max;
+                        was != max
+                    }
+                    _ => false,
+                };
+                if moved {
+                    cx.notify();
+                }
             }
             return;
         }
@@ -3127,7 +3246,7 @@ fn render_diff_modal(
     let red: gpui::Hsla = gpui::rgb(t.ansi[1]).into();
 
     let mut list = div()
-        .max_h(px(460.0))
+        .max_h(px(520.0))
         .overflow_hidden()
         .flex()
         .flex_col()
@@ -3135,16 +3254,22 @@ fn render_diff_modal(
         .font_family(mono_font)
         .text_size(px(12.0));
 
+    let total_rows = diff.rows.len();
     if diff.added == 0 && diff.removed == 0 {
         list = list.child(
             div()
                 .py(px(14.0))
                 .px(px(10.0))
                 .text_color(t.muted_hsla())
-                .child("Sin diferencias entre la referencia y el último comando."),
+                .child("Sin diferencias entre ambos bloques."),
         );
     } else {
-        for row in diff.rows.iter().take(40) {
+        for row in diff
+            .rows
+            .iter()
+            .skip(diff.scroll_offset)
+            .take(DIFF_MODAL_VISIBLE_ROWS)
+        {
             let (prefix, line, bg, fg) = match row {
                 DiffRow::Removed(s) => ("- ", s.as_str(), red.opacity(0.16), red),
                 DiffRow::Added(s) => ("+ ", s.as_str(), green.opacity(0.16), green),
@@ -3164,10 +3289,71 @@ fn render_diff_modal(
         }
     }
 
-    let summary = format!("Diff Antes / Después  (+{} / -{})", diff.added, diff.removed);
+    let summary = format!("{}  (+{} / -{})", diff.title, diff.added, diff.removed);
+    let mut header_actions = div().flex().items_center().gap(px(6.0));
+    if total_rows > DIFF_MODAL_VISIBLE_ROWS {
+        let start = diff.scroll_offset + 1;
+        let end = (diff.scroll_offset + DIFF_MODAL_VISIBLE_ROWS).min(total_rows);
+        header_actions = header_actions.child(
+            div()
+                .text_size(px(11.0))
+                .text_color(t.muted_hsla())
+                .pr(px(4.0))
+                .child(SharedString::from(format!("{start}–{end} / {total_rows}"))),
+        );
+    }
+    if total_rows > 0 {
+        header_actions = header_actions.child(
+            div()
+                .id("edda-diff-copy")
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(5.0))
+                .bg(t.accent_hsla().opacity(0.22))
+                .border_1()
+                .border_color(t.accent_hsla().opacity(0.6))
+                .cursor_pointer()
+                .text_size(px(11.5))
+                .text_color(t.fg_hsla())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(diff) = &this.diff_modal {
+                            let text = diff.to_unified_text();
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            this.show_toast("Diff copiado al portapapeles".to_owned(), cx);
+                        }
+                    }),
+                )
+                .child("Copiar diff"),
+        );
+    }
+    header_actions = header_actions.child(
+        div()
+            .id("edda-diff-close")
+            .px(px(8.0))
+            .py(px(3.0))
+            .rounded(px(5.0))
+            .bg(t.border_hsla())
+            .cursor_pointer()
+            .text_size(px(11.5))
+            .text_color(t.fg_hsla())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.diff_modal = None;
+                    window.focus(&this.focus, cx);
+                    cx.notify();
+                }),
+            )
+            .child("Esc cerrar"),
+    );
+
     let dialog = div()
         .id("edda-diff-modal")
-        .w(px(760.0))
+        .w(px(780.0))
         .p(px(12.0))
         .rounded(px(12.0))
         .bg(t.tab_active_hsla())
@@ -3185,11 +3371,22 @@ fn render_diff_modal(
         .gap(px(10.0))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+            cx.stop_propagation();
+            let delta = crate::ui::scroll_delta_steps(event.delta);
+            if delta != 0
+                && let Some(diff) = this.diff_modal.as_mut()
+                && diff.scroll_by(delta * 3)
+            {
+                cx.notify();
+            }
+        }))
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap(px(8.0))
                 .child(
                     div()
                         .text_size(px(13.0))
@@ -3197,27 +3394,7 @@ fn render_diff_modal(
                         .text_color(t.fg_hsla())
                         .child(SharedString::from(summary)),
                 )
-                .child(
-                    div()
-                        .id("edda-diff-close")
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(5.0))
-                        .bg(t.border_hsla())
-                        .cursor_pointer()
-                        .text_size(px(11.5))
-                        .text_color(t.fg_hsla())
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.diff_modal = None;
-                                window.focus(&this.focus, cx);
-                                cx.notify();
-                            }),
-                        )
-                        .child("Esc cerrar"),
-                ),
+                .child(header_actions),
         )
         .child(list);
 
@@ -3550,12 +3727,34 @@ mod tests {
             root: PaneNode::Leaf(PaneId(id)),
             focused_pane: PaneId(id),
             zoomed: false,
-            split_diff: false,
             is_working: false,
             needs_attention: false,
             custom_title: None,
             group_id,
         }
+    }
+
+    #[test]
+    fn compute_line_diff_detects_added_removed_and_same_lines() {
+        let before = vec![
+            "Mem:  100  50".to_owned(),
+            "Swap:   8   0".to_owned(),
+        ];
+        let after = vec![
+            "Mem:  100  60".to_owned(),
+            "Swap:   8   0".to_owned(),
+            "Extra:  1".to_owned(),
+        ];
+        let rows = compute_line_diff(&before, &after);
+        assert_eq!(
+            rows,
+            vec![
+                DiffRow::Removed("Mem:  100  50".to_owned()),
+                DiffRow::Added("Mem:  100  60".to_owned()),
+                DiffRow::Same("Swap:   8   0".to_owned()),
+                DiffRow::Added("Extra:  1".to_owned()),
+            ]
+        );
     }
 
     #[test]

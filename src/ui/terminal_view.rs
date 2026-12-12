@@ -231,13 +231,6 @@ fn render_terminal_pane(
         .as_ref()
         .filter(|f| f.pane_id == pane_id && !f.input.text.trim().is_empty());
     let diff_baseline = app.pane_diff_baselines.get(&pane_id);
-    let split_diff_ref_snap = app
-        .tabs
-        .get(app.active_tab)
-        .filter(|tab| tab.split_diff && !tab.zoomed)
-        .map(|tab| tab.root.first_leaf())
-        .filter(|&first| first != pane_id)
-        .and_then(|first| app.snapshots.get(&first));
 
     if let Some(filter) = active_live_filter {
         if filter.matched_lines.is_empty() {
@@ -282,7 +275,6 @@ fn render_terminal_pane(
         } else {
             search_matches.partition_point(|m| m.abs_row < snap.viewport_top_abs)
         };
-        let diff_amber: gpui::Hsla = gpui::rgb(t.ansi[3]).into();
 
         for (row_idx, line) in snap.lines.iter().enumerate() {
             let cursor_col = if snap.cursor_visible && is_focused && row_idx == snap.cursor_row {
@@ -308,7 +300,7 @@ fn render_terminal_pane(
                 .filter(|m| m.abs_row == abs_row)
                 .map(|m| (m.start_col, m.end_col));
 
-            let row_el = render_term_line(
+            lines_col = lines_col.child(render_term_line(
                 line,
                 cursor_col,
                 sel_range,
@@ -316,33 +308,7 @@ fn render_terminal_pane(
                 row_active_match,
                 line_h,
                 t,
-            );
-
-            // Live Split Diff: highlight lines in this split whose content does not appear
-            // in the reference split (immune to scroll offset / prompt height differences).
-            let diff_tint = if let Some(ref_snap) = split_diff_ref_snap
-                && !line.spans.is_empty()
-                && !ref_snap.lines.iter().any(|r| term_line_eq_line(line, r))
-            {
-                Some(diff_amber)
-            } else {
-                None
-            };
-
-            if let Some(tint) = diff_tint {
-                lines_col = lines_col.child(
-                    div()
-                        .w_full()
-                        .h(px(line_h))
-                        .flex_shrink_0()
-                        .bg(tint.opacity(0.11))
-                        .border_l_2()
-                        .border_color(tint.opacity(0.85))
-                        .child(row_el),
-                );
-            } else {
-                lines_col = lines_col.child(row_el);
-            }
+            ));
         }
     }
 
@@ -531,8 +497,7 @@ fn render_terminal_pane(
 
     let is_shared = app.shared_panes.contains(&pane_id);
     let has_diff_baseline = diff_baseline.is_some();
-    let has_split_diff = split_diff_ref_snap.is_some();
-    if pane_group.is_some() || is_shared || has_diff_baseline || has_split_diff {
+    if pane_group.is_some() || is_shared || has_diff_baseline {
         let mut badges = div()
             .absolute()
             .top(px(6.0))
@@ -563,31 +528,6 @@ fn render_terminal_pane(
                         }),
                     )
                     .child("DIFF listo ×"),
-            );
-        }
-        if has_split_diff {
-            let split_color: gpui::Hsla = gpui::rgb(t.ansi[3]).into();
-            badges = badges.child(
-                div()
-                    .id(("pane-sdiff-badge", pane_id.0))
-                    .px(px(6.0))
-                    .py(px(1.0))
-                    .rounded(px(4.0))
-                    .bg(split_color.opacity(0.20))
-                    .border_1()
-                    .border_color(split_color.opacity(0.75))
-                    .cursor_pointer()
-                    .text_size(px(10.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(split_color)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.toggle_split_diff(cx);
-                        }),
-                    )
-                    .child("SPLIT DIFF ×"),
             );
         }
         if is_shared {
@@ -925,49 +865,6 @@ fn render_term_line(
         .child(styled)
 }
 
-/// Zero-allocation check whether `line`'s concatenated plain text equals `other`.
-#[cfg(test)]
-fn term_line_eq_str(line: &TermLine, other: &str) -> bool {
-    let mut rest = other;
-    for span in &line.spans {
-        let Some(next) = rest.strip_prefix(span.text.as_str()) else {
-            return false;
-        };
-        rest = next;
-    }
-    rest.is_empty()
-}
-
-/// Zero-allocation check whether two `TermLine`s have identical plain text regardless of span splits.
-fn term_line_eq_line(a: &TermLine, b: &TermLine) -> bool {
-    let mut ai = 0usize;
-    let mut bi = 0usize;
-    let mut a_rem: &[u8] = &[];
-    let mut b_rem: &[u8] = &[];
-    loop {
-        while a_rem.is_empty() && ai < a.spans.len() {
-            a_rem = a.spans[ai].text.as_bytes();
-            ai += 1;
-        }
-        while b_rem.is_empty() && bi < b.spans.len() {
-            b_rem = b.spans[bi].text.as_bytes();
-            bi += 1;
-        }
-        if a_rem.is_empty() && b_rem.is_empty() {
-            return true;
-        }
-        if a_rem.is_empty() || b_rem.is_empty() {
-            return false;
-        }
-        let n = a_rem.len().min(b_rem.len());
-        if a_rem[..n] != b_rem[..n] {
-            return false;
-        }
-        a_rem = &a_rem[n..];
-        b_rem = &b_rem[n..];
-    }
-}
-
 /// Finds all case-insensitive occurrences of `query_lower` (or `regex` when provided) in `line`
 /// and writes their display-column ranges into `out`.
 fn find_line_query_matches(
@@ -1064,25 +961,6 @@ mod tests {
                 })
                 .collect(),
         }
-    }
-
-    #[test]
-    fn zero_alloc_term_line_comparisons() {
-        let a = line_from_parts(&["foo", "", "bar"]);
-        let b = line_from_parts(&["fo", "ob", "ar"]);
-        let c = line_from_parts(&["foo", "baz"]);
-        let empty = line_from_parts(&[]);
-
-        assert!(term_line_eq_str(&a, "foobar"));
-        assert!(!term_line_eq_str(&a, "foo"));
-        assert!(!term_line_eq_str(&a, "foobar!"));
-        assert!(term_line_eq_str(&empty, ""));
-        assert!(!term_line_eq_str(&empty, "x"));
-
-        assert!(term_line_eq_line(&a, &b));
-        assert!(!term_line_eq_line(&a, &c));
-        assert!(term_line_eq_line(&empty, &line_from_parts(&[""])));
-        assert!(!term_line_eq_line(&empty, &a));
     }
 
     #[test]
