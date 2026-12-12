@@ -203,8 +203,6 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
                 .flex()
                 .items_center()
                 .bg(t.bar_hsla())
-                .border_b_1()
-                .border_color(t.border_hsla())
                 .drag_over::<TabDrag>(move |style, _, _, _| {
                     style.bg(g_color.opacity(0.18))
                 })
@@ -213,7 +211,9 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
                 }))
                 .child(pill);
 
-            if !group.collapsed {
+            if group.collapsed {
+                pill_slot = pill_slot.border_b_1().border_color(t.border_hsla());
+            } else {
                 pill_slot = pill_slot.child(
                     div()
                         .absolute()
@@ -307,7 +307,14 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
             );
 
         let group_bar_color = group_info.map(|g| tab_group_color(g.color_idx, t));
+        let next_in_same_group = tab.group_id.is_some()
+            && app
+                .tabs
+                .get(idx + 1)
+                .is_some_and(|next| next.group_id == tab.group_id && !app.is_tab_collapsed(idx + 1));
 
+        let mut has_left_border = false;
+        let mut has_right_border = false;
         if active {
             tab_el = tab_el
                 .bg(t.bg_hsla())
@@ -315,28 +322,39 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
                 .font_weight(FontWeight::MEDIUM)
                 .border_r_1()
                 .border_color(t.border_hsla());
+            has_right_border = true;
             if idx > 0 {
                 tab_el = tab_el.border_l_1();
+                has_left_border = true;
             }
         } else {
             tab_el = tab_el
                 .bg(t.bar_hsla())
                 .text_color(t.muted_hsla())
-                .border_b_1()
                 .border_color(t.border_hsla())
                 .hover(move |s| s.bg(t.tab_hover_hsla()).text_color(t.fg_hsla()));
+            if group_bar_color.is_none() {
+                tab_el = tab_el.border_b_1();
+            }
             if !next_is_active {
                 tab_el = tab_el.border_r_1();
+                has_right_border = true;
             }
         }
 
         if let Some(g_color) = group_bar_color {
+            let left_px = if has_left_border { -1.0 } else { 0.0 };
+            let right_px = if has_right_border && next_in_same_group {
+                -1.0
+            } else {
+                0.0
+            };
             tab_el = tab_el.child(
                 div()
                     .absolute()
                     .bottom_0()
-                    .left_0()
-                    .right_0()
+                    .left(px(left_px))
+                    .right(px(right_px))
                     .h(px(2.0))
                     .bg(g_color),
             );
