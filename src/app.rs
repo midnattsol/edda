@@ -165,7 +165,7 @@ impl EddaApp {
         let theme_idx = Theme::index_by_name(&saved_theme);
         let font_family: SharedString = config.font.family.clone().into();
         let font_size = config.font.size;
-        let cell_width = measure_cell_width(&config.font.family, font_size * PT_TO_PX, cx);
+        let cell_width = measure_cell_width(&config.font.family, (font_size * PT_TO_PX).round(), cx);
         let focus = cx.focus_handle();
         let (wake_tx, wake_rx) = async_channel::bounded::<()>(1);
 
@@ -305,9 +305,9 @@ impl EddaApp {
     }
 
     /// Terminal font size converted from typographic points (`pt`, matching Ghostty/Alacritty)
-    /// into CSS pixels (`px` at 96 DPI) for GPUI rendering.
+    /// into integer CSS pixels (`px` at 96 DPI) for crisp pixel-snapped GPUI glyph rendering.
     pub fn font_size_px(&self) -> f32 {
-        self.font_size * PT_TO_PX
+        (self.font_size * PT_TO_PX).round().max(8.0)
     }
 
     pub fn line_height_px(&self) -> f32 {

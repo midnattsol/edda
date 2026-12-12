@@ -280,7 +280,7 @@ impl EddaConfig {
         format!(
             "# Edda terminal configuration (~/.config/edda/config.toml)\n\
              # Reload live with Ctrl+Shift+,\n\
-             # Themes: catppuccin-mocha, kanagawa-wave, tokyo-night, nord, rose-pine, vesper\n\n\
+             # Themes: ghostty, catppuccin-mocha, kanagawa-wave, tokyo-night, nord, rose-pine, vesper\n\n\
              {body}"
         )
     }
