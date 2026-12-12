@@ -23,7 +23,9 @@ use crate::theme::{THEMES, Theme};
 use crate::tmux::{TmuxEvent, TmuxLayoutNode, TmuxPaneWriter, parse_tmux_layout};
 use crate::ui::context_menu::{ContextMenuState, ContextMenuTarget};
 use crate::ui::history::HistoryOverlayState;
-use crate::ui::mission_control::{MissionControlState, collect_mission_cards, render_mission_control};
+use crate::ui::mission_control::{
+    MissionControlState, adaptive_grid_cols, collect_mission_cards, render_mission_control,
+};
 use crate::ui::palette::{PaletteState, execute_action};
 use crate::ui::search_bar::{LiveFilterState, SearchState};
 use crate::ui::ssh::{SshOverlayState, build_ssh_command, render_ssh_overlay};
@@ -3216,6 +3218,7 @@ impl EddaApp {
         let cards = collect_mission_cards(self, &query, t);
         let total = cards.len();
 
+        let cols = adaptive_grid_cols(total) as isize;
         match key {
             "left" => {
                 if let Some(mc) = self.mission_control.as_mut()
@@ -3235,7 +3238,7 @@ impl EddaApp {
             }
             "up" => {
                 if let Some(mc) = self.mission_control.as_mut()
-                    && mc.move_selection(-3, total)
+                    && mc.move_selection(-cols, total)
                 {
                     cx.notify();
                 }
@@ -3243,7 +3246,7 @@ impl EddaApp {
             }
             "down" => {
                 if let Some(mc) = self.mission_control.as_mut()
-                    && mc.move_selection(3, total)
+                    && mc.move_selection(cols, total)
                 {
                     cx.notify();
                 }
@@ -3263,6 +3266,23 @@ impl EddaApp {
                 return true;
             }
             _ => {}
+        }
+
+        // Direct 1-9 jump when filter is empty and no modifiers are held.
+        if query.is_empty()
+            && !event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.alt
+            && !event.keystroke.modifiers.platform
+            && key.len() == 1
+            && let Some(d) = key.chars().next().and_then(|c| c.to_digit(10))
+            && d >= 1
+            && let Some(card) = cards.get((d - 1) as usize)
+        {
+            let tab_idx = card.tab_idx;
+            let pane_id = card.pane_id;
+            self.mission_control = None;
+            self.focus_tab_and_pane(tab_idx, pane_id, window, cx);
+            return true;
         }
 
         // Ctrl+R inside Mission Control starts inline reply on the selected card.

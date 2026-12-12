@@ -1,25 +1,32 @@
-//! Live Mission Control (GPU Exposé overview) for all tabs & panes in real time.
+//! Live Mission Control (full-viewport GPU Exposé overview) for all tabs & panes in real time.
 //!
-//! Shows every open pane as a live mini-card with real-time status (`Working`, `NeedsInput`,
-//! `Failed`, `Done`, `Idle`), live colored terminal preview, quick filter, keyboard navigation,
-//! and 1-click / inline reply actions so you can approve or inspect multiple agents without
-//! switching tabs blindly.
+//! Renders an adaptive grid of live mini-terminals across the window with real-time status
+//! (`Working`, `NeedsInput`, `Failed`, `Done`, `Idle`), colored terminal previews, quick filter,
+//! keyboard navigation (`↑↓←→`, `1`–`9`), and contextual quick-reply actions.
 
 use gpui::{
-    BoxShadow, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    ScrollEvent, SharedString, Styled, div, hsla, point, px,
+    Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, ScrollEvent,
+    SharedString, Styled, div, px,
 };
 
-use crate::app::{EddaApp, tab_group_color};
+use crate::app::{EddaApp, TITLEBAR_HEIGHT, tab_group_color};
 use crate::pane::PaneId;
 use crate::pty::{PaneLiveStatus, TermLine};
 use crate::theme::Theme;
 use crate::ui::scroll_delta_steps;
 use crate::ui::text_input::TextInput;
 
-const PREVIEW_LINES: usize = 8;
-const GRID_COLS: usize = 3;
+const PREVIEW_LINES: usize = 16;
 const VISIBLE_GRID_ROWS: usize = 2;
+
+/// Chooses an adaptive column count so 1–2 panes get wide, readable previews instead of empty holes.
+pub fn adaptive_grid_cols(total: usize) -> usize {
+    match total {
+        0..=1 => 1,
+        2 | 4 => 2,
+        _ => 3,
+    }
+}
 
 #[derive(Default)]
 pub struct MissionControlState {
@@ -37,10 +44,11 @@ impl MissionControlState {
             self.scroll_row = 0;
             return;
         }
+        let cols = adaptive_grid_cols(total);
         if self.selected >= total {
             self.selected = total - 1;
         }
-        let sel_row = self.selected / GRID_COLS;
+        let sel_row = self.selected / cols;
         if sel_row < self.scroll_row {
             self.scroll_row = sel_row;
         } else if sel_row >= self.scroll_row + VISIBLE_GRID_ROWS {
@@ -64,7 +72,8 @@ impl MissionControlState {
     }
 
     pub fn scroll_rows(&mut self, delta: isize, total: usize) -> bool {
-        let total_rows = total.div_ceil(GRID_COLS);
+        let cols = adaptive_grid_cols(total);
+        let total_rows = total.div_ceil(cols);
         let max_scroll = total_rows.saturating_sub(VISIBLE_GRID_ROWS);
         let next = if delta < 0 {
             self.scroll_row.saturating_sub(delta.unsigned_abs())
@@ -114,7 +123,7 @@ pub fn collect_mission_cards(app: &EddaApp, query: &str, t: Theme) -> Vec<Missio
         tab.root.for_each_leaf(&mut |id| leaf_ids.push(id));
 
         let leaf_count = leaf_ids.len();
-        for pane_id in leaf_ids {
+        for (split_idx, pane_id) in leaf_ids.into_iter().enumerate() {
             let snap = app.snapshots.get(&pane_id);
             let session = app.panes.get(&pane_id);
             let base_title = tab
@@ -123,7 +132,7 @@ pub fn collect_mission_cards(app: &EddaApp, query: &str, t: Theme) -> Vec<Missio
                 .or_else(|| snap.map(|s| s.title.clone()).filter(|s| !s.is_empty()))
                 .unwrap_or_else(|| "shell".to_owned());
             let title = if leaf_count > 1 {
-                format!("{base_title} · #{}", pane_id.0)
+                format!("{base_title} · panel {}", split_idx + 1)
             } else {
                 base_title
             };
@@ -132,7 +141,6 @@ pub fn collect_mission_cards(app: &EddaApp, query: &str, t: Theme) -> Vec<Missio
                 s.live_status(snap, tab.needs_attention)
             });
             let is_tmux = session.is_some_and(|s| s.is_virtual());
-
             let preview = extract_preview_lines(snap.map(|s| s.lines.as_slice()).unwrap_or(&[]));
 
             if !q.is_empty() {
@@ -166,14 +174,15 @@ pub fn collect_mission_cards(app: &EddaApp, query: &str, t: Theme) -> Vec<Missio
 }
 
 fn extract_preview_lines(lines: &[TermLine]) -> Vec<TermLine> {
-    let mut non_empty: Vec<&TermLine> = lines
+    let last_non_empty = lines
         .iter()
-        .filter(|l| !l.spans.is_empty() && !l.plain_text().trim().is_empty())
-        .collect();
-    if non_empty.len() > PREVIEW_LINES {
-        non_empty = non_empty.split_off(non_empty.len() - PREVIEW_LINES);
-    }
-    non_empty.into_iter().cloned().collect()
+        .rposition(|l| !l.spans.is_empty() && !l.plain_text().trim().is_empty());
+    let Some(end_idx) = last_non_empty else {
+        return Vec::new();
+    };
+    let end = end_idx + 1;
+    let start = end.saturating_sub(PREVIEW_LINES);
+    lines[start..end].to_vec()
 }
 
 pub fn render_mission_control(
@@ -185,6 +194,7 @@ pub fn render_mission_control(
 ) -> impl IntoElement {
     let cards = collect_mission_cards(app, &state.filter.text, t);
     let total = cards.len();
+    let cols = adaptive_grid_cols(total);
     let selected = if total == 0 {
         0
     } else {
@@ -210,9 +220,12 @@ pub fn render_mission_control(
     let mut summary_pills = div().flex().items_center().gap(px(6.0));
     summary_pills = summary_pills.child(
         div()
-            .text_size(px(11.5))
+            .text_size(px(12.0))
             .text_color(t.muted_hsla())
-            .child(SharedString::from(format!("{total} paneles"))),
+            .child(SharedString::from(format!(
+                "{total} {}",
+                if total == 1 { "panel" } else { "paneles" }
+            ))),
     );
     if working_cnt > 0 {
         summary_pills = summary_pills.child(status_badge(
@@ -227,27 +240,25 @@ pub fn render_mission_control(
         ));
     }
     if failed_cnt > 0 {
-        summary_pills = summary_pills.child(status_badge(
-            format!("✕ {failed_cnt} error"),
-            red,
-        ));
+        summary_pills = summary_pills.child(status_badge(format!("✕ {failed_cnt} error"), red));
     }
 
     let filter_box = div()
-        .w(px(260.0))
-        .h(px(30.0))
+        .w(px(280.0))
+        .h(px(32.0))
         .px(px(10.0))
-        .rounded(px(6.0))
-        .bg(t.bar_hsla())
+        .rounded(px(7.0))
+        .bg(t.bg_hsla())
         .border_1()
         .border_color(if state.replying_pane.is_none() {
-            t.accent_hsla().opacity(0.6)
+            t.accent_hsla().opacity(0.65)
         } else {
             t.border_hsla()
         })
         .flex()
         .items_center()
         .text_size(px(12.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
             state
                 .filter
@@ -255,6 +266,7 @@ pub fn render_mission_control(
         );
 
     let header = div()
+        .flex_shrink_0()
         .flex()
         .items_center()
         .justify_between()
@@ -266,7 +278,7 @@ pub fn render_mission_control(
                 .gap(px(12.0))
                 .child(
                     div()
-                        .text_size(px(15.0))
+                        .text_size(px(16.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(t.fg_hsla())
                         .child("Mission Control"),
@@ -282,10 +294,12 @@ pub fn render_mission_control(
                 .child(
                     div()
                         .id("mc-close")
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .rounded(px(5.0))
-                        .bg(t.border_hsla())
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .bg(t.tab_active_hsla())
+                        .border_1()
+                        .border_color(t.border_hsla())
                         .cursor_pointer()
                         .text_size(px(11.5))
                         .text_color(t.fg_hsla())
@@ -302,33 +316,46 @@ pub fn render_mission_control(
                 ),
         );
 
-    let mut grid = div().flex().flex_col().gap(px(10.0)).flex_1().overflow_hidden();
+    let mut grid = div()
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .flex_1()
+        .min_h(px(0.0))
+        .overflow_hidden();
 
     if cards.is_empty() {
         grid = grid.child(
             div()
-                .py(px(48.0))
+                .flex_1()
                 .flex()
+                .items_center()
                 .justify_center()
-                .text_size(px(13.0))
+                .text_size(px(13.5))
                 .text_color(t.muted_hsla())
                 .child("No hay paneles que coincidan con el filtro."),
         );
     } else {
-        let start_idx = state.scroll_row * GRID_COLS;
+        let start_idx = state.scroll_row * cols;
         let visible_slice = &cards[start_idx.min(cards.len())..];
-        for (row_offset, chunk) in visible_slice
-            .chunks(GRID_COLS)
-            .take(VISIBLE_GRID_ROWS)
-            .enumerate()
-        {
-            let mut row_el = div().flex().flex_row().gap(px(10.0)).w_full();
+        let total_rows = total.div_ceil(cols);
+        let rows_to_show = total_rows.min(VISIBLE_GRID_ROWS);
+
+        for (row_offset, chunk) in visible_slice.chunks(cols).take(rows_to_show).enumerate() {
+            let mut row_el = div()
+                .flex()
+                .flex_row()
+                .gap(px(14.0))
+                .w_full()
+                .flex_1()
+                .min_h(px(0.0));
             for (col_idx, card) in chunk.iter().enumerate() {
-                let global_idx = start_idx + row_offset * GRID_COLS + col_idx;
+                let global_idx = start_idx + row_offset * cols + col_idx;
                 let is_selected = global_idx == selected;
                 let is_replying = state.replying_pane == Some(card.pane_id);
                 row_el = row_el.child(render_pane_card(
                     card,
+                    global_idx + 1,
                     is_selected,
                     is_replying,
                     &state.reply_input,
@@ -337,43 +364,43 @@ pub fn render_mission_control(
                     cx,
                 ));
             }
-            // Keep incomplete last row aligned to 3 columns.
-            for _ in chunk.len()..GRID_COLS {
+            for _ in chunk.len()..cols {
                 row_el = row_el.child(div().flex_1());
             }
             grid = grid.child(row_el);
         }
     }
 
-    let total_rows = total.div_ceil(GRID_COLS);
+    let total_rows = total.div_ceil(cols);
     let footer_hint = if state.replying_pane.is_some() {
-        "Escribiendo respuesta directa al panel · Enter enviar · Esc volver"
+        "Escribiendo respuesta directa · Enter enviar · Esc cancelar"
     } else if total_rows > VISIBLE_GRID_ROWS {
-        "↑↓←→ navegar · Enter abrir panel · Ctrl+R responder directo · Rueda para más paneles"
+        "1–9 acceso directo · ↑↓←→ navegar · Enter abrir · Ctrl+R enviar comando · Rueda para ver más"
     } else {
-        "↑↓←→ navegar · Enter abrir panel · Ctrl+R responder directo · Clic en botones rápidos para aprobar"
+        "1–9 acceso directo · ↑↓←→ navegar · Enter abrir · Ctrl+R enviar comando directo"
     };
 
-    let container = div()
-        .id("edda-mission-control-panel")
-        .w(px(1060.0))
-        .max_w(px(1240.0))
-        .p(px(16.0))
-        .rounded(px(14.0))
-        .bg(t.bar_hsla().opacity(0.97))
-        .border_1()
-        .border_color(t.border_hsla())
-        .shadow(vec![BoxShadow {
-            color: hsla(0.0, 0.0, 0.0, 0.60),
-            offset: point(px(0.0), px(18.0)),
-            blur_radius: px(40.0),
-            spread_radius: px(0.0),
-            inset: false,
-        }])
+    div()
+        .id("edda-mission-control-backdrop")
+        .absolute()
+        .top(px(TITLEBAR_HEIGHT))
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .bg(t.bar_hsla().opacity(0.95))
+        .px(px(28.0))
+        .py(px(20.0))
         .flex()
         .flex_col()
-        .gap(px(12.0))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .gap(px(16.0))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, window, cx| {
+                this.mission_control = None;
+                window.focus(&this.focus, cx);
+                cx.notify();
+            }),
+        )
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .on_scroll(cx.listener(move |this, event: &ScrollEvent, _, cx| {
             cx.stop_propagation();
@@ -389,51 +416,34 @@ pub fn render_mission_control(
         .child(grid)
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .justify_between()
-                .pt(px(2.0))
-                .text_size(px(11.0))
+                .text_size(px(11.5))
                 .text_color(t.muted_hsla())
                 .child(footer_hint),
-        );
-
-    div()
-        .id("edda-mission-control-backdrop")
-        .absolute()
-        .inset_0()
-        .bg(hsla(0.0, 0.0, 0.0, 0.55))
-        .flex()
-        .items_start()
-        .justify_center()
-        .pt(px(42.0))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, window, cx| {
-                this.mission_control = None;
-                window.focus(&this.focus, cx);
-                cx.notify();
-            }),
         )
-        .child(container)
 }
 
 fn status_badge(label: String, color: gpui::Hsla) -> impl IntoElement {
     div()
-        .px(px(7.0))
+        .px(px(8.0))
         .py(px(2.0))
         .rounded(px(999.0))
-        .bg(color.opacity(0.18))
+        .bg(color.opacity(0.16))
         .border_1()
-        .border_color(color.opacity(0.55))
+        .border_color(color.opacity(0.5))
         .text_size(px(10.5))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(color)
         .child(SharedString::from(label))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_pane_card(
     card: &MissionCard,
+    card_num: usize,
     is_selected: bool,
     is_replying: bool,
     reply_input: &TextInput,
@@ -445,41 +455,64 @@ fn render_pane_card(
     let amber: gpui::Hsla = gpui::rgb(t.ansi[3]).into();
     let red: gpui::Hsla = gpui::rgb(t.ansi[1]).into();
 
-    let (status_label, status_color) = match &card.status {
+    let status_pill: Option<(String, gpui::Hsla)> = match &card.status {
         PaneLiveStatus::Working { elapsed_secs } => {
             let lbl = if *elapsed_secs > 0 {
                 format!("● {elapsed_secs}s")
             } else {
                 "● Trabajando".to_owned()
             };
-            (lbl, green)
+            Some((lbl, green))
         }
-        PaneLiveStatus::NeedsInput { hint } => (format!("! {hint}"), amber),
-        PaneLiveStatus::Failed { exit_code } => (format!("✕ Exit {exit_code}"), red),
-        PaneLiveStatus::Done => ("✓ Listo".to_owned(), t.accent_hsla()),
-        PaneLiveStatus::Idle => ("○ Inactivo".to_owned(), t.muted_hsla()),
+        PaneLiveStatus::NeedsInput { hint } => Some((format!("! {hint}"), amber)),
+        PaneLiveStatus::Failed { exit_code } => Some((format!("✕ Exit {exit_code}"), red)),
+        PaneLiveStatus::Done => Some(("✓ Listo".to_owned(), t.accent_hsla())),
+        PaneLiveStatus::Idle => None,
     };
 
     let border_col = if is_selected {
         t.accent_hsla()
     } else if matches!(card.status, PaneLiveStatus::NeedsInput { .. }) {
-        amber.opacity(0.8)
+        amber.opacity(0.85)
     } else if matches!(card.status, PaneLiveStatus::Failed { .. }) {
         red.opacity(0.65)
     } else {
         t.border_hsla()
     };
 
-    let mut title_row = div().flex().items_center().gap(px(5.0)).overflow_hidden();
+    let mut title_row = div().flex().items_center().gap(px(6.0)).overflow_hidden();
+    title_row = title_row.child(
+        div()
+            .flex_shrink_0()
+            .w(px(18.0))
+            .h(px(18.0))
+            .rounded(px(4.0))
+            .bg(if is_selected {
+                t.accent_hsla().opacity(0.25)
+            } else {
+                t.border_hsla().opacity(0.65)
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(10.5))
+            .font_weight(FontWeight::BOLD)
+            .text_color(if is_selected {
+                t.accent_hsla()
+            } else {
+                t.muted_hsla()
+            })
+            .child(SharedString::from(card_num.to_string())),
+    );
     if let (Some(gname), Some(gcol)) = (&card.group_name, card.group_color) {
         title_row = title_row.child(
             div()
                 .flex_shrink_0()
-                .px(px(5.0))
+                .px(px(6.0))
                 .py(px(1.0))
                 .rounded(px(4.0))
-                .bg(gcol.opacity(0.24))
-                .text_size(px(10.0))
+                .bg(gcol.opacity(0.22))
+                .text_size(px(10.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(gcol)
                 .child(SharedString::from(gname.clone())),
@@ -501,7 +534,7 @@ fn render_pane_card(
     }
     title_row = title_row.child(
         div()
-            .text_size(px(12.0))
+            .text_size(px(12.5))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(t.fg_hsla())
             .whitespace_nowrap()
@@ -509,38 +542,54 @@ fn render_pane_card(
             .child(SharedString::from(card.title.clone())),
     );
 
+    let mut right_header = div().flex_shrink_0().flex().items_center().gap(px(6.0));
+    if card.is_active {
+        right_header = right_header.child(
+            div()
+                .px(px(6.0))
+                .py(px(1.5))
+                .rounded(px(4.0))
+                .bg(t.accent_hsla().opacity(0.16))
+                .text_size(px(10.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.accent_hsla())
+                .child("Actual"),
+        );
+    }
+    if let Some((lbl, col)) = status_pill {
+        right_header = right_header.child(status_badge(lbl, col));
+    }
+
     let card_header = div()
+        .flex_shrink_0()
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(6.0))
+        .gap(px(8.0))
         .child(title_row)
-        .child(
-            div()
-                .flex_shrink_0()
-                .child(status_badge(status_label, status_color)),
-        );
+        .child(right_header);
 
     let mut preview_box = div()
-        .h(px(128.0))
-        .p(px(7.0))
-        .rounded(px(6.0))
+        .flex_1()
+        .min_h(px(160.0))
+        .p(px(10.0))
+        .rounded(px(8.0))
         .bg(t.bg_hsla())
         .border_1()
-        .border_color(t.border_hsla().opacity(0.5))
+        .border_color(t.border_hsla().opacity(0.55))
         .overflow_hidden()
         .flex()
         .flex_col()
-        .justify_end()
-        .gap(px(1.0))
+        .justify_start()
+        .gap(px(1.5))
         .font_family(mono_font)
-        .text_size(px(10.5))
-        .line_height(px(14.5));
+        .text_size(px(11.5))
+        .line_height(px(16.0));
 
     if card.preview.is_empty() {
         preview_box = preview_box.child(
             div()
-                .text_color(t.muted_hsla().opacity(0.7))
+                .text_color(t.muted_hsla().opacity(0.65))
                 .child("(panel vacío)"),
         );
     } else {
@@ -549,15 +598,19 @@ fn render_pane_card(
                 .flex()
                 .flex_row()
                 .whitespace_nowrap()
-                .overflow_hidden()
+                .overflow_x_hidden()
                 .flex_shrink_0();
-            for span in &line.spans {
-                let (fg, _) = t.resolve_span_colors(span.fg, span.bg);
-                row_el = row_el.child(
-                    div()
-                        .text_color(fg)
-                        .child(SharedString::from(span.text.clone())),
-                );
+            if line.spans.is_empty() {
+                row_el = row_el.h(px(16.0));
+            } else {
+                for span in &line.spans {
+                    let (fg, _) = t.resolve_span_colors(span.fg, span.bg);
+                    row_el = row_el.child(
+                        div()
+                            .text_color(fg)
+                            .child(SharedString::from(span.text.clone())),
+                    );
+                }
             }
             preview_box = preview_box.child(row_el);
         }
@@ -566,63 +619,68 @@ fn render_pane_card(
     let pane_id = card.pane_id;
     let tab_idx = card.tab_idx;
 
-    let action_bar = if is_replying {
+    let quick_btn = |id_tag: &'static str, label: &'static str, bytes: &'static [u8], color: gpui::Hsla| {
         div()
-            .h(px(26.0))
+            .id((id_tag, pane_id.0))
             .px(px(7.0))
+            .py(px(2.5))
             .rounded(px(5.0))
-            .bg(t.bg_hsla())
+            .bg(color.opacity(0.16))
             .border_1()
-            .border_color(t.accent_hsla())
-            .flex()
-            .items_center()
+            .border_color(color.opacity(0.45))
+            .cursor_pointer()
             .text_size(px(11.0))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(reply_input.render_styled(Some("Escribe y pulsa Enter..."), false, t))
-    } else {
-        let quick_btn = |id_tag: &'static str, label: &'static str, bytes: &'static [u8], color: gpui::Hsla| {
-            div()
-                .id((id_tag, pane_id.0))
-                .px(px(6.0))
-                .py(px(2.0))
-                .rounded(px(4.0))
-                .bg(color.opacity(0.16))
-                .border_1()
-                .border_color(color.opacity(0.45))
-                .cursor_pointer()
-                .text_size(px(10.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(color)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        if let Some(session) = this.panes.get(&pane_id) {
-                            session.write_input(bytes);
-                        }
-                        cx.notify();
-                    }),
-                )
-                .child(label)
-        };
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(color)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(session) = this.panes.get(&pane_id) {
+                        session.write_input(bytes);
+                    }
+                    cx.notify();
+                }),
+            )
+            .child(label)
+    };
 
-        let mut bar = div().flex().items_center().justify_between().gap(px(4.0));
-        let mut quick = div().flex().items_center().gap(px(4.0));
-        if matches!(card.status, PaneLiveStatus::NeedsInput { .. }) || is_selected {
-            quick = quick
+    let footer = if is_replying {
+        Some(
+            div()
+                .flex_shrink_0()
+                .h(px(28.0))
+                .px(px(8.0))
+                .rounded(px(6.0))
+                .bg(t.bg_hsla())
+                .border_1()
+                .border_color(t.accent_hsla())
+                .flex()
+                .items_center()
+                .text_size(px(11.5))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(reply_input.render_styled(Some("Escribe comando o respuesta y Enter..."), false, t)),
+        )
+    } else if matches!(card.status, PaneLiveStatus::NeedsInput { .. }) {
+        Some(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
                 .child(quick_btn("mc-yes", "y ↵", b"y\r", green))
                 .child(quick_btn("mc-no", "n ↵", b"n\r", amber))
-                .child(quick_btn("mc-enter", "↵", b"\r", t.fg_hsla()))
+                .child(quick_btn("mc-enter", "Enter ↵", b"\r", t.fg_hsla()))
                 .child(quick_btn("mc-ctrlc", "^C", b"\x03", red))
                 .child(
                     div()
                         .id(("mc-reply", pane_id.0))
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded(px(4.0))
+                        .px(px(8.0))
+                        .py(px(2.5))
+                        .rounded(px(5.0))
                         .bg(t.border_hsla())
                         .cursor_pointer()
-                        .text_size(px(10.5))
+                        .text_size(px(11.0))
                         .text_color(t.fg_hsla())
                         .on_mouse_down(
                             MouseButton::Left,
@@ -635,33 +693,43 @@ fn render_pane_card(
                                 }
                             }),
                         )
-                        .child("Responder"),
-                );
-        } else if card.is_active {
-            quick = quick.child(
-                div()
-                    .text_size(px(10.5))
-                    .text_color(t.accent_hsla())
-                    .child("Panel actual"),
-            );
-        }
-        bar = bar.child(quick);
-        bar
+                        .child("Responder…"),
+                ),
+        )
+    } else if matches!(card.status, PaneLiveStatus::Working { .. }) {
+        Some(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(quick_btn("mc-ctrlc", "^C Detener", b"\x03", red)),
+        )
+    } else {
+        None
     };
 
-    div()
+    let mut card_el = div()
         .id(("mc-card", pane_id.0))
         .flex_1()
         .min_w(px(0.0))
-        .p(px(10.0))
-        .rounded(px(10.0))
+        .min_h(px(0.0))
+        .p(px(12.0))
+        .rounded(px(12.0))
         .bg(t.tab_active_hsla())
         .border_1()
         .border_color(border_col)
+        .hover(move |s| {
+            s.border_color(if is_selected {
+                t.accent_hsla()
+            } else {
+                t.fg_hsla().opacity(0.35)
+            })
+        })
         .cursor_pointer()
         .flex()
         .flex_col()
-        .gap(px(8.0))
+        .gap(px(10.0))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _, window, cx| {
@@ -671,6 +739,11 @@ fn render_pane_card(
             }),
         )
         .child(card_header)
-        .child(preview_box)
-        .child(action_bar)
+        .child(preview_box);
+
+    if let Some(footer_el) = footer {
+        card_el = card_el.child(footer_el);
+    }
+
+    card_el
 }
