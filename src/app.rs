@@ -1,7 +1,7 @@
 //! Core Edda application state and centralized actions (tabs, splits, broadcast, zoom, search,
 //! inline tab rename, clipboard, shortcuts, layout).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -20,8 +20,10 @@ use crate::pane::{Direction, PaneId, PaneNode, SplitAxis, SplitId};
 use crate::pty::{PaneActivity, PtySession, TermSnapshot};
 use crate::selection::TextSelection;
 use crate::theme::{THEMES, Theme};
+use crate::tmux::{TmuxEvent, TmuxLayoutNode, TmuxPaneWriter, parse_tmux_layout};
 use crate::ui::context_menu::{ContextMenuState, ContextMenuTarget};
 use crate::ui::history::HistoryOverlayState;
+use crate::ui::mission_control::{MissionControlState, collect_mission_cards, render_mission_control};
 use crate::ui::palette::{PaletteState, execute_action};
 use crate::ui::search_bar::{LiveFilterState, SearchState};
 use crate::ui::text_input::{TextInput, TextInputOutcome};
@@ -148,6 +150,22 @@ pub struct SplitDragState {
     pub axis: SplitAxis,
 }
 
+#[derive(Debug, Clone)]
+enum TmuxPendingCmd {
+    Ignore,
+    ListWindows,
+    CapturePane(u64),
+}
+
+struct TmuxGatewayState {
+    group_id: TabGroupId,
+    window_to_tab_id: HashMap<u64, u64>,
+    tmux_pane_to_edda: HashMap<u64, PaneId>,
+    pending_cmds: VecDeque<TmuxPendingCmd>,
+    /// tmux emits one initial `%begin ... %end` guard block right after `\x1bP1000p`.
+    saw_initial_guard: bool,
+}
+
 pub struct EddaApp {
     pub config: EddaConfig,
     pub font_family: SharedString,
@@ -177,7 +195,11 @@ pub struct EddaApp {
     pub history: Option<HistoryOverlayState>,
     pub palette: Option<PaletteState>,
     pub diff_modal: Option<DiffModalState>,
+    pub mission_control: Option<MissionControlState>,
     pub pending_close: Option<PendingClose>,
+    tmux_gateways: HashMap<PaneId, TmuxGatewayState>,
+    tmux_pane_map: HashMap<PaneId, (PaneId, u64)>,
+    last_tmux_client_size: (u16, u16),
     pub toast: Option<(String, Instant)>,
     pub renaming: Option<(RenameTarget, TextInput)>,
     last_primary: Option<String>,
@@ -264,7 +286,11 @@ impl EddaApp {
             history: None,
             palette: None,
             diff_modal: None,
+            mission_control: None,
             pending_close: None,
+            tmux_gateways: HashMap::new(),
+            tmux_pane_map: HashMap::new(),
+            last_tmux_client_size: (0, 0),
             toast: None,
             renaming: None,
             last_primary: None,
@@ -855,9 +881,30 @@ impl EddaApp {
     }
 
     pub fn new_tab(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if let Some(active_id) = self.active_pane_id()
+            && let Some(&(gw_id, _)) = self.tmux_pane_map.get(&active_id)
+        {
+            self.send_tmux_cmd(gw_id, "new-window\n", TmuxPendingCmd::Ignore);
+            return;
+        }
         let cwd = self.active_cwd();
         self.spawn_tab_at(&cwd);
         self.commit_layout_change(window, cx);
+    }
+
+    pub fn focus_tab_and_pane(
+        &mut self,
+        tab_idx: usize,
+        pane_id: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.tabs.get_mut(tab_idx)
+            && tab.root.contains(pane_id)
+        {
+            tab.focused_pane = pane_id;
+        }
+        self.select_tab(tab_idx, window, cx);
     }
 
     pub fn select_tab_relative(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1024,6 +1071,18 @@ impl EddaApp {
         let Some(target) = self.active_pane_id() else {
             return;
         };
+        if let Some(&(gw_id, tmux_pane_id)) = self.tmux_pane_map.get(&target) {
+            let flag = match axis {
+                SplitAxis::Horizontal => "-h",
+                SplitAxis::Vertical => "-v",
+            };
+            self.send_tmux_cmd(
+                gw_id,
+                &format!("split-window {flag} -t %{tmux_pane_id}\n"),
+                TmuxPendingCmd::Ignore,
+            );
+            return;
+        }
         let cwd = self.active_cwd();
         let split_id = SplitId(self.alloc_id());
         let Some(new_pane) = self.spawn_pane(&cwd, None) else {
@@ -1434,7 +1493,7 @@ impl EddaApp {
         }
     }
 
-    /// Closes all transient UI overlays (`context_menu`, `search`, `live_filter`, `history`, `palette`, `diff_modal`).
+    /// Closes all transient UI overlays (`context_menu`, `search`, `live_filter`, `history`, `palette`, `diff_modal`, `mission_control`).
     pub fn close_overlays(&mut self) {
         self.context_menu = None;
         self.search = None;
@@ -1442,6 +1501,459 @@ impl EddaApp {
         self.history = None;
         self.palette = None;
         self.diff_modal = None;
+        self.mission_control = None;
+    }
+
+    pub fn toggle_mission_control(&mut self, cx: &mut Context<Self>) {
+        self.commit_rename(cx);
+        if self.mission_control.is_some() {
+            self.mission_control = None;
+        } else {
+            self.close_overlays();
+            // Refresh snapshots for all panes immediately so every card starts up to date.
+            for (&pane_id, session) in &self.panes {
+                if let Some(snap) = session.take_ready_snapshot() {
+                    self.snapshots.insert(pane_id, snap);
+                } else {
+                    self.snapshots
+                        .entry(pane_id)
+                        .or_insert_with(|| session.snapshot());
+                }
+            }
+            self.mission_control = Some(MissionControlState::default());
+        }
+        cx.notify();
+    }
+
+    /// Detaches the active `tmux -CC` control-mode session cleanly (remote session stays alive).
+    pub fn detach_active_tmux(&mut self, cx: &mut Context<Self>) {
+        let gw_id = self
+            .active_pane_id()
+            .and_then(|id| {
+                self.tmux_pane_map
+                    .get(&id)
+                    .map(|&(gw, _)| gw)
+                    .or_else(|| self.tmux_gateways.contains_key(&id).then_some(id))
+            })
+            .or_else(|| self.tmux_gateways.keys().next().copied());
+        let Some(gw_id) = gw_id else {
+            self.show_toast("No hay ninguna sesión tmux -CC activa".to_owned(), cx);
+            return;
+        };
+        self.send_tmux_cmd(gw_id, "detach-client\n", TmuxPendingCmd::Ignore);
+    }
+
+    fn send_tmux_cmd(&mut self, gateway_id: PaneId, cmd: &str, pending: TmuxPendingCmd) {
+        if let Some(gw) = self.tmux_gateways.get_mut(&gateway_id) {
+            gw.pending_cmds.push_back(pending);
+        }
+        if let Some(session) = self.panes.get(&gateway_id) {
+            session.write_input(cmd.as_bytes());
+        }
+    }
+
+    fn process_tmux_events(&mut self, cx: &mut Context<Self>) -> bool {
+        let pane_ids: Vec<PaneId> = self.panes.keys().copied().collect();
+        let mut any_changed = false;
+
+        for gw_id in pane_ids {
+            let events = self
+                .panes
+                .get(&gw_id)
+                .map(PtySession::drain_tmux_events)
+                .unwrap_or_default();
+            if events.is_empty() {
+                continue;
+            }
+            any_changed = true;
+            for ev in events {
+                match ev {
+                    TmuxEvent::Entered => {
+                        let group_id = self.alloc_id();
+                        self.tab_groups.push(TabGroup {
+                            id: group_id,
+                            name: "tmux".to_owned(),
+                            color_idx: 2, // green
+                            collapsed: false,
+                        });
+                        self.tmux_gateways.insert(
+                            gw_id,
+                            TmuxGatewayState {
+                                group_id,
+                                window_to_tab_id: HashMap::new(),
+                                tmux_pane_to_edda: HashMap::new(),
+                                pending_cmds: VecDeque::new(),
+                                saw_initial_guard: false,
+                            },
+                        );
+                        let (cols, rows) = self.last_tmux_client_size;
+                        let (c, r) = if cols > 10 && rows > 4 {
+                            (cols, rows)
+                        } else {
+                            (120, 36)
+                        };
+                        self.send_tmux_cmd(
+                            gw_id,
+                            &format!("refresh-client -C {c}x{r}\n"),
+                            TmuxPendingCmd::Ignore,
+                        );
+                        self.send_tmux_cmd(
+                            gw_id,
+                            "list-windows -F \"#{window_id}\t#{window_name}\t#{window_layout}\t#{window_active}\"\n",
+                            TmuxPendingCmd::ListWindows,
+                        );
+                        self.show_toast(
+                            "tmux -CC conectado · ventanas sincronizadas como pestañas nativas"
+                                .to_owned(),
+                            cx,
+                        );
+                    }
+                    TmuxEvent::Output { tmux_pane_id, data } => {
+                        let edda_id = self
+                            .tmux_gateways
+                            .get(&gw_id)
+                            .and_then(|gw| gw.tmux_pane_to_edda.get(&tmux_pane_id).copied());
+                        if let Some(pane_id) = edda_id
+                            && let Some(session) = self.panes.get(&pane_id)
+                        {
+                            session.feed_output(&data);
+                        }
+                    }
+                    TmuxEvent::WindowAdd { window_id: _ } => {
+                        self.send_tmux_cmd(
+                            gw_id,
+                            "list-windows -F \"#{window_id}\t#{window_name}\t#{window_layout}\t#{window_active}\"\n",
+                            TmuxPendingCmd::ListWindows,
+                        );
+                    }
+                    TmuxEvent::WindowClose { window_id } => {
+                        let tab_id = self
+                            .tmux_gateways
+                            .get_mut(&gw_id)
+                            .and_then(|gw| gw.window_to_tab_id.remove(&window_id));
+                        if let Some(tab_id) = tab_id
+                            && let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id)
+                        {
+                            let removed = self.tabs.remove(pos);
+                            let mut leaves = Vec::new();
+                            removed.root.for_each_leaf(&mut |id| leaves.push(id));
+                            for leaf in leaves {
+                                self.cleanup_pane(leaf);
+                                if let Some((_, tmux_pid)) = self.tmux_pane_map.remove(&leaf)
+                                    && let Some(gw) = self.tmux_gateways.get_mut(&gw_id)
+                                {
+                                    gw.tmux_pane_to_edda.remove(&tmux_pid);
+                                }
+                            }
+                            if self.active_tab >= self.tabs.len() && !self.tabs.is_empty() {
+                                self.active_tab = self.tabs.len() - 1;
+                            }
+                            self.bump_layout_version();
+                        }
+                    }
+                    TmuxEvent::WindowRenamed { window_id, name } => {
+                        let tab_id = self
+                            .tmux_gateways
+                            .get(&gw_id)
+                            .and_then(|gw| gw.window_to_tab_id.get(&window_id).copied());
+                        if let Some(tab_id) = tab_id
+                            && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+                        {
+                            tab.custom_title = Some(name);
+                        }
+                    }
+                    TmuxEvent::LayoutChange { window_id, layout } => {
+                        self.apply_tmux_window_layout(gw_id, window_id, None, &layout, false);
+                    }
+                    TmuxEvent::Response { ok, lines, .. } => {
+                        let cmd = if let Some(gw) = self.tmux_gateways.get_mut(&gw_id) {
+                            if !gw.saw_initial_guard && lines.is_empty() {
+                                gw.saw_initial_guard = true;
+                                None
+                            } else {
+                                gw.saw_initial_guard = true;
+                                gw.pending_cmds.pop_front()
+                            }
+                        } else {
+                            None
+                        };
+                        if ok && let Some(cmd) = cmd {
+                            match cmd {
+                                TmuxPendingCmd::Ignore => {}
+                                TmuxPendingCmd::ListWindows => {
+                                    for line in lines {
+                                        let mut parts = line.split('\t');
+                                        let Some(win_str) = parts.next() else {
+                                            continue;
+                                        };
+                                        let Some(win_id) = win_str
+                                            .strip_prefix('@')
+                                            .and_then(|s| s.parse::<u64>().ok())
+                                        else {
+                                            continue;
+                                        };
+                                        let name = parts.next().unwrap_or("tmux").to_owned();
+                                        let layout = parts.next().unwrap_or("").to_owned();
+                                        let is_active = parts.next() == Some("1");
+                                        if !layout.is_empty() {
+                                            self.apply_tmux_window_layout(
+                                                gw_id,
+                                                win_id,
+                                                Some(name),
+                                                &layout,
+                                                is_active,
+                                            );
+                                        }
+                                    }
+                                }
+                                TmuxPendingCmd::CapturePane(tmux_pane_id) => {
+                                    let edda_id = self
+                                        .tmux_gateways
+                                        .get(&gw_id)
+                                        .and_then(|gw| gw.tmux_pane_to_edda.get(&tmux_pane_id).copied());
+                                    if let Some(pane_id) = edda_id
+                                        && let Some(session) = self.panes.get(&pane_id)
+                                        && !lines.is_empty()
+                                    {
+                                        let mut buf = Vec::new();
+                                        let last_non_empty = lines
+                                            .iter()
+                                            .rposition(|l| !l.trim().is_empty())
+                                            .map_or(0, |i| i + 1);
+                                        for (i, line) in lines[..last_non_empty].iter().enumerate() {
+                                            if i > 0 {
+                                                buf.extend_from_slice(b"\r\n");
+                                            }
+                                            buf.extend_from_slice(line.as_bytes());
+                                        }
+                                        if !buf.is_empty() {
+                                            session.feed_output(&buf);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    TmuxEvent::Exit { reason } => {
+                        self.teardown_tmux_gateway(gw_id, reason, cx);
+                    }
+                }
+            }
+        }
+        any_changed
+    }
+
+    fn apply_tmux_window_layout(
+        &mut self,
+        gateway_id: PaneId,
+        window_id: u64,
+        title: Option<String>,
+        layout: &str,
+        select_if_new: bool,
+    ) {
+        let Some(tree) = parse_tmux_layout(layout) else {
+            return;
+        };
+        let Some(gw_writer) = self.panes.get(&gateway_id).map(PtySession::writer_handle) else {
+            return;
+        };
+
+        let mut leaves = Vec::new();
+        tree.collect_leaves(&mut leaves);
+        if leaves.is_empty() {
+            return;
+        }
+
+        let mut newly_created_tmux_panes = Vec::new();
+        let scrollback = self.config.terminal.scrollback_lines;
+        let cell_w = self.cell_width_px().round() as u16;
+        let cell_h = self.line_height_px().round() as u16;
+
+        for (tmux_pid, w, h) in &leaves {
+            let exists = self
+                .tmux_gateways
+                .get(&gateway_id)
+                .is_some_and(|gw| gw.tmux_pane_to_edda.contains_key(tmux_pid));
+            if !exists {
+                let edda_pid = PaneId(self.alloc_id());
+                let writer = Box::new(TmuxPaneWriter::new(*tmux_pid, std::sync::Arc::clone(&gw_writer)));
+                let session = PtySession::spawn_virtual(
+                    title.clone().unwrap_or_else(|| format!("tmux %{tmux_pid}")),
+                    *w,
+                    *h,
+                    cell_w,
+                    cell_h,
+                    scrollback,
+                    writer,
+                    self.wake_tx.clone(),
+                );
+                let snap = session.snapshot();
+                self.panes.insert(edda_pid, session);
+                self.snapshots.insert(edda_pid, snap);
+                self.tmux_pane_map.insert(edda_pid, (gateway_id, *tmux_pid));
+                if let Some(gw) = self.tmux_gateways.get_mut(&gateway_id) {
+                    gw.tmux_pane_to_edda.insert(*tmux_pid, edda_pid);
+                }
+                newly_created_tmux_panes.push(*tmux_pid);
+            }
+        }
+
+        let pane_map: HashMap<u64, PaneId> = self
+            .tmux_gateways
+            .get(&gateway_id)
+            .map(|gw| gw.tmux_pane_to_edda.clone())
+            .unwrap_or_default();
+        let new_root = self.tmux_layout_to_pane_node(&tree, &pane_map);
+
+        let existing_tab_id = self
+            .tmux_gateways
+            .get(&gateway_id)
+            .and_then(|gw| gw.window_to_tab_id.get(&window_id).copied());
+
+        if let Some(tab_id) = existing_tab_id
+            && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+        {
+            let mut old_leaves = Vec::new();
+            tab.root.for_each_leaf(&mut |id| old_leaves.push(id));
+            tab.root = new_root;
+            if !tab.root.contains(tab.focused_pane) {
+                tab.focused_pane = tab.root.first_leaf();
+            }
+            if let Some(t) = title {
+                tab.custom_title = Some(t);
+            }
+            let stale_leaves: Vec<PaneId> = old_leaves
+                .into_iter()
+                .filter(|id| !tab.root.contains(*id))
+                .collect();
+            for old_leaf in stale_leaves {
+                self.cleanup_pane(old_leaf);
+                if let Some((_, tmux_pid)) = self.tmux_pane_map.remove(&old_leaf)
+                    && let Some(gw) = self.tmux_gateways.get_mut(&gateway_id)
+                {
+                    gw.tmux_pane_to_edda.remove(&tmux_pid);
+                }
+            }
+        } else if let Some(group_id) = self.tmux_gateways.get(&gateway_id).map(|g| g.group_id) {
+            let tab_id = self.alloc_id();
+            let first_leaf = new_root.first_leaf();
+            let insert_at = self
+                .tabs
+                .iter()
+                .rposition(|t| t.group_id == Some(group_id))
+                .map_or(self.tabs.len(), |i| i + 1);
+            self.tabs.insert(
+                insert_at,
+                Tab {
+                    id: tab_id,
+                    root: new_root,
+                    focused_pane: first_leaf,
+                    zoomed: false,
+                    is_working: false,
+                    needs_attention: false,
+                    custom_title: Some(title.unwrap_or_else(|| format!("tmux @{window_id}"))),
+                    group_id: Some(group_id),
+                },
+            );
+            if let Some(gw) = self.tmux_gateways.get_mut(&gateway_id) {
+                gw.window_to_tab_id.insert(window_id, tab_id);
+            }
+            if select_if_new {
+                self.active_tab = insert_at;
+            }
+        }
+
+        for tmux_pid in newly_created_tmux_panes {
+            self.send_tmux_cmd(
+                gateway_id,
+                &format!("capture-pane -p -e -t %{tmux_pid}\n"),
+                TmuxPendingCmd::CapturePane(tmux_pid),
+            );
+        }
+        self.bump_layout_version();
+    }
+
+    fn tmux_layout_to_pane_node(
+        &mut self,
+        node: &TmuxLayoutNode,
+        pane_map: &HashMap<u64, PaneId>,
+    ) -> PaneNode {
+        match node {
+            TmuxLayoutNode::Leaf { tmux_pane_id, .. } => {
+                PaneNode::Leaf(pane_map.get(tmux_pane_id).copied().unwrap_or(PaneId(0)))
+            }
+            TmuxLayoutNode::Horizontal { children, .. } => {
+                self.tmux_children_to_split(SplitAxis::Horizontal, children, pane_map)
+            }
+            TmuxLayoutNode::Vertical { children, .. } => {
+                self.tmux_children_to_split(SplitAxis::Vertical, children, pane_map)
+            }
+        }
+    }
+
+    fn tmux_children_to_split(
+        &mut self,
+        axis: SplitAxis,
+        children: &[TmuxLayoutNode],
+        pane_map: &HashMap<u64, PaneId>,
+    ) -> PaneNode {
+        if children.len() == 1 {
+            return self.tmux_layout_to_pane_node(&children[0], pane_map);
+        }
+        let first = self.tmux_layout_to_pane_node(&children[0], pane_map);
+        let rest = &children[1..];
+        let first_dim = match axis {
+            SplitAxis::Horizontal => children[0].width() as f32,
+            SplitAxis::Vertical => children[0].height() as f32,
+        };
+        let rest_dim: f32 = rest
+            .iter()
+            .map(|c| match axis {
+                SplitAxis::Horizontal => c.width() as f32,
+                SplitAxis::Vertical => c.height() as f32,
+            })
+            .sum();
+        let total = (first_dim + rest_dim).max(1.0);
+        let ratio = (first_dim / total).clamp(0.15, 0.85);
+        let second = self.tmux_children_to_split(axis, rest, pane_map);
+        PaneNode::Split {
+            id: SplitId(self.alloc_id()),
+            axis,
+            ratio,
+            first: Box::new(first),
+            second: Box::new(second),
+        }
+    }
+
+    fn teardown_tmux_gateway(
+        &mut self,
+        gateway_id: PaneId,
+        reason: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(gw) = self.tmux_gateways.remove(&gateway_id) else {
+            return;
+        };
+        let tab_ids: HashSet<u64> = gw.window_to_tab_id.values().copied().collect();
+        self.tabs.retain(|t| !tab_ids.contains(&t.id));
+        for edda_pid in gw.tmux_pane_to_edda.values().copied() {
+            self.cleanup_pane(edda_pid);
+            self.tmux_pane_map.remove(&edda_pid);
+        }
+        if !self.tabs.iter().any(|t| t.group_id == Some(gw.group_id)) {
+            self.tab_groups.retain(|g| g.id != gw.group_id);
+        }
+        if let Some(gw_tab_idx) = self.tabs.iter().position(|t| t.root.contains(gateway_id)) {
+            self.active_tab = gw_tab_idx;
+        } else if self.active_tab >= self.tabs.len() && !self.tabs.is_empty() {
+            self.active_tab = self.tabs.len() - 1;
+        }
+        self.bump_layout_version();
+        let msg = match reason {
+            Some(r) => format!("tmux -CC desconectado ({r})"),
+            None => "tmux -CC desconectado".to_owned(),
+        };
+        self.show_toast(msg, cx);
     }
 
     pub fn open_context_menu(
@@ -1739,6 +2251,18 @@ impl EddaApp {
     }
 
     pub fn close_pane(&mut self, pane_id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(&(gw_id, tmux_pane_id)) = self.tmux_pane_map.get(&pane_id) {
+            self.send_tmux_cmd(
+                gw_id,
+                &format!("kill-pane -t %{tmux_pane_id}\n"),
+                TmuxPendingCmd::Ignore,
+            );
+            return;
+        }
+        if self.tmux_gateways.contains_key(&pane_id) {
+            self.send_tmux_cmd(pane_id, "detach-client\n", TmuxPendingCmd::Ignore);
+            self.teardown_tmux_gateway(pane_id, None, cx);
+        }
         if self.config.window.confirm_close_running
             && self
                 .panes
@@ -1968,6 +2492,10 @@ impl EddaApp {
         let mut still_pending = false;
         let mut any_working = false;
 
+        if self.process_tmux_events(cx) {
+            published = true;
+        }
+
         if let Some((_, expires)) = &self.toast
             && Instant::now() >= *expires
         {
@@ -2051,7 +2579,17 @@ impl EddaApp {
             .filter(|f| !f.input.text.trim().is_empty())
             .map(|f| f.pane_id);
         let mut filter_pane_updated = false;
-        if let Some(tab) = self.tabs.get(self.active_tab) {
+        if self.mission_control.is_some() {
+            // Mission Control renders live previews of every pane across all tabs.
+            for (&id, session) in &self.panes {
+                if let Some(snap) = session.take_ready_snapshot() {
+                    self.snapshots.insert(id, snap);
+                    published = true;
+                } else if session.is_dirty() {
+                    still_pending = true;
+                }
+            }
+        } else if let Some(tab) = self.tabs.get(self.active_tab) {
             let panes = &self.panes;
             let snapshots = &mut self.snapshots;
             let mut publish_one = |id: PaneId| {
@@ -2111,13 +2649,30 @@ impl EddaApp {
         let border = if is_max { 0.0 } else { 1.0 };
         let avail_w = (vp_w - border * 2.0).max(200.0);
         let avail_h = (vp_h - TITLEBAR_HEIGHT - border * 2.0).max(100.0);
-        let Some(tab) = self.tabs.get(self.active_tab) else {
-            return false;
-        };
         let pad_x = self.config.window.padding_x;
         let pad_y = self.config.window.padding_y;
         let cell_w = self.cell_width_px();
         let cell_h = self.line_height_px();
+
+        if !self.tmux_gateways.is_empty() {
+            let client_cols = ((avail_w - pad_x * 2.0) / cell_w).floor().max(20.0) as u16;
+            let client_rows = ((avail_h - pad_y * 2.0) / cell_h).floor().max(6.0) as u16;
+            if self.last_tmux_client_size != (client_cols, client_rows) {
+                self.last_tmux_client_size = (client_cols, client_rows);
+                let gws: Vec<PaneId> = self.tmux_gateways.keys().copied().collect();
+                for gw_id in gws {
+                    self.send_tmux_cmd(
+                        gw_id,
+                        &format!("refresh-client -C {client_cols}x{client_rows}\n"),
+                        TmuxPendingCmd::Ignore,
+                    );
+                }
+            }
+        }
+
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return false;
+        };
 
         self.pane_rects.clear();
         self.split_rects.clear();
@@ -2538,12 +3093,170 @@ impl EddaApp {
         }
     }
 
+    fn handle_mission_control_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.mission_control.is_none() {
+            return false;
+        }
+
+        let key = event.keystroke.key.as_str();
+        let replying = self
+            .mission_control
+            .as_ref()
+            .and_then(|mc| mc.replying_pane);
+
+        if let Some(target_pane) = replying {
+            match key {
+                "escape" => {
+                    if let Some(mc) = self.mission_control.as_mut() {
+                        mc.replying_pane = None;
+                        mc.reply_input.clear();
+                    }
+                    cx.notify();
+                    return true;
+                }
+                "enter" => {
+                    let text = self
+                        .mission_control
+                        .as_mut()
+                        .map(|mc| {
+                            mc.replying_pane = None;
+                            std::mem::take(&mut mc.reply_input.text)
+                        })
+                        .unwrap_or_default();
+                    if let Some(mc) = self.mission_control.as_mut() {
+                        mc.reply_input.clear();
+                    }
+                    if let Some(session) = self.panes.get(&target_pane) {
+                        let mut payload = text.into_bytes();
+                        payload.push(b'\r');
+                        session.write_input(&payload);
+                    }
+                    cx.notify();
+                    return true;
+                }
+                _ => {
+                    if let Some(mc) = self.mission_control.as_mut() {
+                        match mc.reply_input.handle_key(event, cx) {
+                            TextInputOutcome::TextChanged | TextInputOutcome::Updated => {
+                                cx.notify();
+                            }
+                            TextInputOutcome::Ignored => {}
+                        }
+                    }
+                    return true;
+                }
+            }
+        }
+
+        if key == "escape" || matches_shortcut(event, &self.config.keybindings.mission_control) {
+            self.mission_control = None;
+            window.focus(&self.focus, cx);
+            cx.notify();
+            return true;
+        }
+
+        let t = self.theme();
+        let query = self
+            .mission_control
+            .as_ref()
+            .map(|mc| mc.filter.text.clone())
+            .unwrap_or_default();
+        let cards = collect_mission_cards(self, &query, t);
+        let total = cards.len();
+
+        match key {
+            "left" => {
+                if let Some(mc) = self.mission_control.as_mut()
+                    && mc.move_selection(-1, total)
+                {
+                    cx.notify();
+                }
+                return true;
+            }
+            "right" | "tab" => {
+                if let Some(mc) = self.mission_control.as_mut()
+                    && mc.move_selection(1, total)
+                {
+                    cx.notify();
+                }
+                return true;
+            }
+            "up" => {
+                if let Some(mc) = self.mission_control.as_mut()
+                    && mc.move_selection(-3, total)
+                {
+                    cx.notify();
+                }
+                return true;
+            }
+            "down" => {
+                if let Some(mc) = self.mission_control.as_mut()
+                    && mc.move_selection(3, total)
+                {
+                    cx.notify();
+                }
+                return true;
+            }
+            "enter" => {
+                let sel = self
+                    .mission_control
+                    .as_ref()
+                    .map_or(0, |mc| mc.selected);
+                if let Some(card) = cards.get(sel) {
+                    let tab_idx = card.tab_idx;
+                    let pane_id = card.pane_id;
+                    self.mission_control = None;
+                    self.focus_tab_and_pane(tab_idx, pane_id, window, cx);
+                }
+                return true;
+            }
+            _ => {}
+        }
+
+        // Ctrl+R inside Mission Control starts inline reply on the selected card.
+        if event.keystroke.modifiers.control && key == "r" {
+            let sel = self.mission_control.as_ref().map_or(0, |mc| mc.selected);
+            if let Some(card) = cards.get(sel)
+                && let Some(mc) = self.mission_control.as_mut()
+            {
+                mc.replying_pane = Some(card.pane_id);
+                mc.reply_input.clear();
+                cx.notify();
+            }
+            return true;
+        }
+
+        if let Some(mc) = self.mission_control.as_mut() {
+            match mc.filter.handle_key(event, cx) {
+                TextInputOutcome::TextChanged => {
+                    mc.selected = 0;
+                    mc.scroll_row = 0;
+                    cx.notify();
+                }
+                TextInputOutcome::Updated => {
+                    cx.notify();
+                }
+                TextInputOutcome::Ignored => {}
+            }
+        }
+        true
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.handle_mission_control_key(event, window, cx) {
+            return;
+        }
+
         if self.diff_modal.is_some() {
             if event.keystroke.key == "escape"
                 || matches_shortcut(event, &self.config.keybindings.toggle_diff)
@@ -2606,6 +3319,11 @@ impl EddaApp {
 
         if matches_shortcut(event, &self.config.keybindings.command_palette) {
             self.toggle_palette(cx);
+            return;
+        }
+
+        if matches_shortcut(event, &self.config.keybindings.mission_control) {
+            self.toggle_mission_control(cx);
             return;
         }
 
@@ -3055,6 +3773,16 @@ impl Render for EddaApp {
 
         if let Some(diff) = &self.diff_modal {
             root = root.child(render_diff_modal(diff, self.font_family.clone(), t, cx));
+        }
+
+        if let Some(mc) = &self.mission_control {
+            root = root.child(render_mission_control(
+                self,
+                mc,
+                self.font_family.clone(),
+                t,
+                cx,
+            ));
         }
 
         if let Some(pending) = self.pending_close {

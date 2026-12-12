@@ -643,6 +643,24 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
         .child(div().h(px(1.0)).w_full().bg(icon_stroke))
         .into_any_element();
 
+    let mc_cell = || {
+        div()
+            .w(px(4.0))
+            .h(px(4.0))
+            .rounded(px(1.0))
+            .border_1()
+            .border_color(icon_stroke)
+    };
+    let mission_control_icon = div()
+        .w(px(10.0))
+        .h(px(10.0))
+        .flex()
+        .flex_col()
+        .justify_between()
+        .child(div().flex().justify_between().child(mc_cell()).child(mc_cell()))
+        .child(div().flex().justify_between().child(mc_cell()).child(mc_cell()))
+        .into_any_element();
+
     let actions = div()
         .flex_shrink_0()
         .h_full()
@@ -652,6 +670,14 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
         .items_center()
         .gap(px(4.0))
         .pr(px(8.0))
+        .child(icon_btn(
+            "edda-mission-control-btn",
+            mission_control_icon,
+            t,
+            cx.listener(|this, _, _, cx| {
+                this.toggle_mission_control(cx);
+            }),
+        ))
         .child(icon_btn(
             "edda-split-h",
             split_h_icon,

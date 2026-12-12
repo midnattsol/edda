@@ -2,6 +2,7 @@
 
 pub mod context_menu;
 pub mod history;
+pub mod mission_control;
 pub mod palette;
 pub mod search_bar;
 pub mod terminal_view;

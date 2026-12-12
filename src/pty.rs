@@ -28,6 +28,7 @@ use smallvec::smallvec;
 use unicode_width::UnicodeWidthChar;
 
 use crate::theme::TermColor;
+use crate::tmux::{TmuxControlParser, TmuxEvent};
 
 /// Quiet window after a PTY write burst before publishing a snapshot (coalesces split ANSI frames).
 const BURST_SETTLE_MS: u64 = 4;
@@ -109,6 +110,146 @@ pub struct TermSnapshot {
     pub exited: bool,
     pub lines: Vec<TermLine>,
     pub images: Vec<TermImagePlacement>,
+}
+
+/// High-level live status for Mission Control and status indicators.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaneLiveStatus {
+    Working { elapsed_secs: u64 },
+    NeedsInput { hint: &'static str },
+    Failed { exit_code: i32 },
+    Done,
+    Idle,
+}
+
+#[derive(Default)]
+struct Osc133State {
+    command_running: bool,
+    command_started_at: Option<Instant>,
+    last_exit_code: Option<i32>,
+}
+
+/// Lightweight streaming scanner for standard OSC 133 shell integration markers
+/// (`\x1b]133;A`, `B`, `C`, `D;<code>`). Works with Starship, zsh, bash, fish, p10k, etc.
+#[derive(Default)]
+struct Osc133Scanner {
+    state: Osc133ScanState,
+    buf: Vec<u8>,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Osc133ScanState {
+    #[default]
+    Ground,
+    Esc,
+    Osc,
+    OscEsc,
+}
+
+impl Osc133Scanner {
+    fn feed(&mut self, bytes: &[u8], out: &mut Osc133State, now: Instant) {
+        for &b in bytes {
+            match self.state {
+                Osc133ScanState::Ground => {
+                    if b == 0x1b {
+                        self.state = Osc133ScanState::Esc;
+                    }
+                }
+                Osc133ScanState::Esc => {
+                    if b == b']' {
+                        self.buf.clear();
+                        self.state = Osc133ScanState::Osc;
+                    } else if b != 0x1b {
+                        self.state = Osc133ScanState::Ground;
+                    }
+                }
+                Osc133ScanState::Osc => {
+                    if b == 0x07 {
+                        self.commit(out, now);
+                        self.state = Osc133ScanState::Ground;
+                    } else if b == 0x1b {
+                        self.state = Osc133ScanState::OscEsc;
+                    } else if self.buf.len() < 64 {
+                        self.buf.push(b);
+                    }
+                }
+                Osc133ScanState::OscEsc => {
+                    if b == b'\\' {
+                        self.commit(out, now);
+                    }
+                    self.state = Osc133ScanState::Ground;
+                }
+            }
+        }
+    }
+
+    fn commit(&mut self, out: &mut Osc133State, now: Instant) {
+        let Some(rest) = self.buf.strip_prefix(b"133;") else {
+            return;
+        };
+        let Ok(s) = std::str::from_utf8(rest) else {
+            return;
+        };
+        let mut parts = s.split(';');
+        match parts.next() {
+            Some("A") | Some("B") => {
+                out.command_running = false;
+            }
+            Some("C") => {
+                out.command_running = true;
+                out.command_started_at = Some(now);
+            }
+            Some("D") => {
+                out.command_running = false;
+                out.last_exit_code = parts.next().and_then(|c| c.parse::<i32>().ok());
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Detects whether the last non-empty lines of a terminal pane look like an interactive
+/// confirmation, approval, or password prompt waiting for user input.
+pub fn detect_needs_input(lines: &[TermLine]) -> Option<&'static str> {
+    let mut checked = 0usize;
+    for line in lines.iter().rev() {
+        let plain = line.plain_text();
+        let trimmed = plain.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        checked += 1;
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("password:")
+            || lower.contains("passphrase")
+            || lower.contains("enter pin")
+            || lower.contains("otp:")
+            || lower.contains("[sudo]")
+        {
+            return Some("Esperando contraseña");
+        }
+        if lower.contains("[y/n]")
+            || lower.contains("(y/n)")
+            || lower.contains("[yes/no]")
+            || lower.contains("(yes/no)")
+            || lower.contains("y/n?")
+            || lower.contains("allow once")
+            || lower.contains("allow always")
+            || lower.contains("approve")
+            || lower.contains("do you want to")
+            || lower.contains("proceed?")
+            || lower.contains("continue?")
+            || lower.contains("press enter")
+            || lower.contains("waiting for input")
+            || lower.contains("waiting for approval")
+        {
+            return Some("Esperando confirmación");
+        }
+        if checked >= 4 {
+            break;
+        }
+    }
+    None
 }
 
 #[derive(Default)]
@@ -252,10 +393,13 @@ pub struct PtySession {
     osc52_clipboard: Arc<Mutex<Option<String>>>,
     exited: Arc<AtomicBool>,
     timing: Arc<Mutex<SyncTiming>>,
+    osc133: Arc<Mutex<Osc133State>>,
+    tmux_events: Arc<Mutex<Vec<TmuxEvent>>>,
+    virtual_parser: Option<Mutex<(Processor, Osc133Scanner)>>,
     wake_tx: async_channel::Sender<()>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
-    master: Mutex<Box<dyn MasterPty + Send>>,
-    child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
+    master: Option<Mutex<Box<dyn MasterPty + Send>>>,
+    child: Option<Arc<Mutex<Box<dyn Child + Send + Sync>>>>,
     last_size: (u16, u16, u16, u16),
     #[cfg(target_os = "linux")]
     proc_cwd_path: Option<PathBuf>,
@@ -265,7 +409,9 @@ pub struct PtySession {
 
 impl Drop for PtySession {
     fn drop(&mut self) {
-        if let Ok(mut child) = self.child.lock() {
+        if let Some(child_arc) = &self.child
+            && let Ok(mut child) = child_arc.lock()
+        {
             let _ = child.kill();
             let _ = child.try_wait();
         }
@@ -350,6 +496,8 @@ impl PtySession {
         let osc52_clipboard = Arc::new(Mutex::new(None));
         let exited = Arc::new(AtomicBool::new(false));
         let timing = Arc::new(Mutex::new(SyncTiming::default()));
+        let osc133 = Arc::new(Mutex::new(Osc133State::default()));
+        let tmux_events = Arc::new(Mutex::new(Vec::new()));
         let textures = Arc::new(Mutex::new(HashMap::new()));
         let child = Arc::new(Mutex::new(child));
 
@@ -376,30 +524,52 @@ impl PtySession {
         let dirty_bg = Arc::clone(&dirty);
         let exited_bg = Arc::clone(&exited);
         let timing_bg = Arc::clone(&timing);
+        let osc133_bg = Arc::clone(&osc133);
+        let tmux_bg = Arc::clone(&tmux_events);
         let wake_bg = wake_tx.clone();
 
         thread::Builder::new()
             .name("edda-pty-reader".to_owned())
             .spawn(move || {
                 let mut parser = Processor::default();
+                let mut osc_scanner = Osc133Scanner::default();
+                let mut tmux_parser = TmuxControlParser::default();
+                let mut passthrough = Vec::with_capacity(4096);
+                let mut parsed_tmux = Vec::new();
                 let mut buf = [0u8; 32 * 1024];
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            {
-                                let mut guard = term_bg
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                parser.advance(&mut *guard, &buf[..n]);
-                                guard.send_graphics_updates();
+                            passthrough.clear();
+                            parsed_tmux.clear();
+                            tmux_parser.feed(&buf[..n], &mut passthrough, &mut parsed_tmux);
+
+                            if !parsed_tmux.is_empty() {
+                                if let Ok(mut q) = tmux_bg.lock() {
+                                    q.append(&mut parsed_tmux);
+                                }
+                                let _ = wake_bg.try_send(());
                             }
-                            let now = Instant::now();
-                            if let Ok(mut t) = timing_bg.lock() {
-                                t.record_output(now, n);
+
+                            if !passthrough.is_empty() {
+                                let now = Instant::now();
+                                if let Ok(mut st) = osc133_bg.lock() {
+                                    osc_scanner.feed(&passthrough, &mut st, now);
+                                }
+                                {
+                                    let mut guard = term_bg
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    parser.advance(&mut *guard, &passthrough);
+                                    guard.send_graphics_updates();
+                                }
+                                if let Ok(mut t) = timing_bg.lock() {
+                                    t.record_output(now, passthrough.len());
+                                }
+                                dirty_bg.store(true, Ordering::Release);
+                                let _ = wake_bg.try_send(());
                             }
-                            dirty_bg.store(true, Ordering::Release);
-                            let _ = wake_bg.try_send(());
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(_) => break,
@@ -431,16 +601,134 @@ impl PtySession {
             osc52_clipboard,
             exited,
             timing,
+            osc133,
+            tmux_events,
+            virtual_parser: None,
             wake_tx,
             writer,
-            master: Mutex::new(pair.master),
-            child,
+            master: Some(Mutex::new(pair.master)),
+            child: Some(child),
             last_size: (cols, rows, cell_w, cell_h),
             #[cfg(target_os = "linux")]
             proc_cwd_path,
             #[cfg(target_os = "linux")]
             proc_children_path,
         })
+    }
+
+    /// Creates a virtual `PtySession` backed by an external byte stream (e.g. `tmux -CC` pane)
+    /// instead of a local OS PTY, giving remote panes 100% native Edda rendering, scrollback,
+    /// Search, Live Filter, Diff, Secret Shield, and Mission Control support.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_virtual(
+        title: String,
+        cols: u16,
+        rows: u16,
+        cell_w: u16,
+        cell_h: u16,
+        scrollback_lines: usize,
+        writer: Box<dyn Write + Send>,
+        wake_tx: async_channel::Sender<()>,
+    ) -> Self {
+        let (cols, rows, cell_w, cell_h, width_px, height_px) =
+            normalize_size(cols, rows, cell_w, cell_h);
+
+        let writer: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(writer));
+        let dirty = Arc::new(AtomicBool::new(true));
+        let bell = Arc::new(AtomicBool::new(false));
+        let osc52_clipboard = Arc::new(Mutex::new(None));
+        let exited = Arc::new(AtomicBool::new(false));
+        let timing = Arc::new(Mutex::new(SyncTiming::default()));
+        let osc133 = Arc::new(Mutex::new(Osc133State::default()));
+        let tmux_events = Arc::new(Mutex::new(Vec::new()));
+        let textures = Arc::new(Mutex::new(HashMap::new()));
+
+        let listener = EddaEventListener {
+            writer: Arc::clone(&writer),
+            textures: Arc::clone(&textures),
+            dirty: Arc::clone(&dirty),
+            bell: Arc::clone(&bell),
+            osc52_clipboard: Arc::clone(&osc52_clipboard),
+            wake_tx: wake_tx.clone(),
+        };
+
+        let cw_size = make_crosswords_size(cols, rows, width_px, height_px, cell_w, cell_h);
+        let term = Arc::new(Mutex::new(Crosswords::new(
+            cw_size,
+            CursorShape::Block,
+            listener,
+            WindowId::from(0),
+            0,
+            scrollback_lines,
+        )));
+
+        Self {
+            title,
+            term,
+            textures,
+            dirty,
+            bell,
+            osc52_clipboard,
+            exited,
+            timing,
+            osc133,
+            tmux_events,
+            virtual_parser: Some(Mutex::new((Processor::default(), Osc133Scanner::default()))),
+            wake_tx,
+            writer,
+            master: None,
+            child: None,
+            last_size: (cols, rows, cell_w, cell_h),
+            #[cfg(target_os = "linux")]
+            proc_cwd_path: None,
+            #[cfg(target_os = "linux")]
+            proc_children_path: None,
+        }
+    }
+
+    pub fn is_virtual(&self) -> bool {
+        self.virtual_parser.is_some()
+    }
+
+    pub fn writer_handle(&self) -> Arc<Mutex<Box<dyn Write + Send>>> {
+        Arc::clone(&self.writer)
+    }
+
+    pub fn drain_tmux_events(&self) -> Vec<TmuxEvent> {
+        let Ok(mut q) = self.tmux_events.lock() else {
+            return Vec::new();
+        };
+        if q.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut *q)
+        }
+    }
+
+    /// Feeds raw VT output bytes into a virtual `PtySession` (e.g. from `%output` in `tmux -CC`).
+    pub fn feed_output(&self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(vp) = &self.virtual_parser
+            && let Ok(mut vp_guard) = vp.lock()
+        {
+            let (ref mut parser, ref mut osc_scanner) = *vp_guard;
+            if let Ok(mut st) = self.osc133.lock() {
+                osc_scanner.feed(bytes, &mut st, now);
+            }
+            {
+                let mut guard = self.lock_term();
+                parser.advance(&mut *guard, bytes);
+                guard.send_graphics_updates();
+            }
+        }
+        if let Ok(mut t) = self.timing.lock() {
+            t.record_output(now, bytes.len());
+        }
+        self.dirty.store(true, Ordering::Release);
+        let _ = self.wake_tx.try_send(());
     }
 
     fn lock_term(&self) -> MutexGuard<'_, Crosswords<EddaEventListener>> {
@@ -547,6 +835,50 @@ impl PtySession {
         } else {
             PaneActivity::Idle
         }
+    }
+
+    /// Returns the rich live status for Mission Control (working, waiting for input, failed, done, idle).
+    pub fn live_status(&self, snap: Option<&TermSnapshot>, needs_attention: bool) -> PaneLiveStatus {
+        let now = Instant::now();
+        let (osc_running, osc_started, last_exit) = self
+            .osc133
+            .lock()
+            .map(|s| (s.command_running, s.command_started_at, s.last_exit_code))
+            .unwrap_or((false, None, None));
+
+        let activity = self.activity_state();
+        if activity == PaneActivity::Working {
+            let elapsed_secs = osc_started
+                .or_else(|| self.timing.lock().ok().and_then(|t| t.work_started_at))
+                .map_or(0, |start| now.saturating_duration_since(start).as_secs());
+            return PaneLiveStatus::Working { elapsed_secs };
+        }
+
+        // Check for interactive approval / password prompt when idle with an active child, OSC 133 C, or TUI.
+        if let Some(snap) = snap
+            && (osc_running || self.has_running_child() || self.alt_screen_active() || self.is_virtual())
+            && let Some(hint) = detect_needs_input(&snap.lines)
+        {
+            return PaneLiveStatus::NeedsInput { hint };
+        }
+
+        if osc_running {
+            let elapsed_secs = osc_started
+                .map_or(0, |start| now.saturating_duration_since(start).as_secs());
+            return PaneLiveStatus::Working { elapsed_secs };
+        }
+
+        if let Some(code) = last_exit
+            && code != 0
+        {
+            return PaneLiveStatus::Failed { exit_code: code };
+        }
+
+        if needs_attention || activity == PaneActivity::NeedsAttention {
+            return PaneLiveStatus::Done;
+        }
+
+        PaneLiveStatus::Idle
     }
 
     /// Resets the "needs attention" latch once the user focuses this pane/tab.
@@ -742,7 +1074,9 @@ impl PtySession {
                 cols, rows, width_px, height_px, cell_w, cell_h,
             ));
         }
-        if let Ok(master) = self.master.lock() {
+        if let Some(master_lock) = &self.master
+            && let Ok(master) = master_lock.lock()
+        {
             let _ = master.resize(PtySize {
                 rows,
                 cols,
@@ -1696,6 +2030,48 @@ mod tests {
         assert_eq!(
             extract_last_command_block_from_lines(Vec::new(), screen),
             "> free\nMem: 100 50"
+        );
+    }
+
+    #[test]
+    fn osc133_scanner_tracks_command_lifecycle_and_exit_code() {
+        let mut scanner = Osc133Scanner::default();
+        let mut st = Osc133State::default();
+        let t0 = Instant::now();
+
+        scanner.feed(b"\x1b]133;A\x07prompt\x1b]133;B\x07cmd\x1b]133;C\x07", &mut st, t0);
+        assert!(st.command_running);
+        assert_eq!(st.last_exit_code, None);
+
+        scanner.feed(b"output\r\n\x1b]133;D;127\x1b\\", &mut st, t0 + Duration::from_secs(2));
+        assert!(!st.command_running);
+        assert_eq!(st.last_exit_code, Some(127));
+    }
+
+    #[test]
+    fn detects_interactive_approval_and_password_prompts() {
+        let make_line = |text: &str| TermLine {
+            spans: vec![TermSpan {
+                text: text.to_owned(),
+                fg: TermColor::DefaultFg,
+                bg: None,
+                bold: false,
+                italic: false,
+                underline: false,
+            }],
+        };
+
+        assert_eq!(
+            detect_needs_input(&[make_line("Do you want to continue? [Y/n]")]),
+            Some("Esperando confirmación")
+        );
+        assert_eq!(
+            detect_needs_input(&[make_line("[sudo] password for user:")]),
+            Some("Esperando contraseña")
+        );
+        assert_eq!(
+            detect_needs_input(&[make_line("total 100K"), make_line("drwxr-xr-x 2 user")]),
+            None
         );
     }
 }

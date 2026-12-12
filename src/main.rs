@@ -11,6 +11,7 @@ mod pane;
 mod pty;
 mod selection;
 mod theme;
+mod tmux;
 mod ui;
 
 use std::path::PathBuf;

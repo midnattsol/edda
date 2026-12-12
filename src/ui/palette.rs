@@ -46,6 +46,8 @@ pub enum PaletteAction {
     GroupActiveTab,
     ToggleActiveGroupCollapsed,
     UngroupActiveTab,
+    ToggleMissionControl,
+    DetachTmux,
     SetTheme(usize),
 }
 
@@ -147,6 +149,16 @@ impl PaletteState {
                 "Comparar paneles (Split Diff)",
                 "",
                 PaletteAction::ToggleSplitDiff,
+            ),
+            PaletteEntry::new(
+                "Mission Control (vista general en vivo)",
+                format_shortcut(&kb.mission_control),
+                PaletteAction::ToggleMissionControl,
+            ),
+            PaletteEntry::new(
+                "Desconectar sesión tmux -CC (detach)",
+                "",
+                PaletteAction::DetachTmux,
             ),
             PaletteEntry::new(
                 "Buscar en historial (fuzzy)",
@@ -324,6 +336,12 @@ pub fn execute_action(
         }
         PaletteAction::UngroupActiveTab => {
             app.assign_tab_to_group(app.active_tab, None, cx);
+        }
+        PaletteAction::ToggleMissionControl => {
+            app.toggle_mission_control(cx);
+        }
+        PaletteAction::DetachTmux => {
+            app.detach_active_tmux(cx);
         }
         PaletteAction::SetTheme(idx) => {
             app.set_theme_index(idx, cx);
