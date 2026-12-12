@@ -2771,6 +2771,9 @@ impl EddaApp {
             filter.scroll_offset = filter.scroll_offset.min(max_offset);
         }
 
+        if published && let Some(srv) = &self.control_server {
+            srv.notify_state_changed();
+        }
         (published, still_pending, any_working || self.toast.is_some())
     }
 

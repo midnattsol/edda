@@ -11,7 +11,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -181,12 +181,25 @@ pub struct ControlServer {
     pub socket_path: PathBuf,
     symlink_path: Option<PathBuf>,
     discovery_link: Option<PathBuf>,
+    wait_signal: Arc<(Mutex<u64>, Condvar)>,
     shutdown: Arc<AtomicBool>,
+}
+
+impl ControlServer {
+    /// Wakes any blocked `wait` clients immediately when pane state or output changes.
+    pub fn notify_state_changed(&self) {
+        let (lock, cvar) = &*self.wait_signal;
+        if let Ok(mut seq) = lock.lock() {
+            *seq = seq.wrapping_add(1);
+            cvar.notify_all();
+        }
+    }
 }
 
 impl Drop for ControlServer {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
+        self.notify_state_changed();
         // Wake the blocking `accept()` call so the listener thread exits promptly.
         let _ = UnixStream::connect(&self.socket_path);
         let _ = std::fs::remove_file(&self.socket_path);
@@ -314,6 +327,8 @@ impl ControlServer {
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_bg = Arc::clone(&shutdown);
+        let wait_signal = Arc::new((Mutex::new(0u64), Condvar::new()));
+        let wait_signal_bg = Arc::clone(&wait_signal);
         let active_clients = Arc::new(AtomicUsize::new(0));
 
         thread::Builder::new()
@@ -347,12 +362,13 @@ impl ControlServer {
                         continue;
                     }
                     let tx_client = tx.clone();
+                    let wait_sig = Arc::clone(&wait_signal_bg);
                     let guard = ActiveClientGuard(Arc::clone(&active_clients));
                     let _ = thread::Builder::new()
                         .name("edda-ctl-client".into())
                         .spawn(move || {
                             let _guard = guard;
-                            handle_connection(stream, &tx_client);
+                            handle_connection(stream, &tx_client, &wait_sig);
                         });
                 }
             })
@@ -370,6 +386,7 @@ impl ControlServer {
             socket_path,
             symlink_path: symlink_ok.then_some(symlink_path),
             discovery_link,
+            wait_signal,
             shutdown,
         })
     }
@@ -481,6 +498,7 @@ fn control_to_skald_response(resp: ControlResponse, req_id: Option<u64>) -> skal
 fn dispatch_to_ui(
     request: ControlRequest,
     tx: &async_channel::Sender<PendingControlRequest>,
+    wait_signal: &(Mutex<u64>, Condvar),
 ) -> ControlResponse {
     if let ControlRequest::Wait {
         pane_id,
@@ -488,7 +506,7 @@ fn dispatch_to_ui(
         timeout_secs,
     } = request
     {
-        return execute_wait_loop(pane_id, &until, timeout_secs.clamp(1, 300), tx);
+        return execute_wait_loop(pane_id, &until, timeout_secs.clamp(1, 300), tx, wait_signal);
     }
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     if tx
@@ -511,11 +529,14 @@ fn execute_wait_loop(
     until: &str,
     timeout_secs: u64,
     tx: &async_channel::Sender<PendingControlRequest>,
+    wait_signal: &(Mutex<u64>, Condvar),
 ) -> ControlResponse {
     let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
     let match_pat = until.strip_prefix("match:").map(str::to_ascii_lowercase);
+    let (lock, cvar) = wait_signal;
     loop {
-        let resp = dispatch_to_ui(ControlRequest::Status { pane_id }, tx);
+        let seen_seq = lock.lock().map_or(0, |g| *g);
+        let resp = dispatch_to_ui(ControlRequest::Status { pane_id }, tx, wait_signal);
         match resp {
             ControlResponse::Error { error } => return ControlResponse::err(error),
             ControlResponse::Ok { data } => {
@@ -539,7 +560,8 @@ fn execute_wait_loop(
                         "tail": tail,
                     }));
                 }
-                if std::time::Instant::now() >= deadline {
+                let now = std::time::Instant::now();
+                if now >= deadline {
                     return ControlResponse::ok(json!({
                         "pane_id": data.get("pane_id"),
                         "matched": false,
@@ -548,13 +570,24 @@ fn execute_wait_loop(
                         "tail": tail,
                     }));
                 }
-                thread::sleep(Duration::from_millis(150));
+                // Sleep event-driven on `Condvar` (wakes immediately on any PTY output / state update,
+                // capped at 400ms so time-based `working -> idle` transitions still resolve promptly).
+                let wait_for = (deadline - now).min(Duration::from_millis(400));
+                if let Ok(guard) = lock.lock()
+                    && *guard == seen_seq
+                {
+                    let _ = cvar.wait_timeout(guard, wait_for);
+                }
             }
         }
     }
 }
 
-fn handle_connection(stream: UnixStream, tx: &async_channel::Sender<PendingControlRequest>) {
+fn handle_connection(
+    stream: UnixStream,
+    tx: &async_channel::Sender<PendingControlRequest>,
+    wait_signal: &(Mutex<u64>, Condvar),
+) {
     if let Err(e) = skald::verify_peer_credentials(&stream) {
         write_response(&stream, &ControlResponse::err(format!("peer denied: {e}")));
         return;
@@ -591,7 +624,7 @@ fn handle_connection(stream: UnixStream, tx: &async_channel::Sender<PendingContr
             let req_id = skald_req.id;
             let skald_resp = match skald_to_control_request(&skald_req) {
                 Ok(request) => {
-                    let ctrl_resp = dispatch_to_ui(request, tx);
+                    let ctrl_resp = dispatch_to_ui(request, tx, wait_signal);
                     control_to_skald_response(ctrl_resp, req_id)
                 }
                 Err(e) => {
@@ -607,7 +640,7 @@ fn handle_connection(stream: UnixStream, tx: &async_channel::Sender<PendingContr
 
         // Legacy single-shot `ControlRequest` framing.
         let resp = match serde_json::from_str::<ControlRequest>(trimmed) {
-            Ok(request) => dispatch_to_ui(request, tx),
+            Ok(request) => dispatch_to_ui(request, tx, wait_signal),
             Err(err) => ControlResponse::err(format!("invalid request: {err}")),
         };
         write_response(&writer_stream, &resp);
