@@ -1406,15 +1406,24 @@ impl EddaApp {
         cx.notify();
     }
 
+    pub fn toggle_live_filter_regex(&mut self, cx: &mut Context<Self>) {
+        if let Some(state) = self.live_filter.as_mut() {
+            state.use_regex = !state.use_regex;
+        }
+        self.refresh_live_filter(cx);
+    }
+
     pub fn refresh_live_filter(&mut self, cx: &mut Context<Self>) {
         if let Some(state) = self.live_filter.as_mut() {
             state.scroll_offset = 0;
+            state.recompile_regex();
             let q = state.input.text.trim();
-            if q.is_empty() {
+            if q.is_empty() || state.regex_error {
                 state.matched_lines.clear();
                 state.total_lines = 0;
             } else if let Some(session) = self.panes.get(&state.pane_id) {
-                let (lines, total) = session.filter_lines(q, LIVE_FILTER_MAX_LINES);
+                let (lines, total) =
+                    session.filter_lines(q, state.compiled_regex.as_ref(), LIVE_FILTER_MAX_LINES);
                 state.matched_lines = lines;
                 state.total_lines = total;
             }
@@ -1426,7 +1435,16 @@ impl EddaApp {
         if self.live_filter.is_none() {
             return false;
         }
-        match event.keystroke.key.as_str() {
+        let ks = &event.keystroke;
+        if ks.modifiers.alt
+            && !ks.modifiers.control
+            && !ks.modifiers.platform
+            && ks.key.eq_ignore_ascii_case("r")
+        {
+            self.toggle_live_filter_regex(cx);
+            return true;
+        }
+        match ks.key.as_str() {
             "escape" => {
                 self.live_filter = None;
                 cx.notify();
@@ -1919,9 +1937,14 @@ impl EddaApp {
 
         if filter_pane_updated
             && let Some(filter) = self.live_filter.as_mut()
+            && !filter.regex_error
             && let Some(session) = self.panes.get(&filter.pane_id)
         {
-            let (lines, total) = session.filter_lines(&filter.input.text, LIVE_FILTER_MAX_LINES);
+            let (lines, total) = session.filter_lines(
+                &filter.input.text,
+                filter.compiled_regex.as_ref(),
+                LIVE_FILTER_MAX_LINES,
+            );
             filter.matched_lines = lines;
             filter.total_lines = total;
             let viewport_rows = self

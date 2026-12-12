@@ -252,10 +252,19 @@ fn render_terminal_pane(
             );
         } else {
             let viewport_rows = snap.map_or(40, |s| s.lines.len().max(1));
-            let query_lower = filter.input.text.trim().to_lowercase();
+            let query_lower = if filter.compiled_regex.is_none() {
+                filter.input.text.trim().to_lowercase()
+            } else {
+                String::new()
+            };
             let mut row_matches = Vec::new();
             for line in filter.visible_slice(viewport_rows) {
-                find_line_query_matches(line, &query_lower, &mut row_matches);
+                find_line_query_matches(
+                    line,
+                    &query_lower,
+                    filter.compiled_regex.as_ref(),
+                    &mut row_matches,
+                );
                 lines_col = lines_col.child(render_term_line(
                     line,
                     None,
@@ -969,28 +978,35 @@ fn term_line_eq_line(a: &TermLine, b: &TermLine) -> bool {
     }
 }
 
-/// Finds all case-insensitive occurrences of `query_lower` in `line` and writes their display-column
-/// ranges into `out` (reusing the buffer across visible Live Filter rows).
-fn find_line_query_matches(line: &TermLine, query_lower: &str, out: &mut Vec<SearchMatch>) {
+/// Finds all case-insensitive occurrences of `query_lower` (or `regex` when provided) in `line`
+/// and writes their display-column ranges into `out`.
+fn find_line_query_matches(
+    line: &TermLine,
+    query_lower: &str,
+    regex: Option<&regex::Regex>,
+    out: &mut Vec<SearchMatch>,
+) {
     out.clear();
-    if query_lower.is_empty() || line.spans.is_empty() {
+    if (regex.is_none() && query_lower.is_empty()) || line.spans.is_empty() {
         return;
     }
 
     let cap: usize = line.spans.iter().map(|s| s.text.len()).sum();
-    let mut lower = String::with_capacity(cap);
+    let mut text = String::with_capacity(cap);
     let mut byte_to_col: Vec<(usize, usize, usize)> = Vec::with_capacity(cap);
     let mut col = 0usize;
 
     for span in &line.spans {
         for ch in span.text.chars() {
             let w = ch.width().unwrap_or(1);
-            let start_b = lower.len();
-            if ch.is_ascii() {
-                lower.push(ch.to_ascii_lowercase());
+            let start_b = text.len();
+            if regex.is_some() {
+                text.push(ch);
+            } else if ch.is_ascii() {
+                text.push(ch.to_ascii_lowercase());
             } else {
                 for lc in ch.to_lowercase() {
-                    lower.push(lc);
+                    text.push(lc);
                 }
             }
             byte_to_col.push((start_b, col, col + w));
@@ -998,14 +1014,10 @@ fn find_line_query_matches(line: &TermLine, query_lower: &str, out: &mut Vec<Sea
         }
     }
 
-    let mut search_from = 0usize;
-    while search_from < lower.len() {
-        let Some(rel) = lower[search_from..].find(query_lower) else {
-            break;
-        };
-        let match_start_b = search_from + rel;
-        let match_end_b = match_start_b + query_lower.len();
-
+    let push_range = |match_start_b: usize, match_end_b: usize, out: &mut Vec<SearchMatch>| {
+        if match_start_b >= match_end_b {
+            return;
+        }
         let start_idx = byte_to_col
             .partition_point(|&(b, _, _)| b <= match_start_b)
             .saturating_sub(1);
@@ -1021,6 +1033,23 @@ fn find_line_query_matches(line: &TermLine, query_lower: &str, out: &mut Vec<Sea
                 end_col,
             });
         }
+    };
+
+    if let Some(re) = regex {
+        for m in re.find_iter(&text) {
+            push_range(m.start(), m.end(), out);
+        }
+        return;
+    }
+
+    let mut search_from = 0usize;
+    while search_from < text.len() {
+        let Some(rel) = text[search_from..].find(query_lower) else {
+            break;
+        };
+        let match_start_b = search_from + rel;
+        let match_end_b = match_start_b + query_lower.len();
+        push_range(match_start_b, match_end_b, out);
         search_from = match_end_b;
     }
 }
@@ -1070,22 +1099,33 @@ mod tests {
     fn live_filter_query_matches_across_spans_and_unicode() {
         let line = line_from_parts(&["ERR", "OR: failed ", "error"]);
         let mut out = Vec::new();
-        find_line_query_matches(&line, "error", &mut out);
+        find_line_query_matches(&line, "error", None, &mut out);
         assert_eq!(out.len(), 2);
         assert_eq!((out[0].start_col, out[0].end_col), (0, 5));
         assert_eq!((out[1].start_col, out[1].end_col), (14, 19));
 
         // CJK wide char (width 2) before match
         let wide = line_from_parts(&["中", "Test"]);
-        find_line_query_matches(&wide, "test", &mut out);
+        find_line_query_matches(&wide, "test", None, &mut out);
         assert_eq!(out.len(), 1);
         assert_eq!((out[0].start_col, out[0].end_col), (2, 6));
 
         // Multi-char lowercase expansion ('İ' -> "i\u{0307}") maps interior match start to base col.
         let expanded = line_from_parts(&["İx"]);
-        find_line_query_matches(&expanded, "\u{0307}x", &mut out);
+        find_line_query_matches(&expanded, "\u{0307}x", None, &mut out);
         assert_eq!(out.len(), 1);
         assert_eq!((out[0].start_col, out[0].end_col), (0, 2));
+
+        // Regex mode highlights pattern matches across spans.
+        let re = regex::RegexBuilder::new("err[a-z]+|failed")
+            .case_insensitive(true)
+            .build()
+            .unwrap();
+        find_line_query_matches(&line, "", Some(&re), &mut out);
+        assert_eq!(out.len(), 3);
+        assert_eq!((out[0].start_col, out[0].end_col), (0, 5));
+        assert_eq!((out[1].start_col, out[1].end_col), (7, 13));
+        assert_eq!((out[2].start_col, out[2].end_col), (14, 19));
     }
 
     #[test]

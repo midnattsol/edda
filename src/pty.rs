@@ -480,11 +480,16 @@ impl PtySession {
             .map_or(0, |t| t.last_work_duration_secs())
     }
 
-    /// Live-filters scrollback + visible rows case-insensitively without mutating the PTY,
-    /// preserving ANSI styles on matching lines. Returns `(matching_lines, total_non_empty_lines)`.
-    pub fn filter_lines(&self, query: &str, max_lines: usize) -> (Vec<TermLine>, usize) {
+    /// Live-filters scrollback + visible rows case-insensitively (literal or compiled regex)
+    /// without mutating the PTY, preserving ANSI styles on matching lines.
+    pub fn filter_lines(
+        &self,
+        query: &str,
+        regex: Option<&regex::Regex>,
+        max_lines: usize,
+    ) -> (Vec<TermLine>, usize) {
         let guard = self.lock_term();
-        filter_lines_locked(&guard, query, max_lines)
+        filter_lines_locked(&guard, query, regex, max_lines)
     }
 
     /// Evaluates the live Agent Radar activity state for this PTY session.
@@ -1164,12 +1169,18 @@ fn plain_line_effective_cols<T: EventListener>(
 fn filter_lines_locked<T: EventListener>(
     term: &Crosswords<T>,
     query: &str,
+    regex: Option<&regex::Regex>,
     max_lines: usize,
 ) -> (Vec<TermLine>, usize) {
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
         return (Vec::new(), 0);
     }
+    let q = if regex.is_none() {
+        trimmed.to_lowercase()
+    } else {
+        String::new()
+    };
     let q_ascii = q.is_ascii();
     let cap = max_lines.max(1);
     let cols = term.columns();
@@ -1186,11 +1197,15 @@ fn filter_lines_locked<T: EventListener>(
             continue;
         }
         total_non_empty += 1;
-        if q_ascii && buf.is_ascii() && buf.len() < q.len() {
-            continue;
-        }
-        let (hay, _) = lowercase_into(&mut buf, &mut lower_buf);
-        if hay.contains(&q) {
+        let is_match = if let Some(re) = regex {
+            re.is_match(&buf)
+        } else if q_ascii && buf.is_ascii() && buf.len() < q.len() {
+            false
+        } else {
+            let (hay, _) = lowercase_into(&mut buf, &mut lower_buf);
+            hay.contains(&q)
+        };
+        if is_match {
             if matched_indices.len() == cap {
                 matched_indices.pop_front();
             }
@@ -1594,11 +1609,21 @@ mod tests {
         assert_eq!(recent, "info line\nerror two\nError THREE");
 
         // Bounded filter_lines keeps the most recent `max_lines` matches and preserves ANSI styles.
-        let (matched, total_non_empty) = filter_lines_locked(&term, "  ERROR ", 2);
+        let (matched, total_non_empty) = filter_lines_locked(&term, "  ERROR ", None, 2);
         assert_eq!(total_non_empty, 4);
         assert_eq!(matched.len(), 2);
         assert_eq!(matched[0].plain_text(), "error two");
         assert_eq!(matched[0].spans[0].fg, TermColor::Ansi(1));
         assert_eq!(matched[1].plain_text(), "Error THREE");
+
+        // Regex mode supports patterns like alternation.
+        let re = regex::RegexBuilder::new("error (one|three)")
+            .case_insensitive(true)
+            .build()
+            .unwrap();
+        let (re_matched, _) = filter_lines_locked(&term, "error (one|three)", Some(&re), 10);
+        assert_eq!(re_matched.len(), 2);
+        assert_eq!(re_matched[0].plain_text(), "ERROR one");
+        assert_eq!(re_matched[1].plain_text(), "Error THREE");
     }
 }

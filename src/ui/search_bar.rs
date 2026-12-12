@@ -24,6 +24,9 @@ pub struct SearchState {
 pub struct LiveFilterState {
     pub pane_id: PaneId,
     pub input: TextInput,
+    pub use_regex: bool,
+    pub compiled_regex: Option<regex::Regex>,
+    pub regex_error: bool,
     pub matched_lines: Vec<TermLine>,
     pub total_lines: usize,
     /// Lines scrolled up from the bottom of `matched_lines` (`0` = pinned to latest matches).
@@ -35,9 +38,29 @@ impl LiveFilterState {
         Self {
             pane_id,
             input: TextInput::default(),
+            use_regex: false,
+            compiled_regex: None,
+            regex_error: false,
             matched_lines: Vec::new(),
             total_lines: 0,
             scroll_offset: 0,
+        }
+    }
+
+    pub fn recompile_regex(&mut self) {
+        self.compiled_regex = None;
+        self.regex_error = false;
+        let q = self.input.text.trim();
+        if !self.use_regex || q.is_empty() {
+            return;
+        }
+        match regex::RegexBuilder::new(q)
+            .case_insensitive(true)
+            .size_limit(1 << 20)
+            .build()
+        {
+            Ok(re) => self.compiled_regex = Some(re),
+            Err(_) => self.regex_error = true,
         }
     }
 
@@ -205,13 +228,20 @@ pub fn render_live_filter(
 ) -> impl IntoElement {
     let query_empty = state.input.text.trim().is_empty();
     let count_label = if query_empty {
-        "Live Filter".to_owned()
+        if state.use_regex {
+            "Regex".to_owned()
+        } else {
+            "Live Filter".to_owned()
+        }
+    } else if state.regex_error {
+        "regex inválida".to_owned()
     } else {
         format!("{}/{}", state.matched_lines.len(), state.total_lines)
     };
     let accent: Hsla = gpui::rgb(t.ansi[2]).into();
+    let regex_on = state.use_regex;
 
-    floating_bar("edda-live-filter-bar", 360.0, accent, t)
+    floating_bar("edda-live-filter-bar", 400.0, accent, t)
         .child(
             div()
                 .px(px(5.0))
@@ -223,10 +253,52 @@ pub fn render_live_filter(
                 .text_color(accent)
                 .child("FILTER"),
         )
-        .child(bar_input_box(&state.input, "Filtrar líneas en vivo...", t))
+        .child(bar_input_box(
+            &state.input,
+            if regex_on {
+                "Regex en vivo (Alt+R)..."
+            } else {
+                "Filtrar líneas en vivo..."
+            },
+            t,
+        ))
+        .child(
+            div()
+                .id("filter-regex-toggle")
+                .h(px(22.0))
+                .px(px(6.0))
+                .rounded(px(5.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .bg(if regex_on {
+                    accent.opacity(0.24)
+                } else {
+                    t.bar_hsla().opacity(0.55)
+                })
+                .border_1()
+                .border_color(if regex_on {
+                    accent
+                } else {
+                    t.border_hsla()
+                })
+                .hover(move |s| s.bg(accent.opacity(0.32)))
+                .text_size(px(11.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(if regex_on { accent } else { t.muted_hsla() })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_live_filter_regex(cx);
+                    }),
+                )
+                .child(".*"),
+        )
         .child(bar_count_label(
             count_label,
-            !query_empty && state.matched_lines.is_empty(),
+            state.regex_error || (!query_empty && state.matched_lines.is_empty()),
             t,
         ))
         .child(bar_icon_btn(
