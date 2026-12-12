@@ -38,7 +38,7 @@ pub fn render(
 ) -> impl IntoElement {
     let vp = window.viewport_size();
     let (menu_w, menu_h) = match menu.target {
-        ContextMenuTarget::Pane(_) => (290.0f32, 592.0f32),
+        ContextMenuTarget::Pane(_) => (290.0f32, 660.0f32),
         ContextMenuTarget::Tab(tab_idx) => {
             let Some(tab) = app.tabs.get(tab_idx) else {
                 return div().id("edda-context-backdrop");
@@ -616,6 +616,32 @@ pub fn render(
             true,
             Box::new(|_, _, cx| {
                 cx.defer(crate::open_window);
+            }),
+        ))
+        .child(item(
+            "ctx-live-filter",
+            "Filtrar salida en vivo",
+            format_shortcut(&kb.live_filter),
+            true,
+            false,
+            false,
+            Box::new(|this, _, cx| {
+                this.open_live_filter(cx);
+            }),
+        ))
+        .child(item(
+            "ctx-pane-diff",
+            if app.pane_diff_baselines.contains_key(&pane_id) {
+                "Quitar referencia Diff"
+            } else {
+                "Congelar referencia (Diff)"
+            },
+            format_shortcut(&kb.toggle_diff),
+            true,
+            false,
+            false,
+            Box::new(move |this, _, cx| {
+                this.toggle_pane_diff_baseline(pane_id, cx);
             }),
         ))
         .child(item(

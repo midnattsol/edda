@@ -77,6 +77,8 @@ pub struct WindowConfig {
 pub struct TerminalConfig {
     pub scrollback_lines: usize,
     pub shell: Option<String>,
+    /// Desktop notification threshold in seconds for background long commands (`0` = disabled).
+    pub notify_long_command_secs: u64,
 }
 
 /// Ghostty-inspired Linux defaults, plus Alt+Arrow split navigation.
@@ -99,6 +101,8 @@ pub struct KeybindingsConfig {
     pub paste: String,
     pub paste_redacted: String,
     pub search: String,
+    pub live_filter: String,
+    pub toggle_diff: String,
     pub history_search: String,
     pub command_palette: String,
     pub toggle_zoom: String,
@@ -135,6 +139,7 @@ impl Default for TerminalConfig {
         Self {
             scrollback_lines: 5_000,
             shell: None,
+            notify_long_command_secs: 0,
         }
     }
 }
@@ -158,6 +163,8 @@ impl Default for KeybindingsConfig {
             paste: "ctrl+shift+v".to_owned(),
             paste_redacted: "ctrl+alt+v".to_owned(),
             search: "ctrl+shift+f".to_owned(),
+            live_filter: "ctrl+shift+g".to_owned(),
+            toggle_diff: "ctrl+shift+d".to_owned(),
             history_search: "ctrl+r".to_owned(),
             command_palette: "ctrl+shift+p".to_owned(),
             toggle_zoom: "ctrl+shift+z".to_owned(),

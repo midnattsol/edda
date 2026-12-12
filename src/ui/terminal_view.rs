@@ -226,12 +226,52 @@ fn render_terminal_pane(
         .text_size(px(app.font_size_px()))
         .line_height(px(line_h));
 
-    if let Some(snap) = snap {
+    let active_live_filter = app
+        .live_filter
+        .as_ref()
+        .filter(|f| f.pane_id == pane_id && !f.input.text.trim().is_empty());
+    let diff_baseline = app.pane_diff_baselines.get(&pane_id);
+    let split_diff_ref_snap = app
+        .tabs
+        .get(app.active_tab)
+        .filter(|tab| tab.split_diff && !tab.zoomed)
+        .map(|tab| tab.root.first_leaf())
+        .filter(|&first| first != pane_id)
+        .and_then(|first| app.snapshots.get(&first));
+
+    if let Some(filter) = active_live_filter {
+        if filter.matched_lines.is_empty() {
+            lines_col = lines_col.child(
+                div()
+                    .pt(px(8.0))
+                    .text_color(t.muted_hsla())
+                    .child(SharedString::from(format!(
+                        "Sin líneas coincidentes para «{}» (Esc para volver)",
+                        filter.input.text.trim()
+                    ))),
+            );
+        } else {
+            for line in &filter.matched_lines {
+                lines_col = lines_col.child(render_term_line(
+                    line,
+                    None,
+                    None,
+                    &[],
+                    None,
+                    line_h,
+                    t,
+                ));
+            }
+        }
+    } else if let Some(snap) = snap {
         let mut match_cursor = if search_matches.is_empty() {
             0
         } else {
             search_matches.partition_point(|m| m.abs_row < snap.viewport_top_abs)
         };
+        let diff_green: gpui::Hsla = gpui::rgb(t.ansi[2]).into();
+        let diff_amber: gpui::Hsla = gpui::rgb(t.ansi[3]).into();
+
         for (row_idx, line) in snap.lines.iter().enumerate() {
             let cursor_col = if snap.cursor_visible && is_focused && row_idx == snap.cursor_row {
                 Some(snap.cursor_col)
@@ -255,7 +295,8 @@ fn render_terminal_pane(
             let row_active_match = active_match
                 .filter(|m| m.abs_row == abs_row)
                 .map(|m| (m.start_col, m.end_col));
-            lines_col = lines_col.child(render_term_line(
+
+            let row_el = render_term_line(
                 line,
                 cursor_col,
                 sel_range,
@@ -263,7 +304,45 @@ fn render_terminal_pane(
                 row_active_match,
                 line_h,
                 t,
-            ));
+            );
+
+            let diff_tint = if let Some(base) = diff_baseline {
+                let cur_plain = line.plain_text();
+                let prev_plain = base.get(row_idx).map(String::as_str).unwrap_or("");
+                if cur_plain != prev_plain && (!cur_plain.is_empty() || !prev_plain.is_empty()) {
+                    Some(diff_green)
+                } else {
+                    None
+                }
+            } else if let Some(ref_snap) = split_diff_ref_snap {
+                let cur_plain = line.plain_text();
+                let ref_plain = ref_snap
+                    .lines
+                    .get(row_idx)
+                    .map(TermLine::plain_text)
+                    .unwrap_or_default();
+                if cur_plain != ref_plain && (!cur_plain.is_empty() || !ref_plain.is_empty()) {
+                    Some(diff_amber)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some(tint) = diff_tint {
+                lines_col = lines_col.child(
+                    div()
+                        .w_full()
+                        .h(px(line_h))
+                        .bg(tint.opacity(0.11))
+                        .border_l_2()
+                        .border_color(tint.opacity(0.85))
+                        .child(row_el),
+                );
+            } else {
+                lines_col = lines_col.child(row_el);
+            }
         }
     }
 
@@ -425,7 +504,9 @@ fn render_terminal_pane(
         .child(lines_col);
 
     let is_shared = app.shared_panes.contains(&pane_id);
-    if pane_group.is_some() || is_shared {
+    let has_diff_baseline = diff_baseline.is_some();
+    let has_split_diff = split_diff_ref_snap.is_some();
+    if pane_group.is_some() || is_shared || has_diff_baseline || has_split_diff {
         let mut badges = div()
             .absolute()
             .top(px(6.0))
@@ -433,6 +514,56 @@ fn render_terminal_pane(
             .flex()
             .items_center()
             .gap(px(4.0));
+        if has_diff_baseline {
+            let diff_color: gpui::Hsla = gpui::rgb(t.ansi[2]).into();
+            badges = badges.child(
+                div()
+                    .id(("pane-diff-badge", pane_id.0))
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(diff_color.opacity(0.20))
+                    .border_1()
+                    .border_color(diff_color.opacity(0.75))
+                    .cursor_pointer()
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(diff_color)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_pane_diff_baseline(pane_id, cx);
+                        }),
+                    )
+                    .child("DIFF ×"),
+            );
+        }
+        if has_split_diff {
+            let split_color: gpui::Hsla = gpui::rgb(t.ansi[3]).into();
+            badges = badges.child(
+                div()
+                    .id(("pane-sdiff-badge", pane_id.0))
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(split_color.opacity(0.20))
+                    .border_1()
+                    .border_color(split_color.opacity(0.75))
+                    .cursor_pointer()
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(split_color)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_split_diff(cx);
+                        }),
+                    )
+                    .child("SPLIT DIFF ×"),
+            );
+        }
         if is_shared {
             let ai_color = t.accent_hsla();
             badges = badges.child(

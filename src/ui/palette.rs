@@ -35,6 +35,9 @@ pub enum PaletteAction {
     CopyForLlm,
     PasteRedacted,
     OpenSearch,
+    OpenLiveFilter,
+    TogglePaneDiff,
+    ToggleSplitDiff,
     OpenHistory,
     ClearTerminal,
     ReloadConfig,
@@ -129,6 +132,21 @@ impl PaletteState {
                 "Buscar en scrollback",
                 format_shortcut(&kb.search),
                 PaletteAction::OpenSearch,
+            ),
+            PaletteEntry::new(
+                "Filtrar salida en vivo (Live Filter)",
+                format_shortcut(&kb.live_filter),
+                PaletteAction::OpenLiveFilter,
+            ),
+            PaletteEntry::new(
+                "Diff Antes / Después (congelar referencia)",
+                format_shortcut(&kb.toggle_diff),
+                PaletteAction::TogglePaneDiff,
+            ),
+            PaletteEntry::new(
+                "Diff en vivo entre paneles (Split Diff)",
+                "",
+                PaletteAction::ToggleSplitDiff,
             ),
             PaletteEntry::new(
                 "Buscar en historial (fuzzy)",
@@ -267,6 +285,17 @@ pub fn execute_action(
         }
         PaletteAction::OpenSearch => {
             app.open_search(cx);
+        }
+        PaletteAction::OpenLiveFilter => {
+            app.open_live_filter(cx);
+        }
+        PaletteAction::TogglePaneDiff => {
+            if let Some(id) = app.active_pane_id() {
+                app.toggle_pane_diff_baseline(id, cx);
+            }
+        }
+        PaletteAction::ToggleSplitDiff => {
+            app.toggle_split_diff(cx);
         }
         PaletteAction::OpenHistory => {
             app.open_history(cx);

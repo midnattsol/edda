@@ -149,13 +149,14 @@ impl SyncTiming {
     }
 }
 
-/// Bridges `rio-vt` protocol events (`PtyWrite`, `UpdateGraphics`, `Bell`) to Edda.
+/// Bridges `rio-vt` protocol events (`PtyWrite`, `UpdateGraphics`, `Bell`, `ClipboardStore`) to Edda.
 #[derive(Clone)]
 struct EddaEventListener {
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     textures: Arc<Mutex<HashMap<u64, Arc<RenderImage>>>>,
     dirty: Arc<AtomicBool>,
     bell: Arc<AtomicBool>,
+    osc52_clipboard: Arc<Mutex<Option<String>>>,
     wake_tx: async_channel::Sender<()>,
 }
 
@@ -171,6 +172,15 @@ impl EventListener for EddaEventListener {
             RioEvent::Bell(_) => {
                 self.bell.store(true, Ordering::Release);
                 let _ = self.wake_tx.try_send(());
+            }
+            RioEvent::ClipboardStore(_cb_type, text) => {
+                // OSC 52: allow remote SSH / tmux / nvim to write local clipboard (capped at 1 MiB).
+                if !text.is_empty() && text.len() <= 1_048_576 {
+                    if let Ok(mut slot) = self.osc52_clipboard.lock() {
+                        *slot = Some(text);
+                    }
+                    let _ = self.wake_tx.try_send(());
+                }
             }
             RioEvent::UpdateGraphics { queues, .. } => {
                 // Convert pixel buffers before locking `textures` so we don't block UI snapshots.
@@ -232,6 +242,7 @@ pub struct PtySession {
     textures: Arc<Mutex<HashMap<u64, Arc<RenderImage>>>>,
     dirty: Arc<AtomicBool>,
     bell: Arc<AtomicBool>,
+    osc52_clipboard: Arc<Mutex<Option<String>>>,
     exited: Arc<AtomicBool>,
     timing: Arc<Mutex<SyncTiming>>,
     wake_tx: async_channel::Sender<()>,
@@ -329,6 +340,7 @@ impl PtySession {
 
         let dirty = Arc::new(AtomicBool::new(true));
         let bell = Arc::new(AtomicBool::new(false));
+        let osc52_clipboard = Arc::new(Mutex::new(None));
         let exited = Arc::new(AtomicBool::new(false));
         let timing = Arc::new(Mutex::new(SyncTiming::default()));
         let textures = Arc::new(Mutex::new(HashMap::new()));
@@ -339,6 +351,7 @@ impl PtySession {
             textures: Arc::clone(&textures),
             dirty: Arc::clone(&dirty),
             bell: Arc::clone(&bell),
+            osc52_clipboard: Arc::clone(&osc52_clipboard),
             wake_tx: wake_tx.clone(),
         };
 
@@ -408,6 +421,7 @@ impl PtySession {
             textures,
             dirty,
             bell,
+            osc52_clipboard,
             exited,
             timing,
             wake_tx,
@@ -445,6 +459,69 @@ impl PtySession {
 
     pub fn take_bell(&self) -> bool {
         self.bell.swap(false, Ordering::AcqRel)
+    }
+
+    /// Takes any pending clipboard payload written via OSC 52 (e.g. from remote SSH/tmux/nvim).
+    pub fn take_osc52_clipboard(&self) -> Option<String> {
+        self.osc52_clipboard.lock().ok()?.take()
+    }
+
+    /// Returns the duration in seconds of the most recent sustained output burst.
+    pub fn last_work_duration_secs(&self) -> u64 {
+        let Ok(t) = self.timing.lock() else {
+            return 0;
+        };
+        match (t.work_started_at, t.last_activity_at) {
+            (Some(start), Some(end)) => end.saturating_duration_since(start).as_secs(),
+            _ => 0,
+        }
+    }
+
+    /// Live-filters scrollback + visible rows case-insensitively without mutating the PTY,
+    /// preserving ANSI styles on matching lines. Returns `(matching_lines, total_non_empty_lines)`.
+    pub fn filter_lines(&self, query: &str, max_lines: usize) -> (Vec<TermLine>, usize) {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return (Vec::new(), 0);
+        }
+        let guard = self.lock_term();
+        let cols = guard.columns();
+        let rows = guard.screen_lines();
+        let hist = guard.history_size();
+        let mut buf = String::with_capacity(cols);
+        let mut lower_buf = String::with_capacity(cols);
+        let mut matched_indices: Vec<i32> = Vec::new();
+        let mut total_non_empty = 0usize;
+
+        for line_i32 in -(hist as i32)..(rows as i32) {
+            extract_plain_line(&guard, Line(line_i32), cols, &mut buf);
+            if buf.is_empty() {
+                continue;
+            }
+            total_non_empty += 1;
+            let hay: &str = if buf.is_ascii() {
+                buf.make_ascii_lowercase();
+                &buf
+            } else {
+                lower_buf.clear();
+                for ch in buf.chars() {
+                    for lc in ch.to_lowercase() {
+                        lower_buf.push(lc);
+                    }
+                }
+                &lower_buf
+            };
+            if hay.contains(&q) {
+                matched_indices.push(line_i32);
+            }
+        }
+
+        let skip = matched_indices.len().saturating_sub(max_lines.max(1));
+        let lines = matched_indices[skip..]
+            .iter()
+            .map(|&idx| extract_line(&guard, Line(idx), cols))
+            .collect();
+        (lines, total_non_empty)
     }
 
     /// Evaluates the live Agent Radar activity state for this PTY session.

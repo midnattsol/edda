@@ -16,13 +16,13 @@ use crate::control::{ControlRequest, ControlResponse, ControlServer, PendingCont
 use crate::keys::key_event_to_bytes;
 use crate::llm::{format_for_llm, redact_secrets};
 use crate::pane::{Direction, PaneId, PaneNode, SplitAxis, SplitId};
-use crate::pty::{PaneActivity, PtySession, TermSnapshot};
+use crate::pty::{PaneActivity, PtySession, TermLine, TermSnapshot};
 use crate::selection::TextSelection;
 use crate::theme::{THEMES, Theme};
 use crate::ui::context_menu::{ContextMenuState, ContextMenuTarget};
 use crate::ui::history::HistoryOverlayState;
 use crate::ui::palette::{PaletteState, execute_action};
-use crate::ui::search_bar::SearchState;
+use crate::ui::search_bar::{LiveFilterState, SearchState};
 use crate::ui::text_input::{TextInput, TextInputOutcome};
 
 pub const TITLEBAR_HEIGHT: f32 = 36.0;
@@ -52,6 +52,7 @@ pub struct Tab {
     pub root: PaneNode,
     pub focused_pane: PaneId,
     pub zoomed: bool,
+    pub split_diff: bool,
     pub is_working: bool,
     pub needs_attention: bool,
     pub custom_title: Option<String>,
@@ -98,6 +99,7 @@ pub struct EddaApp {
     pub snapshots: HashMap<PaneId, TermSnapshot>,
     pub pane_groups: HashMap<PaneId, u8>,
     pub shared_panes: HashSet<PaneId>,
+    pub pane_diff_baselines: HashMap<PaneId, Vec<String>>,
     control_server: Option<ControlServer>,
     pub broadcast: BroadcastMode,
     pane_rects: HashMap<PaneId, (f32, f32, f32, f32)>,
@@ -109,6 +111,7 @@ pub struct EddaApp {
     pub selection: Option<TextSelection>,
     pub context_menu: Option<ContextMenuState>,
     pub search: Option<SearchState>,
+    pub live_filter: Option<LiveFilterState>,
     pub history: Option<HistoryOverlayState>,
     pub palette: Option<PaletteState>,
     pub pending_close: Option<PendingClose>,
@@ -182,6 +185,7 @@ impl EddaApp {
             snapshots: HashMap::new(),
             pane_groups: HashMap::new(),
             shared_panes: HashSet::new(),
+            pane_diff_baselines: HashMap::new(),
             control_server: None,
             broadcast: BroadcastMode::Off,
             pane_rects: HashMap::new(),
@@ -193,6 +197,7 @@ impl EddaApp {
             selection: None,
             context_menu: None,
             search: None,
+            live_filter: None,
             history: None,
             palette: None,
             pending_close: None,
@@ -245,7 +250,7 @@ impl EddaApp {
                 loop {
                     let res = this.update(cx, |app, cx| {
                         let (published, still_pending, radar_active) =
-                            app.publish_ready_snapshots();
+                            app.publish_ready_snapshots(cx);
                         if published {
                             cx.notify();
                         }
@@ -277,7 +282,7 @@ impl EddaApp {
                         .timer(Duration::from_millis(400))
                         .await;
                     let res = this.update(cx, |app, cx| {
-                        let (published, _, radar_active) = app.publish_ready_snapshots();
+                        let (published, _, radar_active) = app.publish_ready_snapshots(cx);
                         if published {
                             cx.notify();
                         }
@@ -546,6 +551,7 @@ impl EddaApp {
                 root: PaneNode::Leaf(pane_id),
                 focused_pane: pane_id,
                 zoomed: false,
+                split_diff: false,
                 is_working: false,
                 needs_attention: false,
                 custom_title: None,
@@ -633,6 +639,10 @@ impl EddaApp {
             }
             self.pane_groups.remove(&pane_id);
             self.shared_panes.remove(&pane_id);
+            self.pane_diff_baselines.remove(&pane_id);
+            if self.live_filter.as_ref().is_some_and(|f| f.pane_id == pane_id) {
+                self.live_filter = None;
+            }
             self.panes.remove(&pane_id);
             self.snapshots.remove(&pane_id);
         });
@@ -780,6 +790,7 @@ impl EddaApp {
             root: PaneNode::Leaf(pane_id),
             focused_pane: pane_id,
             zoomed: false,
+            split_diff: false,
             is_working: false,
             needs_attention: false,
             custom_title: None,
@@ -1186,6 +1197,7 @@ impl EddaApp {
                         root: PaneNode::Leaf(pane_id),
                         focused_pane: pane_id,
                         zoomed: false,
+                        split_diff: false,
                         is_working: false,
                         needs_attention: false,
                         custom_title: None,
@@ -1308,10 +1320,11 @@ impl EddaApp {
         }
     }
 
-    /// Closes all transient UI overlays (`context_menu`, `search`, `history`, `palette`).
+    /// Closes all transient UI overlays (`context_menu`, `search`, `live_filter`, `history`, `palette`).
     pub fn close_overlays(&mut self) {
         self.context_menu = None;
         self.search = None;
+        self.live_filter = None;
         self.history = None;
         self.palette = None;
     }
@@ -1327,6 +1340,110 @@ impl EddaApp {
         self.history = None;
         self.context_menu = Some(ContextMenuState { target, position });
         cx.notify();
+    }
+
+    pub fn open_live_filter(&mut self, cx: &mut Context<Self>) {
+        let Some(pane_id) = self.active_pane_id() else {
+            return;
+        };
+        self.commit_rename(cx);
+        self.close_overlays();
+        self.live_filter = Some(LiveFilterState::new(pane_id));
+        cx.notify();
+    }
+
+    pub fn refresh_live_filter(&mut self, cx: &mut Context<Self>) {
+        if let Some(state) = self.live_filter.as_mut() {
+            let q = state.input.text.trim();
+            if q.is_empty() {
+                state.matched_lines.clear();
+                state.total_lines = 0;
+            } else if let Some(session) = self.panes.get(&state.pane_id) {
+                let max_rows = self
+                    .snapshots
+                    .get(&state.pane_id)
+                    .map_or(40, |s| s.lines.len().max(20));
+                let (lines, total) = session.filter_lines(q, max_rows);
+                state.matched_lines = lines;
+                state.total_lines = total;
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_live_filter_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        if self.live_filter.is_none() {
+            return false;
+        }
+        if event.keystroke.key == "escape" {
+            self.live_filter = None;
+            cx.notify();
+            return true;
+        }
+        if let Some(state) = self.live_filter.as_mut() {
+            match state.input.handle_key(event, cx) {
+                crate::ui::text_input::TextInputOutcome::TextChanged => {
+                    self.refresh_live_filter(cx);
+                    return true;
+                }
+                crate::ui::text_input::TextInputOutcome::Updated => {
+                    cx.notify();
+                    return true;
+                }
+                crate::ui::text_input::TextInputOutcome::Ignored => {}
+            }
+        }
+        false
+    }
+
+    /// Freezes (or clears) a Before/After visual diff reference snapshot for `pane_id`.
+    pub fn toggle_pane_diff_baseline(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
+        if self.pane_diff_baselines.remove(&pane_id).is_some() {
+            self.show_toast("Referencia Diff quitada".to_owned(), cx);
+            return;
+        }
+        let baseline: Vec<String> = self
+            .snapshots
+            .get(&pane_id)
+            .map(|s| s.lines.iter().map(TermLine::plain_text).collect())
+            .unwrap_or_default();
+        self.pane_diff_baselines.insert(pane_id, baseline);
+        self.show_toast("Referencia Diff congelada (Antes / Después)".to_owned(), cx);
+    }
+
+    /// Toggles Live Split Diff across splits in the active tab.
+    pub fn toggle_split_diff(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return;
+        };
+        if tab.root.leaf_count() < 2 {
+            self.show_toast("Divide el panel (Ctrl+Shift+O) para Split Diff".to_owned(), cx);
+            return;
+        }
+        tab.split_diff = !tab.split_diff;
+        let enabled = tab.split_diff;
+        self.show_toast(
+            if enabled {
+                "Split Diff en vivo activado".to_owned()
+            } else {
+                "Split Diff desactivado".to_owned()
+            },
+            cx,
+        );
+    }
+
+    /// Smart Diff shortcut (`Ctrl+Shift+D`): toggles Live Split Diff when 2+ splits exist,
+    /// or Before/After Diff on the active pane otherwise.
+    pub fn toggle_diff_smart(&mut self, cx: &mut Context<Self>) {
+        if self
+            .tabs
+            .get(self.active_tab)
+            .is_some_and(|t| t.root.leaf_count() >= 2)
+        {
+            self.toggle_split_diff(cx);
+        } else if let Some(id) = self.active_pane_id() {
+            self.toggle_pane_diff_baseline(id, cx);
+        }
     }
 
     pub fn open_search(&mut self, cx: &mut Context<Self>) {
@@ -1412,6 +1529,10 @@ impl EddaApp {
         }
         self.pane_groups.remove(&pane_id);
         self.shared_panes.remove(&pane_id);
+        self.pane_diff_baselines.remove(&pane_id);
+        if self.live_filter.as_ref().is_some_and(|f| f.pane_id == pane_id) {
+            self.live_filter = None;
+        }
         self.panes.remove(&pane_id);
         self.snapshots.remove(&pane_id);
 
@@ -1438,6 +1559,7 @@ impl EddaApp {
                     root: new_root,
                     focused_pane: next_focus,
                     zoomed: old_tab.zoomed && has_splits,
+                    split_diff: old_tab.split_diff && has_splits,
                     is_working: old_tab.is_working,
                     needs_attention: old_tab.needs_attention,
                     custom_title: old_tab.custom_title,
@@ -1604,9 +1726,10 @@ impl EddaApp {
     }
 
     /// Publishes ready snapshots ONLY for panes currently visible in the active tab,
-    /// updates Agent Radar activity states (`is_working` / `needs_attention`), and expires toasts.
+    /// updates Agent Radar activity states (`is_working` / `needs_attention`), syncs OSC 52
+    /// clipboard payloads, fires optional long-command desktop notifications, and expires toasts.
     /// Returns `(published_any, still_pending_coalesce, radar_or_toast_active)`.
-    fn publish_ready_snapshots(&mut self) -> (bool, bool, bool) {
+    fn publish_ready_snapshots(&mut self, cx: &mut Context<Self>) -> (bool, bool, bool) {
         let mut published = false;
         let mut still_pending = false;
         let mut any_working = false;
@@ -1618,13 +1741,22 @@ impl EddaApp {
             published = true;
         }
 
+        let notify_threshold = self.config.terminal.notify_long_command_secs;
+        let mut pending_notifications: Vec<(String, u64)> = Vec::new();
+        let mut osc52_payload: Option<String> = None;
+
         for (tab_idx, tab) in self.tabs.iter_mut().enumerate() {
             let mut tab_working = false;
+            let was_attention = tab.needs_attention;
             let mut tab_attention = tab.needs_attention;
+            let mut max_work_secs = 0u64;
             let active_tab = self.active_tab;
             let panes = &self.panes;
             tab.root.for_each_leaf(&mut |pane_id| {
                 if let Some(session) = panes.get(&pane_id) {
+                    if let Some(clip) = session.take_osc52_clipboard() {
+                        osc52_payload = Some(clip);
+                    }
                     if session.take_bell() && tab_idx != active_tab {
                         tab_attention = true;
                     }
@@ -1636,6 +1768,8 @@ impl EddaApp {
                         PaneActivity::NeedsAttention => {
                             if tab_idx != active_tab {
                                 tab_attention = true;
+                                max_work_secs =
+                                    max_work_secs.max(session.last_work_duration_secs());
                             } else {
                                 session.acknowledge_attention();
                             }
@@ -1647,6 +1781,22 @@ impl EddaApp {
             if tab_idx == active_tab {
                 tab_attention = false;
             }
+            if !was_attention
+                && tab_attention
+                && notify_threshold > 0
+                && max_work_secs >= notify_threshold
+            {
+                let label = tab
+                    .custom_title
+                    .clone()
+                    .or_else(|| {
+                        self.snapshots
+                            .get(&tab.focused_pane)
+                            .map(|s| s.title.clone())
+                    })
+                    .unwrap_or_else(|| "Edda".to_owned());
+                pending_notifications.push((label, max_work_secs));
+            }
             if tab.is_working != tab_working || tab.needs_attention != tab_attention {
                 tab.is_working = tab_working;
                 tab.needs_attention = tab_attention;
@@ -1654,6 +1804,14 @@ impl EddaApp {
             }
         }
 
+        if let Some(clip) = osc52_payload {
+            cx.write_to_clipboard(ClipboardItem::new_string(clip));
+        }
+        for (label, secs) in pending_notifications {
+            send_desktop_notification("Edda", &format!("Pestaña «{label}» terminó ({secs}s)"));
+        }
+
+        let mut updated_panes = Vec::new();
         if let Some(tab) = self.tabs.get(self.active_tab) {
             let panes = &self.panes;
             let snapshots = &mut self.snapshots;
@@ -1661,6 +1819,7 @@ impl EddaApp {
                 if let Some(session) = panes.get(&id) {
                     if let Some(snap) = session.take_ready_snapshot() {
                         snapshots.insert(id, snap);
+                        updated_panes.push(id);
                         published = true;
                     } else if session.is_dirty() {
                         still_pending = true;
@@ -1673,6 +1832,21 @@ impl EddaApp {
                 tab.root.for_each_leaf(&mut publish_one);
             }
         }
+
+        if let Some(filter) = self.live_filter.as_mut()
+            && !filter.input.text.trim().is_empty()
+            && updated_panes.contains(&filter.pane_id)
+            && let Some(session) = self.panes.get(&filter.pane_id)
+        {
+            let max_rows = self
+                .snapshots
+                .get(&filter.pane_id)
+                .map_or(40, |s| s.lines.len().max(20));
+            let (lines, total) = session.filter_lines(&filter.input.text, max_rows);
+            filter.matched_lines = lines;
+            filter.total_lines = total;
+        }
+
         (published, still_pending, any_working || self.toast.is_some())
     }
 
@@ -2148,6 +2322,20 @@ impl EddaApp {
             }
         }
 
+        if matches_shortcut(event, &self.config.keybindings.live_filter) {
+            self.open_live_filter(cx);
+            return;
+        }
+
+        if matches_shortcut(event, &self.config.keybindings.toggle_diff) {
+            self.toggle_diff_smart(cx);
+            return;
+        }
+
+        if self.handle_live_filter_key(event, cx) {
+            return;
+        }
+
         if matches_shortcut(event, &self.config.keybindings.search) {
             self.open_search(cx);
             return;
@@ -2517,6 +2705,10 @@ impl Render for EddaApp {
             root = root.child(crate::ui::search_bar::render(search, t, cx));
         }
 
+        if let Some(filter) = &self.live_filter {
+            root = root.child(crate::ui::search_bar::render_live_filter(filter, t, cx));
+        }
+
         if let Some(palette) = &self.palette {
             root = root.child(crate::ui::palette::render(self, palette, t, cx));
         }
@@ -2689,6 +2881,29 @@ fn render_close_confirm(
         )
         .on_scroll(|_, _, cx| cx.stop_propagation())
         .child(dialog)
+}
+
+fn send_desktop_notification(title: &str, body: &str) {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("notify-send")
+            .args(["-a", "Edda", title, body])
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let script = format!(
+            "display notification {:?} with title {:?}",
+            body, title
+        );
+        let _ = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .spawn();
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (title, body);
+    }
 }
 
 fn shell_escape_path(path: &str) -> String {
@@ -2977,6 +3192,7 @@ mod tests {
             root: PaneNode::Leaf(PaneId(id)),
             focused_pane: PaneId(id),
             zoomed: false,
+            split_diff: false,
             is_working: false,
             needs_attention: false,
             custom_title: None,
