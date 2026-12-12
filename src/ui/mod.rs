@@ -5,6 +5,7 @@ pub mod history;
 pub mod mission_control;
 pub mod palette;
 pub mod search_bar;
+pub mod ssh;
 pub mod terminal_view;
 pub mod text_input;
 pub mod titlebar;

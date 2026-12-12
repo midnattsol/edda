@@ -26,6 +26,7 @@ use crate::ui::history::HistoryOverlayState;
 use crate::ui::mission_control::{MissionControlState, collect_mission_cards, render_mission_control};
 use crate::ui::palette::{PaletteState, execute_action};
 use crate::ui::search_bar::{LiveFilterState, SearchState};
+use crate::ui::ssh::{SshOverlayState, build_ssh_command, render_ssh_overlay};
 use crate::ui::text_input::{TextInput, TextInputOutcome};
 
 pub const TITLEBAR_HEIGHT: f32 = 36.0;
@@ -196,6 +197,8 @@ pub struct EddaApp {
     pub palette: Option<PaletteState>,
     pub diff_modal: Option<DiffModalState>,
     pub mission_control: Option<MissionControlState>,
+    pub ssh_overlay: Option<SshOverlayState>,
+    recent_ssh_hosts: Vec<String>,
     pub pending_close: Option<PendingClose>,
     tmux_gateways: HashMap<PaneId, TmuxGatewayState>,
     tmux_pane_map: HashMap<PaneId, (PaneId, u64)>,
@@ -287,6 +290,8 @@ impl EddaApp {
             palette: None,
             diff_modal: None,
             mission_control: None,
+            ssh_overlay: None,
+            recent_ssh_hosts: Vec::new(),
             pending_close: None,
             tmux_gateways: HashMap::new(),
             tmux_pane_map: HashMap::new(),
@@ -1502,6 +1507,48 @@ impl EddaApp {
         self.palette = None;
         self.diff_modal = None;
         self.mission_control = None;
+        self.ssh_overlay = None;
+    }
+
+    pub fn open_ssh_overlay(&mut self, cx: &mut Context<Self>) {
+        self.commit_rename(cx);
+        if self.ssh_overlay.is_some() {
+            self.ssh_overlay = None;
+        } else {
+            self.close_overlays();
+            self.ssh_overlay = Some(SshOverlayState::load(&self.recent_ssh_hosts));
+        }
+        cx.notify();
+    }
+
+    pub fn connect_ssh_target(
+        &mut self,
+        target: &str,
+        auto_tmux: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = target.trim();
+        if target.is_empty() {
+            return;
+        }
+        self.recent_ssh_hosts
+            .retain(|h| !h.eq_ignore_ascii_case(target));
+        self.recent_ssh_hosts.push(target.to_owned());
+        if self.recent_ssh_hosts.len() > 16 {
+            self.recent_ssh_hosts.remove(0);
+        }
+
+        let (prog, args) = build_ssh_command(target, auto_tmux);
+        let cwd = self.active_cwd();
+        self.close_overlays();
+        self.spawn_tab_with_command(&cwd, Some((&prog, &args)));
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            let short = target.split_whitespace().next().unwrap_or(target);
+            tab.custom_title = Some(format!("ssh:{short}"));
+        }
+        self.commit_layout_change(window, cx);
+        window.focus(&self.focus, cx);
     }
 
     pub fn toggle_mission_control(&mut self, cx: &mut Context<Self>) {
@@ -3247,6 +3294,73 @@ impl EddaApp {
         true
     }
 
+    fn handle_ssh_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.ssh_overlay.is_none() {
+            return false;
+        }
+        let key = event.keystroke.key.as_str();
+        if key == "escape" || matches_shortcut(event, &self.config.keybindings.ssh_connect) {
+            self.ssh_overlay = None;
+            window.focus(&self.focus, cx);
+            cx.notify();
+            return true;
+        }
+        if event.keystroke.modifiers.alt && key == "t" {
+            if let Some(ssh) = self.ssh_overlay.as_mut() {
+                ssh.auto_tmux = !ssh.auto_tmux;
+                cx.notify();
+            }
+            return true;
+        }
+        match key {
+            "up" => {
+                if let Some(ssh) = self.ssh_overlay.as_mut()
+                    && ssh.move_selection(-1)
+                {
+                    cx.notify();
+                }
+                return true;
+            }
+            "down" => {
+                if let Some(ssh) = self.ssh_overlay.as_mut()
+                    && ssh.move_selection(1)
+                {
+                    cx.notify();
+                }
+                return true;
+            }
+            "enter" => {
+                let resolved = self
+                    .ssh_overlay
+                    .as_ref()
+                    .and_then(|s| s.resolved_target().map(|t| (t, s.auto_tmux)));
+                if let Some((target, auto_tmux)) = resolved {
+                    self.connect_ssh_target(&target, auto_tmux, window, cx);
+                }
+                return true;
+            }
+            _ => {}
+        }
+        if let Some(ssh) = self.ssh_overlay.as_mut() {
+            match ssh.input.handle_key(event, cx) {
+                TextInputOutcome::TextChanged => {
+                    ssh.refilter();
+                    cx.notify();
+                }
+                TextInputOutcome::Updated => {
+                    cx.notify();
+                }
+                TextInputOutcome::Ignored => {}
+            }
+        }
+        true
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -3254,6 +3368,10 @@ impl EddaApp {
         cx: &mut Context<Self>,
     ) {
         if self.handle_mission_control_key(event, window, cx) {
+            return;
+        }
+
+        if self.handle_ssh_key(event, window, cx) {
             return;
         }
 
@@ -3324,6 +3442,11 @@ impl EddaApp {
 
         if matches_shortcut(event, &self.config.keybindings.mission_control) {
             self.toggle_mission_control(cx);
+            return;
+        }
+
+        if matches_shortcut(event, &self.config.keybindings.ssh_connect) {
+            self.open_ssh_overlay(cx);
             return;
         }
 
@@ -3783,6 +3906,10 @@ impl Render for EddaApp {
                 t,
                 cx,
             ));
+        }
+
+        if let Some(ssh) = &self.ssh_overlay {
+            root = root.child(render_ssh_overlay(ssh, t, cx));
         }
 
         if let Some(pending) = self.pending_close {

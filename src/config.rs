@@ -109,6 +109,7 @@ pub struct KeybindingsConfig {
     pub toggle_broadcast: String,
     pub jump_attention: String,
     pub mission_control: String,
+    pub ssh_connect: String,
     pub reload_config: String,
     pub cycle_theme: String,
 }
@@ -172,6 +173,7 @@ impl Default for KeybindingsConfig {
             toggle_broadcast: "ctrl+shift+b".to_owned(),
             jump_attention: "ctrl+shift+space".to_owned(),
             mission_control: "ctrl+shift+m".to_owned(),
+            ssh_connect: "ctrl+shift+s".to_owned(),
             reload_config: "ctrl+shift+,".to_owned(),
             cycle_theme: "ctrl+shift+l".to_owned(),
         }

@@ -47,6 +47,7 @@ pub enum PaletteAction {
     ToggleActiveGroupCollapsed,
     UngroupActiveTab,
     ToggleMissionControl,
+    OpenSshConnect,
     DetachTmux,
     SetTheme(usize),
 }
@@ -154,6 +155,11 @@ impl PaletteState {
                 "Mission Control (vista general en vivo)",
                 format_shortcut(&kb.mission_control),
                 PaletteAction::ToggleMissionControl,
+            ),
+            PaletteEntry::new(
+                "Conectar por SSH (ControlMaster / auto tmux -CC)",
+                format_shortcut(&kb.ssh_connect),
+                PaletteAction::OpenSshConnect,
             ),
             PaletteEntry::new(
                 "Desconectar sesión tmux -CC (detach)",
@@ -339,6 +345,9 @@ pub fn execute_action(
         }
         PaletteAction::ToggleMissionControl => {
             app.toggle_mission_control(cx);
+        }
+        PaletteAction::OpenSshConnect => {
+            app.open_ssh_overlay(cx);
         }
         PaletteAction::DetachTmux => {
             app.detach_active_tmux(cx);

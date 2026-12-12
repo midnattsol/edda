@@ -33,6 +33,27 @@ fn parse_cli_args() -> Result<LaunchArgs, i32> {
         if first == "mcp" {
             return Err(control::run_mcp_stdio(&raw_args[1..]));
         }
+        if first == "ssh" {
+            let mut auto_tmux = true;
+            let mut target_parts = Vec::new();
+            for arg in &raw_args[1..] {
+                if arg == "--plain" || arg == "--no-tmux" {
+                    auto_tmux = false;
+                } else {
+                    target_parts.push(arg.as_str());
+                }
+            }
+            if target_parts.is_empty() {
+                eprintln!("edda ssh: indica un destino (ej: edda ssh usuario@servidor)");
+                return Err(2);
+            }
+            let target = target_parts.join(" ");
+            let cmd = ui::ssh::build_ssh_command(&target, auto_tmux);
+            return Ok(LaunchArgs {
+                working_dir: None,
+                command: Some(cmd),
+            });
+        }
     }
 
     let mut args = raw_args.into_iter();
@@ -45,8 +66,9 @@ fn parse_cli_args() -> Result<LaunchArgs, i32> {
                     "Edda {} — fast Rust terminal manager (rio-vt + GPUI)\n\n\
                      USAGE:\n  \
                        edda [OPTIONS]\n  \
-                       edda ctl <COMMAND>        Control a running Edda window over local Unix socket\n  \
-                       edda mcp                  Run stdio MCP server for AI agents\n\n\
+                       edda ssh [--no-tmux] <TARGET>  Connect via SSH (ControlMaster + optional tmux -CC)\n  \
+                       edda ctl <COMMAND>             Control a running Edda window over local Unix socket\n  \
+                       edda mcp                       Run stdio MCP server for AI agents\n\n\
                      OPTIONS:\n  \
                        -w, --working-dir <DIR>   Start in the given working directory\n  \
                        -e, --command <CMD...>    Run command instead of default shell (must be last)\n  \
