@@ -13,7 +13,7 @@ const MAX_WINDOW_HEIGHT: f32 = 2160.0;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EddaConfig {
-    /// Theme preset: catppuccin-mocha, kanagawa-wave, tokyo-night, nord, rose-pine, vesper.
+    /// Theme preset: ghostty, catppuccin-mocha, kanagawa-wave, tokyo-night, nord, rose-pine, vesper.
     pub theme: String,
     pub font: FontConfig,
     pub window: WindowConfig,
@@ -299,6 +299,7 @@ impl EddaConfig {
         self.font.line_height =
             clamp_finite(self.font.line_height, 0.9, 2.0, def_font.line_height);
         self.terminal.scrollback_lines = self.terminal.scrollback_lines.clamp(100, 100_000);
+        self.terminal.notify_long_command_secs = self.terminal.notify_long_command_secs.min(86_400);
         self.window.padding_x = clamp_finite(self.window.padding_x, 0.0, 64.0, def_win.padding_x);
         self.window.padding_y = clamp_finite(self.window.padding_y, 0.0, 64.0, def_win.padding_y);
         self.window.width = clamp_finite(
@@ -489,8 +490,20 @@ mod tests {
         let mut nan_cfg = EddaConfig::default();
         nan_cfg.font.size = f32::NAN;
         nan_cfg.window.width = f32::INFINITY;
+        nan_cfg.terminal.scrollback_lines = 10;
+        nan_cfg.terminal.notify_long_command_secs = 999_999;
         nan_cfg.clamp();
         assert_eq!(nan_cfg.font.size, FontConfig::default().size);
         assert_eq!(nan_cfg.window.width, WindowConfig::default().width);
+        assert_eq!(nan_cfg.terminal.scrollback_lines, 100);
+        assert_eq!(nan_cfg.terminal.notify_long_command_secs, 86_400);
+
+        // Security defaults: control IPC disabled, shared-only scopes, notifications off.
+        let def = EddaConfig::default();
+        assert!(!def.control.enabled);
+        assert!(def.control.allow_spawn);
+        assert_eq!(def.control.allow_read, ControlScope::Shared);
+        assert_eq!(def.control.allow_send, ControlScope::Shared);
+        assert_eq!(def.terminal.notify_long_command_secs, 0);
     }
 }

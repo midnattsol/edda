@@ -76,7 +76,7 @@ impl PaletteEntry {
 
 impl PaletteState {
     pub fn new(kb: &KeybindingsConfig) -> Self {
-        let mut entries = Vec::with_capacity(19 + THEMES.len());
+        let mut entries = Vec::with_capacity(22 + THEMES.len());
         entries.extend([
             PaletteEntry::new(
                 "Nueva pestaña",

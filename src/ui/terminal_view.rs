@@ -251,12 +251,16 @@ fn render_terminal_pane(
                     ))),
             );
         } else {
-            for line in &filter.matched_lines {
+            let viewport_rows = snap.map_or(40, |s| s.lines.len().max(1));
+            let query_lower = filter.input.text.trim().to_lowercase();
+            let mut row_matches = Vec::new();
+            for line in filter.visible_slice(viewport_rows) {
+                find_line_query_matches(line, &query_lower, &mut row_matches);
                 lines_col = lines_col.child(render_term_line(
                     line,
                     None,
                     None,
-                    &[],
+                    &row_matches,
                     None,
                     line_h,
                     t,
@@ -307,21 +311,18 @@ fn render_terminal_pane(
             );
 
             let diff_tint = if let Some(base) = diff_baseline {
-                let cur_plain = line.plain_text();
                 let prev_plain = base.get(row_idx).map(String::as_str).unwrap_or("");
-                if cur_plain != prev_plain && (!cur_plain.is_empty() || !prev_plain.is_empty()) {
+                if !term_line_eq_str(line, prev_plain) {
                     Some(diff_green)
                 } else {
                     None
                 }
             } else if let Some(ref_snap) = split_diff_ref_snap {
-                let cur_plain = line.plain_text();
-                let ref_plain = ref_snap
-                    .lines
-                    .get(row_idx)
-                    .map(TermLine::plain_text)
-                    .unwrap_or_default();
-                if cur_plain != ref_plain && (!cur_plain.is_empty() || !ref_plain.is_empty()) {
+                let differs = match ref_snap.lines.get(row_idx) {
+                    Some(ref_line) => !term_line_eq_line(line, ref_line),
+                    None => !term_line_eq_str(line, ""),
+                };
+                if differs {
                     Some(diff_amber)
                 } else {
                     None
@@ -381,6 +382,14 @@ fn render_terminal_pane(
             cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                 this.context_menu = None;
                 this.focus_pane(pane_id, window, cx);
+                if this
+                    .live_filter
+                    .as_ref()
+                    .is_some_and(|f| f.pane_id == pane_id && !f.input.text.trim().is_empty())
+                {
+                    cx.notify();
+                    return;
+                }
                 if let Some((row, col)) = this.point_to_cell(pane_id, event.position) {
                     // Ctrl + Left-click opens URL / OSC 8 hyperlink
                     if event.modifiers.control
@@ -468,6 +477,22 @@ fn render_terminal_pane(
             if event.modifiers.control && !event.modifiers.alt && !event.modifiers.platform {
                 let step = if delta_lines > 0 { 1.0 } else { -1.0 };
                 this.adjust_font_size(step, window, cx);
+                return;
+            }
+            if this
+                .live_filter
+                .as_ref()
+                .is_some_and(|f| f.pane_id == pane_id && !f.input.text.trim().is_empty())
+            {
+                let viewport_rows = this
+                    .snapshots
+                    .get(&pane_id)
+                    .map_or(40, |s| s.lines.len().max(1));
+                if let Some(filter) = this.live_filter.as_mut()
+                    && filter.scroll(delta_lines as isize, viewport_rows)
+                {
+                    cx.notify();
+                }
                 return;
             }
             if let Some(session) = this.panes.get(&pane_id) {
@@ -599,7 +624,9 @@ fn render_terminal_pane(
         pane = pane.child(badges);
     }
 
-    if let Some(snap) = snap {
+    if active_live_filter.is_none()
+        && let Some(snap) = snap
+    {
         let cell_w = app.cell_width_px();
         let pad_x = app.config.window.padding_x;
         let pad_y = app.config.window.padding_y;
@@ -859,4 +886,160 @@ fn render_term_line(
         .overflow_hidden()
         .text_color(t.fg_hsla())
         .child(StyledText::new(text).with_highlights(highlights))
+}
+
+/// Zero-allocation check whether `line`'s concatenated plain text equals `other`.
+fn term_line_eq_str(line: &TermLine, other: &str) -> bool {
+    let mut rest = other;
+    for span in &line.spans {
+        let Some(next) = rest.strip_prefix(span.text.as_str()) else {
+            return false;
+        };
+        rest = next;
+    }
+    rest.is_empty()
+}
+
+/// Zero-allocation check whether two `TermLine`s have identical plain text regardless of span splits.
+fn term_line_eq_line(a: &TermLine, b: &TermLine) -> bool {
+    let mut ai = 0usize;
+    let mut bi = 0usize;
+    let mut a_rem: &[u8] = &[];
+    let mut b_rem: &[u8] = &[];
+    loop {
+        while a_rem.is_empty() && ai < a.spans.len() {
+            a_rem = a.spans[ai].text.as_bytes();
+            ai += 1;
+        }
+        while b_rem.is_empty() && bi < b.spans.len() {
+            b_rem = b.spans[bi].text.as_bytes();
+            bi += 1;
+        }
+        if a_rem.is_empty() && b_rem.is_empty() {
+            return true;
+        }
+        if a_rem.is_empty() || b_rem.is_empty() {
+            return false;
+        }
+        let n = a_rem.len().min(b_rem.len());
+        if a_rem[..n] != b_rem[..n] {
+            return false;
+        }
+        a_rem = &a_rem[n..];
+        b_rem = &b_rem[n..];
+    }
+}
+
+/// Finds all case-insensitive occurrences of `query_lower` in `line` and writes their display-column
+/// ranges into `out` (reusing the buffer across visible Live Filter rows).
+fn find_line_query_matches(line: &TermLine, query_lower: &str, out: &mut Vec<SearchMatch>) {
+    out.clear();
+    if query_lower.is_empty() || line.spans.is_empty() {
+        return;
+    }
+
+    let cap: usize = line.spans.iter().map(|s| s.text.len()).sum();
+    let mut lower = String::with_capacity(cap);
+    let mut byte_to_col: Vec<(usize, usize, usize)> = Vec::with_capacity(cap);
+    let mut col = 0usize;
+
+    for span in &line.spans {
+        for ch in span.text.chars() {
+            let w = ch.width().unwrap_or(1);
+            let start_b = lower.len();
+            if ch.is_ascii() {
+                lower.push(ch.to_ascii_lowercase());
+            } else {
+                for lc in ch.to_lowercase() {
+                    lower.push(lc);
+                }
+            }
+            byte_to_col.push((start_b, col, col + w));
+            col += w;
+        }
+    }
+
+    let mut search_from = 0usize;
+    while search_from < lower.len() {
+        let Some(rel) = lower[search_from..].find(query_lower) else {
+            break;
+        };
+        let match_start_b = search_from + rel;
+        let match_end_b = match_start_b + query_lower.len();
+
+        let start_idx = byte_to_col
+            .partition_point(|&(b, _, _)| b < match_start_b)
+            .min(byte_to_col.len().saturating_sub(1));
+        let end_idx = byte_to_col
+            .partition_point(|&(b, _, _)| b < match_end_b)
+            .saturating_sub(1);
+        let start_col = byte_to_col[start_idx].1;
+        let end_col = byte_to_col[end_idx].2;
+        if start_col < end_col {
+            out.push(SearchMatch {
+                abs_row: 0,
+                start_col,
+                end_col,
+            });
+        }
+        search_from = match_end_b;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pty::TermSpan;
+    use crate::theme::TermColor;
+
+    fn line_from_parts(parts: &[&str]) -> TermLine {
+        TermLine {
+            spans: parts
+                .iter()
+                .map(|s| TermSpan {
+                    text: (*s).to_owned(),
+                    fg: TermColor::DefaultFg,
+                    bg: None,
+                    bold: false,
+                    italic: false,
+                    underline: false,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn zero_alloc_term_line_comparisons() {
+        let a = line_from_parts(&["foo", "", "bar"]);
+        let b = line_from_parts(&["fo", "ob", "ar"]);
+        let c = line_from_parts(&["foo", "baz"]);
+        let empty = line_from_parts(&[]);
+
+        assert!(term_line_eq_str(&a, "foobar"));
+        assert!(!term_line_eq_str(&a, "foo"));
+        assert!(!term_line_eq_str(&a, "foobar!"));
+        assert!(term_line_eq_str(&empty, ""));
+        assert!(!term_line_eq_str(&empty, "x"));
+
+        assert!(term_line_eq_line(&a, &b));
+        assert!(!term_line_eq_line(&a, &c));
+        assert!(term_line_eq_line(&empty, &line_from_parts(&[""])));
+        assert!(!term_line_eq_line(&empty, &a));
+    }
+
+    #[test]
+    fn live_filter_query_matches_across_spans_and_unicode() {
+        let line = line_from_parts(&["ERR", "OR: failed ", "error"]);
+        let mut out = Vec::new();
+        find_line_query_matches(&line, "error", &mut out);
+        assert_eq!(out.len(), 2);
+        assert_eq!((out[0].start_col, out[0].end_col), (0, 5));
+        assert_eq!((out[1].start_col, out[1].end_col), (14, 19));
+
+        // CJK wide char (width 2) before match
+        let wide = line_from_parts(&["中", "Test"]);
+        find_line_query_matches(&wide, "test", &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].start_col, out[0].end_col), (2, 6));
+    }
 }

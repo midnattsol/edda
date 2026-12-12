@@ -28,6 +28,7 @@ use crate::ui::text_input::{TextInput, TextInputOutcome};
 pub const TITLEBAR_HEIGHT: f32 = 36.0;
 const TITLEBAR_DRAG_SLOP: f32 = 4.0;
 const COALESCE_TICK_MS: u64 = 4;
+const LIVE_FILTER_MAX_LINES: usize = 400;
 
 pub type TabGroupId = u64;
 
@@ -211,22 +212,7 @@ impl EddaApp {
         };
 
         if app.config.control.enabled {
-            let (ctrl_tx, ctrl_rx) = async_channel::bounded::<PendingControlRequest>(32);
-            match ControlServer::start(ctrl_tx) {
-                Ok(server) => {
-                    app.control_server = Some(server);
-                    cx.spawn(async move |this, cx| {
-                        while let Ok(pending) = ctrl_rx.recv().await {
-                            let resp = this
-                                .update(cx, |app, cx| app.handle_control_request(pending.request, cx))
-                                .unwrap_or_else(|_| ControlResponse::err("edda window closed"));
-                            let _ = pending.reply.send(resp);
-                        }
-                    })
-                    .detach();
-                }
-                Err(err) => eprintln!("edda: control server disabled: {err}"),
-            }
+            app.start_control_server(cx);
         }
 
         let start_dir = launch
@@ -940,6 +926,9 @@ impl EddaApp {
 
     pub fn focus_pane(&mut self, pane_id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_rename(cx);
+        if self.live_filter.as_ref().is_some_and(|f| f.pane_id != pane_id) {
+            self.live_filter = None;
+        }
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             tab.focused_pane = pane_id;
         }
@@ -983,6 +972,14 @@ impl EddaApp {
             } else {
                 tab.zoomed = false;
             }
+            if tab.zoomed
+                && self
+                    .live_filter
+                    .as_ref()
+                    .is_some_and(|f| f.pane_id != tab.focused_pane)
+            {
+                self.live_filter = None;
+            }
         }
         self.commit_layout_change(window, cx);
     }
@@ -1025,6 +1022,28 @@ impl EddaApp {
         } else {
             self.shared_panes.insert(pane_id);
             self.show_toast("Panel compartido con agentes (MCP)".to_owned(), cx);
+        }
+    }
+
+    fn start_control_server(&mut self, cx: &mut Context<Self>) {
+        if self.control_server.is_some() {
+            return;
+        }
+        let (ctrl_tx, ctrl_rx) = async_channel::bounded::<PendingControlRequest>(32);
+        match ControlServer::start(ctrl_tx) {
+            Ok(server) => {
+                self.control_server = Some(server);
+                cx.spawn(async move |this, cx| {
+                    while let Ok(pending) = ctrl_rx.recv().await {
+                        let resp = this
+                            .update(cx, |app, cx| app.handle_control_request(pending.request, cx))
+                            .unwrap_or_else(|_| ControlResponse::err("edda window closed"));
+                        let _ = pending.reply.send(resp);
+                    }
+                })
+                .detach();
+            }
+            Err(err) => eprintln!("edda: control server disabled: {err}"),
         }
     }
 
@@ -1164,6 +1183,9 @@ impl EddaApp {
                 if share {
                     self.shared_panes.insert(pane_id);
                 }
+                let group = group
+                    .map(|name| name.trim().to_owned())
+                    .filter(|name| !name.is_empty());
                 let group_id = group.map(|name| {
                     if let Some(existing) = self.tab_groups.iter().find(|g| g.name == name) {
                         existing.id
@@ -1205,6 +1227,9 @@ impl EddaApp {
                     },
                 );
                 self.active_tab = insert_at;
+                self.selection = None;
+                self.close_overlays();
+                self.commit_rename(cx);
                 if let Some(cmd_str) = cmd
                     && !cmd_str.trim().is_empty()
                     && let Some(session) = self.panes.get(&pane_id)
@@ -1255,11 +1280,23 @@ impl EddaApp {
                 if share {
                     self.shared_panes.insert(new_pane);
                 }
-                if let Some(tab) = self.tabs.get_mut(tab_idx)
-                    && tab.root.split(target, split_axis, split_id, new_pane)
-                {
-                    tab.focused_pane = new_pane;
-                    tab.zoomed = false;
+                let split_ok = self
+                    .tabs
+                    .get_mut(tab_idx)
+                    .is_some_and(|tab| {
+                        if tab.root.split(target, split_axis, split_id, new_pane) {
+                            tab.focused_pane = new_pane;
+                            tab.zoomed = false;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                if !split_ok {
+                    self.panes.remove(&new_pane);
+                    self.snapshots.remove(&new_pane);
+                    self.shared_panes.remove(&new_pane);
+                    return ControlResponse::err(format!("failed to split pane {}", target.0));
                 }
                 if let Some(cmd_str) = cmd
                     && !cmd_str.trim().is_empty()
@@ -1354,16 +1391,13 @@ impl EddaApp {
 
     pub fn refresh_live_filter(&mut self, cx: &mut Context<Self>) {
         if let Some(state) = self.live_filter.as_mut() {
+            state.scroll_offset = 0;
             let q = state.input.text.trim();
             if q.is_empty() {
                 state.matched_lines.clear();
                 state.total_lines = 0;
             } else if let Some(session) = self.panes.get(&state.pane_id) {
-                let max_rows = self
-                    .snapshots
-                    .get(&state.pane_id)
-                    .map_or(40, |s| s.lines.len().max(20));
-                let (lines, total) = session.filter_lines(q, max_rows);
+                let (lines, total) = session.filter_lines(q, LIVE_FILTER_MAX_LINES);
                 state.matched_lines = lines;
                 state.total_lines = total;
             }
@@ -1375,22 +1409,38 @@ impl EddaApp {
         if self.live_filter.is_none() {
             return false;
         }
-        if event.keystroke.key == "escape" {
-            self.live_filter = None;
-            cx.notify();
-            return true;
+        match event.keystroke.key.as_str() {
+            "escape" => {
+                self.live_filter = None;
+                cx.notify();
+                return true;
+            }
+            "pageup" | "pagedown" => {
+                let delta: isize = if event.keystroke.key == "pageup" { 10 } else { -10 };
+                let pane_id = self.live_filter.as_ref().map(|f| f.pane_id);
+                let viewport_rows = pane_id
+                    .and_then(|id| self.snapshots.get(&id))
+                    .map_or(40, |s| s.lines.len().max(1));
+                if let Some(state) = self.live_filter.as_mut()
+                    && state.scroll(delta, viewport_rows)
+                {
+                    cx.notify();
+                }
+                return true;
+            }
+            _ => {}
         }
         if let Some(state) = self.live_filter.as_mut() {
             match state.input.handle_key(event, cx) {
-                crate::ui::text_input::TextInputOutcome::TextChanged => {
+                TextInputOutcome::TextChanged => {
                     self.refresh_live_filter(cx);
                     return true;
                 }
-                crate::ui::text_input::TextInputOutcome::Updated => {
+                TextInputOutcome::Updated => {
                     cx.notify();
                     return true;
                 }
-                crate::ui::text_input::TextInputOutcome::Ignored => {}
+                TextInputOutcome::Ignored => {}
             }
         }
         false
@@ -1420,6 +1470,10 @@ impl EddaApp {
             self.show_toast("Divide el panel (Ctrl+Shift+O) para Split Diff".to_owned(), cx);
             return;
         }
+        if tab.zoomed {
+            self.show_toast("Restaura los splits para usar Split Diff".to_owned(), cx);
+            return;
+        }
         tab.split_diff = !tab.split_diff;
         let enabled = tab.split_diff;
         self.show_toast(
@@ -1432,13 +1486,13 @@ impl EddaApp {
         );
     }
 
-    /// Smart Diff shortcut (`Ctrl+Shift+D`): toggles Live Split Diff when 2+ splits exist,
+    /// Smart Diff shortcut (`Ctrl+Shift+D`): toggles Live Split Diff when 2+ unzoomed splits exist,
     /// or Before/After Diff on the active pane otherwise.
     pub fn toggle_diff_smart(&mut self, cx: &mut Context<Self>) {
         if self
             .tabs
             .get(self.active_tab)
-            .is_some_and(|t| t.root.leaf_count() >= 2)
+            .is_some_and(|t| t.root.leaf_count() >= 2 && !t.zoomed)
         {
             self.toggle_split_diff(cx);
         } else if let Some(id) = self.active_pane_id() {
@@ -1660,7 +1714,13 @@ impl EddaApp {
         self.theme_idx = Theme::index_by_name(&cfg.theme);
         self.font_family = cfg.font.family.clone().into();
         self.font_size = cfg.font.size;
+        let control_enabled = cfg.control.enabled;
         self.config = cfg;
+        if control_enabled {
+            self.start_control_server(cx);
+        } else {
+            self.control_server = None;
+        }
         self.update_cell_width(cx);
         self.commit_layout_change(window, cx);
     }
@@ -1684,6 +1744,9 @@ impl EddaApp {
             && let Some(next) = tab.root.navigate(tab.focused_pane, dir)
         {
             tab.focused_pane = next;
+            if self.live_filter.as_ref().is_some_and(|f| f.pane_id != next) {
+                self.live_filter = None;
+            }
         }
     }
 
@@ -1811,7 +1874,12 @@ impl EddaApp {
             send_desktop_notification("Edda", &format!("Pestaña «{label}» terminó ({secs}s)"));
         }
 
-        let mut updated_panes = Vec::new();
+        let filter_pane_id = self
+            .live_filter
+            .as_ref()
+            .filter(|f| !f.input.text.trim().is_empty())
+            .map(|f| f.pane_id);
+        let mut filter_pane_updated = false;
         if let Some(tab) = self.tabs.get(self.active_tab) {
             let panes = &self.panes;
             let snapshots = &mut self.snapshots;
@@ -1819,7 +1887,9 @@ impl EddaApp {
                 if let Some(session) = panes.get(&id) {
                     if let Some(snap) = session.take_ready_snapshot() {
                         snapshots.insert(id, snap);
-                        updated_panes.push(id);
+                        if filter_pane_id == Some(id) {
+                            filter_pane_updated = true;
+                        }
                         published = true;
                     } else if session.is_dirty() {
                         still_pending = true;
@@ -1833,18 +1903,19 @@ impl EddaApp {
             }
         }
 
-        if let Some(filter) = self.live_filter.as_mut()
-            && !filter.input.text.trim().is_empty()
-            && updated_panes.contains(&filter.pane_id)
+        if filter_pane_updated
+            && let Some(filter) = self.live_filter.as_mut()
             && let Some(session) = self.panes.get(&filter.pane_id)
         {
-            let max_rows = self
-                .snapshots
-                .get(&filter.pane_id)
-                .map_or(40, |s| s.lines.len().max(20));
-            let (lines, total) = session.filter_lines(&filter.input.text, max_rows);
+            let (lines, total) = session.filter_lines(&filter.input.text, LIVE_FILTER_MAX_LINES);
             filter.matched_lines = lines;
             filter.total_lines = total;
+            let viewport_rows = self
+                .snapshots
+                .get(&filter.pane_id)
+                .map_or(40, |s| s.lines.len().max(1));
+            let max_offset = filter.matched_lines.len().saturating_sub(viewport_rows);
+            filter.scroll_offset = filter.scroll_offset.min(max_offset);
         }
 
         (published, still_pending, any_working || self.toast.is_some())

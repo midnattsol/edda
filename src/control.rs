@@ -6,11 +6,12 @@
 //! - Pane access is opt-in per pane (`allow_read = "shared"`, `allow_send = "shared"`).
 //! - `edda mcp` ALWAYS forces Secret Shield redaction on pane reads.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -18,6 +19,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CONCURRENT_CLIENTS: usize = 16;
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,16 +94,55 @@ pub struct PendingControlRequest {
 pub struct ControlServer {
     pub socket_path: PathBuf,
     symlink_path: Option<PathBuf>,
+    shutdown: Arc<AtomicBool>,
 }
 
 impl Drop for ControlServer {
     fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        // Wake the blocking `accept()` call so the listener thread exits promptly.
+        let _ = UnixStream::connect(&self.socket_path);
         let _ = std::fs::remove_file(&self.socket_path);
         if let Some(link) = &self.symlink_path
             && std::fs::read_link(link).ok().as_ref() == Some(&self.socket_path)
         {
             let _ = std::fs::remove_file(link);
         }
+    }
+}
+
+struct ActiveClientGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveClientGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+enum BoundedRead {
+    Eof,
+    Line(String),
+    TooLarge,
+}
+
+fn read_bounded_line<R: Read>(reader: R, max_bytes: usize) -> std::io::Result<BoundedRead> {
+    let mut limited = BufReader::new(reader.take((max_bytes + 1) as u64));
+    let mut line = String::new();
+    let n = limited.read_line(&mut line)?;
+    if n == 0 {
+        return Ok(BoundedRead::Eof);
+    }
+    if line.len() > max_bytes {
+        return Ok(BoundedRead::TooLarge);
+    }
+    Ok(BoundedRead::Line(line))
+}
+
+fn write_response(mut stream: &UnixStream, resp: &ControlResponse) {
+    if let Ok(mut encoded) = serde_json::to_string(resp) {
+        encoded.push('\n');
+        let _ = stream.write_all(encoded.as_bytes());
+        let _ = stream.flush();
     }
 }
 
@@ -121,54 +163,118 @@ pub fn default_socket_path() -> PathBuf {
 impl ControlServer {
     /// Starts the Unix domain socket listener on a lightweight blocking thread (0% CPU when idle).
     pub fn start(tx: async_channel::Sender<PendingControlRequest>) -> Result<Self, String> {
-        let dir = runtime_dir();
+        Self::start_in_dir(&runtime_dir(), tx)
+    }
+
+    fn start_in_dir(
+        dir: &Path,
+        tx: async_channel::Sender<PendingControlRequest>,
+    ) -> Result<Self, String> {
+        static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(0);
         let pid = std::process::id();
-        let socket_path = dir.join(format!("edda-{pid}.sock"));
+        let seq = NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed);
+        let socket_path = if seq == 0 {
+            dir.join(format!("edda-{pid}.sock"))
+        } else {
+            dir.join(format!("edda-{pid}-{seq}.sock"))
+        };
         let _ = std::fs::remove_file(&socket_path);
 
         let listener = UnixListener::bind(&socket_path)
             .map_err(|e| format!("failed to bind {}: {e}", socket_path.display()))?;
 
-        // Restrict socket strictly to the current user (0600).
-        let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
+        // Restrict socket strictly to the current user (0600); fail closed if chmod fails.
+        if let Err(e) =
+            std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
+        {
+            let _ = std::fs::remove_file(&socket_path);
+            return Err(format!(
+                "failed to set 0600 permissions on {}: {e}",
+                socket_path.display()
+            ));
+        }
 
+        // Atomically replace `edda.sock` via a temporary symlink + rename so clients never see ENOENT.
         let symlink_path = dir.join("edda.sock");
-        let _ = std::fs::remove_file(&symlink_path);
-        let symlink_ok = std::os::unix::fs::symlink(&socket_path, &symlink_path).is_ok();
+        let tmp_link = dir.join(format!("edda-{pid}-{seq}.sock.tmp"));
+        let _ = std::fs::remove_file(&tmp_link);
+        let symlink_ok = std::os::unix::fs::symlink(&socket_path, &tmp_link)
+            .and_then(|()| std::fs::rename(&tmp_link, &symlink_path))
+            .is_ok();
+        if !symlink_ok {
+            let _ = std::fs::remove_file(&tmp_link);
+        }
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_bg = Arc::clone(&shutdown);
+        let active_clients = Arc::new(AtomicUsize::new(0));
 
         thread::Builder::new()
             .name("edda-control".into())
             .spawn(move || {
                 for incoming in listener.incoming() {
-                    let Ok(stream) = incoming else {
+                    if shutdown_bg.load(Ordering::Acquire) || tx.is_closed() {
                         break;
+                    }
+                    let stream = match incoming {
+                        Ok(s) => s,
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            if shutdown_bg.load(Ordering::Acquire) || tx.is_closed() {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(20));
+                            continue;
+                        }
                     };
-                    let tx = tx.clone();
-                    handle_connection(stream, &tx);
+                    if shutdown_bg.load(Ordering::Acquire) || tx.is_closed() {
+                        break;
+                    }
+                    if active_clients.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_CLIENTS {
+                        active_clients.fetch_sub(1, Ordering::AcqRel);
+                        let _ = stream.set_write_timeout(Some(CLIENT_TIMEOUT));
+                        write_response(
+                            &stream,
+                            &ControlResponse::err("too many concurrent control clients"),
+                        );
+                        continue;
+                    }
+                    let tx_client = tx.clone();
+                    let guard = ActiveClientGuard(Arc::clone(&active_clients));
+                    let _ = thread::Builder::new()
+                        .name("edda-ctl-client".into())
+                        .spawn(move || {
+                            let _guard = guard;
+                            handle_connection(stream, &tx_client);
+                        });
                 }
             })
-            .map_err(|e| format!("failed to spawn control thread: {e}"))?;
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&socket_path);
+                if symlink_ok
+                    && std::fs::read_link(&symlink_path).ok().as_ref() == Some(&socket_path)
+                {
+                    let _ = std::fs::remove_file(&symlink_path);
+                }
+                format!("failed to spawn control thread: {e}")
+            })?;
 
         Ok(Self {
             socket_path,
             symlink_path: symlink_ok.then_some(symlink_path),
+            shutdown,
         })
     }
 }
 
-fn handle_connection(mut stream: UnixStream, tx: &async_channel::Sender<PendingControlRequest>) {
+fn handle_connection(stream: UnixStream, tx: &async_channel::Sender<PendingControlRequest>) {
     let _ = stream.set_read_timeout(Some(CLIENT_TIMEOUT));
     let _ = stream.set_write_timeout(Some(CLIENT_TIMEOUT));
 
-    let mut line = String::new();
-    let read_res = {
-        let mut reader = BufReader::new(&stream);
-        reader.read_line(&mut line)
-    };
-    let resp = match read_res {
-        Ok(0) => return,
-        Ok(n) if n > MAX_REQUEST_BYTES => ControlResponse::err("request too large"),
-        Ok(_) => match serde_json::from_str::<ControlRequest>(line.trim()) {
+    let resp = match read_bounded_line(&stream, MAX_REQUEST_BYTES) {
+        Ok(BoundedRead::Eof) => return,
+        Ok(BoundedRead::TooLarge) => ControlResponse::err("request too large"),
+        Ok(BoundedRead::Line(line)) => match serde_json::from_str::<ControlRequest>(line.trim()) {
             Ok(request) => {
                 let (reply_tx, reply_rx) = mpsc::sync_channel(1);
                 if tx
@@ -190,11 +296,7 @@ fn handle_connection(mut stream: UnixStream, tx: &async_channel::Sender<PendingC
         Err(err) => ControlResponse::err(format!("read error: {err}")),
     };
 
-    if let Ok(mut encoded) = serde_json::to_string(&resp) {
-        encoded.push('\n');
-        let _ = stream.write_all(encoded.as_bytes());
-        let _ = stream.flush();
-    }
+    write_response(&stream, &resp);
 }
 
 /// Sends a single `ControlRequest` to a running Edda instance over its Unix socket.
@@ -216,10 +318,13 @@ pub fn send_request(socket: &Path, req: &ControlRequest) -> Result<ControlRespon
         .map_err(|e| format!("write error: {e}"))?;
     stream.flush().map_err(|e| format!("flush error: {e}"))?;
 
-    let mut line = String::new();
-    BufReader::new(&stream)
-        .read_line(&mut line)
-        .map_err(|e| format!("read error: {e}"))?;
+    let line = match read_bounded_line(&stream, MAX_RESPONSE_BYTES)
+        .map_err(|e| format!("read error: {e}"))?
+    {
+        BoundedRead::Eof => return Err("empty response from edda".to_owned()),
+        BoundedRead::TooLarge => return Err("response from edda exceeded size limit".to_owned()),
+        BoundedRead::Line(line) => line,
+    };
     serde_json::from_str::<ControlResponse>(line.trim())
         .map_err(|e| format!("invalid response from edda: {e}"))
 }
@@ -232,8 +337,12 @@ pub fn run_ctl_cli(args: &[String]) -> i32 {
     let mut socket = default_socket_path();
     let mut idx = 0usize;
     while idx < args.len() {
-        if args[idx] == "--socket" && idx + 1 < args.len() {
-            socket = PathBuf::from(&args[idx + 1]);
+        if args[idx] == "--socket" {
+            let Some(path) = args.get(idx + 1) else {
+                eprintln!("edda ctl: --socket requires a path");
+                return 2;
+            };
+            socket = PathBuf::from(path);
             idx += 2;
         } else {
             break;
@@ -285,9 +394,37 @@ fn env_pane_id() -> Option<u64> {
     std::env::var("EDDA_PANE_ID").ok()?.parse::<u64>().ok()
 }
 
+fn unescape_ctl_send(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn parse_ctl_request(sub: &str, args: &[String]) -> Result<ControlRequest, String> {
     match sub {
-        "list" => Ok(ControlRequest::List),
+        "list" => {
+            if let Some(extra) = args.first() {
+                return Err(format!("unexpected argument for list: {extra}"));
+            }
+            Ok(ControlRequest::List)
+        }
         "read" => {
             let mut pane_id = env_pane_id();
             let mut lines = 120usize;
@@ -324,7 +461,7 @@ fn parse_ctl_request(sub: &str, args: &[String]) -> Result<ControlRequest, Strin
                 return Err("usage: edda ctl send <pane_id> <text>".to_owned());
             }
             let pane_id = args[0].parse().map_err(|_| "invalid pane_id")?;
-            let text = args[1..].join(" ").replace("\\n", "\n").replace("\\r", "\r");
+            let text = unescape_ctl_send(&args[1..].join(" "));
             Ok(ControlRequest::Send { pane_id, text })
         }
         "tab" => {
@@ -341,7 +478,11 @@ fn parse_ctl_request(sub: &str, args: &[String]) -> Result<ControlRequest, Strin
                     }
                     "--color" => {
                         let val = args.get(i + 1).ok_or("--color requires 0..5")?;
-                        color = Some(val.parse().map_err(|_| "invalid --color")?);
+                        let parsed: u8 = val.parse().map_err(|_| "invalid --color")?;
+                        if parsed > 5 {
+                            return Err("--color must be between 0 and 5".to_owned());
+                        }
+                        color = Some(parsed);
                         i += 2;
                     }
                     "--cwd" => {
@@ -408,8 +549,9 @@ fn parse_ctl_request(sub: &str, args: &[String]) -> Result<ControlRequest, Strin
             let mut msg_parts = Vec::new();
             let mut i = 0;
             while i < args.len() {
-                if args[i] == "--pane" && i + 1 < args.len() {
-                    pane_id = Some(args[i + 1].parse().map_err(|_| "invalid --pane id")?);
+                if args[i] == "--pane" {
+                    let val = args.get(i + 1).ok_or("--pane requires an id")?;
+                    pane_id = Some(val.parse().map_err(|_| "invalid --pane id")?);
                     i += 2;
                 } else {
                     msg_parts.push(args[i].as_str());
@@ -450,8 +592,12 @@ pub fn run_mcp_stdio(args: &[String]) -> i32 {
     let mut socket = default_socket_path();
     let mut i = 0;
     while i < args.len() {
-        if args[i] == "--socket" && i + 1 < args.len() {
-            socket = PathBuf::from(&args[i + 1]);
+        if args[i] == "--socket" {
+            let Some(path) = args.get(i + 1) else {
+                eprintln!("edda mcp: --socket requires a path");
+                return 2;
+            };
+            socket = PathBuf::from(path);
             i += 2;
         } else {
             i += 1;
@@ -607,67 +753,92 @@ fn mcp_tool_schemas() -> Value {
     ])
 }
 
-fn execute_mcp_tool(name: &str, args: &Value, socket: &Path) -> Value {
-    let req = match name {
-        "edda_list_panes" => ControlRequest::List,
+fn build_mcp_request(name: &str, args: &Value) -> Result<ControlRequest, String> {
+    match name {
+        "edda_list_panes" => Ok(ControlRequest::List),
         "edda_read_pane" => {
-            let Some(pane_id) = args.get("pane_id").and_then(Value::as_u64) else {
-                return mcp_error("missing integer pane_id");
-            };
+            let pane_id = args
+                .get("pane_id")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "missing integer pane_id".to_owned())?;
             let lines = args
                 .get("lines")
                 .and_then(Value::as_u64)
-                .map_or(120, |n| (n as usize).clamp(1, 500));
-            // MCP ALWAYS enforces Secret Shield redaction.
-            ControlRequest::Read {
+                .map_or(120, |n| n.clamp(1, 500) as usize);
+            // MCP ALWAYS enforces Secret Shield redaction regardless of caller arguments.
+            Ok(ControlRequest::Read {
                 pane_id: Some(pane_id),
                 lines,
                 redact: true,
-            }
+            })
         }
         "edda_send_input" => {
-            let Some(pane_id) = args.get("pane_id").and_then(Value::as_u64) else {
-                return mcp_error("missing integer pane_id");
-            };
-            let Some(text) = args.get("text").and_then(Value::as_str) else {
-                return mcp_error("missing string text");
-            };
-            ControlRequest::Send {
+            let pane_id = args
+                .get("pane_id")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "missing integer pane_id".to_owned())?;
+            let text = args
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing string text".to_owned())?;
+            Ok(ControlRequest::Send {
                 pane_id,
                 text: text.to_owned(),
-            }
+            })
         }
-        "edda_open_tab" => ControlRequest::SpawnTab {
-            group: args.get("group").and_then(Value::as_str).map(str::to_owned),
-            color: args
-                .get("color")
-                .and_then(Value::as_u64)
-                .map(|c| c as u8),
-            cwd: args.get("cwd").and_then(Value::as_str).map(str::to_owned),
-            cmd: args.get("cmd").and_then(Value::as_str).map(str::to_owned),
-            share: true,
-        },
-        "edda_open_split" => ControlRequest::SpawnSplit {
-            axis: args
+        "edda_open_tab" => {
+            let color = match args.get("color") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let c = v
+                        .as_u64()
+                        .filter(|&c| c <= 5)
+                        .ok_or_else(|| "color must be an integer 0..5".to_owned())?;
+                    Some(c as u8)
+                }
+            };
+            Ok(ControlRequest::SpawnTab {
+                group: args.get("group").and_then(Value::as_str).map(str::to_owned),
+                color,
+                cwd: args.get("cwd").and_then(Value::as_str).map(str::to_owned),
+                cmd: args.get("cmd").and_then(Value::as_str).map(str::to_owned),
+                share: true,
+            })
+        }
+        "edda_open_split" => {
+            let axis = args
                 .get("axis")
                 .and_then(Value::as_str)
-                .unwrap_or("right")
-                .to_owned(),
-            pane_id: args.get("pane_id").and_then(Value::as_u64),
-            cwd: args.get("cwd").and_then(Value::as_str).map(str::to_owned),
-            cmd: args.get("cmd").and_then(Value::as_str).map(str::to_owned),
-            share: true,
-        },
+                .unwrap_or("right");
+            if !matches!(axis, "right" | "down") {
+                return Err("axis must be 'right' or 'down'".to_owned());
+            }
+            Ok(ControlRequest::SpawnSplit {
+                axis: axis.to_owned(),
+                pane_id: args.get("pane_id").and_then(Value::as_u64),
+                cwd: args.get("cwd").and_then(Value::as_str).map(str::to_owned),
+                cmd: args.get("cmd").and_then(Value::as_str).map(str::to_owned),
+                share: true,
+            })
+        }
         "edda_notify" => {
-            let Some(message) = args.get("message").and_then(Value::as_str) else {
-                return mcp_error("missing string message");
-            };
-            ControlRequest::Notify {
+            let message = args
+                .get("message")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing string message".to_owned())?;
+            Ok(ControlRequest::Notify {
                 pane_id: args.get("pane_id").and_then(Value::as_u64),
                 message: message.to_owned(),
-            }
+            })
         }
-        other => return mcp_error(&format!("unknown tool: {other}")),
+        other => Err(format!("unknown tool: {other}")),
+    }
+}
+
+fn execute_mcp_tool(name: &str, args: &Value, socket: &Path) -> Value {
+    let req = match build_mcp_request(name, args) {
+        Ok(r) => r,
+        Err(msg) => return mcp_error(&msg),
     };
 
     match send_request(socket, &req) {
@@ -752,5 +923,102 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn read_bounded_line_enforces_limit_without_unbounded_alloc() {
+        let ok = read_bounded_line(&b"hello\nrest"[..], 16).unwrap();
+        assert!(matches!(ok, BoundedRead::Line(ref s) if s == "hello\n"));
+
+        let eof = read_bounded_line(&b""[..], 16).unwrap();
+        assert!(matches!(eof, BoundedRead::Eof));
+
+        // Payload larger than limit without any newline must stop at max_bytes + 1.
+        let oversized = vec![b'a'; 1024];
+        let res = read_bounded_line(&oversized[..], 64).unwrap();
+        assert!(matches!(res, BoundedRead::TooLarge));
+    }
+
+    #[test]
+    fn ctl_and_mcp_enforce_security_and_edge_cases() {
+        // MCP read ALWAYS forces Secret Shield redaction even if caller passes redact: false.
+        let req = build_mcp_request(
+            "edda_read_pane",
+            &json!({ "pane_id": 7, "lines": 9999, "redact": false }),
+        )
+        .unwrap();
+        assert!(matches!(
+            req,
+            ControlRequest::Read {
+                pane_id: Some(7),
+                lines: 500,
+                redact: true
+            }
+        ));
+
+        // Out-of-range color and invalid split axis are rejected cleanly.
+        assert!(build_mcp_request("edda_open_tab", &json!({ "color": 256 })).is_err());
+        assert!(build_mcp_request("edda_open_split", &json!({ "axis": "up" })).is_err());
+        assert!(parse_ctl_request("tab", &["--color".into(), "6".into()]).is_err());
+        assert!(parse_ctl_request("notify", &["--pane".into()]).is_err());
+        assert!(parse_ctl_request("list", &["extra".into()]).is_err());
+
+        // Single-pass escape handling in `ctl send` preserves escaped backslashes.
+        let send = parse_ctl_request("send", &["3".into(), r"echo a\\nb\n".into()]).unwrap();
+        assert!(matches!(
+            send,
+            ControlRequest::Send { pane_id: 3, ref text } if text == "echo a\\nb\n"
+        ));
+    }
+
+    #[test]
+    fn control_server_permissions_concurrency_and_cleanup() {
+        let dir = std::env::temp_dir().join(format!("edda-ctrl-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (tx, rx) = async_channel::unbounded::<PendingControlRequest>();
+        let responder = thread::spawn(move || {
+            while let Ok(pending) = rx.recv_blocking() {
+                let _ = pending.reply.send(ControlResponse::ok(json!({ "ok": true })));
+            }
+        });
+
+        let server = ControlServer::start_in_dir(&dir, tx).unwrap();
+        let sock_path = server.socket_path.clone();
+        let link_path = dir.join("edda.sock");
+
+        // Verify 0600 owner-only socket permissions.
+        let mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "control socket must be 0600");
+        assert_eq!(std::fs::read_link(&link_path).unwrap(), sock_path);
+
+        // Hold one slow client open without sending a newline; a second client must still succeed.
+        let _slow_client = UnixStream::connect(&link_path).unwrap();
+        let resp = send_request(&link_path, &ControlRequest::List).unwrap();
+        assert!(matches!(resp, ControlResponse::Ok { .. }));
+
+        // Oversized request (> 64 KiB) must be rejected cleanly with an error response.
+        {
+            let mut big = UnixStream::connect(&link_path).unwrap();
+            let _ = big.set_read_timeout(Some(Duration::from_secs(2)));
+            let payload = vec![b'x'; MAX_REQUEST_BYTES + 128];
+            let _ = big.write_all(&payload);
+            let mut reply = String::new();
+            let _ = BufReader::new(&big).read_line(&mut reply);
+            let parsed: ControlResponse = serde_json::from_str(reply.trim()).unwrap();
+            assert!(
+                matches!(parsed, ControlResponse::Error { ref error } if error.contains("too large"))
+            );
+        }
+
+        // Dropping server must remove both socket and symlink.
+        drop(server);
+        assert!(!sock_path.exists(), "socket should be removed on drop");
+        assert!(!link_path.exists(), "symlink should be removed on drop");
+
+        drop(_slow_client);
+        let _ = responder.join();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

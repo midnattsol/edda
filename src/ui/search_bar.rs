@@ -1,8 +1,8 @@
-//! Floating scrollback search bar (`Ctrl+Shift+F`).
+//! Floating scrollback search bar (`Ctrl+Shift+F`) and Live Filter bar (`Ctrl+Shift+G`).
 
 use gpui::{
-    BoxShadow, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, Styled, div, hsla, point, px,
+    BoxShadow, Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, SharedString, Stateful, Styled, div, hsla, point, px,
 };
 
 use crate::app::{EddaApp, TITLEBAR_HEIGHT};
@@ -11,7 +11,7 @@ use crate::pty::{SearchMatch, TermLine};
 use crate::theme::Theme;
 use crate::ui::text_input::TextInput;
 
-type SearchNavAction = Box<dyn Fn(&mut EddaApp, &mut Context<EddaApp>)>;
+type BarAction = Box<dyn Fn(&mut EddaApp, &mut Context<EddaApp>)>;
 
 #[derive(Debug, Clone, Default)]
 pub struct SearchState {
@@ -26,6 +26,8 @@ pub struct LiveFilterState {
     pub input: TextInput,
     pub matched_lines: Vec<TermLine>,
     pub total_lines: usize,
+    /// Lines scrolled up from the bottom of `matched_lines` (`0` = pinned to latest matches).
+    pub scroll_offset: usize,
 }
 
 impl LiveFilterState {
@@ -35,55 +37,58 @@ impl LiveFilterState {
             input: TextInput::default(),
             matched_lines: Vec::new(),
             total_lines: 0,
+            scroll_offset: 0,
         }
+    }
+
+    /// Scrolls the filtered match list (`delta > 0` scrolls up toward older matches).
+    pub fn scroll(&mut self, delta: isize, viewport_rows: usize) -> bool {
+        let max_offset = self
+            .matched_lines
+            .len()
+            .saturating_sub(viewport_rows.max(1));
+        let next = (self.scroll_offset as isize + delta).clamp(0, max_offset as isize) as usize;
+        if next != self.scroll_offset {
+            self.scroll_offset = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns the slice of `matched_lines` visible for a pane of `viewport_rows` height.
+    pub fn visible_slice(&self, viewport_rows: usize) -> &[TermLine] {
+        let total = self.matched_lines.len();
+        let rows = viewport_rows.max(1);
+        if total <= rows {
+            return &self.matched_lines;
+        }
+        let max_offset = total - rows;
+        let offset = self.scroll_offset.min(max_offset);
+        let end = total - offset;
+        let start = end.saturating_sub(rows);
+        &self.matched_lines[start..end]
     }
 }
 
-pub fn render(state: &SearchState, t: Theme, cx: &mut Context<EddaApp>) -> impl IntoElement {
-    let query_empty = state.input.text.is_empty();
-    let count_label = if query_empty {
-        "Escribe para buscar".to_owned()
-    } else if state.matches.is_empty() {
-        "0/0".to_owned()
-    } else {
-        format!("{}/{}", state.current + 1, state.matches.len())
-    };
-
-    let nav_btn = |id: &'static str, glyph: &'static str, on_click: SearchNavAction| {
-        div()
-            .id(id)
-            .w(px(24.0))
-            .h(px(24.0))
-            .rounded(px(5.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .text_size(px(12.0))
-            .text_color(t.fg_hsla().opacity(0.8))
-            .hover(move |s| s.bg(t.border_hsla()).text_color(t.fg_hsla()))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    on_click(this, cx);
-                }),
-            )
-            .child(glyph)
-    };
-
+fn floating_bar(
+    id: &'static str,
+    width: f32,
+    border_color: Hsla,
+    t: Theme,
+) -> Stateful<Div> {
     div()
-        .id("edda-search-bar")
+        .id(id)
         .absolute()
         .top(px(TITLEBAR_HEIGHT + 10.0))
         .right(px(14.0))
-        .w(px(340.0))
+        .w(px(width))
         .h(px(38.0))
         .px(px(10.0))
         .rounded(px(9.0))
         .bg(t.tab_active_hsla())
         .border_1()
-        .border_color(t.accent_hsla())
+        .border_color(border_color)
         .shadow(vec![BoxShadow {
             color: hsla(0.0, 0.0, 0.0, 0.42),
             offset: point(px(0.0), px(6.0)),
@@ -96,44 +101,100 @@ pub fn render(state: &SearchState, t: Theme, cx: &mut Context<EddaApp>) -> impl 
         .gap(px(8.0))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .text_size(px(13.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.fg_hsla())
-                .child(state.input.render_styled(Some("Buscar en scrollback..."), false, t)),
+}
+
+fn bar_input_box(input: &TextInput, placeholder: &'static str, t: Theme) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .text_size(px(13.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(t.fg_hsla())
+        .child(input.render_styled(Some(placeholder), false, t))
+}
+
+fn bar_count_label(label: String, is_error: bool, t: Theme) -> Div {
+    div()
+        .flex_shrink_0()
+        .text_size(px(11.0))
+        .text_color(if is_error {
+            t.danger_hsla()
+        } else {
+            t.muted_hsla()
+        })
+        .child(SharedString::from(label))
+}
+
+fn bar_icon_btn(
+    id: &'static str,
+    glyph: &'static str,
+    t: Theme,
+    on_click: BarAction,
+    cx: &mut Context<EddaApp>,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .w(px(24.0))
+        .h(px(24.0))
+        .rounded(px(5.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .text_size(px(12.0))
+        .text_color(t.fg_hsla().opacity(0.8))
+        .hover(move |s| s.bg(t.border_hsla()).text_color(t.fg_hsla()))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                on_click(this, cx);
+            }),
         )
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_size(px(11.0))
-                .text_color(if !query_empty && state.matches.is_empty() {
-                    t.danger_hsla()
-                } else {
-                    t.muted_hsla()
-                })
-                .child(SharedString::from(count_label)),
-        )
-        .child(nav_btn(
+        .child(glyph)
+}
+
+pub fn render(state: &SearchState, t: Theme, cx: &mut Context<EddaApp>) -> impl IntoElement {
+    let query_empty = state.input.text.is_empty();
+    let count_label = if query_empty {
+        "Escribe para buscar".to_owned()
+    } else if state.matches.is_empty() {
+        "0/0".to_owned()
+    } else {
+        format!("{}/{}", state.current + 1, state.matches.len())
+    };
+
+    floating_bar("edda-search-bar", 340.0, t.accent_hsla(), t)
+        .child(bar_input_box(&state.input, "Buscar en scrollback...", t))
+        .child(bar_count_label(
+            count_label,
+            !query_empty && state.matches.is_empty(),
+            t,
+        ))
+        .child(bar_icon_btn(
             "search-prev",
             "↑",
+            t,
             Box::new(|this, cx| this.search_step(false, cx)),
+            cx,
         ))
-        .child(nav_btn(
+        .child(bar_icon_btn(
             "search-next",
             "↓",
+            t,
             Box::new(|this, cx| this.search_step(true, cx)),
+            cx,
         ))
-        .child(nav_btn(
+        .child(bar_icon_btn(
             "search-close",
             "×",
+            t,
             Box::new(|this, cx| {
                 this.search = None;
                 cx.notify();
             }),
+            cx,
         ))
 }
 
@@ -148,85 +209,83 @@ pub fn render_live_filter(
     } else {
         format!("{}/{}", state.matched_lines.len(), state.total_lines)
     };
-    let accent = gpui::rgb(t.ansi[2]);
+    let accent: Hsla = gpui::rgb(t.ansi[2]).into();
 
-    div()
-        .id("edda-live-filter-bar")
-        .absolute()
-        .top(px(TITLEBAR_HEIGHT + 10.0))
-        .right(px(14.0))
-        .w(px(360.0))
-        .h(px(38.0))
-        .px(px(10.0))
-        .rounded(px(9.0))
-        .bg(t.tab_active_hsla())
-        .border_1()
-        .border_color(accent)
-        .shadow(vec![BoxShadow {
-            color: hsla(0.0, 0.0, 0.0, 0.42),
-            offset: point(px(0.0), px(6.0)),
-            blur_radius: px(18.0),
-            spread_radius: px(0.0),
-            inset: false,
-        }])
-        .flex()
-        .items_center()
-        .gap(px(8.0))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+    floating_bar("edda-live-filter-bar", 360.0, accent, t)
         .child(
             div()
                 .px(px(5.0))
                 .py(px(1.5))
                 .rounded(px(4.0))
-                .bg(gpui::Hsla::from(accent).opacity(0.18))
+                .bg(accent.opacity(0.18))
                 .text_size(px(10.0))
                 .font_weight(FontWeight::BOLD)
                 .text_color(accent)
                 .child("FILTER"),
         )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .text_size(px(13.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.fg_hsla())
-                .child(state.input.render_styled(Some("Filtrar líneas en vivo..."), false, t)),
-        )
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_size(px(11.0))
-                .text_color(if !query_empty && state.matched_lines.is_empty() {
-                    t.danger_hsla()
-                } else {
-                    t.muted_hsla()
-                })
-                .child(SharedString::from(count_label)),
-        )
-        .child(
-            div()
-                .id("filter-close")
-                .w(px(24.0))
-                .h(px(24.0))
-                .rounded(px(5.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .text_size(px(12.0))
-                .text_color(t.fg_hsla().opacity(0.8))
-                .hover(move |s| s.bg(t.border_hsla()).text_color(t.fg_hsla()))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.live_filter = None;
-                        cx.notify();
-                    }),
-                )
-                .child("×"),
-        )
+        .child(bar_input_box(&state.input, "Filtrar líneas en vivo...", t))
+        .child(bar_count_label(
+            count_label,
+            !query_empty && state.matched_lines.is_empty(),
+            t,
+        ))
+        .child(bar_icon_btn(
+            "filter-close",
+            "×",
+            t,
+            Box::new(|this, cx| {
+                this.live_filter = None;
+                cx.notify();
+            }),
+            cx,
+        ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pty::TermSpan;
+    use crate::theme::TermColor;
+
+    fn make_line(s: &str) -> TermLine {
+        TermLine {
+            spans: vec![TermSpan {
+                text: s.to_owned(),
+                fg: TermColor::DefaultFg,
+                bg: None,
+                bold: false,
+                italic: false,
+                underline: false,
+            }],
+        }
+    }
+
+    #[test]
+    fn live_filter_scroll_and_visible_slice_clamp() {
+        let mut st = LiveFilterState::new(PaneId(1));
+        st.matched_lines = (0..10).map(|i| make_line(&format!("line {i}"))).collect();
+
+        // Pinned to bottom: last 4 lines (6, 7, 8, 9).
+        let vis = st.visible_slice(4);
+        assert_eq!(vis.len(), 4);
+        assert_eq!(vis[0].plain_text(), "line 6");
+        assert_eq!(vis[3].plain_text(), "line 9");
+
+        // Scroll up by 3 -> lines 3, 4, 5, 6.
+        assert!(st.scroll(3, 4));
+        assert_eq!(st.scroll_offset, 3);
+        let vis = st.visible_slice(4);
+        assert_eq!(vis[0].plain_text(), "line 3");
+        assert_eq!(vis[3].plain_text(), "line 6");
+
+        // Scroll past top clamps to max_offset (10 - 4 = 6).
+        assert!(st.scroll(50, 4));
+        assert_eq!(st.scroll_offset, 6);
+        assert_eq!(st.visible_slice(4)[0].plain_text(), "line 0");
+        assert!(!st.scroll(1, 4));
+
+        // Scroll back to bottom clamps to 0.
+        assert!(st.scroll(-100, 4));
+        assert_eq!(st.scroll_offset, 0);
+    }
 }

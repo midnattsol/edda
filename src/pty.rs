@@ -3,7 +3,7 @@
 //! Provides standard Kitty Graphics Protocol, Sixel, and iTerm2 image support, DEC Mode 2026
 //! synchronized output, bounded scrollback, and centralized frame coalescing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -130,17 +130,24 @@ impl SyncTiming {
         self.bytes_since_publish = self.bytes_since_publish.saturating_add(bytes);
         let restart_burst = self.work_started_at.is_none()
             || self.last_activity_at.is_none_or(|prev| {
-                now.duration_since(prev) > Duration::from_millis(WORKING_WINDOW_MS)
+                now.saturating_duration_since(prev) > Duration::from_millis(WORKING_WINDOW_MS)
             });
         if restart_burst {
             self.work_started_at = Some(now);
             self.substantial_work = false;
         } else if self.work_started_at.is_some_and(|start| {
-            now.duration_since(start) >= Duration::from_millis(SUBSTANTIAL_WORK_MS)
+            now.saturating_duration_since(start) >= Duration::from_millis(SUBSTANTIAL_WORK_MS)
         }) {
             self.substantial_work = true;
         }
         self.last_activity_at = Some(now);
+    }
+
+    fn last_work_duration_secs(&self) -> u64 {
+        match (self.work_started_at, self.last_activity_at) {
+            (Some(start), Some(end)) => end.saturating_duration_since(start).as_secs(),
+            _ => 0,
+        }
     }
 
     fn acknowledge(&mut self) {
@@ -468,60 +475,16 @@ impl PtySession {
 
     /// Returns the duration in seconds of the most recent sustained output burst.
     pub fn last_work_duration_secs(&self) -> u64 {
-        let Ok(t) = self.timing.lock() else {
-            return 0;
-        };
-        match (t.work_started_at, t.last_activity_at) {
-            (Some(start), Some(end)) => end.saturating_duration_since(start).as_secs(),
-            _ => 0,
-        }
+        self.timing
+            .lock()
+            .map_or(0, |t| t.last_work_duration_secs())
     }
 
     /// Live-filters scrollback + visible rows case-insensitively without mutating the PTY,
     /// preserving ANSI styles on matching lines. Returns `(matching_lines, total_non_empty_lines)`.
     pub fn filter_lines(&self, query: &str, max_lines: usize) -> (Vec<TermLine>, usize) {
-        let q = query.trim().to_lowercase();
-        if q.is_empty() {
-            return (Vec::new(), 0);
-        }
         let guard = self.lock_term();
-        let cols = guard.columns();
-        let rows = guard.screen_lines();
-        let hist = guard.history_size();
-        let mut buf = String::with_capacity(cols);
-        let mut lower_buf = String::with_capacity(cols);
-        let mut matched_indices: Vec<i32> = Vec::new();
-        let mut total_non_empty = 0usize;
-
-        for line_i32 in -(hist as i32)..(rows as i32) {
-            extract_plain_line(&guard, Line(line_i32), cols, &mut buf);
-            if buf.is_empty() {
-                continue;
-            }
-            total_non_empty += 1;
-            let hay: &str = if buf.is_ascii() {
-                buf.make_ascii_lowercase();
-                &buf
-            } else {
-                lower_buf.clear();
-                for ch in buf.chars() {
-                    for lc in ch.to_lowercase() {
-                        lower_buf.push(lc);
-                    }
-                }
-                &lower_buf
-            };
-            if hay.contains(&q) {
-                matched_indices.push(line_i32);
-            }
-        }
-
-        let skip = matched_indices.len().saturating_sub(max_lines.max(1));
-        let lines = matched_indices[skip..]
-            .iter()
-            .map(|&idx| extract_line(&guard, Line(idx), cols))
-            .collect();
-        (lines, total_non_empty)
+        filter_lines_locked(&guard, query, max_lines)
     }
 
     /// Evaluates the live Agent Radar activity state for this PTY session.
@@ -591,27 +554,8 @@ impl PtySession {
 
     /// Returns up to `max_lines` of recent scrollback + visible terminal text (trimmed).
     pub fn recent_plain_text(&self, max_lines: usize) -> String {
-        let cap = max_lines.clamp(1, 500);
-        let mut lines = {
-            let guard = self.lock_term();
-            let cols = guard.columns();
-            let rows = guard.screen_lines();
-            let hist = guard.history_size();
-            let total = hist + rows;
-            let skip = total.saturating_sub(cap);
-            let start_line = -(hist as i32) + skip as i32;
-            let mut lines = Vec::with_capacity(cap.min(total));
-            let mut buf = String::with_capacity(cols);
-            for line_i32 in start_line..(rows as i32) {
-                extract_plain_line(&guard, Line(line_i32), cols, &mut buf);
-                lines.push(buf.clone());
-            }
-            lines
-        };
-        while lines.last().is_some_and(String::is_empty) {
-            lines.pop();
-        }
-        lines.join("\n")
+        let guard = self.lock_term();
+        recent_plain_text_locked(&guard, max_lines)
     }
 
     /// Captures the last command + its output (up to 200 lines) cleanly for LLM pasting.
@@ -867,7 +811,7 @@ impl PtySession {
                 let now = Instant::now();
                 if let Some(until) = t.hold_until {
                     let settled = t.last_write_at.is_some_and(|w| {
-                        now.duration_since(w) >= Duration::from_millis(BURST_SETTLE_MS)
+                        now.saturating_duration_since(w) >= Duration::from_millis(BURST_SETTLE_MS)
                     });
                     if now < until && !settled {
                         return None;
@@ -876,8 +820,10 @@ impl PtySession {
                 } else if t.bytes_since_publish >= 512
                     && let (Some(first), Some(last)) = (t.first_dirty_at, t.last_write_at)
                 {
-                    let quiet = now.duration_since(last) >= Duration::from_millis(BURST_SETTLE_MS);
-                    let capped = now.duration_since(first) >= Duration::from_millis(MAX_COALESCE_MS);
+                    let quiet = now.saturating_duration_since(last)
+                        >= Duration::from_millis(BURST_SETTLE_MS);
+                    let capped = now.saturating_duration_since(first)
+                        >= Duration::from_millis(MAX_COALESCE_MS);
                     if !quiet && !capped {
                         return None;
                     }
@@ -960,19 +906,7 @@ impl PtySession {
             if buf.is_empty() {
                 continue;
             }
-            let is_ascii = buf.is_ascii();
-            let haystack: &str = if is_ascii {
-                buf.make_ascii_lowercase();
-                &buf
-            } else {
-                lower_buf.clear();
-                for ch in buf.chars() {
-                    for lc in ch.to_lowercase() {
-                        lower_buf.push(lc);
-                    }
-                }
-                &lower_buf
-            };
+            let (haystack, is_ascii) = lowercase_into(&mut buf, &mut lower_buf);
             let abs_row = base_abs + i64::from(line_i32);
             let mut search_from = 0usize;
             let mut cell_col = 0usize;
@@ -1170,6 +1104,122 @@ fn make_crosswords_size(
     )
 }
 
+fn lowercase_into<'a>(buf: &'a mut str, lower_buf: &'a mut String) -> (&'a str, bool) {
+    if buf.is_ascii() {
+        buf.make_ascii_lowercase();
+        (buf, true)
+    } else {
+        lower_buf.clear();
+        for ch in buf.chars() {
+            for lc in ch.to_lowercase() {
+                lower_buf.push(lc);
+            }
+        }
+        (lower_buf.as_str(), false)
+    }
+}
+
+fn plain_line_effective_cols<T: EventListener>(
+    term: &Crosswords<T>,
+    line_idx: Line,
+    cols: usize,
+) -> usize {
+    let row = &term.grid[line_idx];
+    let mut effective = cols.min(row.len());
+    while effective > 0 {
+        let sq = row[Column(effective - 1)];
+        if sq.is_spacer() || sq.is_leading_spacer() {
+            effective -= 1;
+            continue;
+        }
+        if !matches!(sq.content_tag(), ContentTag::Codepoint)
+            || (matches!(sq.c(), ' ' | '\0') && sq.extras_id_checked().is_none())
+        {
+            effective -= 1;
+            continue;
+        }
+        break;
+    }
+    effective
+}
+
+fn filter_lines_locked<T: EventListener>(
+    term: &Crosswords<T>,
+    query: &str,
+    max_lines: usize,
+) -> (Vec<TermLine>, usize) {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let q_ascii = q.is_ascii();
+    let cap = max_lines.max(1);
+    let cols = term.columns();
+    let rows = term.screen_lines();
+    let hist = term.history_size();
+    let mut buf = String::with_capacity(cols);
+    let mut lower_buf = String::with_capacity(cols);
+    let mut matched_indices: VecDeque<i32> = VecDeque::with_capacity(cap);
+    let mut total_non_empty = 0usize;
+
+    for line_i32 in -(hist as i32)..(rows as i32) {
+        extract_plain_line(term, Line(line_i32), cols, &mut buf);
+        if buf.is_empty() {
+            continue;
+        }
+        total_non_empty += 1;
+        if q_ascii && buf.is_ascii() && buf.len() < q.len() {
+            continue;
+        }
+        let (hay, _) = lowercase_into(&mut buf, &mut lower_buf);
+        if hay.contains(&q) {
+            if matched_indices.len() == cap {
+                matched_indices.pop_front();
+            }
+            matched_indices.push_back(line_i32);
+        }
+    }
+
+    let lines = matched_indices
+        .into_iter()
+        .map(|idx| extract_line(term, Line(idx), cols))
+        .collect();
+    (lines, total_non_empty)
+}
+
+fn recent_plain_text_locked<T: EventListener>(term: &Crosswords<T>, max_lines: usize) -> String {
+    let cap = max_lines.clamp(1, 500);
+    let cols = term.columns();
+    let rows = term.screen_lines();
+    let hist = term.history_size();
+    let first_line = -(hist as i32);
+
+    // Find the last non-blank row so blank bottom viewport rows do not crowd out real output.
+    let mut end_idx = None;
+    for line_i32 in (first_line..(rows as i32)).rev() {
+        if plain_line_effective_cols(term, Line(line_i32), cols) > 0 {
+            end_idx = Some(line_i32);
+            break;
+        }
+    }
+    let Some(end_line) = end_idx else {
+        return String::new();
+    };
+
+    let start_line = (end_line - (cap as i32) + 1).max(first_line);
+    let line_count = (end_line - start_line + 1) as usize;
+    let mut out = String::with_capacity(line_count * 32);
+    let mut buf = String::with_capacity(cols);
+    for (idx, line_i32) in (start_line..=end_line).enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        extract_plain_line(term, Line(line_i32), cols, &mut buf);
+        out.push_str(&buf);
+    }
+    out
+}
+
 fn extract_plain_line<T: EventListener>(
     term: &Crosswords<T>,
     line_idx: Line,
@@ -1177,9 +1227,12 @@ fn extract_plain_line<T: EventListener>(
     out: &mut String,
 ) {
     out.clear();
+    let limit = plain_line_effective_cols(term, line_idx, cols);
+    if limit == 0 {
+        return;
+    }
     let grid = &term.grid;
     let row = &grid[line_idx];
-    let limit = cols.min(row.len());
     for col in 0..limit {
         let sq: Square = row[Column(col)];
         if sq.is_spacer() || sq.is_leading_spacer() {
@@ -1197,8 +1250,6 @@ fn extract_plain_line<T: EventListener>(
             out.push(' ');
         }
     }
-    let trimmed_len = out.trim_end_matches(' ').len();
-    out.truncate(trimmed_len);
 }
 
 fn extract_line<T: EventListener>(term: &Crosswords<T>, line_idx: Line, cols: usize) -> TermLine {
@@ -1486,5 +1537,50 @@ mod tests {
     fn normalize_size_clamps_bounds() {
         let (cols, rows, cw, ch, wpx, hpx) = normalize_size(2, 1, 1, 2);
         assert_eq!((cols, rows, cw, ch, wpx, hpx), (10, 4, 4, 8, 40, 32));
+    }
+
+    #[test]
+    fn last_work_duration_resets_cleanly_after_acknowledge() {
+        let mut t = SyncTiming::default();
+        assert_eq!(t.last_work_duration_secs(), 0);
+        let t0 = Instant::now();
+        t.record_output(t0, 64);
+        for step in 1..=6 {
+            t.record_output(t0 + Duration::from_millis(step * 400), 64);
+        }
+        assert_eq!(t.last_work_duration_secs(), 2);
+        t.acknowledge();
+        assert_eq!(t.last_work_duration_secs(), 0);
+        assert!(!t.substantial_work);
+    }
+
+    #[test]
+    fn filter_lines_and_recent_plain_text_handle_blank_viewport_and_bounds() {
+        let cw_size = make_crosswords_size(40, 20, 320, 320, 8, 16);
+        let mut term = Crosswords::new(
+            cw_size,
+            CursorShape::Block,
+            DummyListener,
+            WindowId::from(0),
+            0,
+            100,
+        );
+        let mut parser = Processor::default();
+        parser.advance(
+            &mut term,
+            b"ERROR one\r\ninfo line\r\n\x1b[31merror two\x1b[0m\r\nError THREE",
+        );
+
+        // Even though rows 4..20 are blank, recent_plain_text(3) must return the last 3 non-blank lines.
+        let recent = recent_plain_text_locked(&term, 3);
+        assert_eq!(recent, "info line\nerror two\nError THREE");
+
+        // Bounded filter_lines keeps the most recent `max_lines` matches and preserves ANSI styles.
+        let (matched, total_non_empty) = filter_lines_locked(&term, "  ERROR ", 2);
+        assert_eq!(total_non_empty, 4);
+        assert_eq!(matched.len(), 2);
+        assert_eq!(matched[0].plain_text(), "error two");
+        assert_eq!(matched[0].spans[0].fg, TermColor::Ansi(1));
+        assert_eq!(matched[1].plain_text(), "Error THREE");
     }
 }

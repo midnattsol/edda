@@ -416,17 +416,27 @@ mod tests {
     fn all_builtin_themes_pass_default_fg_on_bg_contrast() {
         for theme in THEMES {
             let (fr, fg, fb) = unpack_rgb(theme.fg);
-            let (br, bg, bb) = unpack_rgb(theme.bg);
-            let ratio = contrast_ratio(
-                rel_luminance_u8(fr, fg, fb),
-                rel_luminance_u8(br, bg, bb),
-            );
-            assert!(
-                ratio >= MIN_CONTRAST_RATIO_EXPLICIT_BG,
-                "theme {} default fg/bg contrast too low: {ratio}",
-                theme.id
-            );
+            let fg_lum = rel_luminance_u8(fr, fg, fb);
+            for (surface, hex) in [
+                ("bg", theme.bg),
+                ("tab_active", theme.tab_active),
+                ("selection_bg", theme.selection_bg),
+            ] {
+                let (br, bg, bb) = unpack_rgb(hex);
+                let ratio = contrast_ratio(fg_lum, rel_luminance_u8(br, bg, bb));
+                assert!(
+                    ratio >= MIN_CONTRAST_RATIO_EXPLICIT_BG,
+                    "theme {} fg on {} contrast too low: {ratio}",
+                    theme.id,
+                    surface
+                );
+            }
         }
+        assert_eq!(THEMES[Theme::index_by_name("ghostty")].id, "ghostty");
+        assert_eq!(
+            THEMES[Theme::index_by_name("Ghostty Graphite")].id,
+            "ghostty"
+        );
     }
 
     #[test]
