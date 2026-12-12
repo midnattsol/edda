@@ -78,9 +78,10 @@ pub enum ControlRequest {
     },
 }
 
-/// Compact `skald/1` manifest describing Edda's local control surface (~70 tokens).
-pub fn edda_manifest() -> skald::Manifest {
-    skald::Manifest::new(
+/// Compact `skald/1` manifest describing Edda's local control surface (~70 tokens in compact form,
+/// plus optional `params_schema` for MCP/ACP bridges and `workspace` for multi-window matching).
+pub fn edda_manifest(workspace: Option<String>) -> skald::Manifest {
+    let mut m = skald::Manifest::new(
         "edda",
         env!("CARGO_PKG_VERSION"),
         vec![
@@ -89,18 +90,29 @@ pub fn edda_manifest() -> skald::Manifest {
                 usage: "describe".to_owned(),
                 summary: "Return compact skald/1 capability manifest".to_owned(),
                 requires_write: false,
+                params_schema: Some(json!({ "type": "object", "properties": {} })),
             },
             skald::OpSpec {
                 op: "list".to_owned(),
                 usage: "list".to_owned(),
                 summary: "List accessible tabs, panes, cwd, and activity".to_owned(),
                 requires_write: false,
+                params_schema: Some(json!({ "type": "object", "properties": {} })),
             },
             skald::OpSpec {
                 op: "read".to_owned(),
                 usage: "read [pane_id] [--lines N] [--cursor C] [--max-bytes B]".to_owned(),
                 summary: "Read redacted pane output or incremental delta since cursor".to_owned(),
                 requires_write: false,
+                params_schema: Some(json!({
+                    "type": "object",
+                    "properties": {
+                        "pane_id": { "type": "integer" },
+                        "lines": { "type": "integer" },
+                        "cursor": { "type": "integer" },
+                        "max_bytes": { "type": "integer" }
+                    }
+                })),
             },
             skald::OpSpec {
                 op: "wait".to_owned(),
@@ -109,33 +121,78 @@ pub fn edda_manifest() -> skald::Manifest {
                 summary: "Block with 0 tokens until pane becomes idle, needs input, or matches"
                     .to_owned(),
                 requires_write: false,
+                params_schema: Some(json!({
+                    "type": "object",
+                    "properties": {
+                        "pane_id": { "type": "integer" },
+                        "until": { "type": "string" },
+                        "timeout_secs": { "type": "integer" }
+                    }
+                })),
             },
             skald::OpSpec {
                 op: "send".to_owned(),
                 usage: "send <pane_id> <text>".to_owned(),
                 summary: "Write text to a shared pane".to_owned(),
                 requires_write: true,
+                params_schema: Some(json!({
+                    "type": "object",
+                    "required": ["pane_id", "text"],
+                    "properties": {
+                        "pane_id": { "type": "integer" },
+                        "text": { "type": "string" }
+                    }
+                })),
             },
             skald::OpSpec {
                 op: "spawn_tab".to_owned(),
                 usage: "spawn_tab [--group G] [--cwd D] [--cmd C]".to_owned(),
                 summary: "Open a new terminal tab".to_owned(),
                 requires_write: true,
+                params_schema: Some(json!({
+                    "type": "object",
+                    "properties": {
+                        "group": { "type": "string" },
+                        "cwd": { "type": "string" },
+                        "cmd": { "type": "string" }
+                    }
+                })),
             },
             skald::OpSpec {
                 op: "spawn_split".to_owned(),
                 usage: "spawn_split <right|down> [--pane ID] [--cwd D] [--cmd C]".to_owned(),
                 summary: "Split an existing pane".to_owned(),
                 requires_write: true,
+                params_schema: Some(json!({
+                    "type": "object",
+                    "properties": {
+                        "axis": { "type": "string", "enum": ["right", "down"] },
+                        "pane_id": { "type": "integer" },
+                        "cwd": { "type": "string" },
+                        "cmd": { "type": "string" }
+                    }
+                })),
             },
             skald::OpSpec {
                 op: "notify".to_owned(),
                 usage: "notify [--pane ID] <message>".to_owned(),
                 summary: "Show a toast notification in Edda".to_owned(),
                 requires_write: false,
+                params_schema: Some(json!({
+                    "type": "object",
+                    "required": ["message"],
+                    "properties": {
+                        "pane_id": { "type": "integer" },
+                        "message": { "type": "string" }
+                    }
+                })),
             },
         ],
-    )
+    );
+    if let Some(ws) = workspace {
+        m = m.with_workspace(ws);
+    }
+    m
 }
 
 fn default_read_lines() -> usize {

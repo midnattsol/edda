@@ -1242,7 +1242,8 @@ impl EddaApp {
 
         match req {
             ControlRequest::Describe => {
-                let manifest = crate::control::edda_manifest();
+                let ws = self.active_cwd().to_string_lossy().into_owned();
+                let manifest = crate::control::edda_manifest(Some(ws));
                 ControlResponse::ok(json!({
                     "manifest": manifest,
                     "compact": manifest.to_compact_text(),
