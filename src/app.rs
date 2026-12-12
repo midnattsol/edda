@@ -1210,6 +1210,13 @@ impl EddaApp {
         use serde_json::json;
 
         match req {
+            ControlRequest::Describe => {
+                let manifest = crate::control::edda_manifest();
+                ControlResponse::ok(json!({
+                    "manifest": manifest,
+                    "compact": manifest.to_compact_text(),
+                }))
+            }
             ControlRequest::List => {
                 let mut accessible = Vec::new();
                 let mut private_count = 0usize;
@@ -1263,6 +1270,8 @@ impl EddaApp {
                 pane_id,
                 lines,
                 redact,
+                cursor,
+                max_bytes,
             } => {
                 let Some(target) = pane_id.map(PaneId).or_else(|| self.active_pane_id()) else {
                     return ControlResponse::err("no active pane");
@@ -1277,14 +1286,28 @@ impl EddaApp {
                     return ControlResponse::err(format!("pane {} not found", target.0));
                 };
                 let raw = session.recent_plain_text(lines);
+                let raw_lines: Vec<String> = raw.lines().map(str::to_owned).collect();
+                let total_hist = self
+                    .snapshots
+                    .get(&target)
+                    .map_or(0, |s| s.history_size as u64);
+                let base_cursor = total_hist.saturating_sub(raw_lines.len() as u64);
+                let delta = skald::slice_delta_lines(
+                    &raw_lines,
+                    base_cursor,
+                    cursor,
+                    max_bytes.unwrap_or(0),
+                );
                 let (text, redacted_count) = if redact {
-                    redact_secrets(&raw)
+                    redact_secrets(&delta.text)
                 } else {
-                    (raw, 0)
+                    (delta.text, 0)
                 };
                 ControlResponse::ok(json!({
                     "pane_id": target.0,
                     "text": text,
+                    "cursor": delta.next_cursor,
+                    "truncated": delta.truncated,
                     "redacted_secrets": redacted_count,
                 }))
             }

@@ -26,6 +26,7 @@ const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ControlRequest {
+    Describe,
     List,
     Read {
         pane_id: Option<u64>,
@@ -33,6 +34,10 @@ pub enum ControlRequest {
         lines: usize,
         #[serde(default = "default_true")]
         redact: bool,
+        #[serde(default)]
+        cursor: Option<u64>,
+        #[serde(default)]
+        max_bytes: Option<usize>,
     },
     Send {
         pane_id: u64,
@@ -58,6 +63,58 @@ pub enum ControlRequest {
         pane_id: Option<u64>,
         message: String,
     },
+}
+
+/// Compact `skald/1` manifest describing Edda's local control surface (~70 tokens).
+pub fn edda_manifest() -> skald::Manifest {
+    skald::Manifest::new(
+        "edda",
+        env!("CARGO_PKG_VERSION"),
+        vec![
+            skald::OpSpec {
+                op: "describe".to_owned(),
+                usage: "describe".to_owned(),
+                summary: "Return compact skald/1 capability manifest".to_owned(),
+                requires_write: false,
+            },
+            skald::OpSpec {
+                op: "list".to_owned(),
+                usage: "list".to_owned(),
+                summary: "List accessible tabs, panes, cwd, and activity".to_owned(),
+                requires_write: false,
+            },
+            skald::OpSpec {
+                op: "read".to_owned(),
+                usage: "read [pane_id] [--lines N] [--cursor C] [--max-bytes B]".to_owned(),
+                summary: "Read redacted pane output or incremental delta since cursor".to_owned(),
+                requires_write: false,
+            },
+            skald::OpSpec {
+                op: "send".to_owned(),
+                usage: "send <pane_id> <text>".to_owned(),
+                summary: "Write text to a shared pane".to_owned(),
+                requires_write: true,
+            },
+            skald::OpSpec {
+                op: "spawn_tab".to_owned(),
+                usage: "spawn_tab [--group G] [--cwd D] [--cmd C]".to_owned(),
+                summary: "Open a new terminal tab".to_owned(),
+                requires_write: true,
+            },
+            skald::OpSpec {
+                op: "spawn_split".to_owned(),
+                usage: "spawn_split <right|down> [--pane ID] [--cwd D] [--cmd C]".to_owned(),
+                summary: "Split an existing pane".to_owned(),
+                requires_write: true,
+            },
+            skald::OpSpec {
+                op: "notify".to_owned(),
+                usage: "notify [--pane ID] <message>".to_owned(),
+                summary: "Show a toast notification in Edda".to_owned(),
+                requires_write: false,
+            },
+        ],
+    )
 }
 
 fn default_read_lines() -> usize {
@@ -267,17 +324,121 @@ impl ControlServer {
     }
 }
 
+fn skald_to_control_request(req: &skald::Request) -> Result<ControlRequest, String> {
+    let p = &req.params;
+    match req.op.as_str() {
+        "describe" => Ok(ControlRequest::Describe),
+        "list" => Ok(ControlRequest::List),
+        "read" => Ok(ControlRequest::Read {
+            pane_id: p.get("pane_id").and_then(Value::as_u64),
+            lines: p
+                .get("lines")
+                .and_then(Value::as_u64)
+                .map_or(120, |n| n.clamp(1, 500) as usize),
+            redact: p.get("redact").and_then(Value::as_bool).unwrap_or(true),
+            cursor: req.cursor.or_else(|| p.get("cursor").and_then(Value::as_u64)),
+            max_bytes: req
+                .max_bytes
+                .or_else(|| p.get("max_bytes").and_then(Value::as_u64).map(|n| n as usize)),
+        }),
+        "send" => {
+            let pane_id = p
+                .get("pane_id")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "missing integer pane_id".to_owned())?;
+            let text = p
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing string text".to_owned())?
+                .to_owned();
+            Ok(ControlRequest::Send { pane_id, text })
+        }
+        "spawn_tab" => Ok(ControlRequest::SpawnTab {
+            group: p.get("group").and_then(Value::as_str).map(str::to_owned),
+            color: p.get("color").and_then(Value::as_u64).map(|c| c as u8),
+            cwd: p.get("cwd").and_then(Value::as_str).map(str::to_owned),
+            cmd: p.get("cmd").and_then(Value::as_str).map(str::to_owned),
+            share: p.get("share").and_then(Value::as_bool).unwrap_or(true),
+        }),
+        "spawn_split" => Ok(ControlRequest::SpawnSplit {
+            axis: p
+                .get("axis")
+                .and_then(Value::as_str)
+                .unwrap_or("right")
+                .to_owned(),
+            pane_id: p.get("pane_id").and_then(Value::as_u64),
+            cwd: p.get("cwd").and_then(Value::as_str).map(str::to_owned),
+            cmd: p.get("cmd").and_then(Value::as_str).map(str::to_owned),
+            share: p.get("share").and_then(Value::as_bool).unwrap_or(true),
+        }),
+        "notify" => {
+            let message = p
+                .get("message")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing string message".to_owned())?
+                .to_owned();
+            Ok(ControlRequest::Notify {
+                pane_id: p.get("pane_id").and_then(Value::as_u64),
+                message,
+            })
+        }
+        other => Err(format!("unknown skald op: {other}")),
+    }
+}
+
+fn control_to_skald_response(resp: ControlResponse, req_id: Option<u64>) -> skald::Response {
+    match resp {
+        ControlResponse::Ok { data } => {
+            let cursor = data.get("cursor").and_then(Value::as_u64);
+            let truncated = data.get("truncated").and_then(Value::as_bool);
+            let mut out = skald::Response::ok(data).with_id(req_id);
+            out.cursor = cursor;
+            out.truncated = truncated;
+            out
+        }
+        ControlResponse::Error { error } => {
+            let code = if error.contains("private") || error.contains("disabled") {
+                skald::ErrorCode::Denied
+            } else if error.contains("not found") {
+                skald::ErrorCode::NotFound
+            } else if error.contains("timed out") {
+                skald::ErrorCode::Timeout
+            } else {
+                skald::ErrorCode::InvalidRequest
+            };
+            skald::Response::err(code, error).with_id(req_id)
+        }
+    }
+}
+
 fn handle_connection(stream: UnixStream, tx: &async_channel::Sender<PendingControlRequest>) {
     let _ = stream.set_read_timeout(Some(CLIENT_TIMEOUT));
     let _ = stream.set_write_timeout(Some(CLIENT_TIMEOUT));
 
-    let resp = match read_bounded_line(&stream, MAX_REQUEST_BYTES) {
+    let line = match read_bounded_line(&stream, MAX_REQUEST_BYTES) {
         Ok(BoundedRead::Eof) => return,
-        Ok(BoundedRead::TooLarge) => ControlResponse::err("request too large"),
-        Ok(BoundedRead::Line(line)) => match serde_json::from_str::<ControlRequest>(line.trim()) {
+        Ok(BoundedRead::TooLarge) => {
+            write_response(&stream, &ControlResponse::err("request too large"));
+            return;
+        }
+        Ok(BoundedRead::Line(l)) => l,
+        Err(err) => {
+            write_response(&stream, &ControlResponse::err(format!("read error: {err}")));
+            return;
+        }
+    };
+
+    let trimmed = line.trim();
+    // Native `skald/1` envelope detection (has `"params"` field): reply with native `skald::Response`.
+    if let Ok(raw_val) = serde_json::from_str::<Value>(trimmed)
+        && raw_val.get("params").is_some()
+        && let Ok(skald_req) = serde_json::from_value::<skald::Request>(raw_val)
+    {
+        let req_id = skald_req.id;
+        let skald_resp = match skald_to_control_request(&skald_req) {
             Ok(request) => {
                 let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-                if tx
+                let ctrl_resp = if tx
                     .send_blocking(PendingControlRequest {
                         request,
                         reply: reply_tx,
@@ -289,11 +450,34 @@ fn handle_connection(stream: UnixStream, tx: &async_channel::Sender<PendingContr
                     reply_rx
                         .recv_timeout(CLIENT_TIMEOUT)
                         .unwrap_or_else(|_| ControlResponse::err("request timed out"))
-                }
+                };
+                control_to_skald_response(ctrl_resp, req_id)
             }
-            Err(err) => ControlResponse::err(format!("invalid request: {err}")),
-        },
-        Err(err) => ControlResponse::err(format!("read error: {err}")),
+            Err(e) => skald::Response::err(skald::ErrorCode::InvalidRequest, e).with_id(req_id),
+        };
+        let mut s = &stream;
+        let _ = skald::write_frame(&mut s, &skald_resp);
+        return;
+    }
+
+    let resp = match serde_json::from_str::<ControlRequest>(trimmed) {
+        Ok(request) => {
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            if tx
+                .send_blocking(PendingControlRequest {
+                    request,
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
+                ControlResponse::err("edda window closed")
+            } else {
+                reply_rx
+                    .recv_timeout(CLIENT_TIMEOUT)
+                    .unwrap_or_else(|_| ControlResponse::err("request timed out"))
+            }
+        }
+        Err(err) => ControlResponse::err(format!("invalid request: {err}")),
     };
 
     write_response(&stream, &resp);
@@ -419,6 +603,12 @@ fn unescape_ctl_send(raw: &str) -> String {
 
 fn parse_ctl_request(sub: &str, args: &[String]) -> Result<ControlRequest, String> {
     match sub {
+        "describe" => {
+            if let Some(extra) = args.first() {
+                return Err(format!("unexpected argument for describe: {extra}"));
+            }
+            Ok(ControlRequest::Describe)
+        }
         "list" => {
             if let Some(extra) = args.first() {
                 return Err(format!("unexpected argument for list: {extra}"));
@@ -429,12 +619,24 @@ fn parse_ctl_request(sub: &str, args: &[String]) -> Result<ControlRequest, Strin
             let mut pane_id = env_pane_id();
             let mut lines = 120usize;
             let mut redact = true;
+            let mut cursor = None;
+            let mut max_bytes = None;
             let mut i = 0;
             while i < args.len() {
                 match args[i].as_str() {
                     "--lines" | "-n" => {
                         let val = args.get(i + 1).ok_or("--lines requires a number")?;
                         lines = val.parse().map_err(|_| "invalid --lines number")?;
+                        i += 2;
+                    }
+                    "--cursor" => {
+                        let val = args.get(i + 1).ok_or("--cursor requires a number")?;
+                        cursor = Some(val.parse().map_err(|_| "invalid --cursor number")?);
+                        i += 2;
+                    }
+                    "--max-bytes" => {
+                        let val = args.get(i + 1).ok_or("--max-bytes requires a number")?;
+                        max_bytes = Some(val.parse().map_err(|_| "invalid --max-bytes number")?);
                         i += 2;
                     }
                     "--raw" => {
@@ -454,6 +656,8 @@ fn parse_ctl_request(sub: &str, args: &[String]) -> Result<ControlRequest, Strin
                 pane_id,
                 lines,
                 redact,
+                cursor,
+                max_bytes,
             })
         }
         "send" => {
@@ -770,6 +974,11 @@ fn build_mcp_request(name: &str, args: &Value) -> Result<ControlRequest, String>
                 pane_id: Some(pane_id),
                 lines,
                 redact: true,
+                cursor: args.get("cursor").and_then(Value::as_u64),
+                max_bytes: args
+                    .get("max_bytes")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize),
             })
         }
         "edda_send_input" => {
@@ -896,7 +1105,9 @@ mod tests {
             ControlRequest::Read {
                 pane_id: Some(42),
                 lines: 50,
-                redact: true
+                redact: true,
+                cursor: None,
+                max_bytes: None,
             }
         ));
     }
@@ -952,7 +1163,9 @@ mod tests {
             ControlRequest::Read {
                 pane_id: Some(7),
                 lines: 500,
-                redact: true
+                redact: true,
+                cursor: None,
+                max_bytes: None,
             }
         ));
 
