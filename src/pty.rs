@@ -594,12 +594,16 @@ impl PtySession {
             && is_empty_prompt_line(last)
         {
             lines.pop();
-            if let Some(prev) = lines.last()
-                && (prev.starts_with("~/")
-                    || (prev.starts_with('/') && !prev.contains(' '))
-                    || prev.contains(" on "))
-            {
-                lines.pop();
+            if let Some(prev) = lines.last() {
+                let pt = prev.trim();
+                if pt == "~"
+                    || pt.starts_with("~/")
+                    || pt.starts_with("~ ")
+                    || pt.starts_with('/')
+                    || pt.contains(" on ")
+                {
+                    lines.pop();
+                }
             }
             while lines.last().is_some_and(String::is_empty) {
                 lines.pop();
