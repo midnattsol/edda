@@ -462,6 +462,7 @@ impl EddaApp {
         {
             self.active_tab = pos;
         }
+        self.renaming = None;
         self.prune_empty_tab_groups();
         cx.notify();
     }
@@ -618,19 +619,26 @@ impl EddaApp {
         self.finalize_after_tab_removal(removed_active, window, cx);
     }
 
+    fn cleanup_pane(&mut self, pane_id: PaneId) {
+        if self.selection.is_some_and(|s| s.pane_id == pane_id) {
+            self.selection = None;
+        }
+        if self.tui_mouse_down.is_some_and(|(id, _)| id == pane_id) {
+            self.tui_mouse_down = None;
+        }
+        self.pane_groups.remove(&pane_id);
+        self.shared_panes.remove(&pane_id);
+        self.pane_diff_baselines.remove(&pane_id);
+        if self.live_filter.as_ref().is_some_and(|f| f.pane_id == pane_id) {
+            self.live_filter = None;
+        }
+        self.panes.remove(&pane_id);
+        self.snapshots.remove(&pane_id);
+    }
+
     fn cleanup_tab_panes(&mut self, tab: &Tab) {
         tab.root.for_each_leaf(&mut |pane_id| {
-            if self.selection.is_some_and(|s| s.pane_id == pane_id) {
-                self.selection = None;
-            }
-            self.pane_groups.remove(&pane_id);
-            self.shared_panes.remove(&pane_id);
-            self.pane_diff_baselines.remove(&pane_id);
-            if self.live_filter.as_ref().is_some_and(|f| f.pane_id == pane_id) {
-                self.live_filter = None;
-            }
-            self.panes.remove(&pane_id);
-            self.snapshots.remove(&pane_id);
+            self.cleanup_pane(pane_id);
         });
     }
 
@@ -926,11 +934,15 @@ impl EddaApp {
 
     pub fn focus_pane(&mut self, pane_id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_rename(cx);
+        let changed = self.active_pane_id() != Some(pane_id);
         if self.live_filter.as_ref().is_some_and(|f| f.pane_id != pane_id) {
             self.live_filter = None;
         }
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             tab.focused_pane = pane_id;
+        }
+        if changed && self.search.is_some() {
+            self.refresh_search(cx);
         }
         window.focus(&self.focus, cx);
     }
@@ -1208,10 +1220,16 @@ impl EddaApp {
                 {
                     g.collapsed = false;
                 }
+                self.commit_rename(cx);
                 let tab_id = self.alloc_id();
                 let insert_at = group_id
                     .and_then(|gid| self.tabs.iter().rposition(|t| t.group_id == Some(gid)))
                     .map_or(self.tabs.len(), |last| last + 1);
+                if let Some(PendingClose::Tab(ref mut idx)) = self.pending_close
+                    && *idx >= insert_at
+                {
+                    *idx += 1;
+                }
                 self.tabs.insert(
                     insert_at,
                     Tab {
@@ -1229,7 +1247,6 @@ impl EddaApp {
                 self.active_tab = insert_at;
                 self.selection = None;
                 self.close_overlays();
-                self.commit_rename(cx);
                 if let Some(cmd_str) = cmd
                     && !cmd_str.trim().is_empty()
                     && let Some(session) = self.panes.get(&pane_id)
@@ -1578,17 +1595,7 @@ impl EddaApp {
     }
 
     fn force_close_pane(&mut self, pane_id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selection.is_some_and(|s| s.pane_id == pane_id) {
-            self.selection = None;
-        }
-        self.pane_groups.remove(&pane_id);
-        self.shared_panes.remove(&pane_id);
-        self.pane_diff_baselines.remove(&pane_id);
-        if self.live_filter.as_ref().is_some_and(|f| f.pane_id == pane_id) {
-            self.live_filter = None;
-        }
-        self.panes.remove(&pane_id);
-        self.snapshots.remove(&pane_id);
+        self.cleanup_pane(pane_id);
 
         let Some(tab_idx) = self
             .tabs
@@ -1600,7 +1607,8 @@ impl EddaApp {
 
         let old_tab = self.tabs.remove(tab_idx);
         if let Some(new_root) = old_tab.root.remove(pane_id) {
-            let next_focus = if old_tab.focused_pane == pane_id {
+            let focused_changed = old_tab.focused_pane == pane_id;
+            let next_focus = if focused_changed {
                 new_root.first_leaf()
             } else {
                 old_tab.focused_pane
@@ -1620,6 +1628,9 @@ impl EddaApp {
                     group_id: old_tab.group_id,
                 },
             );
+            if focused_changed && tab_idx == self.active_tab && self.search.is_some() {
+                self.refresh_search(cx);
+            }
             self.commit_layout_change(window, cx);
         } else {
             let removed_active = tab_idx == self.active_tab;
@@ -1738,7 +1749,7 @@ impl EddaApp {
         self.commit_layout_change(window, cx);
     }
 
-    fn focus_direction(&mut self, dir: Direction) {
+    fn focus_direction(&mut self, dir: Direction, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.get_mut(self.active_tab)
             && !tab.zoomed
             && let Some(next) = tab.root.navigate(tab.focused_pane, dir)
@@ -1746,6 +1757,9 @@ impl EddaApp {
             tab.focused_pane = next;
             if self.live_filter.as_ref().is_some_and(|f| f.pane_id != next) {
                 self.live_filter = None;
+            }
+            if self.search.is_some() {
+                self.refresh_search(cx);
             }
         }
     }
@@ -2436,19 +2450,19 @@ impl EddaApp {
                 ShortcutAction::JumpAttention => self.jump_to_next_attention(window, cx),
                 ShortcutAction::CopyForLlm => self.copy_for_llm(cx),
                 ShortcutAction::FocusLeft => {
-                    self.focus_direction(Direction::Left);
+                    self.focus_direction(Direction::Left, cx);
                     cx.notify();
                 }
                 ShortcutAction::FocusRight => {
-                    self.focus_direction(Direction::Right);
+                    self.focus_direction(Direction::Right, cx);
                     cx.notify();
                 }
                 ShortcutAction::FocusUp => {
-                    self.focus_direction(Direction::Up);
+                    self.focus_direction(Direction::Up, cx);
                     cx.notify();
                 }
                 ShortcutAction::FocusDown => {
-                    self.focus_direction(Direction::Down);
+                    self.focus_direction(Direction::Down, cx);
                     cx.notify();
                 }
                 ShortcutAction::NextTab => self.select_tab_relative(1, window, cx),

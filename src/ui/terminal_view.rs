@@ -764,31 +764,28 @@ fn push_merged_highlight(
     highlights.push((range, style));
 }
 
-fn render_term_line(
+fn build_line_text_and_highlights(
     line: &TermLine,
     cursor_col: Option<usize>,
     sel_range: Option<(usize, usize)>,
     row_matches: &[SearchMatch],
     row_active_match: Option<(usize, usize)>,
-    line_h: f32,
     t: Theme,
-) -> Div {
-    if line.spans.is_empty() && cursor_col.is_none() {
-        return div().h(px(line_h)).w_full().flex_shrink_0();
-    }
-
+) -> (String, Vec<(Range<usize>, HighlightStyle)>) {
     let text_cap: usize = line.spans.iter().map(|s| s.text.len()).sum();
     let mut text = String::with_capacity(text_cap);
-    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::with_capacity(line.spans.len());
+    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
     let mut current_col = 0usize;
+    let mut prev_col = 0usize;
     let has_row_match = !row_matches.is_empty();
     let needs_per_char = cursor_col.is_some() || sel_range.is_some() || has_row_match;
     let mut row_match_idx = 0usize;
+    let default_fg = t.fg_hsla();
 
     for span in &line.spans {
         let (fg, bg) = t.resolve_span_colors(span.fg, span.bg);
         let base_style = HighlightStyle {
-            color: Some(fg),
+            color: (fg != default_fg).then_some(fg),
             background_color: bg,
             font_weight: span.bold.then_some(FontWeight::BOLD),
             font_style: span.italic.then_some(FontStyle::Italic),
@@ -803,23 +800,29 @@ fn render_term_line(
         if needs_per_char {
             for ch in span.text.chars() {
                 let w = ch.width().unwrap_or(1);
+                let char_col = if w == 0 {
+                    prev_col
+                } else {
+                    prev_col = current_col;
+                    current_col
+                };
                 let start = text.len();
                 text.push(ch);
                 let end = text.len();
-                let is_cursor = cursor_col == Some(current_col);
+                let is_cursor = cursor_col == Some(char_col);
                 let is_selected =
-                    sel_range.is_some_and(|(sc, ec)| current_col >= sc && current_col < ec);
+                    sel_range.is_some_and(|(sc, ec)| char_col >= sc && char_col < ec);
                 let is_active_match =
-                    row_active_match.is_some_and(|(sc, ec)| current_col >= sc && current_col < ec);
+                    row_active_match.is_some_and(|(sc, ec)| char_col >= sc && char_col < ec);
                 while row_match_idx < row_matches.len()
-                    && row_matches[row_match_idx].end_col <= current_col
+                    && row_matches[row_match_idx].end_col <= char_col
                 {
                     row_match_idx += 1;
                 }
                 let is_any_match = !is_active_match
                     && row_matches
                         .get(row_match_idx)
-                        .is_some_and(|m| current_col >= m.start_col && current_col < m.end_col);
+                        .is_some_and(|m| char_col >= m.start_col && char_col < m.end_col);
 
                 let style = if is_cursor {
                     HighlightStyle {
@@ -835,7 +838,7 @@ fn render_term_line(
                     }
                 } else if is_any_match || is_selected {
                     HighlightStyle {
-                        color: Some(t.fg_hsla()),
+                        color: Some(default_fg),
                         background_color: Some(t.selection_bg_hsla()),
                         ..base_style
                     }
@@ -874,9 +877,40 @@ fn render_term_line(
         );
     }
 
+    (text, highlights)
+}
+
+fn render_term_line(
+    line: &TermLine,
+    cursor_col: Option<usize>,
+    sel_range: Option<(usize, usize)>,
+    row_matches: &[SearchMatch],
+    row_active_match: Option<(usize, usize)>,
+    line_h: f32,
+    t: Theme,
+) -> Div {
+    if line.spans.is_empty() && cursor_col.is_none() {
+        return div().h(px(line_h)).w_full().flex_shrink_0();
+    }
+
+    let (text, highlights) = build_line_text_and_highlights(
+        line,
+        cursor_col,
+        sel_range,
+        row_matches,
+        row_active_match,
+        t,
+    );
+
     if text.is_empty() {
         return div().h(px(line_h)).w_full().flex_shrink_0();
     }
+
+    let styled = if highlights.is_empty() {
+        StyledText::new(text)
+    } else {
+        StyledText::new(text).with_highlights(highlights)
+    };
 
     div()
         .h(px(line_h))
@@ -885,7 +919,7 @@ fn render_term_line(
         .whitespace_nowrap()
         .overflow_hidden()
         .text_color(t.fg_hsla())
-        .child(StyledText::new(text).with_highlights(highlights))
+        .child(styled)
 }
 
 /// Zero-allocation check whether `line`'s concatenated plain text equals `other`.
@@ -968,8 +1002,8 @@ fn find_line_query_matches(line: &TermLine, query_lower: &str, out: &mut Vec<Sea
         let match_end_b = match_start_b + query_lower.len();
 
         let start_idx = byte_to_col
-            .partition_point(|&(b, _, _)| b < match_start_b)
-            .min(byte_to_col.len().saturating_sub(1));
+            .partition_point(|&(b, _, _)| b <= match_start_b)
+            .saturating_sub(1);
         let end_idx = byte_to_col
             .partition_point(|&(b, _, _)| b < match_end_b)
             .saturating_sub(1);
@@ -1041,5 +1075,36 @@ mod tests {
         find_line_query_matches(&wide, "test", &mut out);
         assert_eq!(out.len(), 1);
         assert_eq!((out[0].start_col, out[0].end_col), (2, 6));
+
+        // Multi-char lowercase expansion ('İ' -> "i\u{0307}") maps interior match start to base col.
+        let expanded = line_from_parts(&["İx"]);
+        find_line_query_matches(&expanded, "\u{0307}x", &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].start_col, out[0].end_col), (0, 2));
+    }
+
+    #[test]
+    fn combining_marks_stay_attached_to_base_cell_and_plain_lines_skip_highlights() {
+        let theme = crate::theme::THEMES[0];
+
+        // Plain default-styled line without cursor/selection/search emits zero highlight runs.
+        let plain = line_from_parts(&["hello world"]);
+        let (text, highlights) =
+            build_line_text_and_highlights(&plain, None, None, &[], None, theme);
+        assert_eq!(text, "hello world");
+        assert!(highlights.is_empty());
+
+        // Combining acute on 'e' stays merged with col 0 for cursor and does not leak to col 1.
+        let combining = line_from_parts(&["e\u{0301}x"]);
+        let (text, hl_col0) =
+            build_line_text_and_highlights(&combining, Some(0), None, &[], None, theme);
+        assert_eq!(text, "e\u{0301}x");
+        assert_eq!(hl_col0.len(), 1);
+        assert_eq!(&text[hl_col0[0].0.clone()], "e\u{0301}");
+
+        let (_, hl_col1) =
+            build_line_text_and_highlights(&combining, Some(1), None, &[], None, theme);
+        assert_eq!(hl_col1.len(), 1);
+        assert_eq!(&text[hl_col1[0].0.clone()], "x");
     }
 }
