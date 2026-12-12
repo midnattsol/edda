@@ -39,7 +39,8 @@ pub fn render(
     let vp = window.viewport_size();
     let (menu_w, menu_h) = match menu.target {
         ContextMenuTarget::Pane(_) => {
-            let base = if app.config.control.enabled { 564.0f32 } else { 530.0f32 };
+            // 15 (or 16 w/ MCP) * 32px rows + 4 * 11px dividers + 18 (or 19) * 1px gaps + 14px pad/border
+            let base = if app.config.control.enabled { 590.0f32 } else { 556.0f32 };
             (286.0f32, base)
         }
         ContextMenuTarget::Tab(tab_idx) => {

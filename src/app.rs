@@ -2361,7 +2361,7 @@ impl EddaApp {
     fn finish_tui_mouse_up(&mut self, event: &MouseUpEvent) {
         if let Some((pane_id, btn)) = self.tui_mouse_down.take()
             && let Some(session) = self.panes.get(&pane_id)
-            && let Some((row, col)) = self.point_to_cell(pane_id, event.position)
+            && let Some((row, col)) = self.point_to_cell_click(pane_id, event.position)
         {
             session.send_mouse_event(
                 btn,
@@ -2712,7 +2712,7 @@ impl Render for EddaApp {
                 if let Some((pane_id, btn)) = this.tui_mouse_down
                     && let Some(session) = this.panes.get(&pane_id)
                     && session.mouse_drag_active()
-                    && let Some((row, col)) = this.point_to_cell(pane_id, event.position)
+                    && let Some((row, col)) = this.point_to_cell_click(pane_id, event.position)
                 {
                     session.send_mouse_event(
                         btn,

@@ -336,6 +336,7 @@ fn render_terminal_pane(
                     div()
                         .w_full()
                         .h(px(line_h))
+                        .flex_shrink_0()
                         .bg(tint.opacity(0.11))
                         .border_l_2()
                         .border_color(tint.opacity(0.85))
@@ -447,7 +448,7 @@ fn render_terminal_pane(
             MouseButton::Right,
             cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                 this.focus_pane(pane_id, window, cx);
-                if let Some((row, col)) = this.point_to_cell(pane_id, event.position)
+                if let Some((row, col)) = this.point_to_cell_click(pane_id, event.position)
                     && try_forward_tui_mouse_down(this, pane_id, 2, row, col, event)
                 {
                     return;
@@ -460,7 +461,7 @@ fn render_terminal_pane(
             cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                 this.context_menu = None;
                 this.focus_pane(pane_id, window, cx);
-                if let Some((row, col)) = this.point_to_cell(pane_id, event.position)
+                if let Some((row, col)) = this.point_to_cell_click(pane_id, event.position)
                     && try_forward_tui_mouse_down(this, pane_id, 1, row, col, event)
                 {
                     return;
@@ -499,7 +500,7 @@ fn render_terminal_pane(
             }
             if let Some(session) = this.panes.get(&pane_id) {
                 if !event.modifiers.shift && session.mouse_reporting_active() {
-                    if let Some((row, col)) = this.point_to_cell(pane_id, event.position) {
+                    if let Some((row, col)) = this.point_to_cell_click(pane_id, event.position) {
                         let btn = if delta_lines > 0 { 64 } else { 65 };
                         let steps = delta_lines.unsigned_abs().clamp(1, 5);
                         for _ in 0..steps {
