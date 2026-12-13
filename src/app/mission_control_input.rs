@@ -211,13 +211,18 @@ impl EddaApp {
             return true;
         }
 
+        let filter_focused = self
+            .mission_control
+            .as_ref()
+            .is_some_and(|mc| mc.filter_focused);
+
         let density = self
             .mission_control
             .as_ref()
             .map_or(Default::default(), |mc| mc.density);
         let cols = adaptive_grid_cols(total, density) as isize;
         match key {
-            "left" => {
+            "left" if !filter_focused => {
                 if let Some(mc) = self.mission_control.as_mut()
                     && mc.move_selection(-1, total)
                 {
@@ -225,7 +230,7 @@ impl EddaApp {
                 }
                 return true;
             }
-            "right" => {
+            "right" if !filter_focused => {
                 if let Some(mc) = self.mission_control.as_mut()
                     && mc.move_selection(1, total)
                 {
@@ -274,8 +279,10 @@ impl EddaApp {
             _ => {}
         }
 
-        // Alt+0..5 quick status filters inside Mission Control.
-        if event.keystroke.modifiers.alt
+        // Alt+0..6 quick status filters inside Mission Control (skipped while typing in filter
+        // so macOS Option+1..4 can type '|', '@', '#', '~').
+        if !filter_focused
+            && event.keystroke.modifiers.alt
             && !event.keystroke.modifiers.control
             && !event.keystroke.modifiers.platform
         {
@@ -302,11 +309,6 @@ impl EddaApp {
                 return true;
             }
         }
-
-        let filter_focused = self
-            .mission_control
-            .as_ref()
-            .is_some_and(|mc| mc.filter_focused);
 
         // Grid-mode single-key shortcuts (only when filter input is NOT focused).
         if !filter_focused

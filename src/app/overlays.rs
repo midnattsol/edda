@@ -404,11 +404,9 @@ impl EddaApp {
         cx: &mut Context<Self>,
     ) {
         self.history = None;
-        if let Some(id) = self.active_pane_id() {
-            self.paste_text_to_pane(id, cmd);
-            if execute {
-                self.write_to_active_targets(b"\r");
-            }
+        self.write_paste_to_active_targets(cmd);
+        if execute {
+            self.write_to_active_targets(b"\r");
         }
         window.focus(&self.focus, cx);
         cx.notify();
