@@ -18,6 +18,43 @@ pub(super) fn clamp_window_opacity(opacity: f32) -> f32 {
     }
 }
 
+/// Collects installed monospace / developer fonts from GPUI's text system, always including `current`.
+pub(super) fn collect_monospace_fonts(current: &str, cx: &gpui::App) -> Vec<String> {
+    let mut fonts: Vec<String> = cx
+        .text_system()
+        .all_font_names()
+        .into_iter()
+        .filter(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower.contains("mono")
+                || lower.contains("code")
+                || lower.contains("nerd")
+                || lower.contains(" nf")
+                || lower.ends_with("nf")
+                || lower.contains("consola")
+                || lower.contains("menlo")
+                || lower.contains("meslo")
+                || lower.contains("hack")
+                || lower.contains("iosevka")
+                || lower.contains("inconsolata")
+                || lower.contains("courier")
+                || lower.contains("fira")
+                || lower.contains("cascadia")
+                || lower.contains("jetbrains")
+                || lower.contains("victor")
+                || lower.contains("geist")
+                || lower.contains("sf mono")
+                || lower.contains("ubuntu")
+        })
+        .collect();
+    if !current.is_empty() && !fonts.iter().any(|f| f == current) {
+        fonts.push(current.to_owned());
+    }
+    fonts.sort_by_key(|f| f.to_ascii_lowercase());
+    fonts.dedup();
+    fonts
+}
+
 impl EddaApp {
     pub(crate) fn language(&self) -> Language {
         self.language
@@ -115,6 +152,23 @@ impl EddaApp {
                                 Language::En => Language::Es,
                             };
                             self.apply_settings_language(next, cx);
+                        }
+                        SettingsDropdown::FontFamily => {
+                            if !self.available_fonts.is_empty() {
+                                let cur = self
+                                    .available_fonts
+                                    .iter()
+                                    .position(|f| f == &self.config.font.family)
+                                    .unwrap_or(0);
+                                let next = if forward {
+                                    (cur + 1) % self.available_fonts.len()
+                                } else {
+                                    (cur + self.available_fonts.len() - 1)
+                                        % self.available_fonts.len()
+                                };
+                                let family = self.available_fonts[next].clone();
+                                self.apply_settings_font_family(family, window, cx);
+                            }
                         }
                         SettingsDropdown::Opacity => {
                             const STOPS: [u32; 7] = [100, 95, 90, 85, 80, 75, 70];
@@ -253,6 +307,33 @@ impl EddaApp {
         self.set_language(lang, cx);
     }
 
+    pub fn apply_settings_font_family(
+        &mut self,
+        family: String,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.config.font.family = family.clone();
+        self.font_family = family.into();
+        self.update_cell_width(cx);
+        self.bump_layout_version();
+        self.sync_pane_sizes(window);
+        self.config.save();
+        cx.notify();
+    }
+
+    pub fn apply_settings_ligatures(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.config.font.ligatures = enabled;
+        self.config.save();
+        cx.notify();
+    }
+
+    pub fn apply_settings_close_on_exit(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.config.window.close_on_exit = enabled;
+        self.config.save();
+        cx.notify();
+    }
+
     pub fn apply_settings_font_delta(
         &mut self,
         delta_pt: f32,
@@ -385,5 +466,51 @@ impl EddaApp {
             Language::Es => format!("Abriendo {}", path.display()),
         };
         self.show_toast(msg, cx);
+    }
+
+    pub(super) fn spawn_update_check(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(crate::update::STARTUP_DELAY)
+                .await;
+            let newer = cx
+                .background_executor()
+                .spawn(async { crate::update::check_for_newer_release_blocking() })
+                .await;
+            if let Some(tag) = newer {
+                let _ = this.update(cx, |app, cx| {
+                    let msg = match app.language {
+                        Language::En => format!("Update available: {tag}"),
+                        Language::Es => format!("Nueva versión disponible: {tag}"),
+                    };
+                    app.show_toast(msg, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn scroll_pane_to_pointer_y(
+        &mut self,
+        pane_id: crate::pane::PaneId,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(&(_, py, _, ph)) = self.pane_rects.get(&pane_id) else {
+            return;
+        };
+        let Some(cur_snap) = self.snapshots.get(&pane_id) else {
+            return;
+        };
+        let hist = cur_snap.history_size;
+        if hist == 0 || ph <= 12.0 {
+            return;
+        }
+        let frac = ((y - (py + 6.0)) / (ph - 12.0)).clamp(0.0, 1.0);
+        let desired_offset = ((1.0 - frac) * hist as f32).round() as usize;
+        let delta = desired_offset as i32 - cur_snap.display_offset as i32;
+        if delta != 0 {
+            self.scroll_pane_lines(pane_id, delta, cx);
+        }
     }
 }

@@ -15,8 +15,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, Bounds, Font, FontStyle, FontWeight, IntoElement, Pixels, ShapedLine, SharedString,
-    Styled, TextAlign, TextRun, UnderlineStyle, canvas, font, point, px,
+    AnyElement, Bounds, Font, FontFeatures, FontStyle, FontWeight, IntoElement, Pixels, ShapedLine,
+    SharedString, Styled, TextAlign, TextRun, UnderlineStyle, canvas, font, point, px,
 };
 
 use crate::app::PanePaintedLayout;
@@ -40,6 +40,7 @@ pub struct PaneLineCache {
     font_size_bits: u32,
     theme_id: &'static str,
     font_family: SharedString,
+    ligatures: bool,
     cell_w: Option<f32>,
     last_snap_ptr: usize,
     last_overlay_hash: u64,
@@ -58,7 +59,7 @@ fn hash_overlays(
 ) -> u64 {
     let mut h = DefaultHasher::new();
     block_cursor.hash(&mut h);
-    active_sel.map(|s| (s.anchor, s.head)).hash(&mut h);
+    active_sel.map(|s| (s.anchor, s.head, s.rectangular)).hash(&mut h);
     hover_link.hash(&mut h);
     active_match
         .map(|m| (m.abs_row, m.start_col, m.end_col))
@@ -242,6 +243,7 @@ pub(super) fn render_terminal_canvas(
     active_match: Option<SearchMatch>,
     font_family: SharedString,
     font_size_px: f32,
+    ligatures: bool,
     line_h: f32,
     t: Theme,
     painted_layouts: Rc<RefCell<HashMap<PaneId, PanePaintedLayout>>>,
@@ -270,17 +272,22 @@ pub(super) fn render_terminal_canvas(
     canvas(
         move |bounds: Bounds<Pixels>, window, _| {
             let font_size_bits = font_size_px.to_bits();
-            let base_font = font(font_family.clone());
+            let mut base_font = font(font_family.clone());
+            if !ligatures {
+                base_font.features = FontFeatures::disable_ligatures();
+            }
             let mut caches = render_caches.borrow_mut();
             let cache = caches.entry(pane_id).or_default();
 
             if cache.font_size_bits != font_size_bits
                 || cache.theme_id != t.id
                 || cache.font_family != font_family
+                || cache.ligatures != ligatures
             {
                 cache.font_size_bits = font_size_bits;
                 cache.theme_id = t.id;
                 cache.font_family = font_family.clone();
+                cache.ligatures = ligatures;
                 cache.cell_w = None;
                 cache.last_snap_ptr = 0;
                 cache.rows.clear();

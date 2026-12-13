@@ -231,6 +231,25 @@ impl EddaApp {
         let shift = ks.modifiers.shift;
         let alt = ks.modifiers.alt;
 
+        // Resize active split with Alt+Shift+Arrow (5% increments)
+        if alt && shift && !ctrl {
+            let resize = match ks.key.as_str() {
+                "left" => Some((SplitAxis::Horizontal, -0.05)),
+                "right" => Some((SplitAxis::Horizontal, 0.05)),
+                "up" => Some((SplitAxis::Vertical, -0.05)),
+                "down" => Some((SplitAxis::Vertical, 0.05)),
+                _ => None,
+            };
+            if let Some((axis, delta)) = resize
+                && let Some(tab) = self.tabs.get_mut(self.active_tab)
+                && !tab.zoomed
+                && tab.root.adjust_split_near(tab.focused_pane, axis, delta)
+            {
+                self.commit_layout_change(window, cx);
+                return;
+            }
+        }
+
         // OSC 133 prompt navigation (Ctrl+Shift+Up / Down) & tab reordering (Ctrl+Shift+PageUp / PageDown)
         if ctrl && shift && !alt {
             match ks.key.as_str() {

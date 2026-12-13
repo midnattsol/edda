@@ -8,7 +8,7 @@ use crate::theme::{THEMES, Theme};
 use crate::ui::ds::{status_dot, text};
 
 use super::controls::{
-    dropdown_control, dropdown_option, plain_label, row_shell, seg_btn, seg_group,
+    dropdown_control, dropdown_option, plain_label, row_shell, seg_btn, seg_group, toggle_btn,
 };
 use super::{SettingsDropdown, SettingsOverlayState};
 
@@ -118,6 +118,58 @@ pub(super) fn render_appearance(
         lang_items,
         t,
         cx,
+    );
+
+    let font_open = state.open_dropdown == Some(SettingsDropdown::FontFamily);
+    let cur_font = app.config.font.family.as_str();
+    let font_items = if font_open {
+        app.available_fonts
+            .iter()
+            .enumerate()
+            .map(|(idx, fam)| {
+                let active = fam == cur_font;
+                let weight = if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL };
+                let fam_owned = fam.clone();
+                dropdown_option(
+                    ("settings-font-fam-opt", idx),
+                    active,
+                    plain_label(fam_owned.clone(), weight, t.fg_hsla()),
+                    t,
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.apply_settings_font_family(fam_owned.clone(), window, cx);
+                        if let Some(st) = this.settings_overlay.as_mut() {
+                            st.open_dropdown = None;
+                        }
+                        cx.notify();
+                    }),
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let font_family_control = dropdown_control(
+        "settings-font-fam-dropdown",
+        "settings-font-fam-menu",
+        font_open,
+        SettingsDropdown::FontFamily,
+        plain_label(cur_font.to_owned(), FontWeight::MEDIUM, t.fg_hsla()),
+        font_items,
+        t,
+        cx,
+    );
+
+    let ligatures_toggle = toggle_btn(
+        "settings-ligatures",
+        app.config.font.ligatures,
+        lang,
+        t,
+        cx.listener(|this, _, _, cx| {
+            cx.stop_propagation();
+            let next = !this.config.font.ligatures;
+            this.apply_settings_ligatures(next, cx);
+        }),
     );
 
     let font_stepper = seg_group(t)
@@ -232,6 +284,8 @@ pub(super) fn render_appearance(
         .flex_col()
         .child(row_shell(if is_en { "Theme" } else { "Tema" }, None, theme_control, false, t))
         .child(row_shell(if is_en { "Language" } else { "Idioma" }, None, lang_control, false, t))
+        .child(row_shell(if is_en { "Font family" } else { "Fuente" }, None, font_family_control, false, t))
+        .child(row_shell(if is_en { "Font ligatures" } else { "Ligaduras de fuente" }, None, ligatures_toggle, false, t))
         .child(row_shell(if is_en { "Font size" } else { "Tamaño de fuente" }, None, font_stepper, false, t))
         .child(row_shell(if is_en { "Line height" } else { "Interlineado" }, None, lh_stepper, false, t))
         .child(row_shell(if is_en { "Window opacity" } else { "Opacidad de ventana" }, None, op_control, true, t))

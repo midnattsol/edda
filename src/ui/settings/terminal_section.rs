@@ -311,6 +311,23 @@ pub(super) fn render_terminal(
             t,
         ))
         .child(row_shell(
+            if is_en { "Close pane on shell exit" } else { "Cerrar panel al salir del shell" },
+            None,
+            toggle_btn(
+                "settings-close-exit",
+                app.config.window.close_on_exit,
+                lang,
+                t,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    let next = !this.config.window.close_on_exit;
+                    this.apply_settings_close_on_exit(next, cx);
+                }),
+            ),
+            false,
+            t,
+        ))
+        .child(row_shell(
             if is_en { "Long command notification" } else { "Notificar comandos largos" },
             None,
             notify_control,

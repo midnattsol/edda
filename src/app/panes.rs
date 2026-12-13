@@ -351,6 +351,23 @@ impl EddaApp {
         self.commit_layout_change(window, cx);
     }
 
+    pub(super) fn prune_exited_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.config.window.close_on_exit || self.pending_close.is_some() {
+            return;
+        }
+        let exited: Vec<PaneId> = self
+            .panes
+            .iter()
+            .filter(|(_, s)| !s.is_virtual() && s.is_exited())
+            .map(|(&id, _)| id)
+            .collect();
+        for pane_id in exited {
+            if self.panes.contains_key(&pane_id) {
+                self.force_close_pane(pane_id, window, cx);
+            }
+        }
+    }
+
     pub fn close_pane(&mut self, pane_id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(&(gw_id, tmux_pane_id)) = self.tmux_pane_map.get(&pane_id) {
             self.send_tmux_cmd(

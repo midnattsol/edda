@@ -2,7 +2,7 @@
 
 use gpui::{
     AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, SharedString, Styled, deferred, div, px,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, deferred, div, px,
 };
 
 use crate::app::EddaApp;
@@ -241,6 +241,8 @@ pub(super) fn dropdown_control(
             .top(px(34.0))
             .right_0()
             .w(px(DROPDOWN_WIDTH))
+            .max_h(px(260.0))
+            .overflow_y_scroll()
             .p(px(4.0))
             .rounded(radius::md())
             .bg(t.tab_active_hsla())

@@ -133,6 +133,7 @@ pub(super) fn render_terminal_pane(
             active_match,
             font_family,
             font_size_px,
+            app.config.font.ligatures,
             line_h,
             t,
             painted_layouts,
@@ -206,6 +207,7 @@ pub(super) fn render_terminal_pane(
                                 anchor: (row, sc),
                                 head: (row, ec),
                                 dragging: false,
+                                rectangular: false,
                             });
                             this.commit_primary_selection(cx);
                         }
@@ -215,6 +217,7 @@ pub(super) fn render_terminal_pane(
                             anchor: (row, 0),
                             head: (row, usize::MAX),
                             dragging: false,
+                            rectangular: false,
                         });
                         this.commit_primary_selection(cx);
                     } else if let Some((drag_row, drag_col)) =
@@ -225,6 +228,7 @@ pub(super) fn render_terminal_pane(
                             anchor: (drag_row, drag_col),
                             head: (drag_row, drag_col),
                             dragging: true,
+                            rectangular: event.modifiers.alt,
                         });
                     }
                 }
@@ -492,6 +496,46 @@ pub(super) fn render_terminal_pane(
             );
         }
         pane = pane.child(badges);
+    }
+
+    if active_live_filter.is_none()
+        && let Some(snap) = snap
+        && snap.history_size > 0
+    {
+        let visible_rows = snap.lines.len().max(1) as f32;
+        let total_rows = snap.history_size as f32 + visible_rows;
+        let thumb_frac = (visible_rows / total_rows).clamp(0.06, 1.0);
+        let scroll_frac = 1.0 - (snap.display_offset as f32 / snap.history_size as f32).clamp(0.0, 1.0);
+        let top_frac = scroll_frac * (1.0 - thumb_frac);
+        let thumb_alpha = if snap.display_offset > 0 { 0.36 } else { 0.14 };
+        pane = pane.child(
+            div()
+                .id(("edda-pane-sb", pane_id.0))
+                .absolute()
+                .top(px(6.0))
+                .bottom(px(6.0))
+                .right(px(2.0))
+                .w(px(7.0))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.scroll_pane_to_pointer_y(pane_id, f32::from(event.position.y), cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(1.0))
+                        .right(px(1.0))
+                        .top(gpui::relative(top_frac))
+                        .h(gpui::relative(thumb_frac))
+                        .rounded(px(3.0))
+                        .bg(t.fg_hsla().opacity(thumb_alpha))
+                        .hover(move |s| s.bg(t.fg_hsla().opacity(0.52))),
+                ),
+        );
     }
 
     pane

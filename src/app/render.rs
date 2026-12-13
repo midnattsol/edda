@@ -17,6 +17,7 @@ use super::{EddaApp, TITLEBAR_DRAG_SLOP};
 impl Render for EddaApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_ui_language();
+        self.prune_exited_panes(window, cx);
         if self.has_active_overlay() {
             self.hovered_link = None;
         } else if !self.cursor_blink_task_active && self.active_cursor_blinking() {

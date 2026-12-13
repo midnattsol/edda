@@ -11,6 +11,7 @@ pub struct TextSelection {
     pub anchor: (usize, usize),
     pub head: (usize, usize),
     pub dragging: bool,
+    pub rectangular: bool,
 }
 
 impl TextSelection {
@@ -23,13 +24,27 @@ impl TextSelection {
     }
 
     pub fn is_non_empty(self) -> bool {
-        self.anchor != self.head
+        if self.rectangular {
+            self.anchor.1 != self.head.1
+        } else {
+            self.anchor != self.head
+        }
     }
 
     /// Returns the half-open column range `[start_col, end_col)` selected on `row`.
     pub fn row_range(self, row: usize) -> Option<(usize, usize)> {
         if !self.is_non_empty() {
             return None;
+        }
+        if self.rectangular {
+            let sr = self.anchor.0.min(self.head.0);
+            let er = self.anchor.0.max(self.head.0);
+            if row < sr || row > er {
+                return None;
+            }
+            let sc = self.anchor.1.min(self.head.1);
+            let ec = self.anchor.1.max(self.head.1);
+            return (sc < ec).then_some((sc, ec));
         }
         let ((sr, sc), (er, ec)) = self.ordered();
         if row < sr || row > er {
@@ -45,7 +60,12 @@ impl TextSelection {
         if !self.is_non_empty() || snap.lines.is_empty() {
             return None;
         }
-        let ((sr, sc), (er, ec)) = self.ordered();
+        let (sr, er) = if self.rectangular {
+            (self.anchor.0.min(self.head.0), self.anchor.0.max(self.head.0))
+        } else {
+            let ((sr, _), (er, _)) = self.ordered();
+            (sr, er)
+        };
         if sr >= snap.lines.len() {
             return None;
         }
@@ -55,6 +75,9 @@ impl TextSelection {
             if row > sr {
                 out.push('\n');
             }
+            let Some((sc, ec)) = self.row_range(row) else {
+                continue;
+            };
             let row_start = out.len();
             let mut col = 0usize;
             let mut prev_included = false;
@@ -67,9 +90,7 @@ impl TextSelection {
                         }
                         continue;
                     }
-                    let in_start = row > sr || col >= sc;
-                    let in_end = row < er || col < ec;
-                    let include = in_start && in_end;
+                    let include = col >= sc && col < ec;
                     if include {
                         out.push(ch);
                     }
@@ -164,6 +185,7 @@ mod tests {
             anchor: (0, 0),
             head: (0, 5),
             dragging: false,
+            rectangular: false,
         };
         assert_eq!(sel.extract_text(&empty), None);
 
@@ -173,6 +195,7 @@ mod tests {
             anchor: (0, 6),
             head: (1, 6),
             dragging: false,
+            rectangular: false,
         };
         assert_eq!(multi.extract_text(&snap).as_deref(), Some("world\nsecond"));
 
@@ -183,6 +206,7 @@ mod tests {
             anchor: (0, 0),
             head: (0, 1),
             dragging: false,
+            rectangular: false,
         };
         assert_eq!(first_cell.extract_text(&combining).as_deref(), Some("e\u{0301}"));
         let second_cell = TextSelection {
@@ -190,7 +214,20 @@ mod tests {
             anchor: (0, 1),
             head: (0, 2),
             dragging: false,
+            rectangular: false,
         };
         assert_eq!(second_cell.extract_text(&combining).as_deref(), Some("x"));
+
+        // Rectangular block selection extracts a vertical column slice across rows.
+        let table = snap_with_lines(&["PID  NAME", "101  bash", "202  nvim"]);
+        let rect = TextSelection {
+            pane_id: PaneId(1),
+            anchor: (0, 5),
+            head: (2, 9),
+            dragging: false,
+            rectangular: true,
+        };
+        assert_eq!(rect.row_range(1), Some((5, 9)));
+        assert_eq!(rect.extract_text(&table).as_deref(), Some("NAME\nbash\nnvim"));
     }
 }

@@ -162,6 +162,42 @@ impl PaneNode {
         }
     }
 
+    /// Adjusts the nearest ancestor split matching `axis` that contains `target` by `delta`.
+    pub fn adjust_split_near(&mut self, target: PaneId, axis: SplitAxis, delta: f32) -> bool {
+        match self {
+            PaneNode::Leaf(_) => false,
+            PaneNode::Split {
+                axis: node_axis,
+                ratio,
+                first,
+                second,
+                ..
+            } => {
+                let in_first = first.contains(target);
+                let in_second = !in_first && second.contains(target);
+                if !in_first && !in_second {
+                    return false;
+                }
+                let child_adjusted = if in_first {
+                    first.adjust_split_near(target, axis, delta)
+                } else {
+                    second.adjust_split_near(target, axis, delta)
+                };
+                if child_adjusted {
+                    return true;
+                }
+                if *node_axis == axis {
+                    let next = (*ratio + delta).clamp(0.15, 0.85);
+                    if (next - *ratio).abs() > f32::EPSILON {
+                        *ratio = next;
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+
     /// Finds the nearest neighboring pane in the given spatial `direction`.
     pub fn navigate(&self, from: PaneId, direction: Direction) -> Option<PaneId> {
         let mut rects = Vec::new();

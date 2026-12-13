@@ -58,6 +58,7 @@ pub use state::{
 };
 use state::{TmuxGatewayState, TmuxPendingCmd};
 use layout::{PT_TO_PX, measure_cell_width};
+use settings::collect_monospace_fonts;
 use tab_groups::next_tab_index;
 
 pub const TITLEBAR_HEIGHT: f32 = DS_TITLEBAR_HEIGHT;
@@ -68,6 +69,7 @@ const LIVE_FILTER_MAX_LINES: usize = 400;
 pub struct EddaApp {
     pub config: EddaConfig,
     pub font_family: SharedString,
+    pub available_fonts: Vec<String>,
     theme_idx: usize,
     language: Language,
     pub font_size: f32,
@@ -126,6 +128,7 @@ impl EddaApp {
         let theme_idx = Theme::index_by_name(&config.theme);
         let language = config.language;
         let font_family: SharedString = config.font.family.clone().into();
+        let available_fonts = collect_monospace_fonts(&config.font.family, cx);
         let font_size = config.font.size;
         let cell_width = measure_cell_width(&config.font.family, (font_size * PT_TO_PX).round(), cx);
         let focus = cx.focus_handle();
@@ -134,6 +137,7 @@ impl EddaApp {
         let mut app = Self {
             config,
             font_family,
+            available_fonts,
             theme_idx,
             language,
             font_size,
@@ -259,6 +263,7 @@ impl EddaApp {
         })
         .detach();
 
+        app.spawn_update_check(cx);
         app
     }
 

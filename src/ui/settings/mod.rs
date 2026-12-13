@@ -75,6 +75,7 @@ impl SettingsTab {
 pub enum SettingsDropdown {
     Theme,
     Language,
+    FontFamily,
     Opacity,
     Shell,
     CursorBlink,

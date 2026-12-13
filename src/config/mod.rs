@@ -124,6 +124,7 @@ pub struct FontConfig {
     pub family: String,
     pub size: f32,
     pub line_height: f32,
+    pub ligatures: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,6 +137,7 @@ pub struct WindowConfig {
     #[serde(default = "default_opacity")]
     pub opacity: f32,
     pub confirm_close_running: bool,
+    pub close_on_exit: bool,
     pub restore_session: bool,
 }
 
@@ -191,13 +193,13 @@ pub struct KeybindingsConfig {
 
 impl Default for FontConfig {
     fn default() -> Self {
-        Self { family: "MesloLGS NF".to_owned(), size: 14.0, line_height: 1.18 }
+        Self { family: "MesloLGS NF".to_owned(), size: 14.0, line_height: 1.18, ligatures: true }
     }
 }
 
 impl Default for WindowConfig {
     fn default() -> Self {
-        Self { width: 1180.0, height: 760.0, padding_x: 12.0, padding_y: 8.0, opacity: 1.0, confirm_close_running: true, restore_session: true }
+        Self { width: 1180.0, height: 760.0, padding_x: 12.0, padding_y: 8.0, opacity: 1.0, confirm_close_running: true, close_on_exit: true, restore_session: true }
     }
 }
 

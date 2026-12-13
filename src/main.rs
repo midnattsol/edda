@@ -17,6 +17,7 @@ mod session;
 mod theme;
 mod tmux;
 mod ui;
+mod update;
 mod workspaces;
 mod wsl;
 
