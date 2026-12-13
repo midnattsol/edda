@@ -24,7 +24,7 @@ pub struct PaletteState {
     filtered: Vec<usize>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum PaletteAction {
     NewTab,
     NewWindow,
@@ -59,7 +59,7 @@ pub enum PaletteAction {
     ReopenClosedTab,
     DetachPaneToTab,
     SendToAgent,
-    RunSnippet(usize),
+    RunSnippet(SnippetConfig),
 }
 
 #[derive(Debug, Clone)]
@@ -223,9 +223,13 @@ impl PaletteState {
         entries.push(PaletteEntry::new(if is_en { "Reopen closed tab" } else { "Reabrir pestaña cerrada" }, if cfg!(target_os = "macos") { "Cmd+Shift+U" } else { "Ctrl+Shift+U" }, PaletteAction::ReopenClosedTab));
         entries.push(PaletteEntry::new(if is_en { "Detach pane to new tab" } else { "Mover panel a pestaña nueva" }, "split", PaletteAction::DetachPaneToTab));
         entries.push(PaletteEntry::new(if is_en { "Send context to AI agent pane" } else { "Enviar contexto al panel del agente IA" }, "ai", PaletteAction::SendToAgent));
-        for (idx, snip) in snippets.iter().enumerate() {
+        for snip in snippets {
             if !snip.name.trim().is_empty() && !snip.text.is_empty() {
-                entries.push(PaletteEntry::new(format!("Snippet: {}", snip.name), if snip.run { "↵" } else { "paste" }, PaletteAction::RunSnippet(idx)));
+                let title = match snip.category.as_deref() {
+                    Some(cat) => format!("Snippet · {cat}: {}", snip.name),
+                    None => format!("Snippet: {}", snip.name),
+                };
+                entries.push(PaletteEntry::new(title, if snip.run { "↵" } else { "paste" }, PaletteAction::RunSnippet(snip.clone())));
             }
         }
 
@@ -275,7 +279,7 @@ impl PaletteState {
         let idx = *self
             .filtered
             .get(self.selected.min(self.filtered.len().saturating_sub(1)))?;
-        self.entries.get(idx).map(|e| e.action)
+        self.entries.get(idx).map(|e| e.action.clone())
     }
 }
 
@@ -397,7 +401,7 @@ pub fn execute_action(
             }
         }
         PaletteAction::SendToAgent => app.send_active_to_first_agent(window, cx),
-        PaletteAction::RunSnippet(idx) => app.run_snippet(idx, cx),
+        PaletteAction::RunSnippet(snippet) => app.run_snippet(&snippet, cx),
     }
 }
 
@@ -429,7 +433,7 @@ pub fn render(
         let idx = window_start + vis_idx;
         let entry = &state.entries[entry_idx];
         let is_sel = idx == selected;
-        let action = entry.action;
+        let action = entry.action.clone();
         let mut row = div()
             .id(("edda-pal-item", idx))
             .h(px(34.0))
@@ -460,7 +464,7 @@ pub fn render(
                 cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
                     this.palette = None;
-                    execute_action(this, action, window, cx);
+                    execute_action(this, action.clone(), window, cx);
                     window.focus(&this.focus, cx);
                 }),
             )

@@ -93,7 +93,7 @@ pub struct EddaConfig {
     pub keybindings: KeybindingsConfig,
     #[serde(default)]
     pub workspaces: BTreeMap<String, WorkspaceConfig>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub snippets: Vec<SnippetConfig>,
 }
 
@@ -103,6 +103,16 @@ pub struct SnippetConfig {
     pub text: String,
     #[serde(default)]
     pub run: bool,
+    /// Optional category derived from the filename inside `~/.config/edda/snippets/<cat>.toml`.
+    #[serde(skip)]
+    pub category: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SnippetFile {
+    Multi { snippets: Vec<SnippetConfig> },
+    Single(SnippetConfig),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -334,6 +344,20 @@ impl EddaConfig {
         Self::config_path().map(|p| p.with_file_name("state.toml"))
     }
 
+    pub fn snippets_dir() -> Option<PathBuf> {
+        Self::config_path().map(|p| p.with_file_name("snippets"))
+    }
+
+    /// Loads snippets from `~/.config/edda/snippets/*.toml` (both single-snippet and multi-snippet
+    /// `[[snippets]]` files) followed by any inline `[[snippets]]` in `config.toml`.
+    pub fn load_all_snippets(&self) -> Vec<SnippetConfig> {
+        let mut out = Self::snippets_dir()
+            .map(|dir| load_snippets_from_dir(&dir))
+            .unwrap_or_default();
+        out.extend(self.snippets.iter().cloned());
+        out
+    }
+
     pub fn load_window_size(&self) -> (f32, f32) {
         if let Some(st) = Self::load_state() {
             return (
@@ -390,6 +414,43 @@ impl EddaConfig {
         self.window.width = clamp_finite(self.window.width, MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH, dw.width);
         self.window.height = clamp_finite(self.window.height, MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT, dw.height);
     }
+}
+
+fn load_snippets_from_dir(dir: &std::path::Path) -> Vec<SnippetConfig> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("toml"))
+        .collect();
+    files.sort();
+    let mut out = Vec::new();
+    for path in files {
+        let category = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(parsed) = toml::from_str::<SnippetFile>(&raw) else {
+            continue;
+        };
+        let list = match parsed {
+            SnippetFile::Multi { snippets } => snippets,
+            SnippetFile::Single(one) => vec![one],
+        };
+        for mut snip in list {
+            if !snip.name.trim().is_empty() && !snip.text.is_empty() {
+                snip.category = category.clone();
+                out.push(snip);
+            }
+        }
+    }
+    out
 }
 
 #[inline]
@@ -465,5 +526,37 @@ mod tests {
         assert!(!effective_cursor_blinking(CursorBlinkConfig::Auto, false));
         assert!(effective_cursor_blinking(CursorBlinkConfig::On, false));
         assert!(!effective_cursor_blinking(CursorBlinkConfig::Off, true));
+    }
+
+    #[test]
+    fn loads_single_and_multi_snippet_files_and_skips_empty_in_config() {
+        let tmp = std::env::temp_dir().join(format!("edda-snippets-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("git.toml"),
+            "name = \"Status\"\ntext = \"git status -sb\"\nrun = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("ai.toml"),
+            "[[snippets]]\nname = \"Audit\"\ntext = \"Audita esto\"\nrun = false\n\
+             [[snippets]]\nname = \"Review\"\ntext = \"Revisa PR\"\n",
+        )
+        .unwrap();
+        std::fs::write(tmp.join("ignore.txt"), "not toml").unwrap();
+
+        let loaded = load_snippets_from_dir(&tmp);
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(loaded[0].category.as_deref(), Some("ai"));
+        assert_eq!(loaded[0].name, "Audit");
+        assert_eq!(loaded[1].name, "Review");
+        assert_eq!(loaded[2].category.as_deref(), Some("git"));
+        assert_eq!(loaded[2].name, "Status");
+        assert!(loaded[2].run);
+
+        let serialized = toml::to_string_pretty(&EddaConfig::default()).unwrap();
+        assert!(!serialized.contains("snippets"));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

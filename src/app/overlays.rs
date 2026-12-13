@@ -210,7 +210,8 @@ impl EddaApp {
             self.palette = None;
         } else {
             self.close_overlays(cx);
-            self.palette = Some(PaletteState::new_with_snippets(&self.config.keybindings, &self.config.snippets));
+            let snippets = self.config.load_all_snippets();
+            self.palette = Some(PaletteState::new_with_snippets(&self.config.keybindings, &snippets));
         }
         cx.notify();
     }

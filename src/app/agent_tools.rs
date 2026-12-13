@@ -357,12 +357,9 @@ impl EddaApp {
         }
     }
 
-    /// Pastes (and optionally executes) a configured `[[snippets]]` entry in the active pane
+    /// Pastes (and optionally executes) a configured snippet in the active pane
     /// (respecting Broadcast mode).
-    pub fn run_snippet(&mut self, idx: usize, cx: &mut Context<Self>) {
-        let Some(snippet) = self.config.snippets.get(idx).cloned() else {
-            return;
-        };
+    pub fn run_snippet(&mut self, snippet: &crate::config::SnippetConfig, cx: &mut Context<Self>) {
         if snippet.text.is_empty() {
             return;
         }
