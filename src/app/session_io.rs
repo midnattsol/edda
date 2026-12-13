@@ -188,11 +188,13 @@ impl EddaApp {
                 ssh_target,
             } => {
                 let dir = if cwd.is_dir() { cwd.as_path() } else { fallback };
-                let pane_id = daemon_pane_id
+                let attached_id = daemon_pane_id
                     .filter(|_| self.config.window.persist_sessions)
-                    .and_then(|id| self.attach_daemon_pane(id))
-                    .or_else(|| self.spawn_pane(dir, None))?;
-                if let Some((target, auto_tmux)) = ssh_target {
+                    .and_then(|id| self.attach_daemon_pane(id));
+                let pane_id = attached_id.or_else(|| self.spawn_pane(dir, None))?;
+                if attached_id.is_some()
+                    && let Some((target, auto_tmux)) = ssh_target
+                {
                     self.pane_ssh.insert(
                         pane_id,
                         crate::ssh_transfer::SshPaneInfo {

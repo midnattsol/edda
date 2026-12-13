@@ -159,6 +159,87 @@ fn parse_ssh_tokens(tokens: &[&str]) -> Option<ScpTarget> {
     })
 }
 
+/// Resolves the remote working directory for an SSH `scp` upload using three layers:
+/// 1. Explicit remote `OSC 7` (`is_remote == true`), if the remote shell emits it.
+/// 2. Terminal window title (`OSC 0`/`OSC 2`), e.g. `ubuntu@prod: /tmp` or `root@srv:~/app`.
+/// 3. Last visible shell prompt line, e.g. `ubuntu@prod:/tmp$ ` or `[user@host /var/www]# `.
+///
+/// Falls back to `"~"` when none of the above expose a valid remote path.
+pub fn resolve_remote_cwd(
+    osc7_remote_path: Option<&str>,
+    window_title: &str,
+    visible_lines: &[String],
+) -> String {
+    if let Some(p) = osc7_remote_path.map(str::trim).filter(|p| p.starts_with('/')) {
+        return p.to_owned();
+    }
+    if let Some(p) = extract_path_from_title(window_title) {
+        return p;
+    }
+    for line in visible_lines.iter().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(p) = extract_path_from_prompt(trimmed) {
+            return p;
+        }
+        break;
+    }
+    "~".to_owned()
+}
+
+fn extract_path_from_title(title: &str) -> Option<String> {
+    // Typical SSH titles: `user@host: /tmp`, `user@host:/var/www`, `user@host: ~/app`
+    let after_at = title.split_once('@').map_or(title, |(_, rest)| rest);
+    let (_, rhs) = after_at.split_once(':')?;
+    let candidate = rhs.trim();
+    is_valid_remote_path(candidate).then(|| candidate.to_owned())
+}
+
+fn extract_path_from_prompt(line: &str) -> Option<String> {
+    // Strip trailing prompt sigil and any typed text after it (e.g. `user@host:/tmp$ ls` -> `user@host:/tmp`)
+    let before_sigil = ["$ ", "# ", "% ", "❯ ", "➜ "]
+        .iter()
+        .filter_map(|sig| line.find(sig).map(|idx| &line[..idx]))
+        .min_by_key(|s| s.len())
+        .or_else(|| {
+            let t = line.trim_end();
+            t.strip_suffix('$')
+                .or_else(|| t.strip_suffix('#'))
+                .or_else(|| t.strip_suffix('%'))
+                .or_else(|| t.strip_suffix('❯'))
+        })
+        .unwrap_or(line)
+        .trim_end();
+
+    // Case 1: `user@host:/tmp` or `user@host:~/app`
+    if let Some((_, after_at)) = before_sigil.rsplit_once('@')
+        && let Some((_, path_part)) = after_at.split_once(':')
+    {
+        let candidate = path_part.trim().trim_end_matches([']', ')']);
+        if is_valid_remote_path(candidate) {
+            return Some(candidate.to_owned());
+        }
+    }
+
+    // Case 2: whitespace-separated path token right before prompt sigil (e.g. `[user@host /tmp]`, `~/app`)
+    for token in before_sigil.split_whitespace().rev() {
+        let candidate = token.trim_matches(|c| matches!(c, '[' | ']' | '(' | ')'));
+        if is_valid_remote_path(candidate) {
+            return Some(candidate.to_owned());
+        }
+    }
+    None
+}
+
+fn is_valid_remote_path(s: &str) -> bool {
+    !s.is_empty()
+        && !s.contains('\0')
+        && (s == "~" || s.starts_with("~/") || s.starts_with('/'))
+        && !s.contains("://")
+}
+
 /// Builds the `scp` argument vector:
 /// - Automatically adds `-r` ONLY when at least one dropped path is a directory.
 /// - Reuses Edda's OpenSSH `ControlMaster` socket on Unix (no extra password/2FA prompt).
@@ -192,12 +273,16 @@ pub fn build_scp_args(target: &ScpTarget, local_paths: &[PathBuf], remote_dir: &
     for path in local_paths {
         args.push(path.to_string_lossy().into_owned());
     }
-    let clean_dir = if remote_dir.trim().is_empty() {
+    // Normalize `~` / `~/sub` for OpenSSH 9+ SFTP-mode `scp` (relative paths resolve from remote $HOME).
+    let trimmed = remote_dir.trim();
+    let wire_dir = if trimmed.is_empty() || trimmed == "~" {
         "."
+    } else if let Some(sub) = trimmed.strip_prefix("~/") {
+        if sub.is_empty() { "." } else { sub }
     } else {
-        remote_dir.trim()
+        trimmed
     };
-    let remote_spec = format!("{}:{}", target.destination, escape_remote_path(clean_dir));
+    let remote_spec = format!("{}:{}", target.destination, escape_remote_path(wire_dir));
     args.push(remote_spec);
     args
 }
@@ -293,5 +378,33 @@ mod tests {
             args_dir.last().map(String::as_str),
             Some("dev@srv:'/var/www/my app'")
         );
+
+        let args_home = build_scp_args(&target, &file_only, "~/deploy");
+        assert_eq!(args_home.last().map(String::as_str), Some("dev@srv:deploy"));
+    }
+
+    #[test]
+    fn resolves_remote_cwd_from_osc7_title_or_prompt() {
+        assert_eq!(
+            resolve_remote_cwd(Some("/opt/app"), "ubuntu@srv: /tmp", &[]),
+            "/opt/app"
+        );
+        assert_eq!(
+            resolve_remote_cwd(None, "ubuntu@prod: /tmp", &["ubuntu@prod:~$ ".to_owned()]),
+            "/tmp"
+        );
+        assert_eq!(
+            resolve_remote_cwd(None, "ssh:prod", &["root@prod:/var/log/nginx# ".to_owned()]),
+            "/var/log/nginx"
+        );
+        assert_eq!(
+            resolve_remote_cwd(None, "ssh:prod", &["[centos@web /tmp]$ ls".to_owned()]),
+            "/tmp"
+        );
+        assert_eq!(
+            resolve_remote_cwd(None, "ssh:prod", &["~/projects ❯ ".to_owned()]),
+            "~/projects"
+        );
+        assert_eq!(resolve_remote_cwd(None, "ssh:prod", &[]), "~");
     }
 }
