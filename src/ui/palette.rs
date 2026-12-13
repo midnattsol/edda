@@ -471,7 +471,15 @@ pub fn render(
     }
 
     let footer_text = if total == 0 {
-        s.pal_empty_footer.to_owned()
+        if state.snippets_only && state.entries.is_empty() {
+            if app.language() == Language::En {
+                "No snippets yet · add .toml files in ~/.config/edda/snippets/".to_owned()
+            } else {
+                "Sin snippets aún · añade archivos .toml en ~/.config/edda/snippets/".to_owned()
+            }
+        } else {
+            s.pal_empty_footer.to_owned()
+        }
     } else {
         format!("{}/{total} · {}", selected + 1, s.pal_footer_hint)
     };

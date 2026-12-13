@@ -176,11 +176,57 @@ impl EddaApp {
         }
     }
 
+    /// Single source of truth for detecting what is running in `pid`: returns
+    /// `Some((label, is_agent))` using 4-layer agent detection (`tieline` owner -> `sysinfo`
+    /// descendant tree -> visible screen TUI signature -> custom/OSC title) or falls back to
+    /// the direct foreground child process name (`is_agent = false`).
+    pub(super) fn detect_pane_process(
+        &self,
+        pid: PaneId,
+        tab_custom_title: Option<&str>,
+        tree: &crate::platform::ProcessTreeSnapshot,
+    ) -> Option<(String, bool)> {
+        let spid = self.panes.get(&pid).and_then(PtySession::shell_pid);
+        self.pane_owners
+            .get(&pid)
+            .map(|(_, owner)| (owner.clone(), true))
+            .or_else(|| {
+                spid.and_then(|p| {
+                    tree.descendant_commands(p)
+                        .into_iter()
+                        .find_map(looks_like_agent_label)
+                        .map(|a| (a.to_owned(), true))
+                })
+            })
+            .or_else(|| {
+                self.snapshots
+                    .get(&pid)
+                    .and_then(|s| detect_agent_from_lines(&s.lines))
+                    .map(|a| (a.to_owned(), true))
+            })
+            .or_else(|| {
+                tab_custom_title
+                    .and_then(looks_like_agent_label)
+                    .map(|a| (a.to_owned(), true))
+            })
+            .or_else(|| {
+                self.snapshots
+                    .get(&pid)
+                    .and_then(|s| looks_like_agent_label(&s.title))
+                    .map(|a| (a.to_owned(), true))
+            })
+            .or_else(|| {
+                spid.and_then(|p| {
+                    tree.direct_child_names(p)
+                        .into_iter()
+                        .next()
+                        .map(|n| (n.to_owned(), false))
+                })
+            })
+    }
+
     /// Lists all open target panes (excluding `exclude`) with human-readable tab/split/folder
-    /// context and 4-layer AI agent detection: (1) native `tieline` ownership, (2) full OS
-    /// descendant process tree via `sysinfo` (Linux/macOS/Windows), (3) visible screen TUI
-    /// fingerprinting (SSH/Docker/WSL), and (4) tab/OSC title fallback.
-    /// Detected agents come first (same tab first), followed by other open panes.
+    /// context and 4-layer AI agent detection. Detected agents come first (same tab first).
     pub fn list_send_targets(&self, exclude: PaneId) -> Vec<SendTarget> {
         let tree = crate::platform::ProcessTreeSnapshot::capture();
         let lang = self.language;
@@ -197,35 +243,8 @@ impl EddaApp {
                     continue;
                 };
                 let agent_name = self
-                    .pane_owners
-                    .get(&pid)
-                    .map(|(_, owner)| owner.clone())
-                    .or_else(|| {
-                        session.shell_pid().and_then(|spid| {
-                            tree.descendant_commands(spid)
-                                .into_iter()
-                                .find_map(looks_like_agent_label)
-                                .map(str::to_owned)
-                        })
-                    })
-                    .or_else(|| {
-                        self.snapshots
-                            .get(&pid)
-                            .and_then(|s| detect_agent_from_lines(&s.lines))
-                            .map(str::to_owned)
-                    })
-                    .or_else(|| {
-                        tab.custom_title
-                            .as_deref()
-                            .and_then(looks_like_agent_label)
-                            .map(str::to_owned)
-                    })
-                    .or_else(|| {
-                        self.snapshots
-                            .get(&pid)
-                            .and_then(|s| looks_like_agent_label(&s.title))
-                            .map(str::to_owned)
-                    });
+                    .detect_pane_process(pid, tab.custom_title.as_deref(), &tree)
+                    .and_then(|(name, is_agent)| is_agent.then_some(name));
 
                 let split_hint = split_position_hint(&tab.root, pid, lang);
                 let cwd = session.current_cwd();
@@ -365,34 +384,8 @@ impl EddaApp {
         let tree = crate::platform::ProcessTreeSnapshot::capture();
         let mut map = std::collections::HashMap::with_capacity(self.panes.len());
         for (&pid, session) in &self.panes {
-            let spid = session.shell_pid();
-            let mem = spid.map_or(0, |p| tree.subtree_memory_bytes(p));
-            let badge = self
-                .pane_owners
-                .get(&pid)
-                .map(|(_, owner)| (owner.clone(), true))
-                .or_else(|| {
-                    spid.and_then(|p| {
-                        tree.descendant_commands(p)
-                            .into_iter()
-                            .find_map(looks_like_agent_label)
-                            .map(|a| (a.to_owned(), true))
-                    })
-                })
-                .or_else(|| {
-                    self.snapshots
-                        .get(&pid)
-                        .and_then(|s| detect_agent_from_lines(&s.lines))
-                        .map(|a| (a.to_owned(), true))
-                })
-                .or_else(|| {
-                    spid.and_then(|p| {
-                        tree.direct_child_names(p)
-                            .into_iter()
-                            .next()
-                            .map(|n| (n.to_owned(), false))
-                    })
-                });
+            let mem = session.shell_pid().map_or(0, |p| tree.subtree_memory_bytes(p));
+            let badge = self.detect_pane_process(pid, None, &tree);
             map.insert(pid, (badge, mem));
         }
         map
@@ -418,25 +411,10 @@ impl EddaApp {
         let tree = crate::platform::ProcessTreeSnapshot::capture();
         let mut out = Vec::new();
         for pid in pane_ids {
-            let Some(spid) = self.panes.get(&pid).and_then(PtySession::shell_pid) else {
-                continue;
-            };
-            if let Some(agent) = tree
-                .descendant_commands(spid)
-                .into_iter()
-                .find_map(looks_like_agent_label)
+            if let Some((name, _)) = self.detect_pane_process(pid, None, &tree)
+                && !out.contains(&name)
             {
-                let s = agent.to_owned();
-                if !out.contains(&s) {
-                    out.push(s);
-                }
-                continue;
-            }
-            for name in tree.direct_child_names(spid) {
-                let s = name.to_owned();
-                if !out.contains(&s) {
-                    out.push(s);
-                }
+                out.push(name);
             }
         }
         out

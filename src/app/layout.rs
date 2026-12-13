@@ -69,13 +69,14 @@ impl EddaApp {
             .and_then(|id| self.snapshots.get(&id))
             .map(|s| (s.cursor_visible, s.cursor_shape, s.cursor_blinking, s.cursor_row, s.cursor_col));
 
+        let mut working_changed = false;
+        let active_tab = self.active_tab;
         for (tab_idx, tab) in self.tabs.iter_mut().enumerate() {
             let mut tab_working = false;
             let was_attention = tab.needs_attention;
             let mut tab_attention = tab.needs_attention;
             let mut tab_progress: Option<ProgressStatus> = None;
             let mut max_work_secs = 0u64;
-            let active_tab = self.active_tab;
             let panes = &self.panes;
             tab.root.for_each_leaf(&mut |pane_id| {
                 if let Some(session) = panes.get(&pane_id) {
@@ -127,6 +128,9 @@ impl EddaApp {
                 || tab.needs_attention != tab_attention
                 || tab.progress != tab_progress
             {
+                if tab.is_working != tab_working {
+                    working_changed = true;
+                }
                 tab.is_working = tab_working;
                 tab.needs_attention = tab_attention;
                 tab.progress = tab_progress;
@@ -134,13 +138,15 @@ impl EddaApp {
             }
         }
 
-        // Throttled foreground process title update (only on activity, <= 1/1.5s, 0 idle cost).
-        if published && self.tabs.iter().any(|tb| tb.custom_title.is_none()) {
+        // Foreground process title update: immediate on working transitions, otherwise <= 1/1.5s
+        // on output activity (0 idle CPU cost).
+        if (published || working_changed) && self.tabs.iter().any(|tb| tb.custom_title.is_none()) {
             static LAST_SCAN: std::sync::Mutex<Option<std::time::Instant>> =
                 std::sync::Mutex::new(None);
             let now = std::time::Instant::now();
             let should_scan = LAST_SCAN.lock().is_ok_and(|mut guard| {
-                let due = guard.is_none_or(|prev| now.duration_since(prev).as_millis() >= 1_500);
+                let due = working_changed
+                    || guard.is_none_or(|prev| now.duration_since(prev).as_millis() >= 1_500);
                 if due {
                     *guard = Some(now);
                 }
@@ -148,27 +154,17 @@ impl EddaApp {
             });
             if should_scan {
                 let tree = crate::platform::ProcessTreeSnapshot::capture();
-                for tab in &mut self.tabs {
-                    if tab.custom_title.is_some() {
-                        tab.active_process = None;
-                        continue;
-                    }
-                    let next = self
-                        .panes
-                        .get(&tab.focused_pane)
-                        .and_then(crate::pty::PtySession::shell_pid)
-                        .and_then(|spid| {
-                            tree.descendant_commands(spid)
-                                .into_iter()
-                                .find_map(super::agent_tools::looks_like_agent_label)
-                                .map(str::to_owned)
-                                .or_else(|| {
-                                    tree.direct_child_names(spid)
-                                        .into_iter()
-                                        .next()
-                                        .map(str::to_owned)
-                                })
-                        });
+                let updates: Vec<Option<String>> = self
+                    .tabs
+                    .iter()
+                    .map(|tab| {
+                        tab.custom_title.is_none().then(|| {
+                            self.detect_pane_process(tab.focused_pane, None, &tree)
+                                .map(|(name, _)| name)
+                        }).flatten()
+                    })
+                    .collect();
+                for (tab, next) in self.tabs.iter_mut().zip(updates) {
                     if tab.active_process != next {
                         tab.active_process = next;
                         published = true;

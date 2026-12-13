@@ -157,7 +157,9 @@ pub(super) fn render_card_header(
             .whitespace_nowrap()
             .child(SharedString::from(card.title.clone())),
     );
-    if let Some((ref proc_name, is_agent)) = card.process_badge {
+    if let Some((ref proc_name, is_agent)) = card.process_badge
+        && (is_agent || !card.title.eq_ignore_ascii_case(proc_name))
+    {
         let (bg, fg) = if is_agent {
             (t.accent_hsla().opacity(0.20), t.accent_hsla())
         } else {
