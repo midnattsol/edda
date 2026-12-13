@@ -16,6 +16,12 @@ allow_send = "shared"   # "none" | "shared" | "all"
 
 With `"shared"` (default), only panes explicitly shared from Mission Control (`Ctrl+M`) or the pane context menu (or spawned via `ctl`/`mcp` without `--private`) are accessible.
 
+## Built-in AI Workflow Features
+
+- **Send to ▸ (Pane Context Menu & Command Palette)**: Right-click any pane → **Send to ▸** to route the active selection (or last command + output block) formatted as Markdown with **Secret Shield** redaction straight into another pane or AI coding agent (`agy`, `antigravity`, `claude`, `codex`, `opencode`, `aider`, `gemini`, `goose`, `copilot`, `cursor-agent`, `hermes`, `amp`), detected across 4 layers (native `tieline` ownership, cross-platform `sysinfo` process tree, visible screen TUI signature for SSH/Docker/WSL, and tab/OSC title). Hovering a target highlights its pane live.
+- **1-Click Failed Command Pill**: When shell integration (`OSC 133`) is enabled and a command exits non-zero, a **`✗ Exit <code> · Copy for AI`** pill appears in the titlebar to copy the failed command + output redacted for any LLM.
+- **Live Agent Activity Log**: Open **Settings (`Ctrl+,`) → AI & Agents** to inspect the in-memory audit trail of recent `spawn`, `read`, `send`, and `route` operations with timestamps and resolved client process names.
+
 ---
 
 ## `edda ctl`

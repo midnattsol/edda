@@ -8,6 +8,7 @@ All shortcuts below can be customized under `[keybindings]` in `config.toml`.
 |---|---|---|---|
 | `open_settings` | `Ctrl+,` | `Cmd+,` | Open Settings screen |
 | `command_palette` | `Ctrl+Shift+P` | `Cmd+Shift+P` | Open Command Palette |
+| `snippets` | `Ctrl+Shift+K` | `Cmd+Shift+K` | Open Snippet Picker (`snippets/*.toml`) |
 | `mission_control` | `Ctrl+Shift+M` | `Cmd+Shift+M` | Toggle Mission Control live grid |
 | `new_window` | `Ctrl+Shift+N` | `Cmd+N` | Open a new Edda window |
 | `new_tab` | `Ctrl+Shift+T` | `Cmd+T` | New tab (inherits current directory) |
@@ -60,7 +61,8 @@ Open Mission Control with `Ctrl+Shift+M` (`Cmd+Shift+M` on macOS) to monitor and
 ### Card Statuses
 - **Working**: Active command with live elapsed timer.
 - **Needs Input**: Detected password, confirmation (`[y/N]`), or interactive prompt.
-- **Failed**: Non-zero exit code (`Exit <code>`).
+- **Failed**: Non-zero exit code (`Exit <code>`); also surfaces a 1-click **`✗ Exit <code> · Copy for AI`** pill in the titlebar when shell integration is enabled.
+- **Process & RAM Telemetry**: Cards automatically display the active AI agent / child process badge and subtree RSS memory (`MB`/`GB`), searchable from the filter bar.
 - **Done / Idle**: Finished command or idle shell.
 - **Progress (`OSC 9;4`)**: Live progress micro-bar and percentage badge (`%`).
 - **Pending Proposals**: Commands proposed by agents via `edda ctl propose` or `edda mcp` show a 1-click **Run / Discard** bar.

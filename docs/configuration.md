@@ -127,3 +127,29 @@ title = "Dev"
       type = "leaf"
       command = "git status"
 ```
+
+---
+
+## Snippets (`Ctrl+Shift+K` / `Cmd+Shift+K`)
+
+Place reusable commands or AI prompts as `.toml` files inside your snippets directory (loaded live every time you open the picker):
+
+- **Linux / macOS**: `~/.config/edda/snippets/*.toml`
+- **Windows**: `%APPDATA%\edda\snippets\*.toml`
+
+Each `.toml` file uses its filename as a searchable category and supports either a **single snippet** or **multiple `[[snippets]]`**:
+
+```toml
+# ~/.config/edda/snippets/git.toml (single snippet)
+name = "Short status"
+text = "git status -sb"
+run = true   # true = paste and press Enter; false (default) = paste only
+```
+
+```toml
+# ~/.config/edda/snippets/ai.toml (multiple snippets)
+[[snippets]]
+name = "Debug prompt"
+text = "Explain this error and propose the minimal fix:"
+run = false
+```

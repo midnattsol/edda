@@ -472,10 +472,11 @@ pub fn render(
 
     let footer_text = if total == 0 {
         if state.snippets_only && state.entries.is_empty() {
+            let dir = if cfg!(windows) { "%APPDATA%\\edda\\snippets\\" } else { "~/.config/edda/snippets/" };
             if app.language() == Language::En {
-                "No snippets yet · add .toml files in ~/.config/edda/snippets/".to_owned()
+                format!("No snippets yet · add .toml files in {dir}")
             } else {
-                "Sin snippets aún · añade archivos .toml en ~/.config/edda/snippets/".to_owned()
+                format!("Sin snippets aún · añade archivos .toml en {dir}")
             }
         } else {
             s.pal_empty_footer.to_owned()
