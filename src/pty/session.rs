@@ -1,14 +1,13 @@
 //! `PtySession` lifecycle: spawning real/virtual PTYs, reader thread, I/O, resize, and activity.
 
 use std::collections::HashMap;
-use std::io::{Cursor, Write};
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use gpui::RenderImage;
 use portable_pty::{Child, MasterPty, PtySize};
-use rio_vt::crosswords::grid::Scroll;
 use rio_vt::crosswords::pos::{Column, Line};
 use rio_vt::crosswords::square::Square;
 use rio_vt::crosswords::{Crosswords, Mode};
@@ -22,11 +21,10 @@ use super::query::{
     extract_last_command_block_from_lines, extract_plain_line, filter_lines_locked,
     recent_plain_text_locked,
 };
-use super::radar::{EddaEventListener, SyncTiming, detect_needs_input};
+use super::radar::{EddaEventListener, SyncTiming};
 use super::{
-    BURST_SETTLE_MS, CHILD_CHECK_CACHE_MS, MAX_COALESCE_MS, MIN_WORKING_BURST_MS, Osc7Location,
-    PaneActivity, PaneLiveStatus, ProgressStatus, REDRAW_GRACE_MS, TermLine, TermSnapshot,
-    WORKING_WINDOW_MS,
+    BURST_SETTLE_MS, MAX_COALESCE_MS, Osc7Location, ProgressStatus, REDRAW_GRACE_MS, TermLine,
+    TermSnapshot,
 };
 
 pub struct PtySession {
@@ -166,118 +164,6 @@ impl PtySession {
         filter_lines_locked(&guard, query, regex, max_lines)
     }
 
-    /// Returns `true` if the shell has a running child process, cached for `CHILD_CHECK_CACHE_MS`.
-    pub(super) fn has_running_child_cached(&self) -> bool {
-        if self.is_exited() {
-            return false;
-        }
-        let now = Instant::now();
-        if let Ok(t) = self.timing.lock()
-            && let Some((at, val)) = t.cached_has_child
-            && now.saturating_duration_since(at) < Duration::from_millis(CHILD_CHECK_CACHE_MS)
-        {
-            return val;
-        }
-        let val = self.has_running_child();
-        if let Ok(mut t) = self.timing.lock() {
-            t.cached_has_child = Some((now, val));
-        }
-        val
-    }
-
-    /// Evaluates the live Agent Radar activity state for this PTY session.
-    pub fn activity_state(&self) -> PaneActivity {
-        if self.exited.load(Ordering::Acquire) {
-            return PaneActivity::Idle;
-        }
-        let now = Instant::now();
-        let (elapsed, burst_dur, substantial) = {
-            let Ok(t) = self.timing.lock() else {
-                return PaneActivity::Idle;
-            };
-            let Some(last) = t.last_activity_at else {
-                return PaneActivity::Idle;
-            };
-            let burst_dur = t
-                .work_started_at
-                .map(|start| last.saturating_duration_since(start))
-                .unwrap_or_default();
-            (
-                now.saturating_duration_since(last),
-                burst_dur,
-                t.substantial_work,
-            )
-        };
-        if elapsed < Duration::from_millis(WORKING_WINDOW_MS) {
-            if burst_dur >= Duration::from_millis(MIN_WORKING_BURST_MS)
-                || self.has_running_child_cached()
-            {
-                PaneActivity::Working
-            } else {
-                PaneActivity::Idle
-            }
-        } else if substantial {
-            PaneActivity::NeedsAttention
-        } else {
-            PaneActivity::Idle
-        }
-    }
-
-    /// Returns the rich live status for Mission Control (working, waiting for input, failed, done, idle).
-    pub fn live_status(&self, snap: Option<&TermSnapshot>, needs_attention: bool) -> PaneLiveStatus {
-        let now = Instant::now();
-        let (osc_running, osc_started, last_exit) = self
-            .osc133
-            .lock()
-            .map(|s| (s.command_running, s.command_started_at, s.last_exit_code))
-            .unwrap_or((false, None, None));
-
-        let activity = self.activity_state();
-        if activity == PaneActivity::Working {
-            let elapsed_secs = osc_started
-                .or_else(|| self.timing.lock().ok().and_then(|t| t.work_started_at))
-                .map_or(0, |start| now.saturating_duration_since(start).as_secs());
-            return PaneLiveStatus::Working { elapsed_secs };
-        }
-
-        // Check for interactive approval / password prompt when idle with an active child, OSC 133 C, or TUI.
-        if let Some(snap) = snap
-            && (osc_running
-                || self.has_running_child_cached()
-                || self.alt_screen_active()
-                || self.is_virtual())
-            && let Some(hint) = detect_needs_input(&snap.lines)
-        {
-            return PaneLiveStatus::NeedsInput { hint };
-        }
-
-        if osc_running {
-            let elapsed_secs = osc_started
-                .map_or(0, |start| now.saturating_duration_since(start).as_secs());
-            return PaneLiveStatus::Working { elapsed_secs };
-        }
-
-        if let Some(code) = last_exit
-            && code != 0
-        {
-            return PaneLiveStatus::Failed { exit_code: code };
-        }
-
-        if needs_attention || activity == PaneActivity::NeedsAttention {
-            return PaneLiveStatus::Done;
-        }
-
-        PaneLiveStatus::Idle
-    }
-
-    /// Resets the "needs attention" latch once the user focuses this pane/tab.
-    pub fn acknowledge_attention(&self) {
-        if let Ok(mut t) = self.timing.lock() {
-            t.acknowledge();
-        }
-        self.bell.store(false, Ordering::Release);
-    }
-
     /// Returns up to `max_lines` of recent scrollback + visible terminal text (trimmed).
     pub fn recent_plain_text(&self, max_lines: usize) -> String {
         let guard = self.lock_term();
@@ -307,154 +193,6 @@ impl PtySession {
         };
 
         extract_last_command_block_from_lines(history, screen)
-    }
-
-    pub fn mouse_reporting_active(&self) -> bool {
-        self.term
-            .try_lock()
-            .is_ok_and(|g| g.mode().intersects(Mode::MOUSE_MODE))
-    }
-
-    pub fn mouse_drag_active(&self) -> bool {
-        self.term
-            .try_lock()
-            .is_ok_and(|g| g.mode().intersects(Mode::MOUSE_DRAG | Mode::MOUSE_MOTION))
-    }
-
-    pub fn alt_screen_active(&self) -> bool {
-        self.term
-            .try_lock()
-            .is_ok_and(|g| g.mode().contains(Mode::ALT_SCREEN))
-    }
-
-    /// Returns the active Kitty Keyboard Protocol progressive-enhancement flags for this pane.
-    pub fn kitty_keyboard_flags(&self) -> crate::keys::KittyKeyboardFlags {
-        let Ok(guard) = self.term.try_lock() else {
-            return crate::keys::KittyKeyboardFlags::NONE;
-        };
-        let mode = guard.mode();
-        let mut bits = 0u8;
-        if mode.contains(Mode::DISAMBIGUATE_ESC_CODES) {
-            bits |= crate::keys::KittyKeyboardFlags::DISAMBIGUATE_ESC_CODES;
-        }
-        if mode.contains(Mode::REPORT_EVENT_TYPES) {
-            bits |= crate::keys::KittyKeyboardFlags::REPORT_EVENT_TYPES;
-        }
-        if mode.contains(Mode::REPORT_ALTERNATE_KEYS) {
-            bits |= crate::keys::KittyKeyboardFlags::REPORT_ALTERNATE_KEYS;
-        }
-        if mode.contains(Mode::REPORT_ALL_KEYS_AS_ESC) {
-            bits |= crate::keys::KittyKeyboardFlags::REPORT_ALL_KEYS_AS_ESC;
-        }
-        if mode.contains(Mode::REPORT_ASSOCIATED_TEXT) {
-            bits |= crate::keys::KittyKeyboardFlags::REPORT_ASSOCIATED_TEXT;
-        }
-        crate::keys::KittyKeyboardFlags(bits)
-    }
-
-    /// Writes pasted text to the PTY, wrapping in Bracketed Paste (`\x1b[200~...\x1b[201~`)
-    /// whenever the running shell/TUI has enabled DEC Mode 2004.
-    pub fn write_paste(&self, text: &str) {
-        if text.is_empty() || self.exited.load(Ordering::Acquire) {
-            return;
-        }
-        let bracketed = self.lock_term().mode().contains(Mode::BRACKETED_PASTE);
-        if bracketed {
-            let safe: std::borrow::Cow<'_, str> = if text.contains("\x1b[201~") {
-                std::borrow::Cow::Owned(text.replace("\x1b[201~", ""))
-            } else {
-                std::borrow::Cow::Borrowed(text)
-            };
-            let mut buf = Vec::with_capacity(safe.len() + 12);
-            buf.extend_from_slice(b"\x1b[200~");
-            buf.extend_from_slice(safe.as_bytes());
-            buf.extend_from_slice(b"\x1b[201~");
-            self.write_input(&buf);
-        } else {
-            self.write_input(text.as_bytes());
-        }
-    }
-
-    /// Encodes and forwards a mouse press/release/motion/wheel event to the PTY (SGR 1006 or X10).
-    #[allow(clippy::too_many_arguments)]
-    pub fn send_mouse_event(
-        &self,
-        button: u8,
-        col: usize,
-        row: usize,
-        pressed: bool,
-        motion: bool,
-        shift: bool,
-        alt: bool,
-        ctrl: bool,
-    ) {
-        if self.exited.load(Ordering::Acquire) {
-            return;
-        }
-        let mode = match self.term.try_lock() {
-            Ok(g) => g.mode(),
-            Err(_) => return,
-        };
-        if !mode.intersects(Mode::MOUSE_MODE) {
-            return;
-        }
-        let mut cb = button;
-        if motion {
-            cb |= 32;
-        }
-        if shift {
-            cb |= 4;
-        }
-        if alt {
-            cb |= 8;
-        }
-        if ctrl {
-            cb |= 16;
-        }
-        let cx = col + 1;
-        let cy = row + 1;
-        if mode.contains(Mode::SGR_MOUSE) {
-            let suffix = if pressed { 'M' } else { 'm' };
-            let mut buf = [0u8; 32];
-            let mut cursor = Cursor::new(&mut buf[..]);
-            if write!(cursor, "\x1b[<{cb};{cx};{cy}{suffix}").is_ok() {
-                let len = cursor.position() as usize;
-                self.write_input(&buf[..len]);
-            }
-        } else if cx <= 223 && cy <= 223 {
-            let b = if pressed { cb } else { 3 };
-            let bytes = [0x1b, b'[', b'M', b.saturating_add(32), (cx as u8) + 32, (cy as u8) + 32];
-            self.write_input(&bytes);
-        }
-    }
-
-    /// Jumps to the previous (`forward = false`) or next (`forward = true`) OSC 133 shell prompt.
-    pub fn scroll_to_prompt(&self, forward: bool) -> TermSnapshot {
-        let snap = {
-            let mut guard = self.lock_term();
-            guard.scroll_to_prompt(forward);
-            self.dirty.store(false, Ordering::Release);
-            self.snapshot_locked(&guard)
-        };
-        self.finish_snapshot(snap)
-    }
-
-    pub fn write_input(&self, bytes: &[u8]) {
-        if bytes.is_empty() || self.exited.load(Ordering::Acquire) {
-            return;
-        }
-        // Write to the PTY first so Ctrl+C / keystrokes are never delayed by reader-thread term lock contention.
-        if let Ok(mut w) = self.writer.lock() {
-            let _ = w.write_all(bytes);
-            let _ = w.flush();
-        }
-        if let Ok(mut guard) = self.term.try_lock()
-            && guard.display_offset() > 0
-        {
-            guard.scroll_display(Scroll::Bottom);
-            self.dirty.store(true, Ordering::Release);
-            let _ = self.wake_tx.try_send(());
-        }
     }
 
     /// Updates the scrollback history cap on this live pane immediately.
@@ -506,36 +244,6 @@ impl PtySession {
         }
         self.arm_redraw_grace();
         true
-    }
-
-    pub fn scroll_lines(&self, delta: i32) -> TermSnapshot {
-        let snap = {
-            let mut guard = self.lock_term();
-            guard.scroll_display(Scroll::Delta(delta));
-            self.dirty.store(false, Ordering::Release);
-            self.snapshot_locked(&guard)
-        };
-        self.finish_snapshot(snap)
-    }
-
-    pub fn scroll_page(&self, up: bool) -> TermSnapshot {
-        let snap = {
-            let mut guard = self.lock_term();
-            guard.scroll_display(if up { Scroll::PageUp } else { Scroll::PageDown });
-            self.dirty.store(false, Ordering::Release);
-            self.snapshot_locked(&guard)
-        };
-        self.finish_snapshot(snap)
-    }
-
-    pub fn clear_screen(&self) {
-        {
-            let mut guard = self.lock_term();
-            guard.clear_saved_history();
-            guard.graphics.clear_all_kitty_state();
-        }
-        self.arm_redraw_grace();
-        self.write_input(b"\x0c");
     }
 
     /// Centralized frame gate: honors DEC Mode 2026 (`synchronized_output`) and burst/redraw coalescing.

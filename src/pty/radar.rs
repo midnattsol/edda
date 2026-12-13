@@ -188,3 +188,121 @@ pub(super) fn graphic_to_render_image(data: &GraphicData) -> Option<Arc<RenderIm
     Some(Arc::new(RenderImage::new(smallvec![Frame::new(rgba_img)])))
 }
 
+impl super::session::PtySession {
+    /// Returns `true` if the shell has a running child process, cached for `CHILD_CHECK_CACHE_MS`.
+    pub(super) fn has_running_child_cached(&self) -> bool {
+        if self.is_exited() {
+            return false;
+        }
+        let now = Instant::now();
+        if let Ok(t) = self.timing.lock()
+            && let Some((at, val)) = t.cached_has_child
+            && now.saturating_duration_since(at) < Duration::from_millis(super::CHILD_CHECK_CACHE_MS)
+        {
+            return val;
+        }
+        let val = self.has_running_child();
+        if let Ok(mut t) = self.timing.lock() {
+            t.cached_has_child = Some((now, val));
+        }
+        val
+    }
+
+    /// Evaluates the live Agent Radar activity state for this PTY session.
+    pub fn activity_state(&self) -> super::PaneActivity {
+        if self.exited.load(Ordering::Acquire) {
+            return super::PaneActivity::Idle;
+        }
+        let now = Instant::now();
+        let (elapsed, burst_dur, substantial) = {
+            let Ok(t) = self.timing.lock() else {
+                return super::PaneActivity::Idle;
+            };
+            let Some(last) = t.last_activity_at else {
+                return super::PaneActivity::Idle;
+            };
+            let burst_dur = t
+                .work_started_at
+                .map(|start| last.saturating_duration_since(start))
+                .unwrap_or_default();
+            (
+                now.saturating_duration_since(last),
+                burst_dur,
+                t.substantial_work,
+            )
+        };
+        if elapsed < Duration::from_millis(super::WORKING_WINDOW_MS) {
+            if burst_dur >= Duration::from_millis(super::MIN_WORKING_BURST_MS)
+                || self.has_running_child_cached()
+            {
+                super::PaneActivity::Working
+            } else {
+                super::PaneActivity::Idle
+            }
+        } else if substantial {
+            super::PaneActivity::NeedsAttention
+        } else {
+            super::PaneActivity::Idle
+        }
+    }
+
+    /// Returns the rich live status for Mission Control (working, waiting for input, failed, done, idle).
+    pub fn live_status(
+        &self,
+        snap: Option<&super::TermSnapshot>,
+        needs_attention: bool,
+    ) -> super::PaneLiveStatus {
+        let now = Instant::now();
+        let (osc_running, osc_started, last_exit) = self
+            .osc133
+            .lock()
+            .map(|s| (s.command_running, s.command_started_at, s.last_exit_code))
+            .unwrap_or((false, None, None));
+
+        let activity = self.activity_state();
+        if activity == super::PaneActivity::Working {
+            let elapsed_secs = osc_started
+                .or_else(|| self.timing.lock().ok().and_then(|t| t.work_started_at))
+                .map_or(0, |start| now.saturating_duration_since(start).as_secs());
+            return super::PaneLiveStatus::Working { elapsed_secs };
+        }
+
+        // Check for interactive approval / password prompt when idle with an active child, OSC 133 C, or TUI.
+        if let Some(snap) = snap
+            && (osc_running
+                || self.has_running_child_cached()
+                || self.alt_screen_active()
+                || self.is_virtual())
+            && let Some(hint) = detect_needs_input(&snap.lines)
+        {
+            return super::PaneLiveStatus::NeedsInput { hint };
+        }
+
+        if osc_running {
+            let elapsed_secs = osc_started
+                .map_or(0, |start| now.saturating_duration_since(start).as_secs());
+            return super::PaneLiveStatus::Working { elapsed_secs };
+        }
+
+        if let Some(code) = last_exit
+            && code != 0
+        {
+            return super::PaneLiveStatus::Failed { exit_code: code };
+        }
+
+        if needs_attention || activity == super::PaneActivity::NeedsAttention {
+            return super::PaneLiveStatus::Done;
+        }
+
+        super::PaneLiveStatus::Idle
+    }
+
+    /// Resets the "needs attention" latch once the user focuses this pane/tab.
+    pub fn acknowledge_attention(&self) {
+        if let Ok(mut t) = self.timing.lock() {
+            t.acknowledge();
+        }
+        self.bell.store(false, Ordering::Release);
+    }
+}
+

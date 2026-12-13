@@ -1,6 +1,7 @@
 //! PTY session, `rio-vt` terminal state machine, OSC 133/7/9;4 tracking, links, and snapshots.
 
 mod extract;
+mod input;
 mod links;
 mod osc133;
 mod osc7;
