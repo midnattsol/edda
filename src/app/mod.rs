@@ -491,16 +491,20 @@ impl EddaApp {
 
     pub fn commit_primary_selection(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = self.selected_text() {
-            self.last_primary = Some(text.clone());
-            cx.write_to_primary(ClipboardItem::new_string(text));
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            cx.write_to_primary(ClipboardItem::new_string(text.clone()));
+            #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+            let _ = cx;
+            self.last_primary = Some(text);
         }
     }
 
     pub fn copy_selection_to_clipboard(&mut self, cx: &mut Context<Self>) -> bool {
         if let Some(text) = self.selected_text() {
             cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-            self.last_primary = Some(text.clone());
-            cx.write_to_primary(ClipboardItem::new_string(text));
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            cx.write_to_primary(ClipboardItem::new_string(text.clone()));
+            self.last_primary = Some(text);
             self.selection = None;
             return true;
         }
@@ -516,10 +520,15 @@ impl EddaApp {
     }
 
     pub fn paste_primary(&self, pane_id: PaneId, cx: &mut Context<Self>) {
-        let text = cx
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        let primary = cx
             .read_from_primary()
             .and_then(|item| item.text())
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty());
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+        let primary: Option<String> = None;
+
+        let text = primary
             .or_else(|| self.last_primary.clone())
             .or_else(|| cx.read_from_clipboard().and_then(|item| item.text()));
         if let Some(text) = text {
