@@ -3,7 +3,25 @@ name: CI
 on:
   push:
     branches: [main]
+    paths: &checked
+      - 'src/**'
+      - 'assets/**'
+      - 'packaging/**'
+      - 'install.sh'
+      - 'uninstall.sh'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/**'
   pull_request:
+    paths: *checked
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -11,6 +29,9 @@ env:
 jobs:
   check-and-test:
     name: ${{ matrix.name }}
+    if: >-
+      !startsWith(github.head_ref, 'release-plz-')
+      && !startsWith(github.event.head_commit.message, 'chore(release)')
     strategy:
       fail-fast: false
       matrix:
@@ -49,3 +70,6 @@ jobs:
 
       - name: Unit tests
         run: cargo test --locked
+
+      - name: CLI smoke check
+        run: cargo run --locked -- --version

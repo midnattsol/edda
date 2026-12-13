@@ -1,48 +1,172 @@
 name: Release
 
+# Automated release pipeline:
+# 1. After CI succeeds on main, release-plz updates the release PR (Cargo.toml + CHANGELOG.md).
+# 2. Merging that PR (chore(release): vX.Y.Z) creates the tag & draft release, builds native
+#    installers on Linux (Debian 12 glibc), macOS (arm64 + x64 DMG), and Windows (Inno Setup + ZIP),
+#    signs build provenance attestations, smoke-tests every installer, and publishes the release.
+# 3. Also supports manual `v*` tag pushes and `workflow_dispatch` dry-run builds.
 on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
   push:
+    branches: [main]
     tags:
-      - "v*"
+      - 'v*'
   workflow_dispatch:
 
-permissions:
-  contents: write
+permissions: {}
 
 env:
   CARGO_TERM_COLOR: always
+  SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
 
 jobs:
+  prepare:
+    name: Prepare release
+    if: >-
+      github.event_name == 'workflow_dispatch'
+      || startsWith(github.ref, 'refs/tags/v')
+      || (github.repository_owner == 'midnattsol'
+          && ((github.event_name == 'workflow_run'
+               && github.event.workflow_run.conclusion == 'success'
+               && github.event.workflow_run.event == 'push'
+               && !startsWith(github.event.workflow_run.head_commit.message, 'chore(release)'))
+              || (github.event_name == 'push'
+                  && github.ref == 'refs/heads/main'
+                  && startsWith(github.event.head_commit.message, 'chore(release)'))))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    concurrency:
+      group: release-plz
+      cancel-in-progress: false
+    outputs:
+      should_build: ${{ steps.plan.outputs.should_build }}
+      should_publish: ${{ steps.plan.outputs.should_publish }}
+      ref: ${{ steps.plan.outputs.ref }}
+      tag: ${{ steps.plan.outputs.tag }}
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'main' }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - id: current
+        if: github.event_name == 'workflow_run' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        run: |
+          if [ "$(git rev-parse HEAD)" = "$SHA" ]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "main moved on past $SHA; newer run will handle it."
+            echo "current=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - if: steps.current.outputs.current == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - id: release
+        if: steps.current.outputs.current == 'true'
+        uses: release-plz/action@v0.5
+        with:
+          command: release
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+      - id: release_pr
+        if: steps.current.outputs.current == 'true' && (steps.release.outputs.releases == '' || steps.release.outputs.releases == '[]')
+        uses: release-plz/action@v0.5
+        with:
+          command: release-pr
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+      - id: plan
+        env:
+          RELEASES: ${{ steps.release.outputs.releases }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+            echo "ref=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "tag=dev" >> "$GITHUB_OUTPUT"
+            echo "version=${ver:-0.0.0}" >> "$GITHUB_OUTPUT"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            tag="${GITHUB_REF_NAME}"
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "should_publish=true" >> "$GITHUB_OUTPUT"
+            echo "ref=${tag}" >> "$GITHUB_OUTPUT"
+            echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+            echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+          elif [ "${{ steps.current.outputs.current }}" = "true" ]; then
+            tag=$(jq -r '.[]? | select(.package_name == "edda") | .tag' <<< "${RELEASES:-[]}")
+            ver=$(jq -r '.[]? | select(.package_name == "edda") | .version' <<< "${RELEASES:-[]}")
+            if [ -n "$tag" ]; then
+              echo "should_build=true" >> "$GITHUB_OUTPUT"
+              echo "should_publish=true" >> "$GITHUB_OUTPUT"
+              echo "ref=${tag}" >> "$GITHUB_OUTPUT"
+              echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+              echo "version=${ver}" >> "$GITHUB_OUTPUT"
+            else
+              echo "should_build=false" >> "$GITHUB_OUTPUT"
+              echo "should_publish=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
-    name: Build (${{ matrix.target }})
+    name: Build (${{ matrix.name }})
+    needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
+          - name: linux-x86_64
             os: ubuntu-latest
-          - target: aarch64-apple-darwin
+            container: debian:12
+            target: x86_64-unknown-linux-gnu
+          - name: macos-aarch64
             os: macos-latest
-          - target: x86_64-apple-darwin
+            target: aarch64-apple-darwin
+          - name: macos-x86_64
             os: macos-latest
-          - target: x86_64-pc-windows-msvc
+            target: x86_64-apple-darwin
+          - name: windows-x86_64
             os: windows-latest
-
+            target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
-
+    container: ${{ matrix.container }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Linux system dependencies
-        if: runner.os == 'Linux'
+      - name: Install Debian 12 build dependencies
+        if: matrix.name == 'linux-x86_64'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential ca-certificates curl git pkg-config \
             libxkbcommon-dev libxkbcommon-x11-dev \
             libwayland-dev libvulkan-dev \
             libfontconfig1-dev libfreetype6-dev \
-            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            pkg-config
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -55,83 +179,160 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
 
-      - name: Package Unix release archive
-        if: runner.os != 'Windows'
-        shell: bash
+      - name: Package Linux archive & installer scripts
+        if: matrix.name == 'linux-x86_64'
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME:-dev}"
-          PKG="edda-${TAG}-${{ matrix.target }}"
-          STAGE="dist/${PKG}"
-          mkdir -p "${STAGE}"
-          cp "target/${{ matrix.target }}/release/edda" "${STAGE}/edda"
-          chmod +x "${STAGE}/edda"
-          cp README.md "${STAGE}/README.md"
-          if [ "${RUNNER_OS}" = "Linux" ]; then
-            cp assets/edda.desktop "${STAGE}/edda.desktop"
-            cp assets/edda.png "${STAGE}/edda.png"
-          fi
-          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
-          (
-            cd dist
-            if command -v sha256sum >/dev/null 2>&1; then
-              sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256"
-            else
-              shasum -a 256 "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256"
-            fi
-          )
+          mkdir -p dist "edda-linux-x86_64/target/release" "edda-linux-x86_64/assets"
+          cp "target/${{ matrix.target }}/release/edda" "edda-linux-x86_64/target/release/edda"
+          chmod +x "edda-linux-x86_64/target/release/edda"
+          cp install.sh uninstall.sh README.md "edda-linux-x86_64/"
+          cp assets/edda.desktop assets/edda.png "edda-linux-x86_64/assets/"
+          tar -czf "dist/edda-linux-x86_64.tar.gz" "edda-linux-x86_64"
+          cp install.sh uninstall.sh dist/
 
-      - name: Package Windows release archive
-        if: runner.os == 'Windows'
+      - name: Package macOS DMG & portable archive
+        if: startsWith(matrix.name, 'macos-')
+        run: |
+          set -euo pipefail
+          BIN="target/${{ matrix.target }}/release/edda"
+          sh packaging/macos/make-dmg.sh "$VERSION" "$BIN" "dist/edda-${{ matrix.name }}.dmg"
+          mkdir -p "edda-${{ matrix.name }}"
+          cp "$BIN" "edda-${{ matrix.name }}/edda"
+          chmod +x "edda-${{ matrix.name }}/edda"
+          cp README.md "edda-${{ matrix.name }}/README.md"
+          tar -czf "dist/edda-${{ matrix.name }}.tar.gz" "edda-${{ matrix.name }}"
+
+      - name: Package Windows Inno Setup installer & portable ZIP
+        if: matrix.name == 'windows-x86_64'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $Tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { 'dev' }
-          $Pkg = "edda-$Tag-${{ matrix.target }}"
-          $Stage = Join-Path "dist" $Pkg
-          New-Item -ItemType Directory -Force -Path $Stage | Out-Null
-          Copy-Item "target\${{ matrix.target }}\release\edda.exe" (Join-Path $Stage "edda.exe")
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $Bin = "target\${{ matrix.target }}\release\edda.exe"
+          choco install innosetup -y --no-progress
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" `
+            "/DAppVersion=$env:VERSION" `
+            "/DBinPath=..\..\$Bin" `
+            packaging\windows\edda.iss
+          $Stage = Join-Path "dist" "edda-windows-x86_64"
+          New-Item -ItemType Directory -Force $Stage | Out-Null
+          Copy-Item $Bin (Join-Path $Stage "edda.exe")
           Copy-Item "README.md" (Join-Path $Stage "README.md")
-          $ZipPath = Join-Path "dist" "$Pkg.zip"
-          Compress-Archive -Path $Stage -DestinationPath $ZipPath -Force
-          $Hash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$Hash  $Pkg.zip" | Out-File -FilePath "$ZipPath.sha256" -Encoding ascii -NoNewline
-          "`n" | Out-File -FilePath "$ZipPath.sha256" -Encoding ascii -Append -NoNewline
+          Compress-Archive -Path $Stage -DestinationPath "dist\edda-windows-x86_64.zip" -Force
+          Remove-Item -Recurse -Force $Stage
+
+      - name: Attest build provenance
+        if: needs.prepare.outputs.should_publish == 'true'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'dist/*'
 
       - uses: actions/upload-artifact@v4
         with:
-          name: edda-${{ matrix.target }}
-          path: |
-            dist/*.tar.gz
-            dist/*.zip
-            dist/*.sha256
+          name: edda-${{ matrix.name }}
+          path: dist/*
 
-  release:
-    name: Publish GitHub Release
+  verify-linux:
+    name: Smoke test Linux (${{ matrix.image }})
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['debian:12', 'ubuntu:24.04']
     runs-on: ubuntu-latest
-
+    container: ${{ matrix.image }}
     steps:
       - uses: actions/download-artifact@v4
         with:
-          path: artifacts
-          merge-multiple: true
+          name: edda-linux-x86_64
+          path: release
+      - run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 \
+            libfontconfig1 libfreetype6 libxcb1 libvulkan1
+          (cd release && sha256sum edda-linux-x86_64.tar.gz > SHA256SUMS)
+          cp release/install.sh /tmp/install.sh
+          cd /tmp && EDDA_RELEASE="file://$GITHUB_WORKSPACE/release" sh install.sh
+          "$HOME/.local/bin/edda" --version
+          test -f "$HOME/.local/share/applications/edda.desktop"
+          sh "$GITHUB_WORKSPACE/release/uninstall.sh"
+          test ! -e "$HOME/.local/bin/edda"
 
-      - name: Generate combined SHA256SUMS.txt
-        shell: bash
+  verify-installers:
+    name: Smoke test (${{ matrix.artifact }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: edda-windows-x86_64
+          - os: macos-latest
+            artifact: edda-macos-aarch64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+
+      - name: Verify Windows installer
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = Get-ChildItem edda-*-setup.exe | Select-Object -First 1
+          Start-Process -Wait -FilePath $setup.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/CURRENTUSER', '/NORESTART'
+          $exe = Join-Path $env:LOCALAPPDATA 'Programs\Edda\edda.exe'
+          if (-not (Test-Path $exe)) { throw "Edda not installed at $exe" }
+          $menu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
+          if (-not (Get-ChildItem $menu -Recurse -Filter 'Edda.lnk')) { throw 'Start Menu shortcut missing' }
+          & $exe --version
+
+      - name: Verify macOS DMG
+        if: matrix.os == 'macos-latest'
         run: |
           set -euo pipefail
-          cd artifacts
-          cat *.sha256 | LC_ALL=C sort -k2 > SHA256SUMS.txt
-          sha256sum -c SHA256SUMS.txt
+          hdiutil attach edda-macos-aarch64.dmg -mountpoint /Volumes/Edda -nobrowse
+          cp -R /Volumes/Edda/Edda.app "$RUNNER_TEMP/"
+          hdiutil detach /Volumes/Edda
+          codesign --verify --deep "$RUNNER_TEMP/Edda.app"
+          "$RUNNER_TEMP/Edda.app/Contents/MacOS/edda" --version
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, build, verify-linux, verify-installers]
+    if: needs.prepare.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@v4
         with:
-          generate_release_notes: true
-          files: |
-            artifacts/*.tar.gz
-            artifacts/*.zip
-            artifacts/*.sha256
-            artifacts/SHA256SUMS.txt
+          pattern: edda-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate and verify SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum edda-* install.sh uninstall.sh | LC_ALL=C sort -k2 > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          ls -lh
+
+      - name: Upload assets and publish release
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --draft=false --latest
+          else
+            gh release create "$TAG" dist/* --title "Edda ${TAG#v}" --generate-notes --latest
+          fi
