@@ -87,14 +87,9 @@ pub fn session_file_path() -> Option<PathBuf> {
 
 /// Atomically writes `session` to `path` via a sibling temp file + rename.
 pub fn save_session_to(path: &Path, session: &SavedSession) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("create session dir: {e}"))?;
-    }
     let json =
         serde_json::to_string_pretty(session).map_err(|e| format!("serialize session: {e}"))?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json).map_err(|e| format!("write session tmp: {e}"))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("rename session file: {e}"))
+    crate::platform::atomic_write(path, json.as_bytes())
 }
 
 /// Loads and validates a saved session from `path`.

@@ -250,6 +250,31 @@ pub fn build_editor_command(
     (program, args)
 }
 
+/// Atomically writes `content` to `path` via a sibling `.tmp` file + rename, handling Windows'
+/// existing-destination rename semantics safely.
+pub fn atomic_write(path: &Path, content: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create dir: {e}"))?;
+    }
+    let tmp = path.with_extension(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map_or_else(|| "tmp".to_owned(), |e| format!("{e}.tmp")),
+    );
+    std::fs::write(&tmp, content).map_err(|e| format!("write tmp: {e}"))?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        #[cfg(windows)]
+        {
+            if path.exists() {
+                let _ = std::fs::remove_file(path);
+                return std::fs::rename(&tmp, path).map_err(|e| format!("rename file: {e}"));
+            }
+        }
+        return Err(format!("rename file: {err}"));
+    }
+    Ok(())
+}
+
 /// Spawns a detached external command with working directory `cwd`.
 pub fn spawn_command(program: &str, args: &[String], cwd: &Path) -> Result<(), String> {
     std::process::Command::new(program)

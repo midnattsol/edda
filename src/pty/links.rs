@@ -13,7 +13,9 @@ impl PtySession {
     pub fn link_at(&self, vis_row: usize, col: usize) -> Option<DetectedLink> {
         let mut buf = String::new();
         {
-            let guard = self.lock_term();
+            let Ok(guard) = self.term.try_lock() else {
+                return None;
+            };
             let cols = guard.columns();
             if vis_row >= guard.screen_lines() || col >= cols {
                 return None;

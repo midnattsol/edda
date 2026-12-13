@@ -19,6 +19,9 @@ use super::{
     Osc7Location, ProgressStatus, SearchMatch, TermImagePlacement, TermLine, TermSnapshot,
 };
 
+const MAX_SYNC_SCAN_HISTORY: usize = 100_000;
+const MAX_SEARCH_MATCHES: usize = 20_000;
+
 impl PtySession {
     pub fn visible_plain_text(&self) -> String {
         let mut lines = {
@@ -52,12 +55,13 @@ impl PtySession {
         let cols = guard.columns();
         let rows = guard.screen_lines();
         let hist = guard.history_size();
+        let scan_hist = hist.min(MAX_SYNC_SCAN_HISTORY);
         let base_abs = guard.lines_evicted() as i64 + hist as i64;
         let mut matches = Vec::new();
         let mut buf = String::with_capacity(cols);
         let mut lower_buf = String::with_capacity(cols);
 
-        for line_i32 in -(hist as i32)..(rows as i32) {
+        'rows: for line_i32 in -(scan_hist as i32)..(rows as i32) {
             extract_plain_line(&guard, Line(line_i32), cols, &mut buf);
             if buf.is_empty() {
                 continue;
@@ -81,6 +85,9 @@ impl PtySession {
                     start_col,
                     end_col,
                 });
+                if matches.len() >= MAX_SEARCH_MATCHES {
+                    break 'rows;
+                }
                 cell_col = end_col;
                 search_from = byte_end;
             }
@@ -311,7 +318,7 @@ pub(super) fn filter_lines_locked<T: EventListener>(
     let cap = max_lines.max(1);
     let cols = term.columns();
     let rows = term.screen_lines();
-    let hist = term.history_size();
+    let hist = term.history_size().min(MAX_SYNC_SCAN_HISTORY);
     let mut buf = String::with_capacity(cols);
     let mut lower_buf = String::with_capacity(cols);
     let mut matched_indices: VecDeque<i32> = VecDeque::with_capacity(cap);
@@ -350,7 +357,7 @@ pub(super) fn recent_plain_text_locked<T: EventListener>(term: &Crosswords<T>, m
     let cap = max_lines.clamp(1, 500);
     let cols = term.columns();
     let rows = term.screen_lines();
-    let hist = term.history_size();
+    let hist = term.history_size().min(MAX_SYNC_SCAN_HISTORY);
     let first_line = -(hist as i32);
 
     // Find the last non-blank row so blank bottom viewport rows do not crowd out real output.

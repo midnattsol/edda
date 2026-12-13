@@ -302,12 +302,7 @@ impl EddaConfig {
         copy.clamp();
         let rendered = toml::to_string_pretty(&copy)
             .map_err(|err| format!("serialize config: {err}"))?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|err| format!("create config dir: {err}"))?;
-        }
-        let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, rendered).map_err(|err| format!("write config tmp: {err}"))?;
-        std::fs::rename(&tmp, path).map_err(|err| format!("rename config: {err}"))
+        crate::platform::atomic_write(path, rendered.as_bytes())
     }
 
     pub fn save(&self) {
