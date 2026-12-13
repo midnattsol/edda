@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
@@ -148,16 +148,19 @@ impl PtySession {
         };
 
         let cw_size = make_crosswords_size(cols, rows, width_px, height_px, cell_w, cell_h);
-        let term = Arc::new(Mutex::new(Crosswords::new(
+        let cw = Crosswords::new(
             cw_size,
             CursorShape::Block,
             listener,
             WindowId::from(0),
             0,
             scrollback_lines,
-        )));
+        );
+        let cached_mode = Arc::new(AtomicU32::new(cw.mode().bits()));
+        let term = Arc::new(Mutex::new(cw));
 
         let term_bg = Arc::clone(&term);
+        let cached_mode_bg = Arc::clone(&cached_mode);
         let dirty_bg = Arc::clone(&dirty);
         let exited_bg = Arc::clone(&exited);
         let timing_bg = Arc::clone(&timing);
@@ -213,6 +216,7 @@ impl PtySession {
                                         .lock()
                                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                                     parser.advance(&mut *guard, &passthrough);
+                                    cached_mode_bg.store(guard.mode().bits(), Ordering::Release);
                                     guard.send_graphics_updates();
                                 }
                                 if let Ok(mut t) = timing_bg.lock() {
@@ -235,6 +239,7 @@ impl PtySession {
         Ok(Self {
             title,
             term,
+            cached_mode,
             textures,
             retired_textures,
             has_retired_textures,
@@ -305,18 +310,21 @@ impl PtySession {
         };
 
         let cw_size = make_crosswords_size(cols, rows, width_px, height_px, cell_w, cell_h);
-        let term = Arc::new(Mutex::new(Crosswords::new(
+        let cw = Crosswords::new(
             cw_size,
             CursorShape::Block,
             listener,
             WindowId::from(0),
             0,
             scrollback_lines,
-        )));
+        );
+        let cached_mode = Arc::new(AtomicU32::new(cw.mode().bits()));
+        let term = Arc::new(Mutex::new(cw));
 
         Self {
             title,
             term,
+            cached_mode,
             textures,
             retired_textures,
             has_retired_textures,

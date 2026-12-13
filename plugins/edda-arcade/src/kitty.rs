@@ -115,39 +115,95 @@ fn map_codepoint(cp: u32) -> Option<KeyId> {
     }
 }
 
-/// Parses incoming raw stdin bytes (Kitty Keyboard CSI u press/repeat/release + legacy fallback).
-pub fn parse_input_bytes(buf: &[u8], pad: &mut JoypadState) {
-    let now = Instant::now();
-    let mut i = 0;
-    while i < buf.len() {
-        let b = buf[i];
-        if b == 0x03 {
-            pad.quit = true;
-            return;
+/// Stateful stdin escape-sequence parser that preserves incomplete CSI/SS3 sequences across `read()` calls.
+#[derive(Default)]
+pub struct InputParser {
+    pending: Vec<u8>,
+    esc_since: Option<Instant>,
+}
+
+impl InputParser {
+    pub fn feed(&mut self, bytes: &[u8], pad: &mut JoypadState) {
+        let now = Instant::now();
+        self.pending.extend_from_slice(bytes);
+        if !bytes.is_empty() {
+            self.esc_since = None;
         }
-        if b == 0x1b && i + 1 < buf.len() && buf[i + 1] == b'[' {
-            // CSI sequence: scan until final byte (0x40..=0x7E)
-            let start = i + 2;
-            let mut end = start;
-            while end < buf.len() && !(0x40..=0x7E).contains(&buf[end]) {
-                end += 1;
+        let mut i = 0;
+        while i < self.pending.len() {
+            let b = self.pending[i];
+            if b == 0x03 {
+                pad.quit = true;
+                self.pending.clear();
+                return;
             }
-            if end < buf.len() {
-                let params = std::str::from_utf8(&buf[start..end]).unwrap_or("");
-                let final_b = buf[end];
-                parse_csi(params, final_b, pad, now);
-                i = end + 1;
-                continue;
+            if b == 0x1b {
+                if i + 1 >= self.pending.len() {
+                    // Lone ESC at end of read: wait briefly to see if `[` / `O` follows.
+                    self.esc_since.get_or_insert(now);
+                    break;
+                }
+                let next = self.pending[i + 1];
+                if next == b'[' {
+                    let start = i + 2;
+                    let mut end = start;
+                    while end < self.pending.len() && !(0x40..=0x7E).contains(&self.pending[end]) {
+                        end += 1;
+                    }
+                    if end < self.pending.len() {
+                        let params = std::str::from_utf8(&self.pending[start..end]).unwrap_or("");
+                        let final_b = self.pending[end];
+                        parse_csi(params, final_b, pad, now);
+                        i = end + 1;
+                        continue;
+                    }
+                    // Incomplete CSI sequence: wait for the remaining bytes on next read.
+                    if self.pending.len() - i > 64 {
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
+                if next == b'O' {
+                    if i + 2 >= self.pending.len() {
+                        break;
+                    }
+                    match self.pending[i + 2] {
+                        b'A' => pad.apply_key(KeyId::Up, true, now),
+                        b'B' => pad.apply_key(KeyId::Down, true, now),
+                        b'C' => pad.apply_key(KeyId::Right, true, now),
+                        b'D' => pad.apply_key(KeyId::Left, true, now),
+                        _ => {}
+                    }
+                    i += 3;
+                    continue;
+                }
+                // Bare ESC followed by a non-sequence byte -> treat as Escape quit.
+                pad.quit = true;
+                self.pending.clear();
+                return;
             }
+            if let Some(kid) = map_codepoint(u32::from(b.to_ascii_lowercase())) {
+                pad.apply_key(kid, true, now);
+            }
+            i += 1;
         }
-        if b == 0x1b && (i + 1 == buf.len() || buf[i + 1] != b'[') {
+        if i > 0 {
+            self.pending.drain(..i);
+        }
+    }
+
+    /// Flushes a standalone legacy ESC byte if no CSI/SS3 continuation arrived within 25ms.
+    pub fn flush_stale_esc(&mut self, pad: &mut JoypadState, now: Instant) {
+        if self.pending == [0x1b]
+            && self
+                .esc_since
+                .is_some_and(|at| now.saturating_duration_since(at) >= std::time::Duration::from_millis(25))
+        {
+            self.pending.clear();
+            self.esc_since = None;
             pad.quit = true;
-            return;
         }
-        if let Some(kid) = map_codepoint(u32::from(b.to_ascii_lowercase())) {
-            pad.apply_key(kid, true, now);
-        }
-        i += 1;
     }
 }
 
@@ -296,22 +352,40 @@ mod tests {
 
     #[test]
     fn kitty_press_and_release_updates_joypad() {
+        let mut parser = InputParser::default();
         let mut pad = JoypadState::default();
-        parse_input_bytes(b"\x1b[A\x1b[122u", &mut pad);
+        parser.feed(b"\x1b[A\x1b[122u", &mut pad);
         assert!(pad.up);
         assert!(pad.btn_b);
         assert!(!pad.saw_release);
 
-        parse_input_bytes(b"\x1b[1;1:3A\x1b[122;1:3u", &mut pad);
+        parser.feed(b"\x1b[1;1:3A\x1b[122;1:3u", &mut pad);
         assert!(!pad.up);
         assert!(!pad.btn_b);
         assert!(pad.saw_release);
     }
 
     #[test]
-    fn kitty_ctrl_c_sets_quit() {
+    fn split_csi_arrow_release_never_misparses_as_wasd() {
+        let mut parser = InputParser::default();
         let mut pad = JoypadState::default();
-        parse_input_bytes(b"\x1b[99;5u", &mut pad);
+        parser.feed(b"\x1b[A", &mut pad);
+        assert!(pad.up);
+
+        // Split `\x1b[1;1:3A` across two read() calls
+        parser.feed(b"\x1b[1;1:", &mut pad);
+        assert!(pad.up);
+        assert!(!pad.left);
+        parser.feed(b"3A", &mut pad);
+        assert!(!pad.up, "split arrow KeyUp must release Up");
+        assert!(!pad.left, "trailing 'A' must never be parsed as WASD Left");
+    }
+
+    #[test]
+    fn kitty_ctrl_c_sets_quit() {
+        let mut parser = InputParser::default();
+        let mut pad = JoypadState::default();
+        parser.feed(b"\x1b[99;5u", &mut pad);
         assert!(pad.quit);
     }
 }

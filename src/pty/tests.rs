@@ -323,3 +323,27 @@ use super::*;
         assert_eq!(retired.len(), 1);
         assert_eq!(retired[0].id, id1);
     }
+
+    #[test]
+    fn kitty_keyboard_flags_remain_lock_free_under_term_contention() {
+        let (tx, _rx) = async_channel::bounded(16);
+        let session = PtySession::spawn_virtual(
+            "arcade".to_owned(),
+            80,
+            24,
+            8,
+            16,
+            100,
+            Box::new(std::io::sink()),
+            tx,
+        );
+        session.feed_output(b"\x1b[?1049h\x1b[>11u");
+
+        // Hold the terminal mutex (simulating reader thread parsing a 256 KB Kitty graphics frame).
+        let _held = session.lock_term();
+        let flags = session.kitty_keyboard_flags();
+        assert!(flags.contains(crate::keys::KittyKeyboardFlags::DISAMBIGUATE_ESC_CODES));
+        assert!(flags.contains(crate::keys::KittyKeyboardFlags::REPORT_EVENT_TYPES));
+        assert!(flags.contains(crate::keys::KittyKeyboardFlags::REPORT_ALL_KEYS_AS_ESC));
+        assert!(session.alt_screen_active());
+    }

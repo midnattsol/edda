@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use demo::ArcadeDemo;
-use kitty::{JoypadState, KittyRenderer, PlacementRect, parse_input_bytes};
+use kitty::{InputParser, JoypadState, KittyRenderer, PlacementRect};
 
 #[cfg(unix)]
 struct RawTermGuard {
@@ -73,7 +73,7 @@ fn term_cells() -> (u16, u16) {
 }
 
 #[cfg(unix)]
-fn poll_stdin(pad: &mut JoypadState) {
+fn poll_stdin(parser: &mut InputParser, pad: &mut JoypadState) {
     let mut buf = [0u8; 512];
     loop {
         let mut pfd = libc::pollfd {
@@ -99,9 +99,11 @@ fn poll_stdin(pad: &mut JoypadState) {
             }
             break;
         }
-        parse_input_bytes(&buf[..n as usize], pad);
+        parser.feed(&buf[..n as usize], pad);
     }
-    pad.expire_legacy_holds(Instant::now());
+    let now = Instant::now();
+    parser.flush_stale_esc(pad, now);
+    pad.expire_legacy_holds(now);
 }
 
 fn draw_header(title: &str, cols: u16) {
@@ -186,6 +188,7 @@ fn main() {
         };
 
         let mut renderer = KittyRenderer::new();
+        let mut input_parser = InputParser::default();
         let mut pad = JoypadState::default();
         let mut demo_game = ArcadeDemo::new();
         let title = libretro_runner
@@ -197,7 +200,7 @@ fn main() {
 
         while !pad.quit {
             let tick_start = Instant::now();
-            poll_stdin(&mut pad);
+            poll_stdin(&mut input_parser, &mut pad);
             if pad.quit {
                 break;
             }

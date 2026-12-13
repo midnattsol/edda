@@ -11,36 +11,32 @@ use super::TermSnapshot;
 use super::session::PtySession;
 
 impl PtySession {
+    #[inline]
+    fn mode_snapshot(&self) -> Mode {
+        Mode::from_bits_truncate(self.cached_mode.load(Ordering::Acquire))
+    }
+
     pub fn mouse_reporting_active(&self) -> bool {
-        self.term
-            .try_lock()
-            .is_ok_and(|g| g.mode().intersects(Mode::MOUSE_MODE))
+        self.mode_snapshot().intersects(Mode::MOUSE_MODE)
     }
 
     pub fn mouse_drag_active(&self) -> bool {
-        self.term
-            .try_lock()
-            .is_ok_and(|g| g.mode().intersects(Mode::MOUSE_DRAG | Mode::MOUSE_MOTION))
+        self.mode_snapshot()
+            .intersects(Mode::MOUSE_DRAG | Mode::MOUSE_MOTION)
     }
 
     pub fn alt_screen_active(&self) -> bool {
-        self.term
-            .try_lock()
-            .is_ok_and(|g| g.mode().contains(Mode::ALT_SCREEN))
+        self.mode_snapshot().contains(Mode::ALT_SCREEN)
     }
 
     pub fn app_cursor_mode(&self) -> bool {
-        self.term
-            .try_lock()
-            .is_ok_and(|g| g.mode().contains(Mode::APP_CURSOR))
+        self.mode_snapshot().contains(Mode::APP_CURSOR)
     }
 
-    /// Returns the active Kitty Keyboard Protocol progressive-enhancement flags for this pane.
+    /// Returns the active Kitty Keyboard Protocol progressive-enhancement flags for this pane
+    /// (lock-free atomic snapshot so `KeyDown`/`KeyUp` never drop flags under heavy PTY output).
     pub fn kitty_keyboard_flags(&self) -> crate::keys::KittyKeyboardFlags {
-        let Ok(guard) = self.term.try_lock() else {
-            return crate::keys::KittyKeyboardFlags::NONE;
-        };
-        let mode = guard.mode();
+        let mode = self.mode_snapshot();
         let mut bits = 0u8;
         if mode.contains(Mode::DISAMBIGUATE_ESC_CODES) {
             bits |= crate::keys::KittyKeyboardFlags::DISAMBIGUATE_ESC_CODES;
@@ -66,7 +62,7 @@ impl PtySession {
         if text.is_empty() || self.exited.load(Ordering::Acquire) {
             return;
         }
-        let bracketed = self.lock_term().mode().contains(Mode::BRACKETED_PASTE);
+        let bracketed = self.mode_snapshot().contains(Mode::BRACKETED_PASTE);
         if bracketed {
             let safe: std::borrow::Cow<'_, str> = if text.contains("\x1b[201~") {
                 std::borrow::Cow::Owned(text.replace("\x1b[201~", ""))
@@ -99,10 +95,7 @@ impl PtySession {
         if self.exited.load(Ordering::Acquire) {
             return;
         }
-        let mode = match self.term.try_lock() {
-            Ok(g) => g.mode(),
-            Err(_) => return,
-        };
+        let mode = self.mode_snapshot();
         if !mode.intersects(Mode::MOUSE_MODE) {
             return;
         }

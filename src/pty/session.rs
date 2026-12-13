@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -30,6 +30,7 @@ use super::{
 pub struct PtySession {
     pub(super) title: String,
     pub(super) term: Arc<Mutex<Crosswords<EddaEventListener>>>,
+    pub(super) cached_mode: Arc<AtomicU32>,
     pub(super) textures: Arc<Mutex<HashMap<u64, Arc<RenderImage>>>>,
     pub(super) retired_textures: Arc<Mutex<Vec<Arc<RenderImage>>>>,
     pub(super) has_retired_textures: Arc<AtomicBool>,
@@ -146,6 +147,7 @@ impl PtySession {
             {
                 let mut guard = self.lock_term();
                 parser.advance(&mut *guard, bytes);
+                self.cached_mode.store(guard.mode().bits(), Ordering::Release);
                 guard.send_graphics_updates();
             }
         }
