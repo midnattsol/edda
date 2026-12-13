@@ -64,7 +64,7 @@ pub fn render_mission_control(
         .interactive_pane
         .is_some_and(|pid| app.panes.contains_key(&pid));
 
-    let canvas_bg = adjust_lightness(t.bar_hsla(), -0.04).opacity(0.97);
+    let canvas_bg = adjust_lightness(t.bar_hsla(), -0.04);
     let terminal_bg = adjust_lightness(t.bg_hsla(), -0.025);
     let control_bg = t.bar_hsla().opacity(0.8);
     let group_for_new = state.group_filter;
@@ -98,6 +98,11 @@ pub fn render_mission_control(
     let show_ghost_new = state.filter.text.trim().is_empty()
         && state.status_filter == StatusFilter::All
         && !focus_active;
+    let render_cols = if total == 1 && show_ghost_new {
+        2
+    } else {
+        cols
+    };
 
     if cards.is_empty() {
         grid = grid.child(
@@ -153,7 +158,7 @@ pub fn render_mission_control(
                     cx,
                 ));
             }
-            for _ in chunk.len()..cols {
+            for _ in chunk.len()..render_cols {
                 if show_ghost_new && !ghost_placed {
                     ghost_placed = true;
                     row_el = row_el.child(render_new_pane_ghost_card(

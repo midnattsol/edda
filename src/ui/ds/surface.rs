@@ -1,10 +1,48 @@
-//! Shared modal, popover, and surface container primitives for Edda's Design System.
+//! Shared modal, popover, tooltip, and surface container primitives for Edda's Design System.
 
-use gpui::{Div, ElementId, InteractiveElement, MouseButton, Pixels, Stateful, Styled, div, px};
+use gpui::{
+    AnyView, App, AppContext, Context, Div, ElementId, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, Pixels, Render, SharedString, Stateful, Styled, Window, div, px,
+};
 
 use crate::theme::Theme;
 
-use super::tokens::{backdrop, radius, shadow, space};
+use super::tokens::{backdrop, radius, shadow, space, text};
+
+struct DsTooltip {
+    text: SharedString,
+    t: Theme,
+}
+
+impl Render for DsTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(space::md())
+            .py(space::xs())
+            .rounded(radius::md())
+            .bg(self.t.bar_hsla())
+            .border_1()
+            .border_color(self.t.border_hsla())
+            .shadow(shadow::popover())
+            .text_size(text::xs())
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(self.t.fg_hsla())
+            .whitespace_nowrap()
+            .child(self.text.clone())
+    }
+}
+
+/// Builds a GPUI `.tooltip(...)` callback displaying a crisp themed floating label.
+pub fn tooltip(
+    label: impl Into<SharedString>,
+    t: Theme,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text: SharedString = label.into();
+    move |_window: &mut Window, cx: &mut App| {
+        let text = text.clone();
+        cx.new(move |_| DsTooltip { text, t }).into()
+    }
+}
 
 /// Full-window modal backdrop scrim that blocks scroll propagation.
 pub fn modal_backdrop(id: impl Into<ElementId>, heavy: bool) -> Stateful<Div> {

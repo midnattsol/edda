@@ -290,7 +290,7 @@ pub(super) fn render_header_bar(
         .collect();
 
     let mut fleet_actions = div().flex().items_center().gap(px(5.0));
-    if total > 0 {
+    if total > 1 || state.broadcast_mode {
         let broadcast_active = state.broadcast_mode;
         let accent = t.accent_hsla();
         fleet_actions = fleet_actions.child(
@@ -451,6 +451,7 @@ pub(super) fn render_header_bar(
                     mc.replying_pane = None;
                     mc.broadcast_mode = false;
                     mc.card_menu = None;
+                    this.reset_cursor_blink(cx);
                     cx.notify();
                 }
             }),
@@ -470,9 +471,10 @@ pub(super) fn render_header_bar(
                 .flex_1()
                 .min_w(px(0.0))
                 .overflow_hidden()
-                .child(state.filter.render_styled(
+                .child(state.filter.render_styled_with_caret(
                     Some(s.mc_filter_placeholder),
                     false,
+                    filter_active && app.cursor_blink_visible(),
                     t,
                 )),
         );

@@ -338,6 +338,16 @@ impl TextInput {
     /// Renders the input with optional placeholder text and alignment (`centered: false` for
     /// left-aligned search / palette / history inputs).
     pub fn render_styled(&self, placeholder: Option<&str>, centered: bool, t: Theme) -> Div {
+        self.render_styled_with_caret(placeholder, centered, true, t)
+    }
+
+    pub fn render_styled_with_caret(
+        &self,
+        placeholder: Option<&str>,
+        centered: bool,
+        show_caret: bool,
+        t: Theme,
+    ) -> Div {
         let cursor_byte = self.char_to_byte(self.cursor);
         let before = &self.text[..cursor_byte];
         let after = &self.text[cursor_byte..];
@@ -395,7 +405,10 @@ impl TextInput {
         if self.text.is_empty()
             && let Some(ph) = placeholder
         {
-            return row.child(caret).child(
+            if show_caret {
+                row = row.child(caret);
+            }
+            return row.child(
                 div()
                     .text_color(t.muted_hsla())
                     .child(SharedString::from(ph.to_owned())),
@@ -405,7 +418,9 @@ impl TextInput {
         if !before.is_empty() {
             row = row.child(make_part(before, before_sel));
         }
-        row = row.child(caret);
+        if show_caret {
+            row = row.child(caret);
+        }
         if !after.is_empty() {
             row = row.child(make_part(after, after_sel));
         }

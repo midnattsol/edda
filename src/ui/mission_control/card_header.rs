@@ -2,14 +2,14 @@
 
 use gpui::{
     Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, Styled, div, px,
+    SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 
 use crate::app::EddaApp;
 use crate::i18n::{Language, strings};
 use crate::pty::ProgressStatus;
 use crate::theme::Theme;
-use crate::ui::ds::backdrop;
+use crate::ui::ds::{backdrop, tooltip};
 
 use super::state::{MissionCard, next_grant_scope};
 use super::widgets::status_badge;
@@ -189,9 +189,35 @@ pub(super) fn render_card_header(
     };
     let current_scope = card.grant_scope;
 
+    let (pin_tip, expand_tip, live_tip, current_tip, grant_tip) = match lang {
+        Language::En => (
+            if is_pinned {
+                "Unpin from Focus Mode (Space)"
+            } else {
+                "Pin to Focus Mode (Space)"
+            },
+            "Open pane full screen (Enter)",
+            "Interactive mode: type directly in pane (Esc to exit)",
+            "Currently focused pane in the main window",
+            "AI agent access (click to cycle RO / RW / Off)",
+        ),
+        Language::Es => (
+            if is_pinned {
+                "Quitar de Focus Mode (Space)"
+            } else {
+                "Fijar en Focus Mode (Space)"
+            },
+            "Abrir panel a pantalla completa (Enter)",
+            "Modo interactivo: escribe directo en el panel (Esc salir)",
+            "Panel activo en la ventana principal",
+            "Acceso de agentes IA (clic para cambiar RO / RW / Off)",
+        ),
+    };
+
     let accent = t.accent_hsla();
     let pin_btn = div()
         .id(("mc-card-pin", pane_id.0))
+        .tooltip(tooltip(pin_tip, t))
         .w(px(20.0))
         .h(px(20.0))
         .rounded(px(5.0))
@@ -222,7 +248,7 @@ pub(super) fn render_card_header(
         .text_color(if is_pinned {
             accent
         } else {
-            t.muted_hsla().opacity(0.55)
+            t.fg_hsla().opacity(0.55)
         })
         .on_mouse_down(
             MouseButton::Left,
@@ -239,6 +265,7 @@ pub(super) fn render_card_header(
 
     let expand_btn = div()
         .id(("mc-card-expand", pane_id.0))
+        .tooltip(tooltip(expand_tip, t))
         .w(px(20.0))
         .h(px(20.0))
         .rounded(px(5.0))
@@ -248,7 +275,7 @@ pub(super) fn render_card_header(
         .items_center()
         .justify_center()
         .text_size(px(11.5))
-        .text_color(t.muted_hsla().opacity(0.6))
+        .text_color(t.fg_hsla().opacity(0.60))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _, window, cx| {
@@ -262,10 +289,17 @@ pub(super) fn render_card_header(
 
     let mut right_header = div().flex_shrink_0().flex().items_center().gap(px(4.5));
     if is_live {
-        right_header = right_header.child(status_badge("LIVE".to_owned(), green));
+        right_header = right_header.child(
+            div()
+                .id(("mc-live-pill", pane_id.0))
+                .tooltip(tooltip(live_tip, t))
+                .child(status_badge("LIVE".to_owned(), green)),
+        );
     } else if card.is_active && !compact {
         right_header = right_header.child(
             div()
+                .id(("mc-current-pill", pane_id.0))
+                .tooltip(tooltip(current_tip, t))
                 .px(px(6.5))
                 .py(px(1.5))
                 .rounded(px(999.0))
@@ -309,6 +343,7 @@ pub(super) fn render_card_header(
         right_header = right_header.child(
             div()
                 .id(("mc-grant", pane_id.0))
+                .tooltip(tooltip(grant_tip, t))
                 .px(px(6.0))
                 .py(px(1.5))
                 .rounded(px(5.0))

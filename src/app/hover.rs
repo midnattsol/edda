@@ -122,6 +122,11 @@ impl EddaApp {
     }
 
     pub(crate) fn active_cursor_blinking(&self) -> bool {
+        if let Some(mc) = &self.mission_control
+            && (mc.filter_focused || mc.broadcast_mode || mc.replying_pane.is_some())
+        {
+            return true;
+        }
         !self.has_active_overlay()
             && should_blink_cursor(
                 self.active_pane_id().and_then(|id| self.snapshots.get(&id)),

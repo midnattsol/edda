@@ -41,10 +41,7 @@ pub(super) fn card_status_pill(
     }
 }
 
-fn render_card_top_bar(progress: Option<ProgressStatus>, fallback_col: Hsla, t: Theme) -> Div {
-    let Some(prog) = progress else {
-        return div().flex_shrink_0().w_full().h(px(2.5)).bg(fallback_col);
-    };
+fn render_card_progress_bar(prog: ProgressStatus, t: Theme) -> Div {
     let color = match prog {
         ProgressStatus::Error(_) => t.danger_hsla(),
         ProgressStatus::Pause(_) => t.warning_hsla(),
@@ -105,22 +102,6 @@ pub(super) fn render_pane_card(
     let is_failed = matches!(card.status, PaneLiveStatus::Failed { .. });
 
     let status_pill = card_status_pill(&card.status, lang, t);
-
-    let top_strip_col = if is_live {
-        green
-    } else if needs_attention {
-        amber
-    } else if is_failed {
-        red
-    } else if matches!(card.status, PaneLiveStatus::Working { .. }) {
-        green.opacity(0.8)
-    } else if is_pinned {
-        t.accent_hsla().opacity(0.85)
-    } else if matches!(card.status, PaneLiveStatus::Done) {
-        t.accent_hsla().opacity(0.6)
-    } else {
-        hsla(0.0, 0.0, 0.0, 0.0)
-    };
 
     let header_tint = if is_live {
         green.opacity(0.08)
@@ -295,7 +276,7 @@ pub(super) fn render_pane_card(
         body = body.child(footer_el);
     }
 
-    div()
+    let mut card_el = div()
         .id(("mc-card", pane_id.0))
         .flex_1()
         .min_w(px(0.0))
@@ -335,8 +316,11 @@ pub(super) fn render_pane_card(
                     cx.notify();
                 }
             }),
-        )
-        .child(render_card_top_bar(card.progress, top_strip_col, t))
-        .child(card_header)
-        .child(body)
+        );
+
+    if let Some(prog) = card.progress {
+        card_el = card_el.child(render_card_progress_bar(prog, t));
+    }
+
+    card_el.child(card_header).child(body)
 }
