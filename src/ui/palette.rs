@@ -99,10 +99,13 @@ impl PaletteState {
     }
 
     pub fn new_snippets_only(snippets: &[SnippetConfig]) -> Self {
+        let paste_lbl = if current_language() == Language::En { "paste" } else { "pegar" };
         let entries: Vec<PaletteEntry> = snippets.iter().filter(|s| !s.name.trim().is_empty() && !s.text.is_empty()).map(|snip| {
             let label = match snip.category.as_deref() { Some(cat) => format!("{cat} · {}", snip.name), None => snip.name.clone() };
-            let hint = if snip.run { format!("{} ↵", snip.text) } else { snip.text.clone() };
-            PaletteEntry::new(label, hint, PaletteAction::RunSnippet(snip.clone()))
+            let mut e = PaletteEntry::new(label, if snip.run { "↵" } else { paste_lbl }, PaletteAction::RunSnippet(snip.clone()));
+            e.search_key.push('\0');
+            e.search_key.push_str(&snip.text.to_lowercase());
+            e
         }).collect();
         let filtered = (0..entries.len()).collect();
         Self { input: TextInput::default(), selected: 0, snippets_only: true, entries, filtered }
@@ -440,41 +443,25 @@ pub fn render(
         let entry = &state.entries[entry_idx];
         let is_sel = idx == selected;
         let action = entry.action.clone();
-        let mut row = div()
-            .id(("edda-pal-item", idx))
-            .h(px(34.0))
-            .px(px(10.0))
-            .rounded(px(6.0))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(12.0))
-            .cursor_pointer()
-            .bg(if is_sel {
-                t.border_hsla()
-            } else {
-                backdrop::transparent()
-            })
-            .border_l_2()
-            .border_color(if is_sel {
-                t.accent_hsla()
-            } else {
-                backdrop::transparent()
-            })
-            .hover(move |s| s.bg(t.border_hsla()))
-            .text_size(px(13.0))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(t.fg_hsla())
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.palette = None;
-                    execute_action(this, action.clone(), window, cx);
-                    window.focus(&this.focus, cx);
-                }),
-            )
-            .child(entry.label.clone());
+        let preview = match (&entry.action, state.snippets_only) {
+            (PaletteAction::RunSnippet(snip), true) => Some(snip.text.replace('\n', " ")),
+            _ => None,
+        };
+        let mut row = div().id(("edda-pal-item", idx)).px(px(10.0)).rounded(px(6.0)).flex().items_center().justify_between().gap(px(12.0)).cursor_pointer()
+            .bg(if is_sel { t.border_hsla() } else { backdrop::transparent() })
+            .border_l_2().border_color(if is_sel { t.accent_hsla() } else { backdrop::transparent() })
+            .hover(move |s| s.bg(t.border_hsla())).text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(t.fg_hsla())
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.palette = None;
+                execute_action(this, action.clone(), window, cx);
+                window.focus(&this.focus, cx);
+            }));
+        row = if let Some(prev) = preview {
+            row.py(px(6.0)).child(div().flex().flex_col().min_w_0().flex_1().gap(px(2.0)).child(entry.label.clone()).child(div().font_family(mono_font.clone()).text_size(px(11.0)).font_weight(FontWeight::NORMAL).text_color(t.muted_hsla()).truncate().child(SharedString::from(prev))))
+        } else {
+            row.h(px(34.0)).child(entry.label.clone())
+        };
 
         if !entry.hint.is_empty() {
             row = row.child(shortcut_badge(entry.hint.clone(), mono_font.clone(), true, t));
