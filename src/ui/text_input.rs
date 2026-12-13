@@ -174,7 +174,8 @@ impl TextInput {
         let alt = ks.modifiers.alt;
         let platform = ks.modifiers.platform;
 
-        if ctrl && !alt && !platform {
+        let primary = crate::app::is_primary_cmd_modifier(&ks.modifiers);
+        if primary {
             match ks.key.as_str() {
                 "a" if !shift => {
                     let len = self.char_len();
@@ -208,6 +209,12 @@ impl TextInput {
                     }
                     return TextInputOutcome::Updated;
                 }
+                _ => {}
+            }
+        }
+
+        if ctrl && !alt && !platform {
+            match ks.key.as_str() {
                 "u" if !shift => {
                     return if self.clear() {
                         TextInputOutcome::TextChanged
@@ -226,16 +233,26 @@ impl TextInput {
             }
         }
 
-        if !alt && !platform {
+        let word_mod = if cfg!(target_os = "macos") {
+            alt && !ctrl && !platform
+        } else {
+            ctrl && !alt && !platform
+        };
+        let line_mod = cfg!(target_os = "macos") && platform && !ctrl && !alt;
+        let plain_nav = !ctrl && !alt && !platform;
+
+        if plain_nav || word_mod || line_mod {
             match ks.key.as_str() {
                 "left" => {
                     if !shift
-                        && !ctrl
+                        && plain_nav
                         && let Some(range) = self.selection_chars()
                     {
                         self.move_cursor(range.start, false);
                     } else {
-                        let next = if ctrl {
+                        let next = if line_mod {
+                            0
+                        } else if word_mod {
                             self.prev_word_boundary(self.cursor)
                         } else {
                             self.cursor.saturating_sub(1)
@@ -246,12 +263,14 @@ impl TextInput {
                 }
                 "right" => {
                     if !shift
-                        && !ctrl
+                        && plain_nav
                         && let Some(range) = self.selection_chars()
                     {
                         self.move_cursor(range.end, false);
                     } else {
-                        let next = if ctrl {
+                        let next = if line_mod {
+                            self.char_len()
+                        } else if word_mod {
                             self.next_word_boundary(self.cursor)
                         } else {
                             (self.cursor + 1).min(self.char_len())
@@ -260,17 +279,28 @@ impl TextInput {
                     }
                     return TextInputOutcome::Updated;
                 }
-                "home" => {
+                "home" if plain_nav => {
                     self.move_cursor(0, shift);
                     return TextInputOutcome::Updated;
                 }
-                "end" => {
+                "end" if plain_nav => {
                     let len = self.char_len();
                     self.move_cursor(len, shift);
                     return TextInputOutcome::Updated;
                 }
                 "backspace" => {
-                    let changed = if ctrl {
+                    let changed = if line_mod {
+                        if self.delete_selection() {
+                            true
+                        } else if self.cursor > 0 {
+                            let end = self.char_to_byte(self.cursor);
+                            self.text.replace_range(0..end, "");
+                            self.cursor = 0;
+                            true
+                        } else {
+                            false
+                        }
+                    } else if word_mod {
                         self.delete_prev_word()
                     } else if self.delete_selection() {
                         true
@@ -295,7 +325,9 @@ impl TextInput {
                     let changed = if self.delete_selection() {
                         true
                     } else if self.cursor < len {
-                        let target = if ctrl {
+                        let target = if line_mod {
+                            len
+                        } else if word_mod {
                             self.next_word_boundary(self.cursor)
                         } else {
                             self.cursor + 1
@@ -317,12 +349,7 @@ impl TextInput {
             }
         }
 
-        if let Some(ch) = &ks.key_char
-            && !ch.is_empty()
-            && !ch.chars().any(char::is_control)
-            && !ctrl
-            && !platform
-        {
+        if let Some(ch) = printable_input_char(event) {
             self.insert_str(ch);
             return TextInputOutcome::TextChanged;
         }
@@ -448,6 +475,19 @@ pub fn sanitize_single_line(input: &str) -> String {
     out
 }
 
+fn printable_input_char(event: &KeyDownEvent) -> Option<&str> {
+    let ks = &event.keystroke;
+    let ch = ks.key_char.as_deref()?;
+    if ch.is_empty() || ch.chars().any(char::is_control) || ks.modifiers.platform {
+        return None;
+    }
+    if !ks.modifiers.control || ks.modifiers.alt || event.prefer_character_input {
+        Some(ch)
+    } else {
+        None
+    }
+}
+
 #[inline]
 fn is_sep(c: char) -> bool {
     c.is_whitespace() || matches!(c, '/' | '-' | '_' | '.' | ':')
@@ -505,5 +545,28 @@ mod tests {
             sanitize_single_line("line1\r\nline2\t\x1b[31mred\n"),
             "line1 line2 [31mred "
         );
+    }
+
+    #[test]
+    fn accepts_altgr_and_option_symbols_but_blocks_ctrl_and_cmd_chords() {
+        let mk = |key: &str, key_char: Option<&str>, modifiers: gpui::Modifiers| KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                modifiers,
+                key: key.to_owned(),
+                key_char: key_char.map(str::to_owned),
+            },
+            is_held: false,
+            prefer_character_input: false,
+        };
+        let altgr = gpui::Modifiers { control: true, alt: true, ..Default::default() };
+        let opt = gpui::Modifiers { alt: true, ..Default::default() };
+        let ctrl = gpui::Modifiers { control: true, ..Default::default() };
+        let cmd = gpui::Modifiers { platform: true, ..Default::default() };
+
+        assert_eq!(printable_input_char(&mk("2", Some("@"), altgr)), Some("@"));
+        assert_eq!(printable_input_char(&mk("1", Some("|"), altgr)), Some("|"));
+        assert_eq!(printable_input_char(&mk("2", Some("@"), opt)), Some("@"));
+        assert_eq!(printable_input_char(&mk("c", Some("c"), ctrl)), None);
+        assert_eq!(printable_input_char(&mk("v", Some("v"), cmd)), None);
     }
 }

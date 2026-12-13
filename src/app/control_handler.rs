@@ -392,6 +392,11 @@ impl EddaApp {
                     }
                     session.write_input(line.as_bytes());
                 }
+                self.record_agent_audit(
+                    peer_pid,
+                    "spawn_tab",
+                    format!("pane #{} (tab {})", pane_id.0, insert_at + 1),
+                );
                 self.bump_layout_version();
                 cx.notify();
                 ControlResponse::ok(json!({
@@ -452,9 +457,7 @@ impl EddaApp {
                         }
                     });
                 if !split_ok {
-                    self.panes.remove(&new_pane);
-                    self.snapshots.remove(&new_pane);
-                    self.pane_grants.revoke(&new_pane.0.to_string());
+                    self.cleanup_pane(new_pane);
                     return ControlResponse::err(format!("failed to split pane {}", target.0));
                 }
                 if let Some(cmd_str) = cmd
@@ -467,6 +470,11 @@ impl EddaApp {
                     }
                     session.write_input(line.as_bytes());
                 }
+                self.record_agent_audit(
+                    peer_pid,
+                    "spawn_split",
+                    format!("pane #{} ← #{}", new_pane.0, target.0),
+                );
                 self.bump_layout_version();
                 cx.notify();
                 ControlResponse::ok(json!({
