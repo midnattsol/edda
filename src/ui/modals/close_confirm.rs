@@ -13,6 +13,7 @@ use crate::ui::ds::{ButtonTone, action_button, modal_backdrop, modal_shell, spac
 pub fn render_close_confirm(
     app: &EddaApp,
     pending: PendingClose,
+    procs: &[String],
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> impl IntoElement {
@@ -23,7 +24,6 @@ pub fn render_close_confirm(
         PendingClose::Tab(_) => s.close_confirm_tab,
         PendingClose::Group(_) => s.close_confirm_group,
     };
-    let procs = app.active_process_names_for_pending(pending);
     let proc_line = (!procs.is_empty()).then(|| {
         let joined = procs.join(", ");
         match (lang, procs.len()) {

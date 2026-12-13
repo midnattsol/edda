@@ -36,6 +36,9 @@ impl EddaApp {
         }
         self.panes.remove(&pane_id);
         self.snapshots.remove(&pane_id);
+        self.pane_rects.remove(&pane_id);
+        if self.scrollbar_drag.is_some_and(|sb| sb.pane_id == pane_id) { self.scrollbar_drag = None; }
+        if let Some(mc) = self.mission_control.as_mut() { mc.pane_telemetry.remove(&pane_id); }
         self.painted_layouts.borrow_mut().remove(&pane_id);
         self.render_caches.borrow_mut().remove(&pane_id);
     }
@@ -388,7 +391,7 @@ impl EddaApp {
                 .get(&pane_id)
                 .is_some_and(PtySession::has_running_child)
         {
-            self.pending_close = Some(PendingClose::Pane(pane_id));
+            self.set_pending_close(PendingClose::Pane(pane_id));
             cx.notify();
             return;
         }
@@ -556,7 +559,7 @@ impl EddaApp {
                 }
             });
             if has_active {
-                self.pending_close = Some(PendingClose::Tab(tab_idx));
+                self.set_pending_close(PendingClose::Tab(tab_idx));
                 cx.notify();
                 return;
             }
@@ -581,7 +584,7 @@ impl EddaApp {
     }
 
     pub(crate) fn confirm_pending_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(pending) = self.pending_close.take() else {
+        let Some((pending, _)) = self.pending_close.take() else {
             return;
         };
         match pending {

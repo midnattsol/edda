@@ -115,7 +115,7 @@ pub struct EddaApp {
     pub settings_overlay: Option<SettingsOverlayState>,
     pub ssh_overlay: Option<SshOverlayState>,
     recent_ssh_hosts: Vec<String>,
-    pub pending_close: Option<PendingClose>,
+    pub pending_close: Option<(PendingClose, Vec<String>)>,
     tmux_gateways: HashMap<PaneId, TmuxGatewayState>,
     tmux_pane_map: HashMap<PaneId, (PaneId, u64)>,
     last_tmux_client_size: (u16, u16),

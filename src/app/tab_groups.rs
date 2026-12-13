@@ -273,7 +273,7 @@ impl EddaApp {
                 });
             }
             if has_active {
-                self.pending_close = Some(PendingClose::Group(group_id));
+                self.set_pending_close(PendingClose::Group(group_id));
                 cx.notify();
                 return;
             }

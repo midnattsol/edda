@@ -391,6 +391,11 @@ impl EddaApp {
         map
     }
 
+    pub(super) fn set_pending_close(&mut self, target: super::PendingClose) {
+        let procs = self.active_process_names_for_pending(target);
+        self.pending_close = Some((target, procs));
+    }
+
     /// Returns deduplicated human-readable names of active processes (preferring detected AI
     /// agent names like `agy`/`claude` over generic runtimes like `node`) for a pending close.
     pub fn active_process_names_for_pending(&self, pending: super::PendingClose) -> Vec<String> {

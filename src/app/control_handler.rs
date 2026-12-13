@@ -359,7 +359,7 @@ impl EddaApp {
                 let insert_at = group_id
                     .and_then(|gid| self.tabs.iter().rposition(|t| t.group_id == Some(gid)))
                     .map_or(self.tabs.len(), |last| last + 1);
-                if let Some(PendingClose::Tab(ref mut idx)) = self.pending_close
+                if let Some((PendingClose::Tab(ref mut idx), _)) = self.pending_close
                     && *idx >= insert_at
                 {
                     *idx += 1;

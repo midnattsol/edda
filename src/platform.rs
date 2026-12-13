@@ -372,14 +372,20 @@ pub fn has_child_process(pid: u32) -> bool {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let mut sys = sysinfo::System::new();
-        sys.refresh_processes_specifics(
-            sysinfo::ProcessesToUpdate::All,
-            true,
-            sysinfo::ProcessRefreshKind::nothing(),
-        );
-        let parent = sysinfo::Pid::from_u32(pid);
-        sys.processes().values().any(|p| p.parent() == Some(parent))
+        static CACHE: std::sync::Mutex<Option<(std::time::Instant, std::collections::HashSet<u32>)>> =
+            std::sync::Mutex::new(None);
+        let now = std::time::Instant::now();
+        if let Ok(mut guard) = CACHE.lock() {
+            let stale = guard.as_ref().is_none_or(|(at, _)| now.duration_since(*at).as_millis() >= 500);
+            if stale {
+                let mut sys = sysinfo::System::new();
+                sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, sysinfo::ProcessRefreshKind::nothing());
+                let parents = sys.processes().values().filter_map(|p| p.parent().map(sysinfo::Pid::as_u32)).collect();
+                *guard = Some((now, parents));
+            }
+            return guard.as_ref().is_some_and(|(_, parents)| parents.contains(&pid));
+        }
+        false
     }
 }
 
