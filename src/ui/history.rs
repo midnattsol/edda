@@ -4,13 +4,14 @@ use std::ops::Range;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    BoxShadow, Context, FontWeight, HighlightStyle, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, ScrollEvent, SharedString, Styled, StyledText, div, hsla, point, px,
+    Context, FontWeight, HighlightStyle, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, ScrollEvent, SharedString, Styled, StyledText, div, px,
 };
 
 use crate::app::EddaApp;
 use crate::history::{HistoryEntry, HistoryMatch, filter_history, load_shell_history};
 use crate::theme::Theme;
+use crate::ui::ds::{backdrop, modal_backdrop, modal_shell, radius, shadow, space, text};
 use crate::ui::scroll_delta_steps;
 use crate::ui::text_input::TextInput;
 
@@ -196,13 +197,13 @@ pub fn render(
             .bg(if is_sel {
                 t.border_hsla()
             } else {
-                hsla(0.0, 0.0, 0.0, 0.0)
+                backdrop::transparent()
             })
             .border_l_2()
             .border_color(if is_sel {
                 t.accent_hsla()
             } else {
-                hsla(0.0, 0.0, 0.0, 0.0)
+                backdrop::transparent()
             })
             .hover(move |s| s.bg(t.border_hsla()))
             .font_family(mono_font.clone())
@@ -267,35 +268,10 @@ pub fn render(
         )
     };
 
-    let modal = div()
-        .id("edda-history-overlay")
-        .w(px(680.0))
+    let modal = modal_shell("edda-history-overlay", px(680.0), t)
         .p(px(10.0))
-        .rounded(px(12.0))
-        .bg(t.tab_active_hsla())
-        .border_1()
-        .border_color(t.border_hsla())
-        .shadow(vec![
-            BoxShadow {
-                color: hsla(0.0, 0.0, 0.0, 0.55),
-                offset: point(px(0.0), px(14.0)),
-                blur_radius: px(32.0),
-                spread_radius: px(0.0),
-                inset: false,
-            },
-            BoxShadow {
-                color: hsla(0.0, 0.0, 0.0, 0.28),
-                offset: point(px(0.0), px(2.0)),
-                blur_radius: px(6.0),
-                spread_radius: px(0.0),
-                inset: false,
-            },
-        ])
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .shadow(shadow::modal_lg())
+        .gap(space::md())
         .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
             cx.stop_propagation();
             let delta = scroll_delta_steps(event.delta);
@@ -317,26 +293,26 @@ pub fn render(
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap(space::md())
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .overflow_hidden()
                         .font_family(mono_font.clone())
-                        .text_size(px(13.0))
+                        .text_size(text::lg())
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(t.fg_hsla())
                         .child(state.input.render_styled(Some("Buscar en historial..."), false, t)),
                 )
                 .child(
                     div()
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded(px(4.0))
+                        .px(space::sm())
+                        .py(space::xxs())
+                        .rounded(radius::sm())
                         .bg(t.tab_active_hsla())
                         .font_family(mono_font)
-                        .text_size(px(11.0))
+                        .text_size(text::xs())
                         .text_color(t.muted_hsla())
                         .child(SharedString::from(count_badge)),
                 ),
@@ -344,21 +320,16 @@ pub fn render(
         .child(list)
         .child(
             div()
-                .pt(px(6.0))
-                .px(px(4.0))
+                .pt(space::sm())
+                .px(space::xs())
                 .border_t_1()
                 .border_color(t.border_hsla())
-                .text_size(px(11.0))
+                .text_size(text::xs())
                 .text_color(t.muted_hsla())
                 .child(SharedString::from(footer_text)),
         );
 
-    div()
-        .id("edda-history-backdrop")
-        .absolute()
-        .inset_0()
-        .bg(hsla(0.0, 0.0, 0.0, 0.35))
-        .flex()
+    modal_backdrop("edda-history-backdrop", false)
         .items_start()
         .justify_center()
         .pt(px(64.0))
@@ -378,6 +349,5 @@ pub fn render(
                 cx.notify();
             }),
         )
-        .on_scroll(|_, _, cx| cx.stop_propagation())
         .child(modal)
 }

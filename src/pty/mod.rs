@@ -15,6 +15,7 @@ use gpui::RenderImage;
 
 use crate::theme::TermColor;
 
+pub use extract::extract_line as extract_line_for_bench;
 #[cfg(test)]
 pub use query::find_url_at_col;
 pub use session::PtySession;

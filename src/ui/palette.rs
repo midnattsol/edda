@@ -1,14 +1,15 @@
 //! Quick Command Palette (`Ctrl+Shift+P`) for actions and live theme switching.
 
 use gpui::{
-    BoxShadow, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    ScrollEvent, SharedString, Styled, Window, div, hsla, point, px,
+    Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, ScrollEvent,
+    SharedString, Styled, Window, div, px,
 };
 
 use crate::app::{EddaApp, TITLEBAR_HEIGHT};
 use crate::config::KeybindingsConfig;
 use crate::pane::SplitAxis;
 use crate::theme::{THEMES, Theme};
+use crate::ui::ds::{backdrop, modal_backdrop, modal_shell, shadow, space, text};
 use crate::ui::text_input::TextInput;
 use crate::ui::{format_shortcut, scroll_delta_steps, shortcut_badge};
 
@@ -399,13 +400,13 @@ pub fn render(
             .bg(if is_sel {
                 t.border_hsla()
             } else {
-                hsla(0.0, 0.0, 0.0, 0.0)
+                backdrop::transparent()
             })
             .border_l_2()
             .border_color(if is_sel {
                 t.accent_hsla()
             } else {
-                hsla(0.0, 0.0, 0.0, 0.0)
+                backdrop::transparent()
             })
             .hover(move |s| s.bg(t.border_hsla()))
             .text_size(px(13.0))
@@ -435,35 +436,10 @@ pub fn render(
         format!("{}/{total} · ↑↓ navegar · Enter ejecutar · Esc cerrar", selected + 1)
     };
 
-    let modal = div()
-        .id("edda-palette")
-        .w(px(480.0))
+    let modal = modal_shell("edda-palette", px(480.0), t)
         .p(px(10.0))
-        .rounded(px(12.0))
-        .bg(t.tab_active_hsla())
-        .border_1()
-        .border_color(t.border_hsla())
-        .shadow(vec![
-            BoxShadow {
-                color: hsla(0.0, 0.0, 0.0, 0.55),
-                offset: point(px(0.0), px(14.0)),
-                blur_radius: px(32.0),
-                spread_radius: px(0.0),
-                inset: false,
-            },
-            BoxShadow {
-                color: hsla(0.0, 0.0, 0.0, 0.28),
-                offset: point(px(0.0), px(2.0)),
-                blur_radius: px(6.0),
-                spread_radius: px(0.0),
-                inset: false,
-            },
-        ])
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .shadow(shadow::modal_lg())
+        .gap(space::md())
         .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
             cx.stop_propagation();
             let delta = scroll_delta_steps(event.delta);
@@ -493,24 +469,19 @@ pub fn render(
         .child(list)
         .child(
             div()
-                .pt(px(6.0))
-                .px(px(4.0))
+                .pt(space::sm())
+                .px(space::xs())
                 .border_t_1()
                 .border_color(t.border_hsla())
-                .text_size(px(11.0))
+                .text_size(text::xs())
                 .text_color(t.muted_hsla())
                 .child(SharedString::from(footer_text)),
         );
 
-    div()
-        .id("edda-palette-backdrop")
-        .absolute()
-        .inset_0()
+    modal_backdrop("edda-palette-backdrop", false)
         .pt(px(TITLEBAR_HEIGHT + 44.0))
-        .flex()
         .justify_center()
         .items_start()
-        .bg(hsla(0.0, 0.0, 0.0, 0.25))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _, window, cx| {
@@ -527,7 +498,6 @@ pub fn render(
                 cx.notify();
             }),
         )
-        .on_scroll(|_, _, cx| cx.stop_propagation())
         .child(modal)
 }
 

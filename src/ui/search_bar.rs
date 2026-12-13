@@ -1,14 +1,15 @@
 //! Floating scrollback search bar (`Ctrl+Shift+F`) and Live Filter bar (`Ctrl+Shift+G`).
 
 use gpui::{
-    BoxShadow, Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, SharedString, Stateful, Styled, div, hsla, point, px,
+    Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    SharedString, Stateful, Styled, div, px,
 };
 
 use crate::app::{EddaApp, TITLEBAR_HEIGHT};
 use crate::pane::PaneId;
 use crate::pty::{SearchMatch, TermLine};
 use crate::theme::Theme;
+use crate::ui::ds::shadow;
 use crate::ui::text_input::TextInput;
 
 type BarAction = Box<dyn Fn(&mut EddaApp, &mut Context<EddaApp>)>;
@@ -112,13 +113,7 @@ fn floating_bar(
         .bg(t.tab_active_hsla())
         .border_1()
         .border_color(border_color)
-        .shadow(vec![BoxShadow {
-            color: hsla(0.0, 0.0, 0.0, 0.42),
-            offset: point(px(0.0), px(6.0)),
-            blur_radius: px(18.0),
-            spread_radius: px(0.0),
-            inset: false,
-        }])
+        .shadow(shadow::popover())
         .flex()
         .items_center()
         .gap(px(8.0))

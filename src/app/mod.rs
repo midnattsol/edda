@@ -8,6 +8,7 @@ mod mission_control_input;
 mod overlays;
 mod panes;
 mod render;
+mod session_io;
 mod shortcuts;
 mod state;
 mod tab_groups;
@@ -39,6 +40,7 @@ use crate::ui::mission_control::MissionControlState;
 use crate::ui::palette::PaletteState;
 use crate::ui::search_bar::{LiveFilterState, SearchState};
 use crate::ui::ssh::SshOverlayState;
+use crate::ui::terminal_view::TerminalRenderCaches;
 use crate::ui::text_input::TextInput;
 
 pub use crate::theme::{TAB_GROUP_COLOR_COUNT, group_color, tab_group_color};
@@ -77,6 +79,7 @@ pub struct EddaApp {
     pub broadcast: BroadcastMode,
     pane_rects: HashMap<PaneId, (f32, f32, f32, f32)>,
     pub painted_layouts: Rc<RefCell<HashMap<PaneId, PanePaintedLayout>>>,
+    pub render_caches: TerminalRenderCaches,
     split_rects: HashMap<SplitId, (f32, f32, f32, f32)>,
     layout_version: u64,
     last_synced_layout: Option<(u64, u32, u32, bool)>,
@@ -136,6 +139,7 @@ impl EddaApp {
             broadcast: BroadcastMode::Off,
             pane_rects: HashMap::new(),
             painted_layouts: Rc::new(RefCell::new(HashMap::new())),
+            render_caches: Rc::new(RefCell::new(HashMap::new())),
             split_rects: HashMap::new(),
             layout_version: 1,
             last_synced_layout: None,
@@ -168,17 +172,23 @@ impl EddaApp {
             app.start_control_server(cx);
         }
 
+        let has_explicit_launch = launch.working_dir.is_some() || launch.command.is_some();
         let start_dir = launch
             .working_dir
             .filter(|p| p.is_dir())
             .or_else(|| std::env::current_dir().ok())
             .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
             .unwrap_or_else(|| PathBuf::from("/"));
-        let cmd_ref = launch
-            .command
-            .as_ref()
-            .map(|(prog, args)| (prog.as_str(), args.as_slice()));
-        app.spawn_tab_with_command(&start_dir, cmd_ref);
+        let restored = app.config.window.restore_session
+            && !has_explicit_launch
+            && app.try_restore_workspace_session(&start_dir);
+        if !restored {
+            let cmd_ref = launch
+                .command
+                .as_ref()
+                .map(|(prog, args)| (prog.as_str(), args.as_slice()));
+            app.spawn_tab_with_command(&start_dir, cmd_ref);
+        }
 
         let (radar_tx, radar_rx) = async_channel::bounded::<()>(1);
 

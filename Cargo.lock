@@ -5018,6 +5018,8 @@ dependencies = [
 [[package]]
 name = "tieline"
 version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee511a40bf53338e86fd13117b9912ff81ab1fb9326a1e88098f97a750f43d75"
 dependencies = [
  "libc",
  "serde",

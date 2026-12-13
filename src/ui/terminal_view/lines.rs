@@ -29,7 +29,7 @@ fn push_merged_highlight(
     highlights.push((range, style));
 }
 
-fn build_line_text_and_highlights(
+pub(super) fn build_line_text_and_highlights(
     line: &TermLine,
     cursor_col: Option<usize>,
     sel_range: Option<(usize, usize)>,

@@ -33,6 +33,8 @@ impl EddaApp {
         }
         self.panes.remove(&pane_id);
         self.snapshots.remove(&pane_id);
+        self.painted_layouts.borrow_mut().remove(&pane_id);
+        self.render_caches.borrow_mut().remove(&pane_id);
     }
 
     pub(super) fn cleanup_tab_panes(&mut self, tab: &Tab) {

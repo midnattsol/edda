@@ -12,12 +12,13 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use gpui::{
-    BoxShadow, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    ScrollEvent, SharedString, Styled, div, hsla, point, px,
+    Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, ScrollEvent,
+    SharedString, Styled, div, px,
 };
 
 use crate::app::EddaApp;
 use crate::theme::Theme;
+use crate::ui::ds::{backdrop, modal_backdrop, modal_shell, shadow, space, text};
 use crate::ui::scroll_delta_steps;
 use crate::ui::text_input::TextInput;
 
@@ -396,7 +397,7 @@ pub fn render_ssh_overlay(
                     .bg(if is_selected {
                         t.accent_hsla().opacity(0.22)
                     } else {
-                        hsla(0.0, 0.0, 0.0, 0.0)
+                        backdrop::transparent()
                     })
                     .cursor_pointer()
                     .flex()
@@ -447,26 +448,10 @@ pub fn render_ssh_overlay(
         }
     }
 
-    let dialog = div()
-        .id("edda-ssh-dialog")
-        .w(px(620.0))
-        .p(px(12.0))
-        .rounded(px(12.0))
-        .bg(t.tab_active_hsla())
-        .border_1()
-        .border_color(t.border_hsla())
-        .shadow(vec![BoxShadow {
-            color: hsla(0.0, 0.0, 0.0, 0.55),
-            offset: point(px(0.0), px(14.0)),
-            blur_radius: px(32.0),
-            spread_radius: px(0.0),
-            inset: false,
-        }])
-        .flex()
-        .flex_col()
+    let dialog = modal_shell("edda-ssh-dialog", px(620.0), t)
+        .p(space::lg())
+        .shadow(shadow::modal_lg())
         .gap(px(10.0))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
             cx.stop_propagation();
             let delta = scroll_delta_steps(event.delta);
@@ -484,14 +469,14 @@ pub fn render_ssh_overlay(
                 .justify_between()
                 .child(
                     div()
-                        .text_size(px(13.0))
+                        .text_size(text::lg())
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(t.fg_hsla())
                         .child("Conectar por SSH (ControlMaster reutilizable)"),
                 )
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(text::xs())
                         .text_color(t.muted_hsla())
                         .child("Enter conectar · Esc cerrar"),
                 ),
@@ -499,12 +484,7 @@ pub fn render_ssh_overlay(
         .child(input_row)
         .child(list);
 
-    div()
-        .id("edda-ssh-backdrop")
-        .absolute()
-        .inset_0()
-        .bg(hsla(0.0, 0.0, 0.0, 0.40))
-        .flex()
+    modal_backdrop("edda-ssh-backdrop", true)
         .items_start()
         .justify_center()
         .pt(px(64.0))

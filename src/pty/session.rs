@@ -317,6 +317,31 @@ impl PtySession {
             .is_ok_and(|g| g.mode().contains(Mode::ALT_SCREEN))
     }
 
+    /// Returns the active Kitty Keyboard Protocol progressive-enhancement flags for this pane.
+    pub fn kitty_keyboard_flags(&self) -> crate::keys::KittyKeyboardFlags {
+        let Ok(guard) = self.term.try_lock() else {
+            return crate::keys::KittyKeyboardFlags::NONE;
+        };
+        let mode = guard.mode();
+        let mut bits = 0u8;
+        if mode.contains(Mode::DISAMBIGUATE_ESC_CODES) {
+            bits |= crate::keys::KittyKeyboardFlags::DISAMBIGUATE_ESC_CODES;
+        }
+        if mode.contains(Mode::REPORT_EVENT_TYPES) {
+            bits |= crate::keys::KittyKeyboardFlags::REPORT_EVENT_TYPES;
+        }
+        if mode.contains(Mode::REPORT_ALTERNATE_KEYS) {
+            bits |= crate::keys::KittyKeyboardFlags::REPORT_ALTERNATE_KEYS;
+        }
+        if mode.contains(Mode::REPORT_ALL_KEYS_AS_ESC) {
+            bits |= crate::keys::KittyKeyboardFlags::REPORT_ALL_KEYS_AS_ESC;
+        }
+        if mode.contains(Mode::REPORT_ASSOCIATED_TEXT) {
+            bits |= crate::keys::KittyKeyboardFlags::REPORT_ASSOCIATED_TEXT;
+        }
+        crate::keys::KittyKeyboardFlags(bits)
+    }
+
     /// Writes pasted text to the PTY, wrapping in Bracketed Paste (`\x1b[200~...\x1b[201~`)
     /// whenever the running shell/TUI has enabled DEC Mode 2004.
     pub fn write_paste(&self, text: &str) {

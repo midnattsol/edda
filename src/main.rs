@@ -1,6 +1,7 @@
 //! Edda — fast, native-feeling Rust terminal manager built on `rio-vt` and GPUI.
 
 mod app;
+mod bench;
 mod config;
 mod control;
 mod gpu;
@@ -10,6 +11,7 @@ mod llm;
 mod pane;
 mod pty;
 mod selection;
+mod session;
 mod theme;
 mod tmux;
 mod ui;
@@ -32,6 +34,9 @@ fn parse_cli_args() -> Result<LaunchArgs, i32> {
         }
         if first == "mcp" {
             return Err(control::run_mcp_stdio(&raw_args[1..]));
+        }
+        if first == "bench" {
+            return Err(bench::run_bench_cli());
         }
         if first == "ssh" {
             let mut auto_tmux = true;
@@ -68,7 +73,8 @@ fn parse_cli_args() -> Result<LaunchArgs, i32> {
                        edda [OPTIONS]\n  \
                        edda ssh [--no-tmux] <TARGET>  Connect via SSH (ControlMaster + optional tmux -CC)\n  \
                        edda ctl <COMMAND>             Control a running Edda window over local Unix socket\n  \
-                       edda mcp                       Run stdio MCP server for AI agents\n\n\
+                       edda mcp                       Run stdio MCP server for AI agents\n  \
+                       edda bench                     Run terminal throughput & latency micro-benchmarks\n\n\
                      OPTIONS:\n  \
                        -w, --working-dir <DIR>   Start in the given working directory\n  \
                        -e, --command <CMD...>    Run command instead of default shell (must be last)\n  \
@@ -139,9 +145,11 @@ pub fn open_window_with_args(cx: &mut App, launch: LaunchArgs) {
         },
         move |window, cx| {
             let app = cx.new(|cx| EddaApp::new(config, launch, cx));
-            window.on_window_should_close(cx, move |window, _| {
+            let app_for_close = app.clone();
+            window.on_window_should_close(cx, move |window, cx| {
                 let sz = window.viewport_size();
                 EddaConfig::save_window_size(f32::from(sz.width), f32::from(sz.height));
+                app_for_close.read(cx).save_workspace_session();
                 true
             });
             let focus = app.read(cx).focus_handle();

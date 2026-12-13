@@ -3,7 +3,7 @@
 use gpui::{ClipboardItem, Context, KeyDownEvent, Window};
 
 use crate::config::matches_shortcut;
-use crate::keys::key_event_to_bytes;
+use crate::keys::{KittyKeyboardFlags, key_event_to_bytes_with_kitty};
 use crate::pane::{Direction, SplitAxis};
 use crate::pty::PtySession;
 
@@ -319,16 +319,20 @@ impl EddaApp {
             }
         }
 
-        if let Some(bytes) = key_event_to_bytes(event)
-            && let Some(id) = self.active_pane_id()
-        {
-            if self.selection.take().is_some() {
-                cx.notify();
-            }
-            if self.panes.get(&id).is_some_and(PtySession::is_exited) {
-                self.close_pane(id, window, cx);
-            } else {
-                self.write_to_active_targets(&bytes);
+        if let Some(id) = self.active_pane_id() {
+            let kitty_flags = self
+                .panes
+                .get(&id)
+                .map_or(KittyKeyboardFlags::NONE, PtySession::kitty_keyboard_flags);
+            if let Some(bytes) = key_event_to_bytes_with_kitty(event, kitty_flags) {
+                if self.selection.take().is_some() {
+                    cx.notify();
+                }
+                if self.panes.get(&id).is_some_and(PtySession::is_exited) {
+                    self.close_pane(id, window, cx);
+                } else {
+                    self.write_to_active_targets(&bytes);
+                }
             }
         }
     }

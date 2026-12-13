@@ -70,6 +70,7 @@ pub struct WindowConfig {
     pub padding_x: f32,
     pub padding_y: f32,
     pub confirm_close_running: bool,
+    pub restore_session: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -133,6 +134,7 @@ impl Default for WindowConfig {
             padding_x: 12.0,
             padding_y: 8.0,
             confirm_close_running: true,
+            restore_session: true,
         }
     }
 }

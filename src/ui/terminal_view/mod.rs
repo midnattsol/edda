@@ -1,7 +1,10 @@
 //! Recursive GPUI split-tree terminal renderer.
 
+mod canvas;
 mod lines;
 mod pane;
+
+pub use canvas::{TerminalRenderCaches, build_line_text_and_runs};
 
 use gpui::{
     AnyElement, Context, CursorStyle, InteractiveElement, IntoElement, MouseButton, ParentElement,

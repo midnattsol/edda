@@ -1,0 +1,172 @@
+//! Workspace session persistence (tabs, Chrome-style tab groups, split trees, and per-pane CWDs).
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::EddaConfig;
+use crate::pane::SplitAxis;
+
+pub const SESSION_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SavedSplitAxis {
+    Horizontal,
+    Vertical,
+}
+
+impl From<SplitAxis> for SavedSplitAxis {
+    fn from(axis: SplitAxis) -> Self {
+        match axis {
+            SplitAxis::Horizontal => Self::Horizontal,
+            SplitAxis::Vertical => Self::Vertical,
+        }
+    }
+}
+
+impl From<SavedSplitAxis> for SplitAxis {
+    fn from(axis: SavedSplitAxis) -> Self {
+        match axis {
+            SavedSplitAxis::Horizontal => Self::Horizontal,
+            SavedSplitAxis::Vertical => Self::Vertical,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum SavedPaneNode {
+    Leaf {
+        cwd: PathBuf,
+        #[serde(default)]
+        focused: bool,
+    },
+    Split {
+        axis: SavedSplitAxis,
+        ratio: f32,
+        first: Box<SavedPaneNode>,
+        second: Box<SavedPaneNode>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedTabGroup {
+    pub id: u64,
+    pub name: String,
+    pub color_idx: u8,
+    #[serde(default)]
+    pub collapsed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedTab {
+    #[serde(default)]
+    pub custom_title: Option<String>,
+    #[serde(default)]
+    pub group_id: Option<u64>,
+    #[serde(default)]
+    pub zoomed: bool,
+    pub root: SavedPaneNode,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedSession {
+    pub version: u32,
+    #[serde(default)]
+    pub active_tab: usize,
+    #[serde(default)]
+    pub tab_groups: Vec<SavedTabGroup>,
+    pub tabs: Vec<SavedTab>,
+}
+
+/// Returns the default workspace session file path (`~/.config/edda/session.json`).
+pub fn session_file_path() -> Option<PathBuf> {
+    EddaConfig::config_path().and_then(|p| p.parent().map(|dir| dir.join("session.json")))
+}
+
+/// Atomically writes `session` to `path` via a sibling temp file + rename.
+pub fn save_session_to(path: &Path, session: &SavedSession) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create session dir: {e}"))?;
+    }
+    let json =
+        serde_json::to_string_pretty(session).map_err(|e| format!("serialize session: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json).map_err(|e| format!("write session tmp: {e}"))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("rename session file: {e}"))
+}
+
+/// Loads and validates a saved session from `path`.
+pub fn load_session_from(path: &Path) -> Option<SavedSession> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let session: SavedSession = serde_json::from_str(&raw).ok()?;
+    if session.version != SESSION_SCHEMA_VERSION || session.tabs.is_empty() {
+        return None;
+    }
+    Some(session)
+}
+
+pub fn save_session(session: &SavedSession) {
+    if let Some(path) = session_file_path() {
+        let _ = save_session_to(&path, session);
+    }
+}
+
+pub fn load_session() -> Option<SavedSession> {
+    session_file_path().and_then(|p| load_session_from(&p))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_round_trips_nested_splits_and_groups() {
+        let dir = std::env::temp_dir().join(format!("edda-session-test-{}", std::process::id()));
+        let path = dir.join("session.json");
+        let session = SavedSession {
+            version: SESSION_SCHEMA_VERSION,
+            active_tab: 1,
+            tab_groups: vec![SavedTabGroup {
+                id: 10,
+                name: "Backend".to_owned(),
+                color_idx: 2,
+                collapsed: false,
+            }],
+            tabs: vec![
+                SavedTab {
+                    custom_title: Some("API".to_owned()),
+                    group_id: Some(10),
+                    zoomed: false,
+                    root: SavedPaneNode::Split {
+                        axis: SavedSplitAxis::Horizontal,
+                        ratio: 0.45,
+                        first: Box::new(SavedPaneNode::Leaf {
+                            cwd: PathBuf::from("/tmp"),
+                            focused: false,
+                        }),
+                        second: Box::new(SavedPaneNode::Leaf {
+                            cwd: PathBuf::from("/var"),
+                            focused: true,
+                        }),
+                    },
+                },
+                SavedTab {
+                    custom_title: None,
+                    group_id: None,
+                    zoomed: true,
+                    root: SavedPaneNode::Leaf {
+                        cwd: PathBuf::from("/"),
+                        focused: true,
+                    },
+                },
+            ],
+        };
+
+        save_session_to(&path, &session).expect("save session");
+        let loaded = load_session_from(&path).expect("load session");
+        assert_eq!(loaded, session);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

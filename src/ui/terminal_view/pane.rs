@@ -1,18 +1,19 @@
 //! Individual terminal pane viewport, prepaint HiDPI metrics, badges, and mouse forwarding.
 
 use gpui::{
-    Bounds, Context, CursorStyle, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ObjectFit, ParentElement, Pixels, ScrollDelta, ScrollEvent, SharedString,
-    Styled, StyledImage, TextRun, div, font, img, px,
+    AnyElement, Context, CursorStyle, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ObjectFit, ParentElement, ScrollDelta, ScrollEvent, SharedString, Styled,
+    StyledImage, div, img, px,
 };
 
-use crate::app::{BroadcastMode, EddaApp, PanePaintedLayout, group_color};
+use crate::app::{BroadcastMode, EddaApp, group_color};
 use crate::pane::PaneId;
 use crate::pty::SearchMatch;
 use crate::selection::{TextSelection, word_bounds_at};
 use crate::theme::Theme;
 use crate::ui::context_menu::ContextMenuTarget;
 
+use super::canvas::render_terminal_canvas;
 use super::lines::{find_line_query_matches, render_term_line};
 
 pub(super) fn render_terminal_pane(
@@ -46,18 +47,7 @@ pub(super) fn render_terminal_pane(
 
     let font_size_px = app.font_size_px();
     let painted_layouts = app.painted_layouts.clone();
-    let font_for_measure = font_family.clone();
-    let mut lines_col = div()
-        .flex_1()
-        .w_full()
-        .min_w_0()
-        .min_h_0()
-        .overflow_hidden()
-        .flex()
-        .flex_col()
-        .font_family(font_family)
-        .text_size(px(font_size_px))
-        .line_height(px(line_h));
+    let render_caches = app.render_caches.clone();
 
     let active_live_filter = app
         .live_filter
@@ -65,9 +55,20 @@ pub(super) fn render_terminal_pane(
         .filter(|f| f.pane_id == pane_id && !f.input.text.trim().is_empty());
     let diff_baseline = app.pane_diff_baselines.get(&pane_id);
 
-    if let Some(filter) = active_live_filter {
+    let lines_col: AnyElement = if let Some(filter) = active_live_filter {
+        let mut col = div()
+            .flex_1()
+            .w_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .font_family(font_family)
+            .text_size(px(font_size_px))
+            .line_height(px(line_h));
         if filter.matched_lines.is_empty() {
-            lines_col = lines_col.child(
+            col = col.child(
                 div()
                     .pt(px(8.0))
                     .text_color(t.muted_hsla())
@@ -91,7 +92,7 @@ pub(super) fn render_terminal_pane(
                     filter.compiled_regex.as_ref(),
                     &mut row_matches,
                 );
-                lines_col = lines_col.child(render_term_line(
+                col = col.child(render_term_line(
                     line,
                     None,
                     None,
@@ -102,84 +103,27 @@ pub(super) fn render_terminal_pane(
                 ));
             }
         }
+        col.into_any_element()
     } else if let Some(snap) = snap {
-        let mut match_cursor = if search_matches.is_empty() {
-            0
-        } else {
-            search_matches.partition_point(|m| m.abs_row < snap.viewport_top_abs)
-        };
-
-        for (row_idx, line) in snap.lines.iter().enumerate() {
-            let cursor_col = if snap.cursor_visible && is_focused && row_idx == snap.cursor_row {
-                Some(snap.cursor_col)
-            } else {
-                None
-            };
-            let sel_range = active_sel.and_then(|s| s.row_range(row_idx));
-            let abs_row = snap.viewport_top_abs + row_idx as i64;
-            while match_cursor < search_matches.len()
-                && search_matches[match_cursor].abs_row < abs_row
-            {
-                match_cursor += 1;
-            }
-            let row_match_start = match_cursor;
-            while match_cursor < search_matches.len()
-                && search_matches[match_cursor].abs_row == abs_row
-            {
-                match_cursor += 1;
-            }
-            let row_matches = &search_matches[row_match_start..match_cursor];
-            let row_active_match = active_match
-                .filter(|m| m.abs_row == abs_row)
-                .map(|m| (m.start_col, m.end_col));
-
-            lines_col = lines_col.child(render_term_line(
-                line,
-                cursor_col,
-                sel_range,
-                row_matches,
-                row_active_match,
-                line_h,
-                t,
-            ));
-        }
-    }
-
-    let lines_col = if active_live_filter.is_none() {
-        lines_col.on_children_prepainted(move |children_bounds: Vec<Bounds<Pixels>>, window, _| {
-            if children_bounds.is_empty() {
-                return;
-            }
-            let origin_x = f32::from(children_bounds[0].origin.x);
-            let row_bounds: Vec<(f32, f32)> = children_bounds
-                .iter()
-                .map(|b| (f32::from(b.origin.y), f32::from(b.origin.y + b.size.height)))
-                .collect();
-            let sample = SharedString::from("0123456789");
-            let run = TextRun {
-                len: sample.len(),
-                font: font(font_for_measure.clone()),
-                color: gpui::black(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let shaped = window
-                .text_system()
-                .shape_line(sample, px(font_size_px), &[run], None);
-            let measured_w = f32::from(shaped.width) / 10.0;
-            let cell_w = (measured_w > 3.0 && measured_w < 60.0).then_some(measured_w);
-            painted_layouts.borrow_mut().insert(
-                pane_id,
-                PanePaintedLayout {
-                    origin_x,
-                    cell_w,
-                    row_bounds,
-                },
-            );
-        })
+        let cursor =
+            (snap.cursor_visible && is_focused).then_some((snap.cursor_row, snap.cursor_col));
+        render_terminal_canvas(
+            pane_id,
+            &snap.lines,
+            cursor,
+            active_sel,
+            snap.viewport_top_abs,
+            search_matches,
+            active_match,
+            font_family,
+            font_size_px,
+            line_h,
+            t,
+            painted_layouts,
+            render_caches,
+        )
     } else {
-        lines_col
+        div().flex_1().w_full().min_w_0().min_h_0().into_any_element()
     };
 
     let pane_group = app.pane_groups.get(&pane_id).copied();

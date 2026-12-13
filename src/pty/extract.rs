@@ -41,7 +41,7 @@ pub(super) fn make_crosswords_size(
 }
 
 
-pub(super) fn extract_line<T: EventListener>(term: &Crosswords<T>, line_idx: Line, cols: usize) -> TermLine {
+pub fn extract_line<T: EventListener>(term: &Crosswords<T>, line_idx: Line, cols: usize) -> TermLine {
     let grid = &term.grid;
     let row = &grid[line_idx];
     let styles = grid.styles();
