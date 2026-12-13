@@ -111,6 +111,7 @@ pub(super) struct EddaEventListener {
     pub(super) has_retired_textures: Arc<AtomicBool>,
     pub(super) dirty: Arc<AtomicBool>,
     pub(super) bell: Arc<AtomicBool>,
+    pub(super) replaying: Arc<AtomicBool>,
     pub(super) osc52_clipboard: Arc<Mutex<Option<String>>>,
     pub(super) wake_tx: async_channel::Sender<()>,
 }
@@ -119,16 +120,25 @@ impl EventListener for EddaEventListener {
     fn send_event(&self, event: RioEvent, _window: WindowId) {
         match event {
             RioEvent::PtyWrite(_route, text) => {
+                if self.replaying.load(Ordering::Acquire) {
+                    return;
+                }
                 if let Ok(mut w) = self.writer.lock() {
                     let _ = w.write_all(text.as_bytes());
                     let _ = w.flush();
                 }
             }
             RioEvent::Bell(_) => {
+                if self.replaying.load(Ordering::Acquire) {
+                    return;
+                }
                 self.bell.store(true, Ordering::Release);
                 let _ = self.wake_tx.try_send(());
             }
             RioEvent::ClipboardStore(_cb_type, text) => {
+                if self.replaying.load(Ordering::Acquire) {
+                    return;
+                }
                 // OSC 52: allow remote SSH / tmux / nvim to write local clipboard (capped at 1 MiB).
                 if !text.is_empty() && text.len() <= 1_048_576 {
                     if let Ok(mut slot) = self.osc52_clipboard.lock() {

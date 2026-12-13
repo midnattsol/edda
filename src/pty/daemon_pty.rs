@@ -129,6 +129,9 @@ impl PtySession {
         let (cols, rows, cell_w, cell_h, width_px, height_px) =
             normalize_size(cols, rows, cell_w, cell_h);
         let attachment = attach_on_daemon(daemon_pane_id, cols, rows, width_px, height_px)?;
+        if !attachment.alive {
+            return Err(format!("daemon pane {daemon_pane_id} already exited"));
+        }
         Self::from_daemon_attachment(
             "shell".to_owned(),
             attachment,
@@ -175,6 +178,7 @@ impl PtySession {
         let retired_textures = Arc::new(Mutex::new(Vec::new()));
         let has_retired_textures = Arc::new(AtomicBool::new(false));
         let detach_on_drop = Arc::new(AtomicBool::new(false));
+        let replaying = Arc::new(AtomicBool::new(!attachment.replay.is_empty()));
 
         let listener = EddaEventListener {
             writer: Arc::clone(&writer),
@@ -183,6 +187,7 @@ impl PtySession {
             has_retired_textures: Arc::clone(&has_retired_textures),
             dirty: Arc::clone(&dirty),
             bell: Arc::clone(&bell),
+            replaying: Arc::clone(&replaying),
             osc52_clipboard: Arc::clone(&osc52_clipboard),
             wake_tx: wake_tx.clone(),
         };
@@ -215,6 +220,7 @@ impl PtySession {
             }
             parser.advance(&mut cw, &attachment.replay);
             cw.send_graphics_updates();
+            replaying.store(false, Ordering::Release);
         }
         let cached_mode = Arc::new(AtomicU32::new(cw.mode().bits()));
         let term = Arc::new(Mutex::new(cw));

@@ -143,6 +143,7 @@ impl PtySession {
             has_retired_textures: Arc::clone(&has_retired_textures),
             dirty: Arc::clone(&dirty),
             bell: Arc::clone(&bell),
+            replaying: Arc::new(AtomicBool::new(false)),
             osc52_clipboard: Arc::clone(&osc52_clipboard),
             wake_tx: wake_tx.clone(),
         };
@@ -307,6 +308,7 @@ impl PtySession {
             has_retired_textures: Arc::clone(&has_retired_textures),
             dirty: Arc::clone(&dirty),
             bell: Arc::clone(&bell),
+            replaying: Arc::new(AtomicBool::new(false)),
             osc52_clipboard: Arc::clone(&osc52_clipboard),
             wake_tx: wake_tx.clone(),
         };

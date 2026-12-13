@@ -144,9 +144,17 @@ pub fn spawn_on_daemon(
     args: Vec<String>,
     env: Vec<(String, String)>,
 ) -> Result<DaemonAttachment, String> {
-    let sock = ensure_daemon_running().ok_or_else(|| "daemon unavailable".to_owned())?;
-    let mut stream =
-        UnixStream::connect(&sock).map_err(|e| format!("connect daemon failed: {e}"))?;
+    let sock = daemon_socket_path();
+    let mut stream = match UnixStream::connect(&sock) {
+        Ok(s) => s,
+        Err(_) => {
+            let ready_sock =
+                ensure_daemon_running().ok_or_else(|| "daemon unavailable".to_owned())?;
+            UnixStream::connect(&ready_sock).map_err(|e| format!("connect daemon failed: {e}"))?
+        }
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     write_json(
         &mut stream,
         &ClientReq::Spawn {
@@ -175,6 +183,8 @@ pub fn attach_on_daemon(
     let sock = daemon_socket_path();
     let mut stream =
         UnixStream::connect(&sock).map_err(|e| format!("connect daemon failed: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     write_json(
         &mut stream,
         &ClientReq::Attach {
@@ -220,6 +230,8 @@ fn finish_attach(mut stream: UnixStream) -> Result<DaemonAttachment, String> {
         Vec::new()
     };
 
+    // Clear handshake read timeout so the background PTY reader blocks cleanly until data/EOF.
+    let _ = stream.set_read_timeout(None);
     let write_clone = stream
         .try_clone()
         .map_err(|e| format!("clone daemon socket failed: {e}"))?;
