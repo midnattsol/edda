@@ -100,8 +100,8 @@ pub fn render_settings_overlay(
     let lang = app.language();
     let op = app.window_opacity();
     let (title, back_lbl, open_toml_lbl) = match lang {
-        Language::En => ("Settings", "← Back", "Open config.toml"),
-        Language::Es => ("Ajustes", "← Volver", "Abrir config.toml"),
+        Language::En => ("SETTINGS", "← Back", "Open config.toml"),
+        Language::Es => ("AJUSTES", "← Volver", "Abrir config.toml"),
     };
 
     // Left-anchored subtle sidebar with hairline right divider
@@ -203,14 +203,20 @@ pub fn render_settings_overlay(
                 )
                 .child(
                     div()
-                        .px(px(10.0))
-                        .pt(px(2.0))
-                        .text_size(px(14.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(t.fg_hsla())
-                        .child(title),
-                )
-                .child(nav_list),
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .pt(px(4.0))
+                        .child(
+                            div()
+                                .px(px(10.0))
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.fg_hsla().opacity(0.45))
+                                .child(title),
+                        )
+                        .child(nav_list),
+                ),
         )
         .child({
             let config_path_tip = EddaConfig::config_path()
