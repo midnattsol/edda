@@ -103,6 +103,7 @@ pub struct EddaApp {
     cursor_blink_on: bool,
     cursor_blink_gen: u64,
     cursor_blink_task_active: bool,
+    window_active: bool,
     pub context_menu: Option<ContextMenuState>,
     pub search: Option<SearchState>,
     pub live_filter: Option<LiveFilterState>,
@@ -175,6 +176,7 @@ impl EddaApp {
             cursor_blink_on: true,
             cursor_blink_gen: 0,
             cursor_blink_task_active: false,
+            window_active: true,
             context_menu: None,
             search: None,
             live_filter: None,
@@ -254,7 +256,7 @@ impl EddaApp {
         cx.spawn(async move |this, cx| {
             while radar_rx.recv().await.is_ok() {
                 loop {
-                    cx.background_executor().timer(Duration::from_millis(400)).await;
+                    cx.background_executor().timer(Duration::from_millis(750)).await;
                     let res = this.update(cx, |app, cx| {
                         let (published, _, radar_active) = app.publish_ready_snapshots(cx);
                         if published { cx.notify(); }

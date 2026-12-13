@@ -153,17 +153,35 @@ impl EddaApp {
                 due
             });
             if should_scan {
-                let tree = crate::platform::ProcessTreeSnapshot::capture();
+                #[cfg(target_os = "linux")]
                 let updates: Vec<Option<String>> = self
                     .tabs
                     .iter()
                     .map(|tab| {
                         tab.custom_title.is_none().then(|| {
-                            self.detect_pane_process(tab.focused_pane, None, &tree)
-                                .map(|(name, _)| name)
+                            let pid = self.panes.get(&tab.focused_pane)?.shell_pid()?;
+                            let (comm, cmdline) = crate::pty::linux_foreground_child(pid)?;
+                            Some(
+                                crate::app::agent_tools::looks_like_agent_label(&cmdline)
+                                    .map(str::to_owned)
+                                    .unwrap_or(comm),
+                            )
                         }).flatten()
                     })
                     .collect();
+                #[cfg(not(target_os = "linux"))]
+                let updates: Vec<Option<String>> = {
+                    let tree = crate::platform::ProcessTreeSnapshot::capture();
+                    self.tabs
+                        .iter()
+                        .map(|tab| {
+                            tab.custom_title.is_none().then(|| {
+                                self.detect_pane_process(tab.focused_pane, None, &tree)
+                                    .map(|(name, _)| name)
+                            }).flatten()
+                        })
+                        .collect()
+                };
                 for (tab, next) in self.tabs.iter_mut().zip(updates) {
                     if tab.active_process != next {
                         tab.active_process = next;

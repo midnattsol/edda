@@ -556,4 +556,42 @@ fn remote_path_basename(raw: &str) -> Option<&str> {
     (!name.is_empty()).then_some(name)
 }
 
+/// O(1) Linux fast path to inspect the deepest foreground child process of a shell PID without
+/// scanning the entire `/proc` tree via `sysinfo`. Returns `(comm, cmdline)` when a child exists.
+#[cfg(target_os = "linux")]
+pub fn linux_foreground_child(shell_pid: u32) -> Option<(String, String)> {
+    let mut cur = shell_pid;
+    for _ in 0..8 {
+        let raw = std::fs::read_to_string(format!("/proc/{cur}/task/{cur}/children")).ok()?;
+        let Some(next) = raw
+            .split_whitespace()
+            .rev()
+            .find_map(|tok| tok.parse::<u32>().ok())
+        else {
+            break;
+        };
+        cur = next;
+    }
+    if cur == shell_pid {
+        return None;
+    }
+    let comm = std::fs::read_to_string(format!("/proc/{cur}/comm"))
+        .ok()?
+        .trim()
+        .to_owned();
+    if comm.is_empty() {
+        return None;
+    }
+    let cmdline = std::fs::read(format!("/proc/{cur}/cmdline"))
+        .ok()
+        .map(|bytes| {
+            String::from_utf8_lossy(&bytes)
+                .replace('\0', " ")
+                .trim()
+                .to_owned()
+        })
+        .unwrap_or_else(|| comm.clone());
+    Some((comm, cmdline))
+}
+
 

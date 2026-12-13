@@ -22,8 +22,11 @@ impl Render for EddaApp {
                 let _ = window.drop_image(img);
             }
         }
+        self.window_active = window.is_window_active();
         self.prune_exited_panes(window, cx);
-        if self.has_active_overlay() {
+        if !self.window_active && self.cursor_blink_task_active {
+            self.ensure_cursor_blink_task(cx);
+        } else if self.has_active_overlay() {
             self.hovered_link = None;
         } else if !self.cursor_blink_task_active && self.active_cursor_blinking() {
             self.ensure_cursor_blink_task(cx);

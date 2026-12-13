@@ -26,6 +26,8 @@ use crate::theme::TermColor;
 pub use extract::extract_line as extract_line_for_bench;
 #[cfg(test)]
 pub use links::find_url_at_col;
+#[cfg(target_os = "linux")]
+pub use query::linux_foreground_child;
 pub use session::PtySession;
 
 /// Quiet window after a PTY write burst before publishing a snapshot (coalesces split ANSI frames).

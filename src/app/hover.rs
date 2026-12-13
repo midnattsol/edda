@@ -147,6 +147,9 @@ impl EddaApp {
     }
 
     pub(crate) fn active_cursor_blinking(&self) -> bool {
+        if !self.window_active {
+            return false;
+        }
         if let Some(mc) = &self.mission_control
             && (mc.filter_focused || mc.broadcast_mode || mc.replying_pane.is_some())
         {
