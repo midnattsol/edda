@@ -502,12 +502,25 @@ pub(super) fn render_terminal_pane(
         && let Some(snap) = snap
         && snap.history_size > 0
     {
-        let visible_rows = snap.lines.len().max(1) as f32;
-        let total_rows = snap.history_size as f32 + visible_rows;
-        let thumb_frac = (visible_rows / total_rows).clamp(0.06, 1.0);
-        let scroll_frac = 1.0 - (snap.display_offset as f32 / snap.history_size as f32).clamp(0.0, 1.0);
-        let top_frac = scroll_frac * (1.0 - thumb_frac);
-        let thumb_alpha = if snap.display_offset > 0 { 0.36 } else { 0.14 };
+        let track_h = app
+            .pane_rect(pane_id)
+            .map_or(300.0, |(_, _, _, ph)| (ph - 12.0).max(1.0));
+        let (metrics_top, thumb_h, _) = EddaApp::scrollbar_metrics(
+            snap.lines.len(),
+            snap.history_size,
+            snap.display_offset,
+            track_h,
+        );
+        let active_drag = app.scrollbar_drag.filter(|sb| sb.pane_id == pane_id);
+        let thumb_top = active_drag.map_or(metrics_top, |sb| sb.current_top_px);
+        let thumb_bg = if active_drag.is_some() {
+            t.accent_hsla().opacity(0.75)
+        } else if snap.display_offset > 0 {
+            t.fg_hsla().opacity(0.36)
+        } else {
+            t.fg_hsla().opacity(0.14)
+        };
+        let is_dragging = active_drag.is_some();
         pane = pane.child(
             div()
                 .id(("edda-pane-sb", pane_id.0))
@@ -515,26 +528,31 @@ pub(super) fn render_terminal_pane(
                 .top(px(6.0))
                 .bottom(px(6.0))
                 .right(px(2.0))
-                .w(px(7.0))
-                .cursor_pointer()
+                .w(px(8.0))
+                .cursor(CursorStyle::Arrow)
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
-                        this.scrollbar_drag = Some(pane_id);
-                        this.scroll_pane_to_pointer_y(pane_id, f32::from(event.position.y), cx);
+                        this.begin_scrollbar_drag(pane_id, f32::from(event.position.y), cx);
                     }),
                 )
                 .child(
                     div()
                         .absolute()
-                        .left(px(1.0))
-                        .right(px(1.0))
-                        .top(gpui::relative(top_frac))
-                        .h(gpui::relative(thumb_frac))
+                        .left(px(1.5))
+                        .right(px(1.5))
+                        .top(px(thumb_top))
+                        .h(px(thumb_h))
                         .rounded(px(3.0))
-                        .bg(t.fg_hsla().opacity(thumb_alpha))
-                        .hover(move |s| s.bg(t.fg_hsla().opacity(0.52))),
+                        .bg(thumb_bg)
+                        .hover(move |s| {
+                            if is_dragging {
+                                s
+                            } else {
+                                s.bg(t.fg_hsla().opacity(0.50))
+                            }
+                        }),
                 ),
         );
     }

@@ -53,8 +53,8 @@ use crate::ui::text_input::TextInput;
 pub use crate::theme::{TAB_GROUP_COLOR_COUNT, group_color, tab_group_color};
 pub use state::{
     BroadcastMode, ClosedTabRecord, DIFF_MODAL_VISIBLE_ROWS, DiffModalState, DiffRow, HoveredLink,
-    LaunchArgs, PanePaintedLayout, PaneProposal, PendingClose, RenameTarget, SplitDragState, Tab,
-    TabGroup, TabGroupId,
+    LaunchArgs, PanePaintedLayout, PaneProposal, PendingClose, RenameTarget, ScrollbarDragState,
+    SplitDragState, Tab, TabGroup, TabGroupId,
 };
 use state::{TmuxGatewayState, TmuxPendingCmd};
 use layout::{PT_TO_PX, measure_cell_width};
@@ -94,7 +94,7 @@ pub struct EddaApp {
     layout_version: u64,
     last_synced_layout: Option<(u64, u32, u32, bool)>,
     pub split_drag: Option<SplitDragState>,
-    pub scrollbar_drag: Option<PaneId>,
+    pub scrollbar_drag: Option<ScrollbarDragState>,
     pub closed_tabs: Vec<ClosedTabRecord>,
     pub tui_mouse_down: Option<(PaneId, u8)>,
     pub selection: Option<TextSelection>,

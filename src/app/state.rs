@@ -144,6 +144,13 @@ pub struct SplitDragState {
     pub axis: SplitAxis,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct ScrollbarDragState {
+    pub pane_id: PaneId,
+    pub grab_offset_px: f32,
+    pub current_top_px: f32,
+}
+
 #[derive(Debug, Clone)]
 pub(super) enum TmuxPendingCmd {
     Ignore,

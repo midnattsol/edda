@@ -1,9 +1,9 @@
 //! Root GPUI `Render` implementation for `EddaApp`.
 
 use gpui::{
-    Context, ExternalPaths, FontWeight, InteractiveElement, IntoElement, ModifiersChangedEvent,
-    MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Render, SharedString, Styled, Window,
-    div, px,
+    Context, DispatchPhase, ExternalPaths, FontWeight, InteractiveElement, IntoElement,
+    ModifiersChangedEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Render,
+    SharedString, Styled, Window, canvas, div, px,
 };
 
 use crate::pane::{PaneNode, SplitAxis};
@@ -128,13 +128,6 @@ impl Render for EddaApp {
                     {
                         this.titlebar_drag_origin = None;
                         window.start_window_move();
-                    }
-                }
-                if let Some(sb_pane) = this.scrollbar_drag {
-                    if event.pressed_button != Some(MouseButton::Left) {
-                        this.scrollbar_drag = None;
-                    } else {
-                        this.scroll_pane_to_pointer_y(sb_pane, f32::from(event.position.y), cx);
                     }
                 }
                 if let Some(drag) = this.split_drag {
@@ -293,6 +286,48 @@ impl Render for EddaApp {
 
         if let Some(pending) = self.pending_close {
             root = root.child(render_close_confirm(pending, t, cx));
+        }
+
+        if let Some(sb) = self.scrollbar_drag {
+            let entity = cx.entity().downgrade();
+            root = root.child(
+                canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _| {
+                        let entity_move = entity.clone();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                            if phase != DispatchPhase::Bubble {
+                                return;
+                            }
+                            let _ = entity_move.update(cx, |this, cx| {
+                                if event.pressed_button != Some(MouseButton::Left) {
+                                    this.scrollbar_drag = None;
+                                    cx.notify();
+                                } else {
+                                    this.drag_scrollbar_to(
+                                        sb.pane_id,
+                                        f32::from(event.position.y),
+                                        sb.grab_offset_px,
+                                        cx,
+                                    );
+                                }
+                            });
+                        });
+                        let entity_up = entity.clone();
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
+                                let _ = entity_up.update(cx, |this, cx| {
+                                    if this.scrollbar_drag.take().is_some() {
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .size_0(),
+            );
         }
 
         root

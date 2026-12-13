@@ -512,28 +512,4 @@ impl EddaApp {
         })
         .detach();
     }
-
-    pub fn scroll_pane_to_pointer_y(
-        &mut self,
-        pane_id: crate::pane::PaneId,
-        y: f32,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(&(_, py, _, ph)) = self.pane_rects.get(&pane_id) else {
-            return;
-        };
-        let Some(cur_snap) = self.snapshots.get(&pane_id) else {
-            return;
-        };
-        let hist = cur_snap.history_size;
-        if hist == 0 || ph <= 12.0 {
-            return;
-        }
-        let frac = ((y - (py + 6.0)) / (ph - 12.0)).clamp(0.0, 1.0);
-        let desired_offset = ((1.0 - frac) * hist as f32).round() as usize;
-        let delta = desired_offset as i32 - cur_snap.display_offset as i32;
-        if delta != 0 {
-            self.scroll_pane_lines(pane_id, delta, cx);
-        }
-    }
 }

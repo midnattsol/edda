@@ -206,4 +206,102 @@ impl EddaApp {
         }
         self.ensure_cursor_blink_task(cx);
     }
+
+    pub(crate) fn pane_rect(&self, pane_id: PaneId) -> Option<(f32, f32, f32, f32)> {
+        self.pane_rects.get(&pane_id).copied()
+    }
+
+    /// Single source of truth for scrollbar thumb geometry `(thumb_top_px, thumb_h_px, travel_px)`
+    /// relative to the scrollbar track (`track_h`).
+    pub(crate) fn scrollbar_metrics(
+        visible_rows: usize,
+        history_size: usize,
+        display_offset: usize,
+        track_h: f32,
+    ) -> (f32, f32, f32) {
+        let vis = visible_rows.max(1) as f32;
+        let hist = history_size.max(1) as f32;
+        let total = vis + hist;
+        let thumb_h = ((vis / total) * track_h).clamp(24.0_f32.min(track_h), track_h);
+        let travel = (track_h - thumb_h).max(0.0);
+        let scroll_frac = 1.0 - (display_offset as f32 / hist).clamp(0.0, 1.0);
+        let thumb_top = scroll_frac * travel;
+        (thumb_top, thumb_h, travel)
+    }
+
+    pub fn begin_scrollbar_drag(&mut self, pane_id: PaneId, y: f32, cx: &mut Context<Self>) {
+        let Some(&(_, py, _, ph)) = self.pane_rects.get(&pane_id) else {
+            return;
+        };
+        let Some(snap) = self.snapshots.get(&pane_id) else {
+            return;
+        };
+        if snap.history_size == 0 || ph <= 12.0 {
+            return;
+        }
+        let track_top = py + 6.0;
+        let track_h = (ph - 12.0).max(1.0);
+        let (thumb_top, thumb_h, _) =
+            Self::scrollbar_metrics(snap.lines.len(), snap.history_size, snap.display_offset, track_h);
+        let local_y = y - track_top;
+        if local_y >= thumb_top && local_y <= thumb_top + thumb_h {
+            self.scrollbar_drag = Some(super::ScrollbarDragState {
+                pane_id,
+                grab_offset_px: local_y - thumb_top,
+                current_top_px: thumb_top,
+            });
+            cx.notify();
+        } else {
+            let grab = thumb_h * 0.5;
+            self.scrollbar_drag = Some(super::ScrollbarDragState {
+                pane_id,
+                grab_offset_px: grab,
+                current_top_px: thumb_top,
+            });
+            self.drag_scrollbar_to(pane_id, y, grab, cx);
+        }
+    }
+
+    pub fn drag_scrollbar_to(
+        &mut self,
+        pane_id: PaneId,
+        y: f32,
+        grab_offset_px: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(&(_, py, _, ph)) = self.pane_rects.get(&pane_id) else {
+            return;
+        };
+        let Some(snap) = self.snapshots.get(&pane_id) else {
+            return;
+        };
+        let hist = snap.history_size;
+        if hist == 0 || ph <= 12.0 {
+            return;
+        }
+        let track_top = py + 6.0;
+        let track_h = (ph - 12.0).max(1.0);
+        let (_, _, travel) =
+            Self::scrollbar_metrics(snap.lines.len(), hist, snap.display_offset, track_h);
+        if travel <= f32::EPSILON {
+            return;
+        }
+        let desired_top = (y - track_top - grab_offset_px).clamp(0.0, travel);
+        let mut changed = false;
+        if let Some(sb) = self.scrollbar_drag.as_mut()
+            && sb.pane_id == pane_id
+            && (sb.current_top_px - desired_top).abs() > 0.25
+        {
+            sb.current_top_px = desired_top;
+            changed = true;
+        }
+        let scroll_frac = (desired_top / travel).clamp(0.0, 1.0);
+        let desired_offset = ((1.0 - scroll_frac) * hist as f32).round() as usize;
+        let delta = desired_offset as i32 - snap.display_offset as i32;
+        if delta != 0 {
+            self.scroll_pane_lines(pane_id, delta, cx);
+        } else if changed {
+            cx.notify();
+        }
+    }
 }
