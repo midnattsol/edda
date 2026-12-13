@@ -9,6 +9,7 @@ use gpui::{
 use crate::pane::{PaneNode, SplitAxis};
 use crate::ui::mission_control::render_mission_control;
 use crate::ui::modals::{render_close_confirm, render_diff_modal, render_proposal_bar};
+use crate::ui::settings::render_settings_overlay;
 use crate::ui::ssh::render_ssh_overlay;
 
 use super::{EddaApp, TITLEBAR_DRAG_SLOP};
@@ -249,6 +250,10 @@ impl Render for EddaApp {
                 window,
                 cx,
             ));
+        }
+
+        if let Some(settings) = &self.settings_overlay {
+            root = root.child(render_settings_overlay(self, settings, t, cx));
         }
 
         if let Some(ssh) = &self.ssh_overlay {

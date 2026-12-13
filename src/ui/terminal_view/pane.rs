@@ -125,11 +125,10 @@ pub(super) fn render_terminal_pane(
         );
         render_terminal_canvas(
             pane_id,
-            &snap.lines,
+            std::sync::Arc::clone(snap),
             cursor,
             hover_link,
             active_sel,
-            snap.viewport_top_abs,
             search_matches,
             active_match,
             font_family,

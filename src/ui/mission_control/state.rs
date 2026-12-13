@@ -396,7 +396,7 @@ pub fn collect_mission_cards_with_counts(
 
         let leaf_count = leaf_ids.len();
         for (split_idx, pane_id) in leaf_ids.into_iter().enumerate() {
-            let snap = app.snapshots.get(&pane_id);
+            let snap = app.snapshots.get(&pane_id).map(|s| s.as_ref());
             let session = app.panes.get(&pane_id);
             let base_title = tab
                 .custom_title

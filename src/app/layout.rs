@@ -33,7 +33,7 @@ impl EddaApp {
         let snapshots = &mut self.snapshots;
         let mut refresh_one = |id: PaneId| {
             if let Some(session) = panes.get(&id) {
-                snapshots.insert(id, session.snapshot());
+                snapshots.insert(id, std::sync::Arc::new(session.snapshot()));
             }
         };
         if tab.zoomed {
@@ -157,7 +157,7 @@ impl EddaApp {
             // Mission Control renders live previews of every pane across all tabs.
             for (&id, session) in &self.panes {
                 if let Some(snap) = session.take_ready_snapshot() {
-                    self.snapshots.insert(id, snap);
+                    self.snapshots.insert(id, std::sync::Arc::new(snap));
                     published = true;
                 } else if session.is_dirty() {
                     still_pending = true;
@@ -169,7 +169,7 @@ impl EddaApp {
             let mut publish_one = |id: PaneId| {
                 if let Some(session) = panes.get(&id) {
                     if let Some(snap) = session.take_ready_snapshot() {
-                        snapshots.insert(id, snap);
+                        snapshots.insert(id, std::sync::Arc::new(snap));
                         if filter_pane_id == Some(id) {
                             filter_pane_updated = true;
                         }
@@ -234,7 +234,7 @@ impl EddaApp {
                 if !self.can_read_pane(pane_id) {
                     continue;
                 }
-                let snap = self.snapshots.get(&pane_id);
+                let snap = self.snapshots.get(&pane_id).map(|s| s.as_ref());
                 let status_str = self.panes.get(&pane_id).map_or("idle", |s| {
                     match s.live_status(snap, tab.needs_attention) {
                         crate::pty::PaneLiveStatus::Working { .. } => "working",

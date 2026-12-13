@@ -21,7 +21,7 @@ use gpui::{
 
 use crate::app::PanePaintedLayout;
 use crate::pane::PaneId;
-use crate::pty::{SearchMatch, TermLine};
+use crate::pty::{SearchMatch, TermLine, TermSnapshot};
 use crate::selection::TextSelection;
 use crate::theme::Theme;
 
@@ -47,10 +47,9 @@ pub struct PaneLineCache {
 /// Shared per-pane line shaping caches owned by `EddaApp`.
 pub type TerminalRenderCaches = Rc<RefCell<HashMap<PaneId, PaneLineCache>>>;
 
-/// Owned snapshot of one visible row's content and transient overlays (cursor/selection/search).
+/// Lightweight per-row metadata referencing a line inside the shared `Arc<TermSnapshot>` (zero cloning).
 struct RowRenderJob {
     hash: u64,
-    line: TermLine,
     cursor_col: Option<usize>,
     sel_range: Option<(usize, usize)>,
     row_matches: Vec<SearchMatch>,
@@ -221,11 +220,10 @@ pub fn build_line_text_and_runs(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_terminal_canvas(
     pane_id: PaneId,
-    lines: &[TermLine],
+    snap: Arc<TermSnapshot>,
     cursor: Option<CursorPaintSpec>,
     hover_link: Option<(usize, usize, usize)>,
     active_sel: Option<TextSelection>,
-    viewport_top_abs: i64,
     search_matches: &[SearchMatch],
     active_match: Option<SearchMatch>,
     font_family: SharedString,
@@ -235,14 +233,15 @@ pub(super) fn render_terminal_canvas(
     painted_layouts: Rc<RefCell<HashMap<PaneId, PanePaintedLayout>>>,
     render_caches: TerminalRenderCaches,
 ) -> AnyElement {
-    let mut jobs = Vec::with_capacity(lines.len());
+    let viewport_top_abs = snap.viewport_top_abs;
+    let mut jobs = Vec::with_capacity(snap.lines.len());
     let mut match_cursor = if search_matches.is_empty() {
         0
     } else {
         search_matches.partition_point(|m| m.abs_row < viewport_top_abs)
     };
 
-    for (row_idx, line) in lines.iter().enumerate() {
+    for (row_idx, line) in snap.lines.iter().enumerate() {
         let cursor_col = cursor
             .filter(|c| c.row == row_idx && c.kind == CursorPaintKind::Block)
             .map(|c| c.col);
@@ -272,7 +271,6 @@ pub(super) fn render_terminal_canvas(
         );
         jobs.push(RowRenderJob {
             hash,
-            line: line.clone(),
             cursor_col,
             sel_range,
             row_matches: row_matches_slice.to_vec(),
@@ -340,7 +338,8 @@ pub(super) fn render_terminal_canvas(
             let mut prepared: Vec<PreparedRow> = Vec::with_capacity(jobs.len());
 
             for (idx, job) in jobs.iter().enumerate() {
-                if job.line.spans.is_empty() && job.cursor_col.is_none() {
+                let line = &snap.lines[idx];
+                if line.spans.is_empty() && job.cursor_col.is_none() {
                     cache.rows[idx] = (job.hash, None, Arc::clone(&empty_decors));
                     prepared.push((None, Arc::clone(&empty_decors)));
                     continue;
@@ -350,7 +349,7 @@ pub(super) fn render_terminal_canvas(
                     continue;
                 }
                 let (text, runs, decors_vec) = build_line_text_runs_and_decors(
-                    &job.line,
+                    line,
                     job.cursor_col,
                     job.sel_range,
                     &job.row_matches,

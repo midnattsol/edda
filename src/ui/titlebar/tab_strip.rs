@@ -369,7 +369,7 @@ pub(super) fn render_tab_strip_and_spacer(
                 .bg(if is_renaming {
                     t.tab_active_hsla()
                 } else {
-                    gpui::hsla(0.0, 0.0, 0.0, 0.0)
+                    crate::ui::ds::backdrop::transparent()
                 });
             if let Some(input) = renaming_tab_input {
                 el.child(input.render(t))

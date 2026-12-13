@@ -184,6 +184,7 @@ pub struct KeybindingsConfig {
     pub mission_control: String,
     pub ssh_connect: String,
     pub rename_tab: String,
+    pub open_settings: String,
     pub reload_config: String,
     pub cycle_theme: String,
 }
@@ -244,7 +245,8 @@ impl Default for KeybindingsConfig {
             mission_control: os_key("cmd+shift+m", "ctrl+shift+m"),
             ssh_connect: os_key("cmd+shift+s", "ctrl+shift+s"),
             rename_tab: "f2".to_owned(),
-            reload_config: os_key("cmd+,", "ctrl+shift+,"),
+            open_settings: os_key("cmd+,", "ctrl+,"),
+            reload_config: os_key("cmd+shift+,", "ctrl+shift+,"),
             cycle_theme: os_key("cmd+shift+l", "ctrl+shift+l"),
         }
     }
@@ -284,6 +286,25 @@ impl EddaConfig {
         default
     }
 
+    pub fn save_to(&self, path: &std::path::Path) -> Result<(), String> {
+        let mut copy = self.clone();
+        copy.clamp();
+        let rendered = toml::to_string_pretty(&copy)
+            .map_err(|err| format!("serialize config: {err}"))?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|err| format!("create config dir: {err}"))?;
+        }
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, rendered).map_err(|err| format!("write config tmp: {err}"))?;
+        std::fs::rename(&tmp, path).map_err(|err| format!("rename config: {err}"))
+    }
+
+    pub fn save(&self) {
+        if let Some(path) = Self::config_path() {
+            let _ = self.save_to(&path);
+        }
+    }
+
     pub fn state_path() -> Option<PathBuf> {
         Self::config_path().map(|p| p.with_file_name("state.toml"))
     }
@@ -298,31 +319,12 @@ impl EddaConfig {
         (self.window.width, self.window.height)
     }
 
-    pub fn load_saved_theme(&self) -> String {
-        Self::load_state().and_then(|st| st.theme).filter(|s| !s.is_empty()).unwrap_or_else(|| self.theme.clone())
-    }
-
-    pub fn load_saved_language(&self) -> Language {
-        Self::load_state().and_then(|st| st.language).unwrap_or(self.language)
-    }
-
     pub fn save_window_size(width: f32, height: f32) {
         if !width.is_finite() || !height.is_finite() || width < MIN_WINDOW_WIDTH || height < MIN_WINDOW_HEIGHT { return; }
-        let mut st = Self::load_state().unwrap_or_default();
-        st.width = width.round();
-        st.height = height.round();
-        Self::write_state(&st);
-    }
-
-    pub fn save_theme(theme_id: &str) {
-        let mut st = Self::load_state().unwrap_or_default();
-        st.theme = Some(theme_id.to_owned());
-        Self::write_state(&st);
-    }
-
-    pub fn save_language(lang: Language) {
-        let mut st = Self::load_state().unwrap_or_default();
-        st.language = Some(lang);
+        let st = WindowState {
+            width: width.round(),
+            height: height.round(),
+        };
         Self::write_state(&st);
     }
 
@@ -372,17 +374,6 @@ fn clamp_finite(val: f32, min: f32, max: f32, fallback: f32) -> f32 {
 struct WindowState {
     width: f32,
     height: f32,
-    #[serde(default)]
-    theme: Option<String>,
-    #[serde(default)]
-    language: Option<Language>,
-}
-
-impl Default for WindowState {
-    fn default() -> Self {
-        let defaults = WindowConfig::default();
-        Self { width: defaults.width, height: defaults.height, theme: None, language: None }
-    }
 }
 
 #[cfg(test)]

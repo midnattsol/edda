@@ -129,7 +129,9 @@ impl EddaApp {
         }
         !self.has_active_overlay()
             && should_blink_cursor(
-                self.active_pane_id().and_then(|id| self.snapshots.get(&id)),
+                self.active_pane_id()
+                    .and_then(|id| self.snapshots.get(&id))
+                    .map(|s| s.as_ref()),
                 self.config.terminal.cursor_blink,
             )
     }

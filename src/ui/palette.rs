@@ -42,6 +42,7 @@ pub enum PaletteAction {
     ToggleSplitDiff,
     OpenHistory,
     ClearTerminal,
+    OpenSettings,
     ReloadConfig,
     MoveTabLeft,
     MoveTabRight,
@@ -173,6 +174,15 @@ impl PaletteState {
                 PaletteAction::ToggleActiveGroupCollapsed,
             ),
             PaletteEntry::new(s.pal_ungroup_active_tab, "", PaletteAction::UngroupActiveTab),
+            PaletteEntry::new(
+                if lang == Language::En {
+                    "Open settings"
+                } else {
+                    "Abrir ajustes"
+                },
+                format_shortcut(&kb.open_settings),
+                PaletteAction::OpenSettings,
+            ),
             PaletteEntry::new(
                 s.pal_reload_config,
                 format_shortcut(&kb.reload_config),
@@ -309,6 +319,9 @@ pub fn execute_action(
             if let Some(id) = app.active_pane_id() {
                 app.clear_pane(id);
             }
+        }
+        PaletteAction::OpenSettings => {
+            app.toggle_settings(cx);
         }
         PaletteAction::ReloadConfig => {
             app.reload_config(window, cx);

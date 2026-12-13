@@ -141,7 +141,7 @@ impl EddaApp {
             Ok(session) => {
                 let snap = session.snapshot();
                 self.panes.insert(pane_id, session);
-                self.snapshots.insert(pane_id, snap);
+                self.snapshots.insert(pane_id, std::sync::Arc::new(snap));
                 Some(pane_id)
             }
             Err(err) => {

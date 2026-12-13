@@ -1,13 +1,13 @@
 //! Mission Control floating right-click context menu for a pane card.
 
 use gpui::{
-    BoxShadow, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, SharedString, Styled, Window, div, hsla, point, px,
+    Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    SharedString, Styled, Window, div, px,
 };
 
 use crate::app::EddaApp;
 use crate::theme::Theme;
-use crate::ui::ds::TITLEBAR_HEIGHT;
+use crate::ui::ds::{TITLEBAR_HEIGHT, shadow};
 
 use super::state::{MissionCardMenu, MissionControlState, next_grant_scope};
 use super::widgets::kbd_chip;
@@ -108,22 +108,7 @@ pub(super) fn render_card_context_menu(
         .bg(t.tab_active_hsla())
         .border_1()
         .border_color(t.border_hsla())
-        .shadow(vec![
-            BoxShadow {
-                color: hsla(0.0, 0.0, 0.0, 0.50),
-                offset: point(px(0.0), px(12.0)),
-                blur_radius: px(28.0),
-                spread_radius: px(0.0),
-                inset: false,
-            },
-            BoxShadow {
-                color: hsla(0.0, 0.0, 0.0, 0.25),
-                offset: point(px(0.0), px(2.0)),
-                blur_radius: px(6.0),
-                spread_radius: px(0.0),
-                inset: false,
-            },
-        ])
+        .shadow(shadow::popover())
         .flex()
         .flex_col()
         .gap(px(1.0))

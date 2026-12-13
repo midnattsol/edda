@@ -23,6 +23,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -44,6 +45,7 @@ use crate::ui::history::HistoryOverlayState;
 use crate::ui::mission_control::MissionControlState;
 use crate::ui::palette::PaletteState;
 use crate::ui::search_bar::{LiveFilterState, SearchState};
+use crate::ui::settings::SettingsOverlayState;
 use crate::ui::ssh::SshOverlayState;
 use crate::ui::terminal_view::TerminalRenderCaches;
 use crate::ui::text_input::TextInput;
@@ -74,7 +76,7 @@ pub struct EddaApp {
     pub tab_groups: Vec<TabGroup>,
     pub active_tab: usize,
     pub panes: HashMap<PaneId, PtySession>,
-    pub snapshots: HashMap<PaneId, TermSnapshot>,
+    pub snapshots: HashMap<PaneId, Arc<TermSnapshot>>,
     pub pane_groups: HashMap<PaneId, u8>,
     pub pane_grants: tieline::GrantTable,
     pub pane_owners: HashMap<PaneId, (u32, String)>,
@@ -103,6 +105,7 @@ pub struct EddaApp {
     pub palette: Option<PaletteState>,
     pub diff_modal: Option<DiffModalState>,
     pub mission_control: Option<MissionControlState>,
+    pub settings_overlay: Option<SettingsOverlayState>,
     pub ssh_overlay: Option<SshOverlayState>,
     recent_ssh_hosts: Vec<String>,
     pub pending_close: Option<PendingClose>,
@@ -120,9 +123,8 @@ pub struct EddaApp {
 
 impl EddaApp {
     pub fn new(config: EddaConfig, launch: LaunchArgs, cx: &mut Context<Self>) -> Self {
-        let saved_theme = config.load_saved_theme();
-        let theme_idx = Theme::index_by_name(&saved_theme);
-        let language = config.load_saved_language();
+        let theme_idx = Theme::index_by_name(&config.theme);
+        let language = config.language;
         let font_family: SharedString = config.font.family.clone().into();
         let font_size = config.font.size;
         let cell_width = measure_cell_width(&config.font.family, (font_size * PT_TO_PX).round(), cx);
@@ -169,6 +171,7 @@ impl EddaApp {
             palette: None,
             diff_modal: None,
             mission_control: None,
+            settings_overlay: None,
             ssh_overlay: None,
             recent_ssh_hosts: Vec::new(),
             pending_close: None,
@@ -302,9 +305,10 @@ impl EddaApp {
     }
 
     pub fn set_theme_index(&mut self, idx: usize, cx: &mut Context<Self>) {
-        if idx < THEMES.len() {
+        if let Some(theme) = THEMES.get(idx) {
             self.theme_idx = idx;
-            EddaConfig::save_theme(THEMES[idx].id);
+            self.config.theme = theme.id.to_owned();
+            self.config.save();
             cx.notify();
         }
     }
@@ -363,7 +367,7 @@ impl EddaApp {
     pub fn scroll_pane_lines(&mut self, pane_id: PaneId, delta: i32, cx: &mut Context<Self>) {
         if let Some(session) = self.panes.get(&pane_id) {
             let snap = session.scroll_lines(delta);
-            self.snapshots.insert(pane_id, snap);
+            self.snapshots.insert(pane_id, Arc::new(snap));
             cx.notify();
         }
     }
@@ -371,7 +375,7 @@ impl EddaApp {
     pub fn scroll_pane_page(&mut self, pane_id: PaneId, up: bool, cx: &mut Context<Self>) {
         if let Some(session) = self.panes.get(&pane_id) {
             let snap = session.scroll_page(up);
-            self.snapshots.insert(pane_id, snap);
+            self.snapshots.insert(pane_id, Arc::new(snap));
             cx.notify();
         }
     }
@@ -409,7 +413,7 @@ impl EddaApp {
     pub fn reload_config(&mut self, window: &Window, cx: &mut Context<Self>) {
         let cfg = EddaConfig::load_or_create();
         self.theme_idx = Theme::index_by_name(&cfg.theme);
-        self.language = cfg.load_saved_language();
+        self.language = cfg.language;
         self.font_family = cfg.font.family.clone().into();
         self.font_size = cfg.font.size;
         let control_enabled = cfg.control.enabled;

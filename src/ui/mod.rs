@@ -7,6 +7,7 @@ pub mod mission_control;
 pub mod modals;
 pub mod palette;
 pub mod search_bar;
+pub mod settings;
 pub mod ssh;
 pub mod terminal_view;
 pub mod text_input;

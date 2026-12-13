@@ -67,7 +67,7 @@ pub const THEMES: &[Theme] = &[
     },
     Theme {
         id: "ghostty",
-        label: "Ghostty Graphite",
+        label: "Graphite",
         bg: 0x282C34,
         bar: 0x21252B,
         tab_active: 0x2C313A,
@@ -474,10 +474,7 @@ mod tests {
             }
         }
         assert_eq!(THEMES[Theme::index_by_name("ghostty")].id, "ghostty");
-        assert_eq!(
-            THEMES[Theme::index_by_name("Ghostty Graphite")].id,
-            "ghostty"
-        );
+        assert_eq!(THEMES[Theme::index_by_name("Graphite")].id, "ghostty");
     }
 
     #[test]

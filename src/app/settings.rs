@@ -1,9 +1,12 @@
-//! Application settings helpers: UI language synchronization, window opacity, and overlay state.
+//! Application settings helpers: UI language synchronization, window opacity, overlay state,
+//! and live-applying mutations from the interactive Settings modal (`Ctrl+,` / `Cmd+,`).
 
-use gpui::Context;
+use gpui::{Context, KeyDownEvent, Window};
 
-use crate::config::EddaConfig;
+use crate::config::{ControlScope, CursorBlinkConfig, EddaConfig};
 use crate::i18n::{Language, set_current_language};
+use crate::theme::THEMES;
+use crate::ui::settings::{SettingsDropdown, SettingsOverlayState};
 
 use super::EddaApp;
 
@@ -27,7 +30,8 @@ impl EddaApp {
     pub(crate) fn set_language(&mut self, lang: Language, cx: &mut Context<Self>) {
         if self.language != lang {
             self.language = lang;
-            EddaConfig::save_language(lang);
+            self.config.language = lang;
+            self.config.save();
             self.sync_ui_language();
             cx.notify();
         }
@@ -45,8 +49,238 @@ impl EddaApp {
             || self.palette.is_some()
             || self.diff_modal.is_some()
             || self.mission_control.is_some()
+            || self.settings_overlay.is_some()
             || self.ssh_overlay.is_some()
             || self.pending_close.is_some()
             || self.renaming.is_some()
+    }
+
+    pub fn toggle_settings(&mut self, cx: &mut Context<Self>) {
+        if self.settings_overlay.is_some() {
+            self.settings_overlay = None;
+        } else {
+            self.close_overlays(cx);
+            self.settings_overlay = Some(SettingsOverlayState::default());
+        }
+        cx.notify();
+    }
+
+    pub(super) fn handle_settings_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.settings_overlay.is_none() {
+            return false;
+        }
+        let open_dd = self.settings_overlay.and_then(|st| st.open_dropdown);
+        match event.keystroke.key.as_str() {
+            "escape" => {
+                if let Some(st) = self.settings_overlay.as_mut()
+                    && st.open_dropdown.take().is_some()
+                {
+                    cx.notify();
+                    return true;
+                }
+                self.settings_overlay = None;
+                window.focus(&self.focus, cx);
+                cx.notify();
+            }
+            "enter" if open_dd.is_some() => {
+                if let Some(st) = self.settings_overlay.as_mut() {
+                    st.open_dropdown = None;
+                    cx.notify();
+                }
+            }
+            "up" | "down" if open_dd.is_some() => {
+                let forward = event.keystroke.key.as_str() == "down";
+                if let Some(dd) = open_dd {
+                    match dd {
+                        SettingsDropdown::Theme => {
+                            let cur = THEMES
+                                .iter()
+                                .position(|th| th.id == self.theme().id)
+                                .unwrap_or(0);
+                            let next = if forward {
+                                (cur + 1) % THEMES.len()
+                            } else {
+                                (cur + THEMES.len() - 1) % THEMES.len()
+                            };
+                            self.apply_settings_theme(next, cx);
+                        }
+                        SettingsDropdown::Language => {
+                            let next = match self.language {
+                                Language::Es => Language::En,
+                                Language::En => Language::Es,
+                            };
+                            self.apply_settings_language(next, cx);
+                        }
+                        SettingsDropdown::Opacity => {
+                            const STOPS: [u32; 7] = [100, 95, 90, 85, 80, 75, 70];
+                            let cur_pct = (self.window_opacity() * 100.0).round() as u32;
+                            let idx = STOPS
+                                .iter()
+                                .position(|&p| p == cur_pct)
+                                .unwrap_or(0);
+                            let next = if forward {
+                                (idx + 1).min(STOPS.len() - 1)
+                            } else {
+                                idx.saturating_sub(1)
+                            };
+                            self.apply_settings_opacity(STOPS[next] as f32 / 100.0, cx);
+                        }
+                    }
+                }
+            }
+            "tab" => {
+                if let Some(st) = self.settings_overlay.as_mut() {
+                    st.active_tab = if event.keystroke.modifiers.shift {
+                        st.active_tab.prev()
+                    } else {
+                        st.active_tab.next()
+                    };
+                    st.open_dropdown = None;
+                    cx.notify();
+                }
+            }
+            "up" => {
+                if let Some(st) = self.settings_overlay.as_mut() {
+                    st.active_tab = st.active_tab.prev();
+                    st.open_dropdown = None;
+                    cx.notify();
+                }
+            }
+            "down" => {
+                if let Some(st) = self.settings_overlay.as_mut() {
+                    st.active_tab = st.active_tab.next();
+                    st.open_dropdown = None;
+                    cx.notify();
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    pub fn apply_settings_theme(&mut self, idx: usize, cx: &mut Context<Self>) {
+        self.set_theme_index(idx, cx);
+    }
+
+    pub fn apply_settings_language(&mut self, lang: Language, cx: &mut Context<Self>) {
+        self.set_language(lang, cx);
+    }
+
+    pub fn apply_settings_font_delta(
+        &mut self,
+        delta_pt: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.adjust_font_size(delta_pt, window, cx);
+        self.config.font.size = self.font_size;
+        self.config.save();
+    }
+
+    pub fn apply_settings_line_height_delta(
+        &mut self,
+        delta: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.config.font.line_height =
+            ((self.config.font.line_height + delta) * 100.0).round() / 100.0;
+        self.config.font.line_height = self.config.font.line_height.clamp(0.9, 2.0);
+        self.bump_layout_version();
+        self.sync_pane_sizes(window);
+        self.config.save();
+        cx.notify();
+    }
+
+    pub fn apply_settings_opacity(&mut self, opacity: f32, cx: &mut Context<Self>) {
+        self.config.window.opacity = clamp_window_opacity(opacity);
+        self.config.save();
+        cx.notify();
+    }
+
+    pub fn apply_settings_cursor_blink(&mut self, mode: CursorBlinkConfig, cx: &mut Context<Self>) {
+        self.config.terminal.cursor_blink = mode;
+        self.reset_cursor_blink(cx);
+        self.config.save();
+        cx.notify();
+    }
+
+    pub fn apply_settings_scrollback(&mut self, lines: usize, cx: &mut Context<Self>) {
+        self.config.terminal.scrollback_lines = lines;
+        self.config.save();
+        cx.notify();
+    }
+
+    pub fn apply_settings_shell_integration(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.config.terminal.shell_integration = enabled;
+        self.config.save();
+        cx.notify();
+    }
+
+    pub fn apply_settings_restore_session(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.config.window.restore_session = enabled;
+        self.config.save();
+        cx.notify();
+    }
+
+    pub fn apply_settings_confirm_close(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.config.window.confirm_close_running = enabled;
+        self.config.save();
+        cx.notify();
+    }
+
+    pub fn apply_settings_notify_secs(&mut self, secs: u64, cx: &mut Context<Self>) {
+        self.config.terminal.notify_long_command_secs = secs;
+        self.config.save();
+        cx.notify();
+    }
+
+    pub fn apply_settings_control_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.config.control.enabled = enabled;
+        if enabled && self.control_server.is_none() {
+            self.start_control_server(cx);
+        } else if !enabled {
+            self.control_server = None;
+        }
+        self.config.save();
+        cx.notify();
+    }
+
+    pub fn apply_settings_allow_read(&mut self, scope: ControlScope, cx: &mut Context<Self>) {
+        self.config.control.allow_read = scope;
+        self.config.save();
+        cx.notify();
+    }
+
+    pub fn apply_settings_allow_send(&mut self, scope: ControlScope, cx: &mut Context<Self>) {
+        self.config.control.allow_send = scope;
+        self.config.save();
+        cx.notify();
+    }
+
+    pub fn apply_settings_allow_spawn(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.config.control.allow_spawn = enabled;
+        self.config.save();
+        cx.notify();
+    }
+
+    pub fn open_config_file_in_editor(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = EddaConfig::config_path() else {
+            return;
+        };
+        if !path.exists() {
+            self.config.save();
+        }
+        crate::platform::open_url(&path.to_string_lossy());
+        let msg = match self.language {
+            Language::En => format!("Opened {}", path.display()),
+            Language::Es => format!("Abriendo {}", path.display()),
+        };
+        self.show_toast(msg, cx);
     }
 }

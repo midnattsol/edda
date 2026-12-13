@@ -2,13 +2,14 @@
 
 use gpui::{
     BoxShadow, Context, Div, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, Styled, div, hsla, point, px, relative,
+    SharedString, Styled, div, point, px, relative,
 };
 
 use crate::app::EddaApp;
 use crate::i18n::{Language, strings, translate_input_hint};
 use crate::pty::{PaneLiveStatus, ProgressStatus};
 use crate::theme::Theme;
+use crate::ui::ds::{backdrop, shadow};
 use crate::ui::text_input::TextInput;
 
 use super::card_footer::{render_card_footer, render_preview_line};
@@ -112,7 +113,7 @@ pub(super) fn render_pane_card(
     } else if is_pinned {
         t.accent_hsla().opacity(0.05)
     } else {
-        hsla(0.0, 0.0, 0.0, 0.0)
+        backdrop::transparent()
     };
 
     let border_col = if is_live {
@@ -139,7 +140,7 @@ pub(super) fn render_pane_card(
                 inset: false,
             },
             BoxShadow {
-                color: hsla(0.0, 0.0, 0.0, 0.40),
+                color: shadow::scrim(0.40),
                 offset: point(px(0.0), px(8.0)),
                 blur_radius: px(22.0),
                 spread_radius: px(0.0),
@@ -156,7 +157,7 @@ pub(super) fn render_pane_card(
                 inset: false,
             },
             BoxShadow {
-                color: hsla(0.0, 0.0, 0.0, 0.36),
+                color: shadow::scrim(0.36),
                 offset: point(px(0.0), px(8.0)),
                 blur_radius: px(20.0),
                 spread_radius: px(0.0),
@@ -165,7 +166,7 @@ pub(super) fn render_pane_card(
         ]
     } else {
         vec![BoxShadow {
-            color: hsla(0.0, 0.0, 0.0, 0.24),
+            color: shadow::scrim(0.24),
             offset: point(px(0.0), px(4.0)),
             blur_radius: px(12.0),
             spread_radius: px(0.0),

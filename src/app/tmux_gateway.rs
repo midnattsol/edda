@@ -273,7 +273,7 @@ impl EddaApp {
                 );
                 let snap = session.snapshot();
                 self.panes.insert(edda_pid, session);
-                self.snapshots.insert(edda_pid, snap);
+                self.snapshots.insert(edda_pid, std::sync::Arc::new(snap));
                 self.tmux_pane_map.insert(edda_pid, (gateway_id, *tmux_pid));
                 if let Some(gw) = self.tmux_gateways.get_mut(&gateway_id) {
                     gw.tmux_pane_to_edda.insert(*tmux_pid, edda_pid);

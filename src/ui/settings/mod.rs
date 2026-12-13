@@ -1,0 +1,348 @@
+//! Full-viewport Settings screen (`Ctrl+,` / `Cmd+,`) with a left-anchored navigation sidebar
+//! and a clean hairline-divided content canvas.
+
+mod agents_shortcuts;
+mod controls;
+mod sections;
+mod terminal_section;
+
+use gpui::{
+    Context, Div, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled, div, px,
+};
+
+use crate::app::EddaApp;
+use crate::config::EddaConfig;
+use crate::i18n::Language;
+use crate::theme::Theme;
+use crate::ui::ds::{TITLEBAR_HEIGHT, backdrop, radius, space, text, tooltip};
+
+use agents_shortcuts::{render_agents, render_shortcuts};
+use sections::render_appearance;
+use terminal_section::render_terminal;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    #[default]
+    Appearance,
+    Terminal,
+    Agents,
+    Shortcuts,
+}
+
+impl SettingsTab {
+    pub const ALL: [Self; 4] = [
+        Self::Appearance,
+        Self::Terminal,
+        Self::Agents,
+        Self::Shortcuts,
+    ];
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Appearance => Self::Terminal,
+            Self::Terminal => Self::Agents,
+            Self::Agents => Self::Shortcuts,
+            Self::Shortcuts => Self::Appearance,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Appearance => Self::Shortcuts,
+            Self::Terminal => Self::Appearance,
+            Self::Agents => Self::Terminal,
+            Self::Shortcuts => Self::Agents,
+        }
+    }
+
+    pub(super) fn label(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (Self::Appearance, Language::En) => "Appearance",
+            (Self::Appearance, Language::Es) => "Apariencia",
+            (Self::Terminal, Language::En) => "Terminal",
+            (Self::Terminal, Language::Es) => "Terminal",
+            (Self::Agents, Language::En) => "AI & Agents",
+            (Self::Agents, Language::Es) => "Agentes IA",
+            (Self::Shortcuts, Language::En) => "Shortcuts",
+            (Self::Shortcuts, Language::Es) => "Atajos",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsDropdown {
+    Theme,
+    Language,
+    Opacity,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SettingsOverlayState {
+    pub active_tab: SettingsTab,
+    pub open_dropdown: Option<SettingsDropdown>,
+}
+
+pub fn render_settings_overlay(
+    app: &EddaApp,
+    state: &SettingsOverlayState,
+    t: Theme,
+    cx: &mut Context<EddaApp>,
+) -> impl IntoElement {
+    let lang = app.language();
+    let (title, open_toml_lbl) = match lang {
+        Language::En => ("Settings", "Open config.toml"),
+        Language::Es => ("Ajustes", "Abrir config.toml"),
+    };
+
+    // Left-anchored subtle sidebar with hairline right divider
+    let mut nav_list = div().flex().flex_col().gap(px(2.0));
+    for tab in SettingsTab::ALL {
+        let active = state.active_tab == tab;
+        nav_list = nav_list.child(
+            div()
+                .id(("settings-tab", tab as usize))
+                .h(px(32.0))
+                .px(px(10.0))
+                .rounded(radius::md())
+                .bg(if active {
+                    t.fg_hsla().opacity(0.08)
+                } else {
+                    backdrop::transparent()
+                })
+                .hover(move |s| {
+                    if active {
+                        s
+                    } else {
+                        s.bg(t.fg_hsla().opacity(0.04))
+                    }
+                })
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .text_size(text::lg())
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if active {
+                    t.fg_hsla()
+                } else {
+                    t.fg_hsla().opacity(0.72)
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(st) = this.settings_overlay.as_mut() {
+                            st.active_tab = tab;
+                            st.open_dropdown = None;
+                            cx.notify();
+                        }
+                    }),
+                )
+                .child(tab.label(lang)),
+        );
+    }
+
+    let sidebar = div()
+        .w(px(220.0))
+        .h_full()
+        .flex_shrink_0()
+        .bg(t.bar_hsla())
+        .border_r_1()
+        .border_color(t.border_hsla().opacity(0.5))
+        .px(px(14.0))
+        .py(px(18.0))
+        .flex()
+        .flex_col()
+        .justify_between()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(16.0))
+                .child(
+                    div()
+                        .px(px(10.0))
+                        .text_size(px(14.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(t.fg_hsla())
+                        .child(title),
+                )
+                .child(nav_list),
+        )
+        .child({
+            let config_path_tip = EddaConfig::config_path()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "~/.config/edda/config.toml".to_owned());
+            div()
+                .pt(space::md())
+                .border_t_1()
+                .border_color(t.border_hsla().opacity(0.45))
+                .child(
+                    div()
+                        .id("settings-open-toml")
+                        .tooltip(tooltip(config_path_tip, t))
+                        .w_full()
+                        .h(px(32.0))
+                        .px(px(10.0))
+                        .rounded(radius::md())
+                        .bg(t.fg_hsla().opacity(0.06))
+                        .border_1()
+                        .border_color(t.border_hsla().opacity(0.8))
+                        .hover(move |s| s.bg(t.fg_hsla().opacity(0.12)).text_color(t.fg_hsla()))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(text::base())
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.fg_hsla().opacity(0.85))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.open_config_file_in_editor(cx);
+                            }),
+                        )
+                        .child(open_toml_lbl),
+                )
+        });
+
+    let section_body: Div = match state.active_tab {
+        SettingsTab::Appearance => render_appearance(app, state, lang, t, cx),
+        SettingsTab::Terminal => render_terminal(app, lang, t, cx),
+        SettingsTab::Agents => render_agents(app, lang, t, cx),
+        SettingsTab::Shortcuts => render_shortcuts(app, lang, t),
+    };
+
+    let content_header = div()
+        .w_full()
+        .max_w(px(680.0))
+        .pb(px(14.0))
+        .border_b_1()
+        .border_color(t.border_hsla().opacity(0.45))
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .text_size(px(17.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.fg_hsla())
+                .child(state.active_tab.label(lang)),
+        )
+        .child(
+            div()
+                .id("settings-close")
+                .h(px(28.0))
+                .px(px(12.0))
+                .rounded(radius::md())
+                .bg(t.fg_hsla().opacity(0.08))
+                .border_1()
+                .border_color(t.border_hsla())
+                .hover(move |s| s.bg(t.fg_hsla().opacity(0.15)).text_color(t.fg_hsla()))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .text_size(text::xs())
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.fg_hsla().opacity(0.88))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.settings_overlay = None;
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    }),
+                )
+                .child("Esc"),
+        );
+
+    let content_pane = div()
+        .id("edda-settings-scroll")
+        .flex_1()
+        .h_full()
+        .min_w(px(0.0))
+        .bg(t.bg_hsla())
+        .overflow_y_scroll()
+        .px(px(40.0))
+        .py(px(24.0))
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(content_header)
+        .child(div().w_full().max_w(px(680.0)).pt(px(4.0)).child(section_body));
+
+    div()
+        .id("edda-settings-fullscreen")
+        .occlude()
+        .absolute()
+        .top(px(TITLEBAR_HEIGHT))
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .bg(t.bg_hsla())
+        .flex()
+        .flex_row()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                if let Some(st) = this.settings_overlay.as_mut()
+                    && st.open_dropdown.take().is_some()
+                {
+                    cx.notify();
+                }
+            }),
+        )
+        .on_scroll(|_, _, cx| cx.stop_propagation())
+        .child(sidebar)
+        .child(content_pane)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_tabs_cycle_both_directions() {
+        let mut tab = SettingsTab::Appearance;
+        for expected in [
+            SettingsTab::Terminal,
+            SettingsTab::Agents,
+            SettingsTab::Shortcuts,
+            SettingsTab::Appearance,
+        ] {
+            tab = tab.next();
+            assert_eq!(tab, expected);
+        }
+        assert_eq!(SettingsTab::Appearance.prev(), SettingsTab::Shortcuts);
+        assert_eq!(SettingsTab::Terminal.prev(), SettingsTab::Appearance);
+    }
+
+    #[test]
+    fn config_save_round_trips_settings_and_workspaces() {
+        let dir = std::env::temp_dir().join(format!("edda-cfg-save-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        let mut cfg = EddaConfig {
+            theme: "nord".to_owned(),
+            ..Default::default()
+        };
+        cfg.window.opacity = 0.9;
+        cfg.terminal.shell_integration = true;
+        cfg.control.allow_spawn = false;
+
+        cfg.save_to(&path).expect("save config");
+        let raw = std::fs::read_to_string(&path).expect("read saved config");
+        let loaded: EddaConfig = toml::from_str(&raw).expect("parse saved config");
+        assert_eq!(loaded.theme, "nord");
+        assert!((loaded.window.opacity - 0.9).abs() < 1e-5);
+        assert!(loaded.terminal.shell_integration);
+        assert!(!loaded.control.allow_spawn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

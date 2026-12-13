@@ -22,6 +22,7 @@ impl EddaApp {
         self.palette = None;
         self.diff_modal = None;
         self.mission_control = None;
+        self.settings_overlay = None;
         self.ssh_overlay = None;
         self.hovered_link = None;
         self.ensure_cursor_blink_task(cx);
@@ -77,11 +78,11 @@ impl EddaApp {
             // Refresh snapshots for all panes immediately so every card starts up to date.
             for (&pane_id, session) in &self.panes {
                 if let Some(snap) = session.take_ready_snapshot() {
-                    self.snapshots.insert(pane_id, snap);
+                    self.snapshots.insert(pane_id, std::sync::Arc::new(snap));
                 } else {
                     self.snapshots
                         .entry(pane_id)
-                        .or_insert_with(|| session.snapshot());
+                        .or_insert_with(|| std::sync::Arc::new(session.snapshot()));
                 }
             }
             self.mission_control = Some(MissionControlState::default());
@@ -225,7 +226,7 @@ impl EddaApp {
             }
         }
         if let Some(snap) = new_snap {
-            self.snapshots.insert(pane_id, snap);
+            self.snapshots.insert(pane_id, std::sync::Arc::new(snap));
         }
         cx.notify();
     }
@@ -250,7 +251,7 @@ impl EddaApp {
             }
         }
         if let Some(snap) = new_snap {
-            self.snapshots.insert(pane_id, snap);
+            self.snapshots.insert(pane_id, std::sync::Arc::new(snap));
         }
         cx.notify();
     }

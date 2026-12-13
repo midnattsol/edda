@@ -84,6 +84,15 @@ impl EddaApp {
             return;
         }
 
+        if matches_shortcut(event, &self.config.keybindings.open_settings) {
+            self.toggle_settings(cx);
+            return;
+        }
+
+        if self.handle_settings_key(event, window, cx) {
+            return;
+        }
+
         if matches_shortcut(event, &self.config.keybindings.command_palette) {
             self.toggle_palette(cx);
             return;
@@ -230,7 +239,7 @@ impl EddaApp {
                         && let Some(session) = self.panes.get(&id)
                     {
                         let snap = session.scroll_to_prompt(false);
-                        self.snapshots.insert(id, snap);
+                        self.snapshots.insert(id, std::sync::Arc::new(snap));
                         cx.notify();
                     }
                     return;
@@ -240,7 +249,7 @@ impl EddaApp {
                         && let Some(session) = self.panes.get(&id)
                     {
                         let snap = session.scroll_to_prompt(true);
-                        self.snapshots.insert(id, snap);
+                        self.snapshots.insert(id, std::sync::Arc::new(snap));
                         cx.notify();
                     }
                     return;

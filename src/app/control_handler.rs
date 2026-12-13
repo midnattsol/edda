@@ -200,7 +200,7 @@ impl EddaApp {
                 let Some(session) = self.panes.get(&target) else {
                     return ControlResponse::err(format!("pane {} not found", target.0));
                 };
-                let snap = self.snapshots.get(&target);
+                let snap = self.snapshots.get(&target).map(|s| s.as_ref());
                 let live = session.live_status(snap, false);
                 let status_str = match live {
                     crate::pty::PaneLiveStatus::Working { .. } => "working",
