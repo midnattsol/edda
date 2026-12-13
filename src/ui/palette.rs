@@ -458,7 +458,7 @@ pub fn render(
                 window.focus(&this.focus, cx);
             }));
         row = if let Some(prev) = preview {
-            row.py(px(6.0)).child(div().flex().flex_col().min_w_0().flex_1().gap(px(2.0)).child(entry.label.clone()).child(div().font_family(mono_font.clone()).text_size(px(11.0)).font_weight(FontWeight::NORMAL).text_color(t.muted_hsla()).truncate().child(SharedString::from(prev))))
+            row.py(px(6.0)).child(div().flex().flex_col().min_w_0().flex_1().gap(px(2.0)).child(entry.label.clone()).child(div().font_family(mono_font.clone()).text_size(px(11.0)).font_weight(FontWeight::NORMAL).text_color(t.fg_hsla().opacity(if is_sel { 0.78 } else { 0.58 })).truncate().child(SharedString::from(prev))))
         } else {
             row.h(px(34.0)).child(entry.label.clone())
         };
@@ -514,7 +514,7 @@ pub fn render(
                 .border_t_1()
                 .border_color(t.border_hsla())
                 .text_size(text::xs())
-                .text_color(t.muted_hsla())
+                .text_color(t.fg_hsla().opacity(0.55))
                 .child(SharedString::from(footer_text)),
         );
 
