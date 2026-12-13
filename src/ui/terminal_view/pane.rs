@@ -390,6 +390,21 @@ pub(super) fn render_terminal_pane(
         );
     }
 
+    if app
+        .context_menu
+        .as_ref()
+        .is_some_and(|m| m.hovered_send_target == Some(pane_id))
+    {
+        pane = pane.child(
+            div()
+                .absolute()
+                .inset_0()
+                .bg(t.accent_hsla().opacity(0.08))
+                .border_2()
+                .border_color(t.accent_hsla()),
+        );
+    }
+
     let grant_scope = app.pane_grant_scope(pane_id);
     let is_shared = grant_scope != tieline::CapabilityScope::None;
     let has_diff_baseline = diff_baseline.is_some();

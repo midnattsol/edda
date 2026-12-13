@@ -237,7 +237,7 @@ impl Render for EddaApp {
             root = root.child(crate::ui::history::render(self, history, t, cx));
         }
 
-        if let Some(menu) = self.context_menu {
+        if let Some(menu) = &self.context_menu {
             root = root.child(crate::ui::context_menu::render(self, menu, t, window, cx));
         }
 

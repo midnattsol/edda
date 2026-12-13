@@ -1,14 +1,15 @@
 //! Floating right-click context menu for panes, tabs, and tab groups.
 
 mod pane_menu;
+mod send_submenu;
 mod tab_menu;
 
 use gpui::{
     Context, Div, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
-    Point, SharedString, Stateful, Styled, Window, div, px,
+    Point, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use crate::app::{BroadcastMode, EddaApp, TabGroupId};
+use crate::app::{BroadcastMode, EddaApp, SendTarget, TabGroupId};
 use crate::pane::{PaneId, PaneNode};
 use crate::theme::Theme;
 use crate::ui::ds::{TITLEBAR_HEIGHT, divider, popover_shell, radius, space, text};
@@ -22,10 +23,29 @@ pub enum ContextMenuTarget {
     TabGroup(TabGroupId),
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ContextMenuState {
     pub target: ContextMenuTarget,
     pub position: Point<Pixels>,
+    pub send_to_open: bool,
+    pub hovered_send_target: Option<PaneId>,
+    pub send_targets: Vec<SendTarget>,
+}
+
+impl ContextMenuState {
+    pub fn new(
+        target: ContextMenuTarget,
+        position: Point<Pixels>,
+        send_targets: Vec<SendTarget>,
+    ) -> Self {
+        Self {
+            target,
+            position,
+            send_to_open: false,
+            hovered_send_target: None,
+            send_targets,
+        }
+    }
 }
 
 
@@ -90,6 +110,16 @@ pub(super) fn menu_item(
                     s.bg(t.border_hsla()).text_color(t.fg_hsla())
                 }
             })
+            .on_hover(cx.listener(|this, &hovered, _, cx| {
+                if hovered
+                    && let Some(m) = this.context_menu.as_mut()
+                    && (m.send_to_open || m.hovered_send_target.is_some())
+                {
+                    m.send_to_open = false;
+                    m.hovered_send_target = None;
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
@@ -112,7 +142,7 @@ pub(super) fn menu_sep(t: Theme) -> Div {
 
 pub fn render(
     app: &EddaApp,
-    menu: ContextMenuState,
+    menu: &ContextMenuState,
     t: Theme,
     window: &Window,
     cx: &mut Context<EddaApp>,
@@ -138,6 +168,9 @@ pub fn render(
             }
             if show_broadcast {
                 rows += 2; // broadcast toggle + group pills
+            }
+            if !menu.send_targets.is_empty() {
+                rows += 1; // Send to ▸
             }
             if app.config.control.enabled {
                 rows += 1; // inline AI access pills
@@ -187,11 +220,11 @@ pub fn render(
             tab_menu::populate_tab_group_menu(popup, app, group_id, mono_font, t, cx)
         }
         ContextMenuTarget::Pane(pane_id) => {
-            pane_menu::populate_pane_menu(popup, app, pane_id, mono_font, t, cx)
+            pane_menu::populate_pane_menu(popup, app, menu, pane_id, mono_font, t, cx)
         }
     };
 
-    div()
+    let mut backdrop = div()
         .id("edda-context-menu-backdrop")
         .absolute()
         .inset_0()
@@ -212,5 +245,35 @@ pub fn render(
             }),
         )
         .on_scroll(|_, _, cx| cx.stop_propagation())
-        .child(popup)
+        .child(popup);
+
+    if let ContextMenuTarget::Pane(source_pane) = menu.target
+        && menu.send_to_open
+        && !menu.send_targets.is_empty()
+    {
+        let sub_w = 248.0f32;
+        let sub_x = if x + menu_w + 6.0 + sub_w <= f32::from(vp.width) - 10.0 {
+            x + menu_w + 6.0
+        } else {
+            (x - sub_w - 6.0).max(10.0)
+        };
+        // Align roughly with the 5th row ("Send to ▸" right below Copy for LLM)
+        let est_h = (menu.send_targets.len() as f32 * 40.0 + 48.0).min(360.0);
+        let sub_y = (y + 116.0).clamp(
+            TITLEBAR_HEIGHT + 6.0,
+            (f32::from(vp.height) - est_h - 10.0).max(TITLEBAR_HEIGHT + 6.0),
+        );
+        backdrop = backdrop.child(send_submenu::render_send_to_submenu(
+            app,
+            source_pane,
+            &menu.send_targets,
+            sub_x,
+            sub_y,
+            sub_w,
+            t,
+            cx,
+        ));
+    }
+
+    backdrop
 }

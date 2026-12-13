@@ -396,7 +396,7 @@ pub fn execute_action(
                 app.detach_pane_to_tab(pid, window, cx);
             }
         }
-        PaletteAction::SendToAgent => app.send_active_to_first_agent(cx),
+        PaletteAction::SendToAgent => app.send_active_to_first_agent(window, cx),
         PaletteAction::RunSnippet(idx) => app.run_snippet(idx, cx),
     }
 }

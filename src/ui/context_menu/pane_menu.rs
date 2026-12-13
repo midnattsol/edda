@@ -2,17 +2,17 @@
 
 use gpui::{
     Context, Div, FontWeight, InteractiveElement, MouseButton, ParentElement, SharedString,
-    Stateful, Styled, div, px,
+    Stateful, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
 
 use crate::app::{BroadcastMode, EddaApp, group_color};
-use crate::i18n::{UiStrings, strings};
+use crate::i18n::{Language, UiStrings, strings};
 use crate::pane::{PaneId, PaneNode, SplitAxis};
 use crate::theme::Theme;
-use crate::ui::ds::text;
+use crate::ui::ds::{radius, text};
 use crate::ui::format_shortcut;
 
-use super::{menu_item, menu_sep};
+use super::{ContextMenuState, menu_item, menu_sep};
 
 macro_rules! item {
     ($cx:expr, $mono:expr, $t:expr; $id:expr, $label:expr, $sc:expr, $en:expr, $danger:expr, $auto:expr, $act:expr $(,)?) => {
@@ -23,6 +23,7 @@ macro_rules! item {
 pub(super) fn populate_pane_menu(
     mut popup: Stateful<Div>,
     app: &EddaApp,
+    menu: &ContextMenuState,
     pane_id: PaneId,
     mono_font: SharedString,
     t: Theme,
@@ -87,24 +88,49 @@ pub(super) fn populate_pane_menu(
             }),
         ));
 
-    if let Some((target_id, target_label)) = app.detect_agent_panes(pane_id).into_iter().next() {
-        let lbl = if app.language() == crate::i18n::Language::En {
-            format!("Send to {target_label}")
-        } else {
-            format!("Enviar a {target_label}")
-        };
-        let target_label_owned = target_label;
-        popup = popup.child(item!(cx, mono_font, t;
-            "ctx-send-agent",
-            SharedString::from(lbl),
-            String::new(),
-            true,
-            false,
-            false,
-            Box::new(move |this, _, cx| {
-                this.send_context_to_agent_pane(pane_id, target_id, &target_label_owned, cx);
-            }),
-        ));
+    if !menu.send_targets.is_empty() {
+        let lbl = if app.language() == Language::En { "Send to" } else { "Enviar a" };
+        let open = menu.send_to_open;
+        popup = popup.child(
+            div()
+                .id("ctx-send-to-trigger")
+                .h(px(28.0))
+                .px(px(10.0))
+                .rounded(radius::md())
+                .flex()
+                .items_center()
+                .justify_between()
+                .cursor_pointer()
+                .text_size(text::md())
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.fg_hsla())
+                .when(open, |d| d.bg(t.border_hsla()))
+                .hover(move |st| st.bg(t.border_hsla()))
+                .on_hover(cx.listener(|this, &hovered, _, cx| {
+                    if hovered
+                        && let Some(m) = this.context_menu.as_mut()
+                        && !m.send_to_open
+                    {
+                        m.send_to_open = true;
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(m) = this.context_menu.as_mut() {
+                            m.send_to_open = !m.send_to_open;
+                            if !m.send_to_open {
+                                m.hovered_send_target = None;
+                            }
+                            cx.notify();
+                        }
+                    }),
+                )
+                .child(lbl)
+                .child(div().text_size(text::xs()).text_color(t.muted_hsla()).child("▸")),
+        );
     }
 
     popup = popup

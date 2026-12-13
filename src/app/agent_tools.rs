@@ -3,11 +3,11 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use gpui::Context;
+use gpui::{Context, Window};
 
 use crate::i18n::Language;
 use crate::llm::format_for_llm;
-use crate::pane::PaneId;
+use crate::pane::{PaneId, PaneNode, SplitAxis};
 use crate::pty::PtySession;
 
 use super::EddaApp;
@@ -56,6 +56,59 @@ fn detect_agent_from_text(plain: &str) -> Option<&'static str> {
 
 fn detect_agent_from_lines(lines: &[crate::pty::TermLine]) -> Option<&'static str> {
     lines.iter().find_map(|line| detect_agent_from_text(&line.plain_text()))
+}
+
+#[derive(Debug, Clone)]
+pub struct SendTarget {
+    pub pane_id: PaneId,
+    pub tab_idx: usize,
+    pub agent_name: Option<String>,
+    /// Primary label (agent name if detected, otherwise tab/split name).
+    pub title: String,
+    /// Human-readable location (e.g. `"Este tab · split der."` or `"Tab 2 · edda"`).
+    pub location: String,
+}
+
+impl SendTarget {
+    pub fn display_label(&self) -> String {
+        if self.agent_name.is_some() {
+            format!("{} · {}", self.title, self.location)
+        } else {
+            self.title.clone()
+        }
+    }
+}
+
+fn split_position_hint(node: &PaneNode, target: PaneId, lang: Language) -> Option<&'static str> {
+    let PaneNode::Split { axis, first, second, .. } = node else {
+        return None;
+    };
+    let in_first = first.contains(target);
+    let in_second = second.contains(target);
+    if !in_first && !in_second {
+        return None;
+    }
+    let child = if in_first { first } else { second };
+    if let Some(deeper) = split_position_hint(child, target, lang) {
+        return Some(deeper);
+    }
+    Some(match (axis, in_first, lang) {
+        (SplitAxis::Horizontal, true, Language::En) => "left split",
+        (SplitAxis::Horizontal, false, Language::En) => "right split",
+        (SplitAxis::Vertical, true, Language::En) => "top split",
+        (SplitAxis::Vertical, false, Language::En) => "bottom split",
+        (SplitAxis::Horizontal, true, Language::Es) => "split izq.",
+        (SplitAxis::Horizontal, false, Language::Es) => "split der.",
+        (SplitAxis::Vertical, true, Language::Es) => "split arriba",
+        (SplitAxis::Vertical, false, Language::Es) => "split abajo",
+    })
+}
+
+fn short_cwd_name(cwd: Option<&std::path::Path>) -> Option<String> {
+    cwd?.file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 #[derive(Debug, Clone)]
@@ -123,16 +176,19 @@ impl EddaApp {
         }
     }
 
-    /// Detects open panes (excluding `exclude`) running an AI coding agent using a 4-layer
-    /// architecture: (1) native `tieline` ownership, (2) full OS descendant process tree via
-    /// `sysinfo` (depth 6, Linux/macOS/Windows), (3) visible screen TUI fingerprinting (works
-    /// over SSH/Docker/WSL), and (4) custom tab / OSC terminal title fallback.
-    pub fn detect_agent_panes(&self, exclude: PaneId) -> Vec<(PaneId, String)> {
+    /// Lists all open target panes (excluding `exclude`) with human-readable tab/split/folder
+    /// context and 4-layer AI agent detection: (1) native `tieline` ownership, (2) full OS
+    /// descendant process tree via `sysinfo` (Linux/macOS/Windows), (3) visible screen TUI
+    /// fingerprinting (SSH/Docker/WSL), and (4) tab/OSC title fallback.
+    /// Detected agents come first (same tab first), followed by other open panes.
+    pub fn list_send_targets(&self, exclude: PaneId) -> Vec<SendTarget> {
         let tree = crate::platform::ProcessTreeSnapshot::capture();
+        let lang = self.language;
         let mut out = Vec::new();
-        for tab in &self.tabs {
+        for (tab_idx, tab) in self.tabs.iter().enumerate() {
             let mut leaves = Vec::new();
             tab.root.for_each_leaf(&mut |id| leaves.push(id));
+            let is_active_tab = tab_idx == self.active_tab;
             for pid in leaves {
                 if pid == exclude {
                     continue;
@@ -140,52 +196,95 @@ impl EddaApp {
                 let Some(session) = self.panes.get(&pid) else {
                     continue;
                 };
-                // Layer 1: native tieline / MCP owner
-                if let Some((_, owner)) = self.pane_owners.get(&pid) {
-                    out.push((pid, format!("{owner} (#{})", pid.0)));
-                    continue;
-                }
-                // Layer 2: full descendant process tree (name + cmdline via sysinfo)
-                if let Some(shell_pid) = session.shell_pid()
-                    && let Some(agent) = tree
-                        .descendant_commands(shell_pid)
-                        .into_iter()
-                        .find_map(looks_like_agent_label)
-                {
-                    out.push((pid, format!("{agent} (#{})", pid.0)));
-                    continue;
-                }
-                // Layer 3: visible screen TUI signature (SSH / Docker / WSL)
-                if let Some(snap) = self.snapshots.get(&pid)
-                    && let Some(agent) = detect_agent_from_lines(&snap.lines)
-                {
-                    out.push((pid, format!("{agent} (#{})", pid.0)));
-                    continue;
-                }
-                // Layer 4: custom tab title or OSC window title fallback
-                if let Some(title) = tab.custom_title.as_deref()
-                    && let Some(agent) = looks_like_agent_label(title)
-                {
-                    out.push((pid, format!("{agent} (#{})", pid.0)));
-                    continue;
-                }
-                if let Some(snap) = self.snapshots.get(&pid)
-                    && let Some(agent) = looks_like_agent_label(&snap.title)
-                {
-                    out.push((pid, format!("{agent} (#{})", pid.0)));
-                }
+                let agent_name = self
+                    .pane_owners
+                    .get(&pid)
+                    .map(|(_, owner)| owner.clone())
+                    .or_else(|| {
+                        session.shell_pid().and_then(|spid| {
+                            tree.descendant_commands(spid)
+                                .into_iter()
+                                .find_map(looks_like_agent_label)
+                                .map(str::to_owned)
+                        })
+                    })
+                    .or_else(|| {
+                        self.snapshots
+                            .get(&pid)
+                            .and_then(|s| detect_agent_from_lines(&s.lines))
+                            .map(str::to_owned)
+                    })
+                    .or_else(|| {
+                        tab.custom_title
+                            .as_deref()
+                            .and_then(looks_like_agent_label)
+                            .map(str::to_owned)
+                    })
+                    .or_else(|| {
+                        self.snapshots
+                            .get(&pid)
+                            .and_then(|s| looks_like_agent_label(&s.title))
+                            .map(str::to_owned)
+                    });
+
+                let split_hint = split_position_hint(&tab.root, pid, lang);
+                let cwd = session.current_cwd();
+                let folder = short_cwd_name(cwd.as_deref());
+                let tab_name = tab
+                    .custom_title
+                    .clone()
+                    .or_else(|| folder.clone())
+                    .unwrap_or_else(|| format!("Tab {}", tab_idx + 1));
+
+                let location = if is_active_tab {
+                    match (split_hint, lang) {
+                        (Some(pos), Language::En) => format!("This tab · {pos}"),
+                        (Some(pos), Language::Es) => format!("Este tab · {pos}"),
+                        (None, Language::En) => "This tab".to_owned(),
+                        (None, Language::Es) => "Este tab".to_owned(),
+                    }
+                } else {
+                    match split_hint {
+                        Some(pos) => format!("Tab {} · {tab_name} ({pos})", tab_idx + 1),
+                        None => format!("Tab {} · {tab_name}", tab_idx + 1),
+                    }
+                };
+
+                let title = if let Some(ref ag) = agent_name {
+                    ag.clone()
+                } else if is_active_tab {
+                    match (split_hint, folder) {
+                        (Some(pos), Some(dir)) => format!("{pos} · {dir}"),
+                        (Some(pos), None) => pos.to_owned(),
+                        (None, Some(dir)) => dir,
+                        (None, None) => tab_name,
+                    }
+                } else {
+                    location.clone()
+                };
+
+                out.push(SendTarget {
+                    pane_id: pid,
+                    tab_idx,
+                    agent_name,
+                    title,
+                    location,
+                });
             }
         }
+        let active = self.active_tab;
+        out.sort_by_key(|t| (t.agent_name.is_none(), t.tab_idx != active, t.tab_idx));
         out
     }
 
     /// Sends the active selection (or last command + output block) of `source_pane` formatted as
-    /// Markdown with Secret Shield redaction straight into `target_pane`.
-    pub fn send_context_to_agent_pane(
+    /// Markdown with Secret Shield redaction straight into `target_pane`, and focuses the target.
+    pub fn send_context_to_pane(
         &mut self,
         source_pane: PaneId,
         target_pane: PaneId,
         target_label: &str,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let raw = if let Some(sel) = self.selected_text()
@@ -201,8 +300,8 @@ impl EddaApp {
 
         if raw.trim().is_empty() {
             let msg = match self.language {
-                Language::En => "Nothing to send to agent",
-                Language::Es => "Nada que enviar al agente",
+                Language::En => "Nothing to send",
+                Language::Es => "Nada que enviar",
             };
             self.show_toast(msg.to_owned(), cx);
             return;
@@ -214,6 +313,14 @@ impl EddaApp {
 
         if let Some(target_session) = self.panes.get(&target_pane) {
             target_session.write_paste(&md);
+            if let Some(tab_idx) = self.tabs.iter().position(|tb| tb.root.contains(target_pane)) {
+                self.active_tab = tab_idx;
+                if let Some(tb) = self.tabs.get_mut(tab_idx) {
+                    tb.focused_pane = target_pane;
+                    tb.zoomed = false;
+                }
+            }
+            window.focus(&self.focus, cx);
             self.record_agent_audit(
                 None,
                 "route",
@@ -233,14 +340,14 @@ impl EddaApp {
         }
     }
 
-    /// Sends active pane context to the first detected AI agent pane (for Command Palette).
-    pub fn send_active_to_first_agent(&mut self, cx: &mut Context<Self>) {
+    /// Sends active pane context to the first detected AI agent pane (used by Command Palette).
+    pub fn send_active_to_first_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(src) = self.active_pane_id() else {
             return;
         };
-        let agents = self.detect_agent_panes(src);
-        if let Some((target_id, label)) = agents.first() {
-            self.send_context_to_agent_pane(src, *target_id, label, cx);
+        if let Some(tgt) = self.list_send_targets(src).into_iter().find(|t| t.agent_name.is_some()) {
+            let label = tgt.display_label();
+            self.send_context_to_pane(src, tgt.pane_id, &label, window, cx);
         } else {
             let msg = match self.language {
                 Language::En => "No AI agent pane detected",

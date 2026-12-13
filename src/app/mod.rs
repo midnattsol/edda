@@ -51,7 +51,7 @@ use crate::ui::ssh::SshOverlayState;
 use crate::ui::terminal_view::TerminalRenderCaches;
 use crate::ui::text_input::TextInput;
 
-pub use agent_tools::AgentAuditEntry;
+pub use agent_tools::{AgentAuditEntry, SendTarget};
 pub use crate::theme::{TAB_GROUP_COLOR_COUNT, group_color, tab_group_color};
 pub use state::{
     BroadcastMode, ClosedTabRecord, DIFF_MODAL_VISIBLE_ROWS, DiffModalState, DiffRow, HoveredLink,

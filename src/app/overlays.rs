@@ -101,7 +101,11 @@ impl EddaApp {
         self.palette = None;
         self.history = None;
         self.hovered_link = None;
-        self.context_menu = Some(ContextMenuState { target, position });
+        let send_targets = match target {
+            ContextMenuTarget::Pane(pid) => self.list_send_targets(pid),
+            _ => Vec::new(),
+        };
+        self.context_menu = Some(ContextMenuState::new(target, position, send_targets));
         cx.notify();
     }
 
