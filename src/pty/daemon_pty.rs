@@ -52,12 +52,17 @@ impl PtySession {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .unwrap_or_else(crate::platform::default_shell);
-            let plan = prepare_shell_launch(
-                &shell,
-                shell_integration,
-                crate::platform::cache_dir().as_deref(),
-            );
-            (plan.program, plan.args, plan.extra_env)
+            let (shell_prog, shell_args) = crate::wsl::parse_shell_spec(&shell);
+            if shell_args.is_empty() {
+                let plan = prepare_shell_launch(
+                    &shell_prog,
+                    shell_integration,
+                    crate::platform::cache_dir().as_deref(),
+                );
+                (plan.program, plan.args, plan.extra_env)
+            } else {
+                (shell_prog, shell_args, Vec::new())
+            }
         };
 
         let title = Path::new(&program)

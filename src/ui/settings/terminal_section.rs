@@ -290,6 +290,27 @@ pub(super) fn render_terminal(
             t,
         ))
         .child(row_shell(
+            if is_en { "Persistent PTY sessions (daemon)" } else { "Sesiones PTY persistentes (daemon)" },
+            Some(if is_en {
+                "Keep shells & AI agents alive when closing or upgrading Edda"
+            } else {
+                "Mantiene vivos los shells y agentes IA al cerrar o actualizar Edda"
+            }),
+            toggle_btn(
+                "settings-persist-sess",
+                app.config.window.persist_sessions,
+                lang,
+                t,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    let next = !this.config.window.persist_sessions;
+                    this.apply_settings_persist_sessions(next, cx);
+                }),
+            ),
+            false,
+            t,
+        ))
+        .child(row_shell(
             if is_en { "Confirm closing running processes" } else { "Confirmar al cerrar procesos activos" },
             None,
             toggle_btn(

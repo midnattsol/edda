@@ -101,11 +101,25 @@ fn parse_ssh_tokens(tokens: &[&str]) -> Option<ScpTarget> {
             i += 2;
             continue;
         }
+        if let Some(val) = tok.strip_prefix("-i")
+            && !val.is_empty()
+        {
+            identity = Some(val.to_owned());
+            i += 1;
+            continue;
+        }
         if tok == "-i" {
             if let Some(next) = tokens.get(i + 1) {
                 identity = Some((*next).to_owned());
             }
             i += 2;
+            continue;
+        }
+        if let Some(val) = tok.strip_prefix("-l")
+            && !val.is_empty()
+        {
+            user_opt = Some(val.to_owned());
+            i += 1;
             continue;
         }
         if tok == "-l" {
@@ -174,6 +188,7 @@ pub fn build_scp_args(target: &ScpTarget, local_paths: &[PathBuf], remote_dir: &
         args.push("-o".to_owned());
         args.push(format!("ControlPath={}", cp.display()));
     }
+    args.push("--".to_owned());
     for path in local_paths {
         args.push(path.to_string_lossy().into_owned());
     }
@@ -252,9 +267,10 @@ mod tests {
         assert_eq!(t.port.as_deref(), Some("2222"));
         assert_eq!(t.identity.as_deref(), Some("~/.ssh/prod"));
 
-        let t2 = parse_ssh_target("-l root -p2200 prod.example.com").unwrap();
+        let t2 = parse_ssh_target("-lroot -p2200 -i~/.ssh/alt prod.example.com").unwrap();
         assert_eq!(t2.destination, "root@prod.example.com");
         assert_eq!(t2.port.as_deref(), Some("2200"));
+        assert_eq!(t2.identity.as_deref(), Some("~/.ssh/alt"));
     }
 
     #[test]

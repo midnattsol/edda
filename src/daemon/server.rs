@@ -3,6 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -57,15 +58,20 @@ impl DaemonPty {
         }
     }
 
-    fn replay_snapshot(&self) -> Vec<u8> {
-        let Ok(ring) = self.replay.lock() else {
-            return Vec::new();
-        };
-        let (a, b) = ring.as_slices();
-        let mut out = Vec::with_capacity(a.len() + b.len());
-        out.extend_from_slice(a);
-        out.extend_from_slice(b);
-        out
+    /// Atomically snapshots the replay buffer and registers `sub_id` while holding `replay.lock()`
+    /// so zero live bytes can slip into a gap between the replay snapshot and live fan-out.
+    fn snapshot_and_attach(&self, sub_id: u64, stream: Arc<Mutex<UnixStream>>, attach: bool) -> Vec<u8> {
+        let out = self.replay.lock().map(|ring| {
+            let (a, b) = ring.as_slices();
+            let mut buf = Vec::with_capacity(a.len() + b.len());
+            buf.extend_from_slice(a);
+            buf.extend_from_slice(b);
+            if attach {
+                self.attach_subscriber(sub_id, stream);
+            }
+            buf
+        });
+        out.unwrap_or_default()
     }
 
     fn attach_subscriber(&self, sub_id: u64, stream: Arc<Mutex<UnixStream>>) {
@@ -253,12 +259,19 @@ pub fn run_daemon_server(socket_path: &Path) -> Result<(), String> {
     let _ = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600));
     let _ = listener.set_nonblocking(true);
 
+    let listener_fd = listener.as_raw_fd();
     let state = Arc::new(ServerState::new());
     let mut idle_since: Option<Instant> = None;
 
     while !state.shutdown.load(Ordering::Acquire) {
-        match listener.accept() {
-            Ok((stream, _)) => {
+        let mut pfd = libc::pollfd {
+            fd: listener_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pfd, 1, 1000) };
+        if ready > 0 && (pfd.revents & libc::POLLIN) != 0 {
+            while let Ok((stream, _)) = listener.accept() {
                 idle_since = None;
                 let _ = stream.set_nonblocking(false);
                 let st = Arc::clone(&state);
@@ -270,21 +283,16 @@ pub fn run_daemon_server(socket_path: &Path) -> Result<(), String> {
                         st.active_conns.fetch_sub(1, Ordering::AcqRel);
                     });
             }
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                state.prune_dead_panes();
-                if state.active_conns.load(Ordering::Acquire) == 0 && !state.has_live_panes() {
-                    let start = *idle_since.get_or_insert_with(Instant::now);
-                    if start.elapsed() >= Duration::from_secs(IDLE_SHUTDOWN_SECS) {
-                        break;
-                    }
-                } else {
-                    idle_since = None;
-                }
-                thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+        state.prune_dead_panes();
+        if state.active_conns.load(Ordering::Acquire) == 0 && !state.has_live_panes() {
+            let start = *idle_since.get_or_insert_with(Instant::now);
+            if start.elapsed() >= Duration::from_secs(IDLE_SHUTDOWN_SECS) {
+                break;
             }
-            Err(_) => {
-                thread::sleep(Duration::from_millis(50));
-            }
+        } else {
+            idle_since = None;
         }
     }
 
@@ -430,13 +438,8 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                         // Hold write_stream across replay snapshot + subscriber registration so no live
                         // bytes are dropped or reordered between Attached, replay, and live stream.
                         if let Ok(mut s) = write_stream.lock() {
-                            let replay = {
-                                let snap = pty.replay_snapshot();
-                                if alive {
-                                    pty.attach_subscriber(sub_id, Arc::clone(&write_stream));
-                                }
-                                snap
-                            };
+                            let replay =
+                                pty.snapshot_and_attach(sub_id, Arc::clone(&write_stream), alive);
                             let _ = write_json(
                                 &mut *s,
                                 &DaemonResp::Attached {

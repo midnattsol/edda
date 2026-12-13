@@ -385,6 +385,12 @@ impl EddaApp {
         cx.notify();
     }
 
+    pub fn apply_settings_persist_sessions(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.config.window.persist_sessions = enabled;
+        self.config.save();
+        cx.notify();
+    }
+
     pub fn apply_settings_confirm_close(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.config.window.confirm_close_running = enabled;
         self.config.save();

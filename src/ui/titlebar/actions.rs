@@ -271,7 +271,12 @@ pub(super) fn render_status_and_actions(
             WindowControlArea::Close,
             true,
             t,
-            cx.listener(|_, _, window, _| window.remove_window()),
+            cx.listener(|this, _, window, _| {
+                let sz = window.viewport_size();
+                crate::config::EddaConfig::save_window_size(f32::from(sz.width), f32::from(sz.height));
+                this.save_workspace_session();
+                window.remove_window();
+            }),
         ));
 
     if op < 1.0 {
