@@ -167,7 +167,19 @@ impl PtySession {
         {
             return Some(PathBuf::from(loc.path));
         }
-        self.shell_pid.and_then(crate::platform::process_cwd)
+        let pid = self.shell_pid?;
+        let now = std::time::Instant::now();
+        if let Ok(t) = self.timing.lock()
+            && let Some((at, ref cached)) = t.cached_cwd
+            && now.saturating_duration_since(at) < std::time::Duration::from_millis(500)
+        {
+            return cached.clone();
+        }
+        let fresh = crate::platform::process_cwd(pid);
+        if let Ok(mut t) = self.timing.lock() {
+            t.cached_cwd = Some((now, fresh.clone()));
+        }
+        fresh
     }
 
     pub fn display_cwd(&self) -> Option<String> {
@@ -275,6 +287,7 @@ impl PtySession {
         images.sort_by_key(|p| p.z_index);
 
         TermSnapshot {
+            generation: super::next_snapshot_generation(),
             title: String::new(),
             cursor_col: cursor.col.0,
             cursor_row: cursor.row.0.max(0) as usize,

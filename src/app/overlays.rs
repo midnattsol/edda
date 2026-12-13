@@ -90,7 +90,6 @@ impl EddaApp {
         cx.notify();
     }
 
-    /// Detaches the active `tmux -CC` control-mode session cleanly (remote session stays alive).
     pub fn open_context_menu(
         &mut self,
         target: ContextMenuTarget,
@@ -110,12 +109,14 @@ impl EddaApp {
     }
 
     pub fn open_live_filter(&mut self, cx: &mut Context<Self>) {
-        let Some(pane_id) = self.active_pane_id() else {
-            return;
-        };
+        let Some(pane_id) = self.active_pane_id() else { return; };
         self.commit_rename(cx);
-        self.close_overlays(cx);
-        self.live_filter = Some(LiveFilterState::new(pane_id));
+        if self.live_filter.as_ref().is_some_and(|f| f.pane_id == pane_id) {
+            self.live_filter = None;
+        } else {
+            self.close_overlays(cx);
+            self.live_filter = Some(LiveFilterState::new(pane_id));
+        }
         cx.notify();
     }
 
@@ -194,13 +195,12 @@ impl EddaApp {
         false
     }
 
-    /// Before/After Diff on `pane_id`:
-    /// - 1st call: captures the last command output block as the "Before" reference.
-    /// - 2nd call: captures the new command output block and opens a real `-`/`+` diff modal.
     pub fn open_search(&mut self, cx: &mut Context<Self>) {
         self.commit_rename(cx);
-        self.close_overlays(cx);
-        self.search = Some(SearchState::default());
+        if self.search.is_some() { self.search = None; } else {
+            self.close_overlays(cx);
+            self.search = Some(SearchState::default());
+        }
         cx.notify();
     }
 

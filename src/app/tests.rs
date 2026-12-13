@@ -135,6 +135,7 @@ use crate::pty::{ProgressStatus, TermCursorShape, TermSnapshot};
         cursor_blinking: bool,
     ) -> TermSnapshot {
         TermSnapshot {
+            generation: 0,
             title: String::new(),
             cursor_col: 0,
             cursor_row: 0,

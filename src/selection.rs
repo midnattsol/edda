@@ -141,6 +141,7 @@ mod tests {
 
     fn snap_with_lines(rows: &[&str]) -> TermSnapshot {
         TermSnapshot {
+            generation: 0,
             title: String::new(),
             cursor_col: 0,
             cursor_row: 0,

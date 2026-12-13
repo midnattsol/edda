@@ -42,7 +42,7 @@ pub struct PaneLineCache {
     font_family: SharedString,
     ligatures: bool,
     cell_w: Option<f32>,
-    last_snap_ptr: usize,
+    last_snap_gen: u64,
     last_overlay_hash: u64,
     rows: Vec<CachedRowEntry>,
 }
@@ -53,14 +53,12 @@ pub type TerminalRenderCaches = Rc<RefCell<HashMap<PaneId, PaneLineCache>>>;
 fn hash_overlays(
     block_cursor: Option<(usize, usize)>,
     active_sel: Option<TextSelection>,
-    hover_link: Option<(usize, usize, usize)>,
     visible_matches: &[SearchMatch],
     active_match: Option<SearchMatch>,
 ) -> u64 {
     let mut h = DefaultHasher::new();
     block_cursor.hash(&mut h);
     active_sel.map(|s| (s.anchor, s.head, s.rectangular)).hash(&mut h);
-    hover_link.hash(&mut h);
     active_match
         .map(|m| (m.abs_row, m.start_col, m.end_col))
         .hash(&mut h);
@@ -77,7 +75,6 @@ fn hash_row(
     sel_range: Option<(usize, usize)>,
     row_matches: &[SearchMatch],
     row_active_match: Option<(usize, usize)>,
-    row_hover: Option<(usize, usize)>,
 ) -> u64 {
     let mut h = DefaultHasher::new();
     line.spans.len().hash(&mut h);
@@ -127,7 +124,6 @@ fn hash_row(
     cursor_col.hash(&mut h);
     sel_range.hash(&mut h);
     row_active_match.hash(&mut h);
-    row_hover.hash(&mut h);
     row_matches.len().hash(&mut h);
     for m in row_matches {
         (m.start_col, m.end_col).hash(&mut h);
@@ -264,7 +260,6 @@ pub(super) fn render_terminal_canvas(
     let overlay_hash = hash_overlays(
         block_cursor,
         active_sel,
-        hover_link,
         &visible_matches,
         active_match,
     );
@@ -289,7 +284,7 @@ pub(super) fn render_terminal_canvas(
                 cache.font_family = font_family.clone();
                 cache.ligatures = ligatures;
                 cache.cell_w = None;
-                cache.last_snap_ptr = 0;
+                cache.last_snap_gen = 0;
                 cache.rows.clear();
             }
 
@@ -329,9 +324,10 @@ pub(super) fn render_terminal_canvas(
                 },
             );
 
-            // O(1) fast path: exact same Arc<TermSnapshot> and identical overlays -> skip per-row hashing.
-            let snap_ptr = Arc::as_ptr(&snap) as usize;
-            if cache.last_snap_ptr == snap_ptr
+            // O(1) fast path: monotonic snapshot generation (ABA-safe) + identical overlays.
+            let snap_gen = snap.generation;
+            if snap_gen != 0
+                && cache.last_snap_gen == snap_gen
                 && cache.last_overlay_hash == overlay_hash
                 && cache.rows.len() == row_count
             {
@@ -353,7 +349,6 @@ pub(super) fn render_terminal_canvas(
             for (row_idx, line) in snap.lines.iter().enumerate() {
                 let cursor_col = block_cursor.and_then(|(r, c)| (r == row_idx).then_some(c));
                 let sel_range = active_sel.and_then(|s| s.row_range(row_idx));
-                let row_hover = hover_link.and_then(|(hr, sc, ec)| (hr == row_idx).then_some((sc, ec)));
                 let abs_row = viewport_top_abs + row_idx as i64;
                 while match_cursor < visible_matches.len()
                     && visible_matches[match_cursor].abs_row < abs_row
@@ -376,7 +371,6 @@ pub(super) fn render_terminal_canvas(
                     sel_range,
                     row_matches_slice,
                     row_active_match,
-                    row_hover,
                 );
 
                 if line.spans.is_empty() && cursor_col.is_none() {
@@ -419,7 +413,7 @@ pub(super) fn render_terminal_canvas(
                 prepared.push((shaped, decors));
             }
 
-            cache.last_snap_ptr = snap_ptr;
+            cache.last_snap_gen = snap_gen;
             cache.last_overlay_hash = overlay_hash;
             (prepared, cell_w)
         },

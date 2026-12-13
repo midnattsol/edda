@@ -66,6 +66,7 @@ pub(super) struct SyncTiming {
     pub(super) last_activity_at: Option<Instant>,
     pub(super) substantial_work: bool,
     pub(super) cached_has_child: Option<(Instant, bool)>,
+    pub(super) cached_cwd: Option<(Instant, Option<std::path::PathBuf>)>,
 }
 
 impl SyncTiming {

@@ -349,16 +349,17 @@ pub fn process_name(pid: u32) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
-/// Returns the live current working directory of process `pid` (Linux, macOS, Windows via `sysinfo`).
+/// Returns the live current working directory of process `pid` (Linux fast path, macOS/Windows via `sysinfo`).
 pub fn process_cwd(pid: u32) -> Option<PathBuf> {
-    let mut sys = sysinfo::System::new();
-    let target = sysinfo::Pid::from_u32(pid);
-    sys.refresh_processes_specifics(
-        sysinfo::ProcessesToUpdate::Some(&[target]),
-        true,
-        sysinfo::ProcessRefreshKind::nothing().with_cwd(sysinfo::UpdateKind::Always),
-    );
-    sys.process(target)?.cwd().map(Path::to_path_buf)
+    #[cfg(target_os = "linux")]
+    { std::fs::read_link(format!("/proc/{pid}/cwd")).ok() }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut sys = sysinfo::System::new();
+        let target = sysinfo::Pid::from_u32(pid);
+        sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::Some(&[target]), true, sysinfo::ProcessRefreshKind::nothing().with_cwd(sysinfo::UpdateKind::Always));
+        sys.process(target)?.cwd().map(Path::to_path_buf)
+    }
 }
 
 /// Returns `true` if process `pid` currently has at least one direct child process.

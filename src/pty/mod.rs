@@ -153,8 +153,15 @@ pub struct SearchMatch {
     pub end_col: usize,
 }
 
+static NEXT_SNAPSHOT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(super) fn next_snapshot_generation() -> u64 {
+    NEXT_SNAPSHOT_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Clone)]
 pub struct TermSnapshot {
+    pub generation: u64,
     pub title: String,
     pub cursor_col: usize,
     pub cursor_row: usize,
