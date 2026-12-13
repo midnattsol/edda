@@ -201,6 +201,17 @@ impl Default for WindowConfig {
     }
 }
 
+impl TerminalConfig {
+    /// Effective scrollback line limit passed to `rio-vt` (`0` = unlimited -> 1,000,000 lines).
+    pub fn effective_scrollback_lines(&self) -> usize {
+        if self.scrollback_lines == 0 {
+            1_000_000
+        } else {
+            self.scrollback_lines
+        }
+    }
+}
+
 impl Default for TerminalConfig {
     fn default() -> Self {
         Self { scrollback_lines: 5_000, shell: None, notify_long_command_secs: 0, cursor_blink: CursorBlinkConfig::Auto, cursor_blink_interval_ms: DEFAULT_CURSOR_BLINK_INTERVAL_MS, shell_integration: false }
@@ -354,7 +365,9 @@ impl EddaConfig {
         let (df, dw) = (FontConfig::default(), WindowConfig::default());
         self.font.size = clamp_finite(self.font.size, 8.0, 40.0, df.size);
         self.font.line_height = clamp_finite(self.font.line_height, 0.9, 2.0, df.line_height);
-        self.terminal.scrollback_lines = self.terminal.scrollback_lines.clamp(100, 100_000);
+        if self.terminal.scrollback_lines != 0 {
+            self.terminal.scrollback_lines = self.terminal.scrollback_lines.clamp(100, 100_000);
+        }
         self.terminal.notify_long_command_secs = self.terminal.notify_long_command_secs.min(86_400);
         self.terminal.cursor_blink_interval_ms = self.terminal.cursor_blink_interval_ms.clamp(MIN_CURSOR_BLINK_INTERVAL_MS, MAX_CURSOR_BLINK_INTERVAL_MS);
         self.window.padding_x = clamp_finite(self.window.padding_x, 0.0, 64.0, dw.padding_x);
@@ -411,9 +424,12 @@ mod tests {
 
         bad.window.opacity = 0.05;
         bad.terminal.cursor_blink_interval_ms = 10_000;
+        bad.terminal.scrollback_lines = 0;
         bad.clamp();
         assert_eq!(bad.window.opacity, 0.2);
         assert_eq!(bad.terminal.cursor_blink_interval_ms, 2_000);
+        assert_eq!(bad.terminal.scrollback_lines, 0);
+        assert_eq!(bad.terminal.effective_scrollback_lines(), 1_000_000);
     }
 
     #[test]

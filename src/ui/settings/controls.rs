@@ -152,11 +152,25 @@ pub(super) fn toggle_btn(
         .into_any_element()
 }
 
+pub(super) const DROPDOWN_WIDTH: f32 = 200.0;
+
+pub(super) fn plain_label(
+    label: impl Into<SharedString>,
+    weight: FontWeight,
+    fg: gpui::Hsla,
+) -> AnyElement {
+    div()
+        .text_size(text::base())
+        .font_weight(weight)
+        .text_color(fg)
+        .child(label.into())
+        .into_any_element()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dropdown_control(
     trigger_id: &'static str,
     menu_id: &'static str,
-    width: f32,
     is_open: bool,
     kind: SettingsDropdown,
     trigger_content: AnyElement,
@@ -167,7 +181,7 @@ pub(super) fn dropdown_control(
     let mut root = div().relative().child(
         div()
             .id(trigger_id)
-            .w(px(width))
+            .w(px(DROPDOWN_WIDTH))
             .h(px(30.0))
             .px(px(10.0))
             .rounded(radius::md())
@@ -198,9 +212,21 @@ pub(super) fn dropdown_control(
                     }
                 }),
             )
-            .child(trigger_content)
+            .child(div().w(px(14.0)).flex_shrink_0())
             .child(
                 div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(trigger_content),
+            )
+            .child(
+                div()
+                    .w(px(14.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .justify_end()
                     .text_size(text::xs())
                     .text_color(t.muted_hsla())
                     .child(if is_open { "▴" } else { "▾" }),
@@ -214,7 +240,7 @@ pub(super) fn dropdown_control(
             .absolute()
             .top(px(34.0))
             .right_0()
-            .w(px(width))
+            .w(px(DROPDOWN_WIDTH))
             .p(px(4.0))
             .rounded(radius::md())
             .bg(t.tab_active_hsla())
@@ -244,7 +270,7 @@ pub(super) fn dropdown_option(
     div()
         .id(id)
         .h(px(28.0))
-        .px(px(8.0))
+        .px(px(12.0))
         .rounded(radius::sm())
         .bg(if active {
             t.accent_hsla().opacity(0.18)
@@ -260,6 +286,10 @@ pub(super) fn dropdown_option(
         .child(content)
         .child(
             div()
+                .w(px(14.0))
+                .flex_shrink_0()
+                .flex()
+                .justify_end()
                 .text_size(text::xs())
                 .text_color(t.accent_hsla())
                 .child(if active { "✓" } else { "" }),

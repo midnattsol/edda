@@ -249,7 +249,7 @@ impl EddaApp {
         }
 
         let mut newly_created_tmux_panes = Vec::new();
-        let scrollback = self.config.terminal.scrollback_lines;
+        let scrollback = self.config.terminal.effective_scrollback_lines();
         let cell_w = self.cell_width_px().round() as u16;
         let cell_h = self.line_height_px().round() as u16;
 

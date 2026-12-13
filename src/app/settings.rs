@@ -1,7 +1,7 @@
 //! Application settings helpers: UI language synchronization, window opacity, overlay state,
 //! and live-applying mutations from the interactive Settings modal (`Ctrl+,` / `Cmd+,`).
 
-use gpui::{Context, KeyDownEvent, Window};
+use gpui::{Context, KeyDownEvent, Window, WindowBackgroundAppearance};
 
 use crate::config::{ControlScope, CursorBlinkConfig, EddaConfig};
 use crate::i18n::{Language, set_current_language};
@@ -128,7 +128,73 @@ impl EddaApp {
                             } else {
                                 idx.saturating_sub(1)
                             };
-                            self.apply_settings_opacity(STOPS[next] as f32 / 100.0, cx);
+                            self.apply_settings_opacity(STOPS[next] as f32 / 100.0, window, cx);
+                        }
+                        SettingsDropdown::CursorBlink => {
+                            const OPTS: [CursorBlinkConfig; 3] = [
+                                CursorBlinkConfig::Auto,
+                                CursorBlinkConfig::On,
+                                CursorBlinkConfig::Off,
+                            ];
+                            let cur = OPTS
+                                .iter()
+                                .position(|&m| m == self.config.terminal.cursor_blink)
+                                .unwrap_or(0);
+                            let next = if forward {
+                                (cur + 1) % OPTS.len()
+                            } else {
+                                (cur + OPTS.len() - 1) % OPTS.len()
+                            };
+                            self.apply_settings_cursor_blink(OPTS[next], cx);
+                        }
+                        SettingsDropdown::Scrollback => {
+                            const OPTS: [usize; 5] = [1_000, 5_000, 10_000, 25_000, 0];
+                            let cur = OPTS
+                                .iter()
+                                .position(|&n| n == self.config.terminal.scrollback_lines)
+                                .unwrap_or(1);
+                            let next = if forward {
+                                (cur + 1).min(OPTS.len() - 1)
+                            } else {
+                                cur.saturating_sub(1)
+                            };
+                            self.apply_settings_scrollback(OPTS[next], cx);
+                        }
+                        SettingsDropdown::NotifyLongCommand => {
+                            const OPTS: [u64; 4] = [0, 10, 30, 60];
+                            let cur = OPTS
+                                .iter()
+                                .position(|&s| s == self.config.terminal.notify_long_command_secs)
+                                .unwrap_or(0);
+                            let next = if forward {
+                                (cur + 1).min(OPTS.len() - 1)
+                            } else {
+                                cur.saturating_sub(1)
+                            };
+                            self.apply_settings_notify_secs(OPTS[next], cx);
+                        }
+                        SettingsDropdown::AllowRead | SettingsDropdown::AllowSend => {
+                            const OPTS: [ControlScope; 3] = [
+                                ControlScope::None,
+                                ControlScope::Shared,
+                                ControlScope::All,
+                            ];
+                            let cur_val = if dd == SettingsDropdown::AllowRead {
+                                self.config.control.allow_read
+                            } else {
+                                self.config.control.allow_send
+                            };
+                            let cur = OPTS.iter().position(|&s| s == cur_val).unwrap_or(1);
+                            let next = if forward {
+                                (cur + 1) % OPTS.len()
+                            } else {
+                                (cur + OPTS.len() - 1) % OPTS.len()
+                            };
+                            if dd == SettingsDropdown::AllowRead {
+                                self.apply_settings_allow_read(OPTS[next], cx);
+                            } else {
+                                self.apply_settings_allow_send(OPTS[next], cx);
+                            }
                         }
                     }
                 }
@@ -197,8 +263,19 @@ impl EddaApp {
         cx.notify();
     }
 
-    pub fn apply_settings_opacity(&mut self, opacity: f32, cx: &mut Context<Self>) {
-        self.config.window.opacity = clamp_window_opacity(opacity);
+    pub fn apply_settings_opacity(
+        &mut self,
+        opacity: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let op = clamp_window_opacity(opacity);
+        self.config.window.opacity = op;
+        window.set_background_appearance(if op < 1.0 {
+            WindowBackgroundAppearance::Transparent
+        } else {
+            WindowBackgroundAppearance::Opaque
+        });
         self.config.save();
         cx.notify();
     }
@@ -212,6 +289,10 @@ impl EddaApp {
 
     pub fn apply_settings_scrollback(&mut self, lines: usize, cx: &mut Context<Self>) {
         self.config.terminal.scrollback_lines = lines;
+        let effective = self.config.terminal.effective_scrollback_lines();
+        for session in self.panes.values() {
+            session.set_scrollback_lines(effective);
+        }
         self.config.save();
         cx.notify();
     }

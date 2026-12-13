@@ -41,19 +41,33 @@ pub struct PaneLineCache {
     theme_id: &'static str,
     font_family: SharedString,
     cell_w: Option<f32>,
+    last_snap_ptr: usize,
+    last_overlay_hash: u64,
     rows: Vec<CachedRowEntry>,
 }
 
 /// Shared per-pane line shaping caches owned by `EddaApp`.
 pub type TerminalRenderCaches = Rc<RefCell<HashMap<PaneId, PaneLineCache>>>;
 
-/// Lightweight per-row metadata referencing a line inside the shared `Arc<TermSnapshot>` (zero cloning).
-struct RowRenderJob {
-    hash: u64,
-    cursor_col: Option<usize>,
-    sel_range: Option<(usize, usize)>,
-    row_matches: Vec<SearchMatch>,
-    row_active_match: Option<(usize, usize)>,
+fn hash_overlays(
+    block_cursor: Option<(usize, usize)>,
+    active_sel: Option<TextSelection>,
+    hover_link: Option<(usize, usize, usize)>,
+    visible_matches: &[SearchMatch],
+    active_match: Option<SearchMatch>,
+) -> u64 {
+    let mut h = DefaultHasher::new();
+    block_cursor.hash(&mut h);
+    active_sel.map(|s| (s.anchor, s.head)).hash(&mut h);
+    hover_link.hash(&mut h);
+    active_match
+        .map(|m| (m.abs_row, m.start_col, m.end_col))
+        .hash(&mut h);
+    visible_matches.len().hash(&mut h);
+    for m in visible_matches {
+        (m.abs_row, m.start_col, m.end_col).hash(&mut h);
+    }
+    h.finish()
 }
 
 fn hash_row(
@@ -234,49 +248,24 @@ pub(super) fn render_terminal_canvas(
     render_caches: TerminalRenderCaches,
 ) -> AnyElement {
     let viewport_top_abs = snap.viewport_top_abs;
-    let mut jobs = Vec::with_capacity(snap.lines.len());
-    let mut match_cursor = if search_matches.is_empty() {
-        0
+    let viewport_end_abs = viewport_top_abs + snap.lines.len() as i64;
+    let visible_matches: Vec<SearchMatch> = if search_matches.is_empty() {
+        Vec::new()
     } else {
-        search_matches.partition_point(|m| m.abs_row < viewport_top_abs)
+        let start = search_matches.partition_point(|m| m.abs_row < viewport_top_abs);
+        let end = search_matches.partition_point(|m| m.abs_row < viewport_end_abs);
+        search_matches[start..end].to_vec()
     };
-
-    for (row_idx, line) in snap.lines.iter().enumerate() {
-        let cursor_col = cursor
-            .filter(|c| c.row == row_idx && c.kind == CursorPaintKind::Block)
-            .map(|c| c.col);
-        let sel_range = active_sel.and_then(|s| s.row_range(row_idx));
-        let row_hover = hover_link.and_then(|(hr, sc, ec)| (hr == row_idx).then_some((sc, ec)));
-        let abs_row = viewport_top_abs + row_idx as i64;
-        while match_cursor < search_matches.len() && search_matches[match_cursor].abs_row < abs_row
-        {
-            match_cursor += 1;
-        }
-        let row_match_start = match_cursor;
-        while match_cursor < search_matches.len() && search_matches[match_cursor].abs_row == abs_row
-        {
-            match_cursor += 1;
-        }
-        let row_matches_slice = &search_matches[row_match_start..match_cursor];
-        let row_active_match = active_match
-            .filter(|m| m.abs_row == abs_row)
-            .map(|m| (m.start_col, m.end_col));
-        let hash = hash_row(
-            line,
-            cursor_col,
-            sel_range,
-            row_matches_slice,
-            row_active_match,
-            row_hover,
-        );
-        jobs.push(RowRenderJob {
-            hash,
-            cursor_col,
-            sel_range,
-            row_matches: row_matches_slice.to_vec(),
-            row_active_match,
-        });
-    }
+    let block_cursor = cursor
+        .filter(|c| c.kind == CursorPaintKind::Block)
+        .map(|c| (c.row, c.col));
+    let overlay_hash = hash_overlays(
+        block_cursor,
+        active_sel,
+        hover_link,
+        &visible_matches,
+        active_match,
+    );
 
     canvas(
         move |bounds: Bounds<Pixels>, window, _| {
@@ -293,6 +282,7 @@ pub(super) fn render_terminal_canvas(
                 cache.theme_id = t.id;
                 cache.font_family = font_family.clone();
                 cache.cell_w = None;
+                cache.last_snap_ptr = 0;
                 cache.rows.clear();
             }
 
@@ -316,7 +306,8 @@ pub(super) fn render_terminal_canvas(
             let cell_w = cache.cell_w.unwrap_or(font_size_px * 0.6);
             let origin_x = f32::from(bounds.origin.x);
             let origin_y = f32::from(bounds.origin.y);
-            let row_bounds: Vec<(f32, f32)> = (0..jobs.len())
+            let row_count = snap.lines.len();
+            let row_bounds: Vec<(f32, f32)> = (0..row_count)
                 .map(|r| {
                     let top = origin_y + r as f32 * line_h;
                     (top, top + line_h)
@@ -331,29 +322,74 @@ pub(super) fn render_terminal_canvas(
                 },
             );
 
+            // O(1) fast path: exact same Arc<TermSnapshot> and identical overlays -> skip per-row hashing.
+            let snap_ptr = Arc::as_ptr(&snap) as usize;
+            if cache.last_snap_ptr == snap_ptr
+                && cache.last_overlay_hash == overlay_hash
+                && cache.rows.len() == row_count
+            {
+                let prepared: Vec<PreparedRow> = cache
+                    .rows
+                    .iter()
+                    .map(|(_, shaped, decors)| (shaped.clone(), Arc::clone(decors)))
+                    .collect();
+                return (prepared, cell_w);
+            }
+
             let empty_decors: UnderlineDecors = Arc::default();
             cache
                 .rows
-                .resize_with(jobs.len(), || (0, None, Arc::clone(&empty_decors)));
-            let mut prepared: Vec<PreparedRow> = Vec::with_capacity(jobs.len());
+                .resize_with(row_count, || (0, None, Arc::clone(&empty_decors)));
+            let mut prepared: Vec<PreparedRow> = Vec::with_capacity(row_count);
+            let mut match_cursor = 0usize;
 
-            for (idx, job) in jobs.iter().enumerate() {
-                let line = &snap.lines[idx];
-                if line.spans.is_empty() && job.cursor_col.is_none() {
-                    cache.rows[idx] = (job.hash, None, Arc::clone(&empty_decors));
+            for (row_idx, line) in snap.lines.iter().enumerate() {
+                let cursor_col = block_cursor.and_then(|(r, c)| (r == row_idx).then_some(c));
+                let sel_range = active_sel.and_then(|s| s.row_range(row_idx));
+                let row_hover = hover_link.and_then(|(hr, sc, ec)| (hr == row_idx).then_some((sc, ec)));
+                let abs_row = viewport_top_abs + row_idx as i64;
+                while match_cursor < visible_matches.len()
+                    && visible_matches[match_cursor].abs_row < abs_row
+                {
+                    match_cursor += 1;
+                }
+                let row_match_start = match_cursor;
+                while match_cursor < visible_matches.len()
+                    && visible_matches[match_cursor].abs_row == abs_row
+                {
+                    match_cursor += 1;
+                }
+                let row_matches_slice = &visible_matches[row_match_start..match_cursor];
+                let row_active_match = active_match
+                    .filter(|m| m.abs_row == abs_row)
+                    .map(|m| (m.start_col, m.end_col));
+                let hash = hash_row(
+                    line,
+                    cursor_col,
+                    sel_range,
+                    row_matches_slice,
+                    row_active_match,
+                    row_hover,
+                );
+
+                if line.spans.is_empty() && cursor_col.is_none() {
+                    cache.rows[row_idx] = (hash, None, Arc::clone(&empty_decors));
                     prepared.push((None, Arc::clone(&empty_decors)));
                     continue;
                 }
-                if cache.rows[idx].0 == job.hash && cache.rows[idx].1.is_some() {
-                    prepared.push((cache.rows[idx].1.clone(), Arc::clone(&cache.rows[idx].2)));
+                if cache.rows[row_idx].0 == hash && cache.rows[row_idx].1.is_some() {
+                    prepared.push((
+                        cache.rows[row_idx].1.clone(),
+                        Arc::clone(&cache.rows[row_idx].2),
+                    ));
                     continue;
                 }
                 let (text, runs, decors_vec) = build_line_text_runs_and_decors(
                     line,
-                    job.cursor_col,
-                    job.sel_range,
-                    &job.row_matches,
-                    job.row_active_match,
+                    cursor_col,
+                    sel_range,
+                    row_matches_slice,
+                    row_active_match,
                     &base_font,
                     t,
                 );
@@ -372,10 +408,12 @@ pub(super) fn render_terminal_canvas(
                 } else {
                     Arc::new(decors_vec)
                 };
-                cache.rows[idx] = (job.hash, shaped.clone(), Arc::clone(&decors));
+                cache.rows[row_idx] = (hash, shaped.clone(), Arc::clone(&decors));
                 prepared.push((shaped, decors));
             }
 
+            cache.last_snap_ptr = snap_ptr;
+            cache.last_overlay_hash = overlay_hash;
             (prepared, cell_w)
         },
         move |bounds: Bounds<Pixels>, (prepared, cell_w), window, cx| {

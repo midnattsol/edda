@@ -162,13 +162,32 @@ impl PtySession {
         filter_lines_locked(&guard, query, regex, max_lines)
     }
 
+    /// Returns `true` if the shell has a running child process, cached for `CHILD_CHECK_CACHE_MS`.
+    pub(super) fn has_running_child_cached(&self) -> bool {
+        if self.is_exited() {
+            return false;
+        }
+        let now = Instant::now();
+        if let Ok(t) = self.timing.lock()
+            && let Some((at, val)) = t.cached_has_child
+            && now.saturating_duration_since(at) < Duration::from_millis(CHILD_CHECK_CACHE_MS)
+        {
+            return val;
+        }
+        let val = self.has_running_child();
+        if let Ok(mut t) = self.timing.lock() {
+            t.cached_has_child = Some((now, val));
+        }
+        val
+    }
+
     /// Evaluates the live Agent Radar activity state for this PTY session.
     pub fn activity_state(&self) -> PaneActivity {
         if self.exited.load(Ordering::Acquire) {
             return PaneActivity::Idle;
         }
         let now = Instant::now();
-        let (elapsed, burst_dur, substantial, cached_child) = {
+        let (elapsed, burst_dur, substantial) = {
             let Ok(t) = self.timing.lock() else {
                 return PaneActivity::Idle;
             };
@@ -179,35 +198,16 @@ impl PtySession {
                 .work_started_at
                 .map(|start| last.saturating_duration_since(start))
                 .unwrap_or_default();
-            let cached_child = t
-                .cached_has_child
-                .filter(|(at, _)| {
-                    now.saturating_duration_since(*at)
-                        < Duration::from_millis(CHILD_CHECK_CACHE_MS)
-                })
-                .map(|(_, val)| val);
             (
                 now.saturating_duration_since(last),
                 burst_dur,
                 t.substantial_work,
-                cached_child,
             )
         };
         if elapsed < Duration::from_millis(WORKING_WINDOW_MS) {
-            if burst_dur >= Duration::from_millis(MIN_WORKING_BURST_MS) {
-                return PaneActivity::Working;
-            }
-            let has_child = match cached_child {
-                Some(val) => val,
-                None => {
-                    let val = self.has_running_child();
-                    if let Ok(mut t) = self.timing.lock() {
-                        t.cached_has_child = Some((now, val));
-                    }
-                    val
-                }
-            };
-            if has_child {
+            if burst_dur >= Duration::from_millis(MIN_WORKING_BURST_MS)
+                || self.has_running_child_cached()
+            {
                 PaneActivity::Working
             } else {
                 PaneActivity::Idle
@@ -238,7 +238,10 @@ impl PtySession {
 
         // Check for interactive approval / password prompt when idle with an active child, OSC 133 C, or TUI.
         if let Some(snap) = snap
-            && (osc_running || self.has_running_child() || self.alt_screen_active() || self.is_virtual())
+            && (osc_running
+                || self.has_running_child_cached()
+                || self.alt_screen_active()
+                || self.is_virtual())
             && let Some(hint) = detect_needs_input(&snap.lines)
         {
             return PaneLiveStatus::NeedsInput { hint };
@@ -436,17 +439,23 @@ impl PtySession {
         if bytes.is_empty() || self.exited.load(Ordering::Acquire) {
             return;
         }
-        {
-            let mut guard = self.lock_term();
-            if guard.display_offset() > 0 {
-                guard.scroll_display(Scroll::Bottom);
-                self.dirty.store(true, Ordering::Release);
-            }
-        }
+        // Write to the PTY first so Ctrl+C / keystrokes are never delayed by reader-thread term lock contention.
         if let Ok(mut w) = self.writer.lock() {
             let _ = w.write_all(bytes);
             let _ = w.flush();
         }
+        if let Ok(mut guard) = self.term.try_lock()
+            && guard.display_offset() > 0
+        {
+            guard.scroll_display(Scroll::Bottom);
+            self.dirty.store(true, Ordering::Release);
+            let _ = self.wake_tx.try_send(());
+        }
+    }
+
+    /// Updates the scrollback history cap on this live pane immediately.
+    pub fn set_scrollback_lines(&self, lines: usize) {
+        self.lock_term().grid.update_history(lines);
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16, cell_w: u16, cell_h: u16) -> bool {

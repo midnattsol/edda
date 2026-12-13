@@ -26,7 +26,9 @@ impl Render for EddaApp {
         let t = self.theme();
         let op = self.window_opacity();
 
-        let body = if let Some(tab) = self.tabs.get(self.active_tab) {
+        let body = if self.settings_overlay.is_some() {
+            div().flex_1().into_any_element()
+        } else if let Some(tab) = self.tabs.get(self.active_tab) {
             if tab.zoomed {
                 let single = PaneNode::Leaf(tab.focused_pane);
                 crate::ui::terminal_view::render_pane_node(

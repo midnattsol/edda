@@ -1,6 +1,6 @@
 //! Settings sections for AI & Agents (tieline/MCP) and Keyboard Shortcuts reference.
 
-use gpui::{Context, Div, IntoElement, ParentElement, SharedString, Styled, div, px};
+use gpui::{Context, Div, FontWeight, ParentElement, SharedString, Styled, div, px};
 
 use crate::app::EddaApp;
 use crate::config::ControlScope;
@@ -9,88 +9,106 @@ use crate::theme::Theme;
 use crate::ui::ds::text;
 use crate::ui::format_shortcut;
 
-use super::controls::{row_shell, seg_btn, seg_group, toggle_btn};
+use super::controls::{dropdown_control, dropdown_option, plain_label, row_shell, toggle_btn};
+use super::{SettingsDropdown, SettingsOverlayState};
+
+fn scope_label(scope: ControlScope, is_en: bool) -> &'static str {
+    match (scope, is_en) {
+        (ControlScope::None, _) => "Off",
+        (ControlScope::Shared, true) => "Shared",
+        (ControlScope::Shared, false) => "Compartidos",
+        (ControlScope::All, true) => "All",
+        (ControlScope::All, false) => "Todos",
+    }
+}
 
 pub(super) fn render_agents(
     app: &EddaApp,
+    state: &SettingsOverlayState,
     lang: Language,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> Div {
     let is_en = lang == Language::En;
-    let scope_labels = if is_en {
-        ("Off", "Shared", "All")
-    } else {
-        ("Off", "Compartidos", "Todos")
-    };
+    let scopes = [ControlScope::None, ControlScope::Shared, ControlScope::All];
 
     let read_scope = app.config.control.allow_read;
-    let read_pills = seg_group(t)
-        .child(seg_btn(
-            "settings-read-none",
-            scope_labels.0,
-            read_scope == ControlScope::None,
-            t,
-            cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                this.apply_settings_allow_read(ControlScope::None, cx);
-            }),
-        ))
-        .child(seg_btn(
-            "settings-read-shared",
-            scope_labels.1,
-            read_scope == ControlScope::Shared,
-            t,
-            cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                this.apply_settings_allow_read(ControlScope::Shared, cx);
-            }),
-        ))
-        .child(seg_btn(
-            "settings-read-all",
-            scope_labels.2,
-            read_scope == ControlScope::All,
-            t,
-            cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                this.apply_settings_allow_read(ControlScope::All, cx);
-            }),
-        ))
-        .into_any_element();
+    let read_open = state.open_dropdown == Some(SettingsDropdown::AllowRead);
+    let read_items = if read_open {
+        scopes
+            .into_iter()
+            .enumerate()
+            .map(|(idx, sc)| {
+                let active = read_scope == sc;
+                let weight = if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL };
+                dropdown_option(
+                    ("settings-read-opt", idx),
+                    active,
+                    plain_label(scope_label(sc, is_en), weight, t.fg_hsla()),
+                    t,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.apply_settings_allow_read(sc, cx);
+                        if let Some(st) = this.settings_overlay.as_mut() {
+                            st.open_dropdown = None;
+                        }
+                        cx.notify();
+                    }),
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let read_control = dropdown_control(
+        "settings-read-dropdown",
+        "settings-read-menu",
+        read_open,
+        SettingsDropdown::AllowRead,
+        plain_label(scope_label(read_scope, is_en), FontWeight::MEDIUM, t.fg_hsla()),
+        read_items,
+        t,
+        cx,
+    );
 
     let send_scope = app.config.control.allow_send;
-    let send_pills = seg_group(t)
-        .child(seg_btn(
-            "settings-send-none",
-            scope_labels.0,
-            send_scope == ControlScope::None,
-            t,
-            cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                this.apply_settings_allow_send(ControlScope::None, cx);
-            }),
-        ))
-        .child(seg_btn(
-            "settings-send-shared",
-            scope_labels.1,
-            send_scope == ControlScope::Shared,
-            t,
-            cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                this.apply_settings_allow_send(ControlScope::Shared, cx);
-            }),
-        ))
-        .child(seg_btn(
-            "settings-send-all",
-            scope_labels.2,
-            send_scope == ControlScope::All,
-            t,
-            cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                this.apply_settings_allow_send(ControlScope::All, cx);
-            }),
-        ))
-        .into_any_element();
+    let send_open = state.open_dropdown == Some(SettingsDropdown::AllowSend);
+    let send_items = if send_open {
+        scopes
+            .into_iter()
+            .enumerate()
+            .map(|(idx, sc)| {
+                let active = send_scope == sc;
+                let weight = if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL };
+                dropdown_option(
+                    ("settings-send-opt", idx),
+                    active,
+                    plain_label(scope_label(sc, is_en), weight, t.fg_hsla()),
+                    t,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.apply_settings_allow_send(sc, cx);
+                        if let Some(st) = this.settings_overlay.as_mut() {
+                            st.open_dropdown = None;
+                        }
+                        cx.notify();
+                    }),
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let send_control = dropdown_control(
+        "settings-send-dropdown",
+        "settings-send-menu",
+        send_open,
+        SettingsDropdown::AllowSend,
+        plain_label(scope_label(send_scope, is_en), FontWeight::MEDIUM, t.fg_hsla()),
+        send_items,
+        t,
+        cx,
+    );
 
     div()
         .flex()
@@ -148,7 +166,7 @@ pub(super) fn render_agents(
                 "Permiso de lectura (IA)"
             },
             None,
-            read_pills,
+            read_control,
             false,
             t,
         ))
@@ -159,7 +177,7 @@ pub(super) fn render_agents(
                 "Permiso de escritura (IA)"
             },
             None,
-            send_pills,
+            send_control,
             true,
             t,
         ))

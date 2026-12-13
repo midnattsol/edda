@@ -1,84 +1,166 @@
 //! Settings Terminal section (cursor blink, scrollback, shell integration, session, notifications).
 
-use gpui::{Context, Div, IntoElement, ParentElement, Styled, div};
+use gpui::{Context, Div, FontWeight, ParentElement, Styled, div};
 
 use crate::app::EddaApp;
 use crate::config::CursorBlinkConfig;
 use crate::i18n::Language;
 use crate::theme::Theme;
 
-use super::controls::{row_shell, seg_btn, seg_group, toggle_btn};
+use super::controls::{dropdown_control, dropdown_option, plain_label, row_shell, toggle_btn};
+use super::{SettingsDropdown, SettingsOverlayState};
+
+fn blink_label(mode: CursorBlinkConfig) -> &'static str {
+    match mode {
+        CursorBlinkConfig::Auto => "Auto",
+        CursorBlinkConfig::On => "On",
+        CursorBlinkConfig::Off => "Off",
+    }
+}
+
+fn scrollback_label(lines: usize, is_en: bool) -> String {
+    if lines == 0 {
+        if is_en { "Unlimited" } else { "Ilimitado" }.to_owned()
+    } else {
+        lines.to_string()
+    }
+}
+
+fn notify_label(secs: u64) -> String {
+    if secs == 0 {
+        "Off".to_owned()
+    } else {
+        format!("{secs}s")
+    }
+}
 
 pub(super) fn render_terminal(
     app: &EddaApp,
+    state: &SettingsOverlayState,
     lang: Language,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> Div {
     let is_en = lang == Language::En;
+
     let blink = app.config.terminal.cursor_blink;
-    let blink_pills = seg_group(t)
-        .child(seg_btn(
-            "settings-blink-auto",
-            "Auto",
-            blink == CursorBlinkConfig::Auto,
-            t,
-            cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                this.apply_settings_cursor_blink(CursorBlinkConfig::Auto, cx);
-            }),
-        ))
-        .child(seg_btn(
-            "settings-blink-on",
-            "On",
-            blink == CursorBlinkConfig::On,
-            t,
-            cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                this.apply_settings_cursor_blink(CursorBlinkConfig::On, cx);
-            }),
-        ))
-        .child(seg_btn(
-            "settings-blink-off",
-            "Off",
-            blink == CursorBlinkConfig::Off,
-            t,
-            cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                this.apply_settings_cursor_blink(CursorBlinkConfig::Off, cx);
-            }),
-        ))
-        .into_any_element();
+    let blink_open = state.open_dropdown == Some(SettingsDropdown::CursorBlink);
+    let blink_items = if blink_open {
+        [
+            CursorBlinkConfig::Auto,
+            CursorBlinkConfig::On,
+            CursorBlinkConfig::Off,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(idx, mode)| {
+            let active = blink == mode;
+            let weight = if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL };
+            dropdown_option(
+                ("settings-blink-opt", idx),
+                active,
+                plain_label(blink_label(mode), weight, t.fg_hsla()),
+                t,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.apply_settings_cursor_blink(mode, cx);
+                    if let Some(st) = this.settings_overlay.as_mut() {
+                        st.open_dropdown = None;
+                    }
+                    cx.notify();
+                }),
+            )
+        })
+        .collect()
+    } else {
+        Vec::new()
+    };
+    let blink_control = dropdown_control(
+        "settings-blink-dropdown",
+        "settings-blink-menu",
+        blink_open,
+        SettingsDropdown::CursorBlink,
+        plain_label(blink_label(blink), FontWeight::MEDIUM, t.fg_hsla()),
+        blink_items,
+        t,
+        cx,
+    );
 
     let cur_sb = app.config.terminal.scrollback_lines;
-    let mut sb_pills = seg_group(t);
-    for (lines, lbl) in [(2_000, "2k"), (5_000, "5k"), (10_000, "10k"), (25_000, "25k")] {
-        sb_pills = sb_pills.child(seg_btn(
-            ("settings-sb", lines),
-            lbl,
-            cur_sb == lines,
-            t,
-            cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                this.apply_settings_scrollback(lines, cx);
-            }),
-        ));
-    }
+    let sb_open = state.open_dropdown == Some(SettingsDropdown::Scrollback);
+    let sb_items = if sb_open {
+        [1_000usize, 5_000, 10_000, 25_000, 0]
+            .into_iter()
+            .map(|lines| {
+                let active = cur_sb == lines;
+                let weight = if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL };
+                dropdown_option(
+                    ("settings-sb-opt", lines),
+                    active,
+                    plain_label(scrollback_label(lines, is_en), weight, t.fg_hsla()),
+                    t,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.apply_settings_scrollback(lines, cx);
+                        if let Some(st) = this.settings_overlay.as_mut() {
+                            st.open_dropdown = None;
+                        }
+                        cx.notify();
+                    }),
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let sb_control = dropdown_control(
+        "settings-sb-dropdown",
+        "settings-sb-menu",
+        sb_open,
+        SettingsDropdown::Scrollback,
+        plain_label(scrollback_label(cur_sb, is_en), FontWeight::MEDIUM, t.fg_hsla()),
+        sb_items,
+        t,
+        cx,
+    );
 
     let cur_notify = app.config.terminal.notify_long_command_secs;
-    let mut notify_pills = seg_group(t);
-    for (secs, lbl) in [(0u64, "Off"), (10, "10s"), (30, "30s"), (60, "60s")] {
-        notify_pills = notify_pills.child(seg_btn(
-            ("settings-notify", secs as usize),
-            lbl,
-            cur_notify == secs,
-            t,
-            cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                this.apply_settings_notify_secs(secs, cx);
-            }),
-        ));
-    }
+    let notify_open = state.open_dropdown == Some(SettingsDropdown::NotifyLongCommand);
+    let notify_items = if notify_open {
+        [0u64, 10, 30, 60]
+            .into_iter()
+            .map(|secs| {
+                let active = cur_notify == secs;
+                let weight = if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL };
+                dropdown_option(
+                    ("settings-notify-opt", secs as usize),
+                    active,
+                    plain_label(notify_label(secs), weight, t.fg_hsla()),
+                    t,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.apply_settings_notify_secs(secs, cx);
+                        if let Some(st) = this.settings_overlay.as_mut() {
+                            st.open_dropdown = None;
+                        }
+                        cx.notify();
+                    }),
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let notify_control = dropdown_control(
+        "settings-notify-dropdown",
+        "settings-notify-menu",
+        notify_open,
+        SettingsDropdown::NotifyLongCommand,
+        plain_label(notify_label(cur_notify), FontWeight::MEDIUM, t.fg_hsla()),
+        notify_items,
+        t,
+        cx,
+    );
 
     div()
         .flex()
@@ -90,14 +172,14 @@ pub(super) fn render_terminal(
             } else {
                 "Auto respeta DECSCUSR de shell / Neovim"
             }),
-            blink_pills,
+            blink_control,
             false,
             t,
         ))
         .child(row_shell(
             if is_en { "Scrollback lines" } else { "Líneas de historial" },
             None,
-            sb_pills.into_any_element(),
+            sb_control,
             false,
             t,
         ))
@@ -159,7 +241,7 @@ pub(super) fn render_terminal(
         .child(row_shell(
             if is_en { "Long command notification" } else { "Notificar comandos largos" },
             None,
-            notify_pills.into_any_element(),
+            notify_control,
             true,
             t,
         ))

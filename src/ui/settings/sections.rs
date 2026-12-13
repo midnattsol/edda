@@ -7,7 +7,9 @@ use crate::i18n::Language;
 use crate::theme::{THEMES, Theme};
 use crate::ui::ds::{status_dot, text};
 
-use super::controls::{dropdown_control, dropdown_option, row_shell, seg_btn, seg_group};
+use super::controls::{
+    dropdown_control, dropdown_option, plain_label, row_shell, seg_btn, seg_group,
+};
 use super::{SettingsDropdown, SettingsOverlayState};
 
 fn theme_swatch_label(th: Theme, dot_size: f32, weight: FontWeight, fg: gpui::Hsla) -> gpui::AnyElement {
@@ -26,15 +28,6 @@ fn theme_swatch_label(th: Theme, dot_size: f32, weight: FontWeight, fg: gpui::Hs
                 .text_color(fg)
                 .child(th.label),
         )
-        .into_any_element()
-}
-
-fn plain_label(label: impl Into<SharedString>, weight: FontWeight, fg: gpui::Hsla) -> gpui::AnyElement {
-    div()
-        .text_size(text::base())
-        .font_weight(weight)
-        .text_color(fg)
-        .child(label.into())
         .into_any_element()
 }
 
@@ -78,7 +71,6 @@ pub(super) fn render_appearance(
     let theme_control = dropdown_control(
         "settings-theme-dropdown",
         "settings-theme-menu",
-        220.0,
         theme_open,
         SettingsDropdown::Theme,
         theme_swatch_label(current_theme, 8.0, FontWeight::MEDIUM, t.fg_hsla()),
@@ -120,7 +112,6 @@ pub(super) fn render_appearance(
     let lang_control = dropdown_control(
         "settings-lang-dropdown",
         "settings-lang-menu",
-        156.0,
         lang_open,
         SettingsDropdown::Language,
         plain_label(lang_label(lang), FontWeight::MEDIUM, t.fg_hsla()),
@@ -198,13 +189,7 @@ pub(super) fn render_appearance(
 
     let cur_op = (app.window_opacity() * 100.0).round() as u32;
     let op_open = state.open_dropdown == Some(SettingsDropdown::Opacity);
-    let op_label = |pct: u32| -> String {
-        if pct == 100 {
-            if is_en { "100% (Opaque)".to_owned() } else { "100% (Opaco)".to_owned() }
-        } else {
-            format!("{pct}%")
-        }
-    };
+    let op_label = |pct: u32| format!("{pct}%");
     let op_items = if op_open {
         [100u32, 95, 90, 85, 80, 75, 70]
             .into_iter()
@@ -217,9 +202,9 @@ pub(super) fn render_appearance(
                     active,
                     plain_label(op_label(pct), weight, t.fg_hsla()),
                     t,
-                    cx.listener(move |this, _, _, cx| {
+                    cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        this.apply_settings_opacity(val, cx);
+                        this.apply_settings_opacity(val, window, cx);
                         if let Some(st) = this.settings_overlay.as_mut() {
                             st.open_dropdown = None;
                         }
@@ -234,7 +219,6 @@ pub(super) fn render_appearance(
     let op_control = dropdown_control(
         "settings-op-dropdown",
         "settings-op-menu",
-        156.0,
         op_open,
         SettingsDropdown::Opacity,
         plain_label(op_label(cur_op), FontWeight::MEDIUM, t.fg_hsla()),
