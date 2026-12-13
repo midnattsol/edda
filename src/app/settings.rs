@@ -3,7 +3,10 @@
 
 use gpui::{Context, KeyDownEvent, Window, WindowBackgroundAppearance};
 
-use crate::config::{ControlScope, CursorBlinkConfig, EddaConfig};
+use crate::config::{
+    ControlScope, CursorBlinkConfig, EddaConfig, MAX_LINE_HEIGHT, MAX_WINDOW_OPACITY,
+    MIN_LINE_HEIGHT, MIN_WINDOW_OPACITY,
+};
 use crate::i18n::{Language, set_current_language};
 use crate::theme::THEMES;
 use crate::ui::settings::{SettingsDropdown, SettingsOverlayState};
@@ -12,9 +15,9 @@ use super::EddaApp;
 
 pub(super) fn clamp_window_opacity(opacity: f32) -> f32 {
     if opacity.is_finite() {
-        opacity.clamp(0.2, 1.0)
+        opacity.clamp(MIN_WINDOW_OPACITY, MAX_WINDOW_OPACITY)
     } else {
-        1.0
+        MAX_WINDOW_OPACITY
     }
 }
 
@@ -353,7 +356,8 @@ impl EddaApp {
     ) {
         self.config.font.line_height =
             ((self.config.font.line_height + delta) * 100.0).round() / 100.0;
-        self.config.font.line_height = self.config.font.line_height.clamp(0.9, 2.0);
+        self.config.font.line_height =
+            self.config.font.line_height.clamp(MIN_LINE_HEIGHT, MAX_LINE_HEIGHT);
         self.bump_layout_version();
         self.sync_pane_sizes(window);
         self.config.save();

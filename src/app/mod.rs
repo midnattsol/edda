@@ -31,7 +31,7 @@ use gpui::{
     WindowBackgroundAppearance,
 };
 
-use crate::config::EddaConfig;
+use crate::config::{EddaConfig, MAX_FONT_SIZE, MIN_FONT_SIZE};
 use crate::control::ControlServer;
 use crate::i18n::{Language, strings};
 use crate::llm::{format_for_llm, redact_secrets};
@@ -419,9 +419,17 @@ impl EddaApp {
         let cfg = EddaConfig::load_or_create();
         self.theme_idx = Theme::index_by_name(&cfg.theme);
         self.language = cfg.language;
+        if !cfg.font.family.is_empty() && !self.available_fonts.iter().any(|f| f == &cfg.font.family) {
+            self.available_fonts.push(cfg.font.family.clone());
+            self.available_fonts.sort_by_key(|f| f.to_ascii_lowercase());
+        }
         self.font_family = cfg.font.family.clone().into();
         self.font_size = cfg.font.size;
         let control_enabled = cfg.control.enabled;
+        let effective_sb = cfg.terminal.effective_scrollback_lines();
+        for session in self.panes.values() {
+            session.set_scrollback_lines(effective_sb);
+        }
         let bg = if cfg.window.opacity < 1.0 {
             WindowBackgroundAppearance::Transparent
         } else {
@@ -441,14 +449,14 @@ impl EddaApp {
     }
 
     pub fn adjust_font_size(&mut self, delta_pt: f32, window: &Window, cx: &mut Context<Self>) {
-        let next = (self.font_size + delta_pt).clamp(8.0, 36.0);
+        let next = (self.font_size + delta_pt).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
         if (next - self.font_size).abs() > f32::EPSILON {
             self.set_font_size(next, window, cx);
         }
     }
 
     pub(super) fn set_font_size(&mut self, size: f32, window: &Window, cx: &mut Context<Self>) {
-        self.font_size = size.clamp(8.0, 36.0);
+        self.font_size = size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
         self.update_cell_width(cx);
         self.commit_layout_change(window, cx);
     }

@@ -13,12 +13,16 @@ use crate::workspaces::WorkspaceConfig;
 
 pub use shortcuts::matches_shortcut;
 
+pub const MIN_FONT_SIZE: f32 = 8.0;
+pub const MAX_FONT_SIZE: f32 = 40.0;
+pub const MIN_LINE_HEIGHT: f32 = 0.9;
+pub const MAX_LINE_HEIGHT: f32 = 2.0;
 const MIN_WINDOW_WIDTH: f32 = 480.0;
 const MAX_WINDOW_WIDTH: f32 = 4096.0;
 const MIN_WINDOW_HEIGHT: f32 = 320.0;
 const MAX_WINDOW_HEIGHT: f32 = 2160.0;
-const MIN_WINDOW_OPACITY: f32 = 0.2;
-const MAX_WINDOW_OPACITY: f32 = 1.0;
+pub const MIN_WINDOW_OPACITY: f32 = 0.2;
+pub const MAX_WINDOW_OPACITY: f32 = 1.0;
 const DEFAULT_CURSOR_BLINK_INTERVAL_MS: u64 = 530;
 const MIN_CURSOR_BLINK_INTERVAL_MS: u64 = 150;
 const MAX_CURSOR_BLINK_INTERVAL_MS: u64 = 2_000;
@@ -360,8 +364,8 @@ impl EddaConfig {
 
     pub(crate) fn clamp(&mut self) {
         let (df, dw) = (FontConfig::default(), WindowConfig::default());
-        self.font.size = clamp_finite(self.font.size, 8.0, 40.0, df.size);
-        self.font.line_height = clamp_finite(self.font.line_height, 0.9, 2.0, df.line_height);
+        self.font.size = clamp_finite(self.font.size, MIN_FONT_SIZE, MAX_FONT_SIZE, df.size);
+        self.font.line_height = clamp_finite(self.font.line_height, MIN_LINE_HEIGHT, MAX_LINE_HEIGHT, df.line_height);
         if self.terminal.scrollback_lines != 0 {
             self.terminal.scrollback_lines = self.terminal.scrollback_lines.clamp(100, 100_000);
         }
