@@ -43,6 +43,7 @@ pub struct PtySession {
     pub(super) osc7: Arc<Mutex<Option<Osc7Location>>>,
     pub(super) local_host: Option<String>,
     pub(super) tmux_events: Arc<Mutex<Vec<TmuxEvent>>>,
+    pub(super) has_tmux_events: Arc<AtomicBool>,
     pub(super) virtual_parser: Option<Mutex<(Processor, OscStreamScanner)>>,
     pub(super) wake_tx: async_channel::Sender<()>,
     pub(super) writer: Arc<Mutex<Box<dyn Write + Send>>>,
@@ -73,15 +74,18 @@ impl PtySession {
         Arc::clone(&self.writer)
     }
 
+    pub fn has_pending_tmux_events(&self) -> bool {
+        self.has_tmux_events.load(Ordering::Acquire)
+    }
+
     pub fn drain_tmux_events(&self) -> Vec<TmuxEvent> {
-        let Ok(mut q) = self.tmux_events.lock() else {
+        if !self.has_tmux_events.swap(false, Ordering::AcqRel) {
             return Vec::new();
-        };
-        if q.is_empty() {
-            Vec::new()
-        } else {
-            std::mem::take(&mut *q)
         }
+        self.tmux_events
+            .lock()
+            .map(|mut q| if q.is_empty() { Vec::new() } else { std::mem::take(&mut *q) })
+            .unwrap_or_default()
     }
 
     /// Feeds raw VT output bytes into a virtual `PtySession` (e.g. from `%output` in `tmux -CC`).

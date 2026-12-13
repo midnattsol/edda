@@ -38,6 +38,9 @@ impl EddaApp {
     }
 
     pub(super) fn process_tmux_events(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.panes.values().any(PtySession::has_pending_tmux_events) {
+            return false;
+        }
         let pane_ids: Vec<PaneId> = self.panes.keys().copied().collect();
         let mut any_changed = false;
 

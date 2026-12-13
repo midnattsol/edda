@@ -142,6 +142,7 @@ impl PtySession {
         let osc7 = Arc::new(Mutex::new(None));
         let local_host = crate::platform::local_hostname();
         let tmux_events = Arc::new(Mutex::new(Vec::new()));
+        let has_tmux_events = Arc::new(AtomicBool::new(false));
         let textures = Arc::new(Mutex::new(HashMap::new()));
         let child = Arc::new(Mutex::new(child));
 
@@ -173,6 +174,7 @@ impl PtySession {
         let osc7_bg = Arc::clone(&osc7);
         let local_host_bg = local_host.clone();
         let tmux_bg = Arc::clone(&tmux_events);
+        let has_tmux_bg = Arc::clone(&has_tmux_events);
         let wake_bg = wake_tx.clone();
 
         thread::Builder::new()
@@ -196,6 +198,7 @@ impl PtySession {
                                 if let Ok(mut q) = tmux_bg.lock() {
                                     q.append(&mut parsed_tmux);
                                 }
+                                has_tmux_bg.store(true, Ordering::Release);
                                 let _ = wake_bg.try_send(());
                             }
 
@@ -251,6 +254,7 @@ impl PtySession {
             osc7,
             local_host,
             tmux_events,
+            has_tmux_events,
             virtual_parser: None,
             wake_tx,
             writer,
@@ -289,6 +293,7 @@ impl PtySession {
         let osc7 = Arc::new(Mutex::new(None));
         let local_host = crate::platform::local_hostname();
         let tmux_events = Arc::new(Mutex::new(Vec::new()));
+        let has_tmux_events = Arc::new(AtomicBool::new(false));
         let textures = Arc::new(Mutex::new(HashMap::new()));
 
         let listener = EddaEventListener {
@@ -324,6 +329,7 @@ impl PtySession {
             osc7,
             local_host,
             tmux_events,
+            has_tmux_events,
             virtual_parser: Some(Mutex::new((Processor::default(), OscStreamScanner::default()))),
             wake_tx,
             writer,
