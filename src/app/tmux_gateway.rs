@@ -132,9 +132,12 @@ impl EddaApp {
                                     gw.tmux_pane_to_edda.remove(&tmux_pid);
                                 }
                             }
-                            if self.active_tab >= self.tabs.len() && !self.tabs.is_empty() {
+                            if pos < self.active_tab {
+                                self.active_tab -= 1;
+                            } else if self.active_tab >= self.tabs.len() && !self.tabs.is_empty() {
                                 self.active_tab = self.tabs.len() - 1;
                             }
+                            self.prune_empty_tab_groups();
                             self.bump_layout_version();
                         }
                     }
@@ -349,6 +352,8 @@ impl EddaApp {
             }
             if select_if_new {
                 self.active_tab = insert_at;
+            } else if insert_at <= self.active_tab {
+                self.active_tab += 1;
             }
         }
 

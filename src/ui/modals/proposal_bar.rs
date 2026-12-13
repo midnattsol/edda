@@ -6,7 +6,7 @@ use gpui::{
 };
 
 use crate::app::{EddaApp, PaneProposal};
-use crate::i18n::{current_language, strings};
+use crate::i18n::{Language, strings};
 use crate::pane::PaneId;
 use crate::theme::Theme;
 use crate::ui::ds::{ButtonTone, action_button, radius, shadow, space, text};
@@ -15,10 +15,11 @@ pub fn render_proposal_bar(
     pane_id: PaneId,
     proposal: &PaneProposal,
     mono_font: SharedString,
+    lang: Language,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> impl IntoElement {
-    let s = strings(current_language());
+    let s = strings(lang);
     let amber = t.warning_hsla();
     let who = proposal.agent_name.as_deref().unwrap_or(s.agent_fallback);
     let header_label = match proposal.reason.as_deref().filter(|r| !r.trim().is_empty()) {

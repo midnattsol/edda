@@ -6,7 +6,7 @@ use gpui::{
 };
 
 use crate::app::{EddaApp, TITLEBAR_HEIGHT};
-use crate::i18n::{current_language, strings};
+use crate::i18n::{Language, strings};
 use crate::pane::PaneId;
 use crate::pty::{SearchMatch, TermLine};
 use crate::theme::Theme;
@@ -198,8 +198,13 @@ fn bar_icon_btn(
         .child(glyph)
 }
 
-pub fn render(state: &SearchState, t: Theme, cx: &mut Context<EddaApp>) -> impl IntoElement {
-    let s = strings(current_language());
+pub fn render(
+    state: &SearchState,
+    lang: Language,
+    t: Theme,
+    cx: &mut Context<EddaApp>,
+) -> impl IntoElement {
+    let s = strings(lang);
     let query_empty = state.input.text.is_empty();
     let count_label = if query_empty {
         s.search_type_to_search.to_owned()
@@ -296,10 +301,11 @@ pub fn render(state: &SearchState, t: Theme, cx: &mut Context<EddaApp>) -> impl 
 
 pub fn render_live_filter(
     state: &LiveFilterState,
+    lang: Language,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> impl IntoElement {
-    let s = strings(current_language());
+    let s = strings(lang);
     let query_empty = state.input.text.trim().is_empty();
     let count_label = if query_empty {
         if state.use_regex {

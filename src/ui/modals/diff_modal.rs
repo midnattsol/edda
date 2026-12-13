@@ -6,7 +6,7 @@ use gpui::{
 };
 
 use crate::app::{DIFF_MODAL_VISIBLE_ROWS, DiffModalState, DiffRow, EddaApp};
-use crate::i18n::{current_language, strings};
+use crate::i18n::{Language, strings};
 use crate::theme::Theme;
 use crate::ui::ds::{
     ButtonTone, backdrop, compact_button, modal_backdrop, modal_shell, radius, shadow, space, text,
@@ -15,10 +15,11 @@ use crate::ui::ds::{
 pub fn render_diff_modal(
     diff: &DiffModalState,
     mono_font: SharedString,
+    lang: Language,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> impl IntoElement {
-    let s = strings(current_language());
+    let s = strings(lang);
     let green = t.success_hsla();
     let red = t.error_hsla();
 

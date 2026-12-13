@@ -34,7 +34,7 @@ impl EddaApp {
             self.ssh_overlay = None;
         } else {
             self.close_overlays(cx);
-            self.ssh_overlay = Some(SshOverlayState::load(&self.recent_ssh_hosts));
+            self.ssh_overlay = Some(SshOverlayState::load(&self.recent_ssh_hosts, self.language()));
         }
         cx.notify();
     }
@@ -211,7 +211,8 @@ impl EddaApp {
         } else {
             self.close_overlays(cx);
             let snippets = self.config.load_all_snippets();
-            self.palette = Some(if snippets_only { PaletteState::new_snippets_only(&snippets) } else { PaletteState::new_with_snippets(&self.config.keybindings, &snippets) });
+            let lang = self.language();
+            self.palette = Some(if snippets_only { PaletteState::new_snippets_only(&snippets, lang) } else { PaletteState::new_with_snippets(&self.config.keybindings, lang, &snippets) });
         }
         cx.notify();
     }

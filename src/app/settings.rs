@@ -7,7 +7,7 @@ use crate::config::{
     ControlScope, CursorBlinkConfig, EddaConfig, MAX_LINE_HEIGHT, MAX_WINDOW_OPACITY,
     MIN_LINE_HEIGHT, MIN_WINDOW_OPACITY,
 };
-use crate::i18n::{Language, set_current_language};
+use crate::i18n::Language;
 use crate::theme::THEMES;
 use crate::ui::settings::{
     CONTROL_SCOPE_OPTIONS, CURSOR_BLINK_OPTIONS, NOTIFY_SECS_OPTIONS, OPACITY_STOPS,
@@ -75,13 +75,8 @@ impl EddaApp {
             self.language = lang;
             self.config.language = lang;
             self.config.save();
-            self.sync_ui_language();
             cx.notify();
         }
-    }
-
-    pub(crate) fn sync_ui_language(&self) {
-        set_current_language(self.language);
     }
 
     pub(crate) fn has_active_overlay(&self) -> bool {

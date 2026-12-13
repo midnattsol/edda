@@ -16,7 +16,6 @@ use super::{EddaApp, TITLEBAR_DRAG_SLOP};
 
 impl Render for EddaApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync_ui_language();
         self.prune_exited_panes(window, cx);
         if self.has_active_overlay() {
             self.hovered_link = None;
@@ -210,8 +209,9 @@ impl Render for EddaApp {
                     .child(body),
             );
 
+        let lang = self.language();
         if let Some(search) = &self.search {
-            root = root.child(crate::ui::search_bar::render(search, t, cx));
+            root = root.child(crate::ui::search_bar::render(search, lang, t, cx));
         }
 
         if self.mission_control.is_none()
@@ -222,13 +222,14 @@ impl Render for EddaApp {
                 active_id,
                 proposal,
                 self.font_family.clone(),
+                lang,
                 t,
                 cx,
             ));
         }
 
         if let Some(filter) = &self.live_filter {
-            root = root.child(crate::ui::search_bar::render_live_filter(filter, t, cx));
+            root = root.child(crate::ui::search_bar::render_live_filter(filter, lang, t, cx));
         }
 
         if let Some(palette) = &self.palette {
@@ -244,7 +245,7 @@ impl Render for EddaApp {
         }
 
         if let Some(diff) = &self.diff_modal {
-            root = root.child(render_diff_modal(diff, self.font_family.clone(), t, cx));
+            root = root.child(render_diff_modal(diff, self.font_family.clone(), lang, t, cx));
         }
 
         if let Some(mc) = &self.mission_control {
@@ -263,7 +264,7 @@ impl Render for EddaApp {
         }
 
         if let Some(ssh) = &self.ssh_overlay {
-            root = root.child(render_ssh_overlay(ssh, t, cx));
+            root = root.child(render_ssh_overlay(ssh, lang, t, cx));
         }
 
         if let Some((msg, _)) = &self.toast {

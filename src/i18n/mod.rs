@@ -3,8 +3,6 @@
 mod en;
 mod es;
 
-use std::sync::atomic::{AtomicU8, Ordering};
-
 use serde::{Deserialize, Serialize};
 
 pub use en::EN;
@@ -40,19 +38,6 @@ impl Language {
             Self::Es => Self::En,
             Self::En => Self::Es,
         }
-    }
-}
-
-static CURRENT_LANGUAGE: AtomicU8 = AtomicU8::new(0);
-
-pub fn set_current_language(lang: Language) {
-    CURRENT_LANGUAGE.store(if lang == Language::En { 1 } else { 0 }, Ordering::Relaxed);
-}
-
-pub fn current_language() -> Language {
-    match CURRENT_LANGUAGE.load(Ordering::Relaxed) {
-        1 => Language::En,
-        _ => Language::Es,
     }
 }
 
@@ -191,10 +176,5 @@ mod tests {
             "Esperando contraseña"
         );
         assert_eq!(translate_input_hint("Custom prompt", Language::En), "Custom prompt");
-
-        set_current_language(Language::En);
-        assert_eq!(current_language(), Language::En);
-        set_current_language(Language::Es);
-        assert_eq!(current_language(), Language::Es);
     }
 }

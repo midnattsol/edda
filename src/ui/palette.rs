@@ -7,7 +7,7 @@ use gpui::{
 
 use crate::app::{EddaApp, TITLEBAR_HEIGHT};
 use crate::config::{KeybindingsConfig, SnippetConfig};
-use crate::i18n::{Language, current_language, strings};
+use crate::i18n::{Language, strings};
 use crate::pane::SplitAxis;
 use crate::theme::{THEMES, Theme};
 use crate::ui::ds::{backdrop, modal_backdrop, modal_shell, shadow, space, text};
@@ -91,15 +91,15 @@ impl PaletteEntry {
 impl PaletteState {
     #[cfg(test)]
     pub fn new(kb: &KeybindingsConfig) -> Self {
-        Self::new_for_lang_with_snippets(kb, current_language(), &[])
+        Self::new_for_lang_with_snippets(kb, Language::default(), &[])
     }
 
-    pub fn new_with_snippets(kb: &KeybindingsConfig, snippets: &[SnippetConfig]) -> Self {
-        Self::new_for_lang_with_snippets(kb, current_language(), snippets)
+    pub fn new_with_snippets(kb: &KeybindingsConfig, lang: Language, snippets: &[SnippetConfig]) -> Self {
+        Self::new_for_lang_with_snippets(kb, lang, snippets)
     }
 
-    pub fn new_snippets_only(snippets: &[SnippetConfig]) -> Self {
-        let paste_lbl = if current_language() == Language::En { "paste" } else { "pegar" };
+    pub fn new_snippets_only(snippets: &[SnippetConfig], lang: Language) -> Self {
+        let paste_lbl = if lang == Language::En { "paste" } else { "pegar" };
         let entries: Vec<PaletteEntry> = snippets.iter().filter(|s| !s.name.trim().is_empty() && !s.text.is_empty()).map(|snip| {
             let label = match snip.category.as_deref() { Some(cat) => format!("{cat} · {}", snip.name), None => snip.name.clone() };
             let mut e = PaletteEntry::new(label, if snip.run { "↵" } else { paste_lbl }, PaletteAction::RunSnippet(snip.clone()));

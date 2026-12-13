@@ -197,7 +197,6 @@ impl EddaApp {
             titlebar_drag_origin: None,
         };
 
-        app.sync_ui_language();
         if app.config.control.enabled {
             app.start_control_server(cx);
         }
@@ -437,7 +436,6 @@ impl EddaApp {
             session.set_scrollback_lines(effective_sb);
         }
         self.config = cfg;
-        self.sync_ui_language();
         window.set_background_appearance(self.window_background_appearance());
         if control_enabled {
             self.start_control_server(cx);

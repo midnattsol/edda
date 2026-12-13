@@ -18,7 +18,7 @@ use gpui::{
 };
 
 use crate::app::EddaApp;
-use crate::i18n::{current_language, strings};
+use crate::i18n::{Language, strings};
 use crate::theme::Theme;
 use crate::ui::ds::{backdrop, modal_backdrop, modal_shell, shadow, space, text};
 use crate::ui::scroll_delta_steps;
@@ -44,8 +44,8 @@ pub struct SshOverlayState {
 }
 
 impl SshOverlayState {
-    pub fn load(recent: &[String]) -> Self {
-        let hosts = discover_ssh_hosts(recent);
+    pub fn load(recent: &[String], lang: Language) -> Self {
+        let hosts = discover_ssh_hosts(recent, lang);
         let filtered: Vec<usize> = (0..hosts.len()).collect();
         Self {
             input: TextInput::default(),
@@ -157,8 +157,8 @@ pub fn build_ssh_command(target: &str, auto_tmux: bool) -> (String, Vec<String>)
     ("ssh".to_owned(), args)
 }
 
-fn discover_ssh_hosts(recent: &[String]) -> Vec<SshHostEntry> {
-    let s = strings(current_language());
+fn discover_ssh_hosts(recent: &[String], lang: Language) -> Vec<SshHostEntry> {
+    let s = strings(lang);
     let mut out = Vec::new();
     let mut seen = HashSet::new();
 
@@ -291,10 +291,11 @@ pub fn parse_known_hosts(content: &str) -> Vec<String> {
 
 pub fn render_ssh_overlay(
     state: &SshOverlayState,
+    lang: Language,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> impl IntoElement {
-    let s = strings(current_language());
+    let s = strings(lang);
     let green = t.success_hsla();
 
     let tmux_toggle = div()
