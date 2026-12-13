@@ -19,7 +19,6 @@ use kitty::{JoypadState, KittyRenderer, PlacementRect, parse_input_bytes};
 #[cfg(unix)]
 struct RawTermGuard {
     orig: libc::termios,
-    orig_flags: libc::c_int,
 }
 
 #[cfg(unix)]
@@ -35,13 +34,13 @@ impl RawTermGuard {
             if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw) != 0 {
                 return Err(io::Error::last_os_error());
             }
-            let orig_flags = libc::fcntl(libc::STDIN_FILENO, libc::F_GETFL);
-            libc::fcntl(libc::STDIN_FILENO, libc::F_SETFL, orig_flags | libc::O_NONBLOCK);
+            // Note: never set O_NONBLOCK on STDIN_FILENO because stdin/stdout share the same PTY
+            // open file description — setting O_NONBLOCK on stdin makes stdout return EAGAIN mid-frame.
             // Alt-screen + hide cursor + Kitty Keyboard Protocol (disambiguate + report press/repeat/release + report all)
             let mut out = io::stdout().lock();
             let _ = out.write_all(b"\x1b[?1049h\x1b[?25l\x1b[>11u\x1b[2J\x1b[H");
             let _ = out.flush();
-            Ok(Self { orig, orig_flags })
+            Ok(Self { orig })
         }
     }
 }
@@ -50,7 +49,6 @@ impl RawTermGuard {
 impl Drop for RawTermGuard {
     fn drop(&mut self) {
         unsafe {
-            libc::fcntl(libc::STDIN_FILENO, libc::F_SETFL, self.orig_flags);
             libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.orig);
         }
         let mut out = io::stdout().lock();
@@ -78,8 +76,27 @@ fn term_cells() -> (u16, u16) {
 fn poll_stdin(pad: &mut JoypadState) {
     let mut buf = [0u8; 512];
     loop {
+        let mut pfd = libc::pollfd {
+            fd: libc::STDIN_FILENO,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if ready <= 0 {
+            break;
+        }
+        if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+            pad.quit = true;
+            break;
+        }
+        if (pfd.revents & libc::POLLIN) == 0 {
+            break;
+        }
         let n = unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr().cast(), buf.len()) };
         if n <= 0 {
+            if n == 0 {
+                pad.quit = true;
+            }
             break;
         }
         parse_input_bytes(&buf[..n as usize], pad);
@@ -198,17 +215,19 @@ fn main() {
             };
 
             if let Some(runner) = libretro_runner.as_mut() {
-                if let Some((w, h, rgb)) = runner.step(&pad) {
-                    let _ = renderer.present_rgb24(&rgb, w, h, rect);
+                if let Some((w, h, rgb)) = runner.step(&pad)
+                    && renderer.present_rgb24(&rgb, w, h, rect).is_err()
+                {
+                    break;
                 }
             } else {
                 demo_game.tick(&pad);
-                let _ = renderer.present_rgb24(
-                    &demo_game.rgb,
-                    demo::W as u32,
-                    demo::H as u32,
-                    rect,
-                );
+                if renderer
+                    .present_rgb24(&demo_game.rgb, demo::W as u32, demo::H as u32, rect)
+                    .is_err()
+                {
+                    break;
+                }
             }
 
             let elapsed = tick_start.elapsed();

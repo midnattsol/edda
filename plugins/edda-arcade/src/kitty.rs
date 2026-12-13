@@ -216,12 +216,8 @@ impl KittyRenderer {
     ) -> io::Result<()> {
         encode_base64_into(rgb, &mut self.b64_buf);
         self.out_buf.clear();
-        // Synchronized update (DEC 2026) + move cursor to placement origin
-        let _ = write!(
-            self.out_buf,
-            "\x1b[?2026h\x1b[{};{}H",
-            rect.top_row, rect.left_col
-        );
+        // Move cursor to placement origin (Kitty `a=T,i=1,p=1` swaps the image atomically on `m=0`).
+        let _ = write!(self.out_buf, "\x1b[{};{}H", rect.top_row, rect.left_col);
 
         const CHUNK: usize = 4096;
         let total = self.b64_buf.len();
@@ -244,7 +240,6 @@ impl KittyRenderer {
             self.out_buf.extend_from_slice(b"\x1b\\");
             offset = end;
         }
-        self.out_buf.extend_from_slice(b"\x1b[?2026l");
 
         let mut stdout = io::stdout().lock();
         stdout.write_all(&self.out_buf)?;

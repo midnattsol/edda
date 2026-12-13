@@ -251,3 +251,75 @@ use super::*;
             None
         );
     }
+
+    #[test]
+    fn kitty_chunked_rgb24_frame_updates_and_retires_texture() {
+        let (tx, _rx) = async_channel::bounded(16);
+        let session = PtySession::spawn_virtual(
+            "arcade".to_owned(),
+            80,
+            24,
+            8,
+            16,
+            100,
+            Box::new(std::io::sink()),
+            tx,
+        );
+        // Enter alt-screen and transmit a chunked 64x40 RGB24 frame (`edda-arcade` format).
+        session.feed_output(b"\x1b[?1049h\x1b[?25l\x1b[>11u\x1b[2J\x1b[H");
+        let build_frame = |fill: u8| -> Vec<u8> {
+            const B64: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let rgb = vec![fill; 64 * 40 * 3];
+            let mut b64 = Vec::with_capacity((rgb.len() / 3) * 4);
+            for c in rgb.as_chunks::<3>().0 {
+                let n = (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2]);
+                b64.push(B64[((n >> 18) & 63) as usize]);
+                b64.push(B64[((n >> 12) & 63) as usize]);
+                b64.push(B64[((n >> 6) & 63) as usize]);
+                b64.push(B64[(n & 63) as usize]);
+            }
+            let mut out = b"\x1b[2;2H".to_vec();
+            let mut off = 0;
+            let mut first = true;
+            while off < b64.len() {
+                let end = (off + 4096).min(b64.len());
+                let more = u8::from(end < b64.len());
+                if first {
+                    out.extend_from_slice(
+                        format!("\x1b_Ga=T,f=24,s=64,v=40,c=78,r=22,C=1,i=1,p=1,q=2,m={more};")
+                            .as_bytes(),
+                    );
+                    first = false;
+                } else {
+                    out.extend_from_slice(format!("\x1b_Gm={more},q=2;").as_bytes());
+                }
+                out.extend_from_slice(&b64[off..end]);
+                out.extend_from_slice(b"\x1b\\");
+                off = end;
+            }
+            out
+        };
+
+        session.feed_output(&build_frame(42));
+        let snap1 = session.snapshot();
+        assert_eq!(snap1.images.len(), 1, "chunked RGB24 Kitty frame must appear in snapshot");
+        assert_eq!(snap1.images[0].col, 1);
+        assert_eq!(snap1.images[0].vis_row, 1.0);
+        assert_eq!(snap1.images[0].cols, 78.0);
+        assert_eq!(snap1.images[0].rows, 22.0);
+        let id1 = snap1.images[0].image.id;
+
+        // Second frame replaces i=1 in place; snap1 still holds id1 so retirement waits.
+        session.feed_output(&build_frame(180));
+        let snap2 = session.snapshot();
+        assert_eq!(snap2.images.len(), 1);
+        assert_ne!(snap2.images[0].image.id, id1);
+        assert!(session.drain_retired_textures().is_empty());
+
+        // Dropping snap1 frees the last external reference so VRAM cleanup drains id1.
+        drop(snap1);
+        let retired = session.drain_retired_textures();
+        assert_eq!(retired.len(), 1);
+        assert_eq!(retired[0].id, id1);
+    }
