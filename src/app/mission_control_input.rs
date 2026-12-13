@@ -3,7 +3,7 @@
 use gpui::{Context, KeyDownEvent, Window};
 
 use crate::config::matches_shortcut;
-use crate::keys::{KittyKeyboardFlags, key_event_to_bytes_with_kitty};
+use crate::keys::{KittyKeyboardFlags, key_event_to_bytes_for_mode};
 use crate::pty::PtySession;
 use crate::ui::mission_control::{
     StatusFilter, adaptive_grid_cols, collect_mission_cards_with_counts, next_grant_scope,
@@ -57,11 +57,11 @@ impl EddaApp {
                 self.paste_redacted(pane_id, cx);
                 return true;
             }
-            let kitty_flags = self
+            let (kitty_flags, app_cursor) = self
                 .panes
                 .get(&pane_id)
-                .map_or(KittyKeyboardFlags::NONE, PtySession::kitty_keyboard_flags);
-            if let Some(bytes) = key_event_to_bytes_with_kitty(event, kitty_flags) {
+                .map_or((KittyKeyboardFlags::NONE, false), |p| (p.kitty_keyboard_flags(), p.app_cursor_mode()));
+            if let Some(bytes) = key_event_to_bytes_for_mode(event, kitty_flags, app_cursor) {
                 if self.panes.get(&pane_id).is_some_and(PtySession::is_exited) {
                     if let Some(mc) = self.mission_control.as_mut() {
                         mc.exit_live();

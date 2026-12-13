@@ -29,6 +29,12 @@ impl PtySession {
             .is_ok_and(|g| g.mode().contains(Mode::ALT_SCREEN))
     }
 
+    pub fn app_cursor_mode(&self) -> bool {
+        self.term
+            .try_lock()
+            .is_ok_and(|g| g.mode().contains(Mode::APP_CURSOR))
+    }
+
     /// Returns the active Kitty Keyboard Protocol progressive-enhancement flags for this pane.
     pub fn kitty_keyboard_flags(&self) -> crate::keys::KittyKeyboardFlags {
         let Ok(guard) = self.term.try_lock() else {

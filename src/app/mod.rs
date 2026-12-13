@@ -49,6 +49,7 @@ use crate::ui::terminal_view::TerminalRenderCaches;
 use crate::ui::text_input::TextInput;
 
 pub use agent_tools::{AgentAuditEntry, SendTarget};
+pub(crate) use hover::is_primary_cmd_modifier;
 pub use crate::theme::{TAB_GROUP_COLOR_COUNT, group_color, tab_group_color};
 pub use state::{
     BroadcastMode, ClosedTabRecord, DIFF_MODAL_VISIBLE_ROWS, DiffModalState, DiffRow, HoveredLink,

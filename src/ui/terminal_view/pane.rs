@@ -180,8 +180,8 @@ pub(super) fn render_terminal_pane(
                     return;
                 }
                 if let Some((row, col)) = this.point_to_cell_click(pane_id, event.position) {
-                    // Ctrl + Left-click opens URL / OSC 8 hyperlink / file:line(:col) in $EDITOR
-                    if event.modifiers.control
+                    // Cmd+Click (macOS) / Ctrl+Click (Linux & Windows) opens URL / file:line in $EDITOR
+                    if crate::app::is_primary_cmd_modifier(&event.modifiers)
                         && let Some(link) = this
                             .panes
                             .get(&pane_id)
@@ -268,7 +268,7 @@ pub(super) fn render_terminal_pane(
             if delta_lines == 0 {
                 return;
             }
-            if event.modifiers.control && !event.modifiers.alt && !event.modifiers.platform {
+            if crate::app::is_primary_cmd_modifier(&event.modifiers) {
                 let step = if delta_lines > 0 { 1.0 } else { -1.0 };
                 this.adjust_font_size(step, window, cx);
                 return;
@@ -310,7 +310,12 @@ pub(super) fn render_terminal_pane(
                     return;
                 }
                 if session.alt_screen_active() {
-                    let seq: &[u8] = if delta_lines > 0 { b"\x1b[A" } else { b"\x1b[B" };
+                    let seq: &[u8] = match (session.app_cursor_mode(), delta_lines > 0) {
+                        (true, true) => b"\x1bOA",
+                        (true, false) => b"\x1bOB",
+                        (false, true) => b"\x1b[A",
+                        (false, false) => b"\x1b[B",
+                    };
                     let steps = delta_lines.unsigned_abs().clamp(1, 5);
                     for _ in 0..steps {
                         session.write_input(seq);

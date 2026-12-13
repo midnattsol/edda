@@ -163,7 +163,7 @@ impl Render for EddaApp {
                         cx.notify();
                     }
                 }
-                this.update_hovered_link(event.position, event.modifiers.control, cx);
+                this.update_hovered_link(event.position, super::is_primary_cmd_modifier(&event.modifiers), cx);
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -171,7 +171,7 @@ impl Render for EddaApp {
                     this.finish_tui_mouse_up(event);
                     this.titlebar_drag_origin = None;
                     this.split_drag = None;
-                    this.scrollbar_drag = None;
+                    let sb_ended = this.scrollbar_drag.take().is_some();
                     if let Some(sel) = this.selection.as_mut()
                         && sel.dragging
                     {
@@ -181,6 +181,8 @@ impl Render for EddaApp {
                         } else {
                             this.selection = None;
                         }
+                        cx.notify();
+                    } else if sb_ended {
                         cx.notify();
                     }
                 }),

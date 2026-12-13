@@ -11,6 +11,16 @@ use crate::pty::{DetectedLink, PtySession, TermCursorShape, TermSnapshot};
 
 use super::{EddaApp, HoveredLink};
 
+/// Returns `true` when the platform's primary action modifier is held (`Cmd` on macOS, `Ctrl` on Linux/Windows).
+#[inline]
+pub(crate) fn is_primary_cmd_modifier(m: &gpui::Modifiers) -> bool {
+    if cfg!(target_os = "macos") {
+        m.platform && !m.control && !m.alt
+    } else {
+        m.control && !m.alt && !m.platform
+    }
+}
+
 pub(super) fn should_blink_cursor(snap: Option<&TermSnapshot>, cfg: CursorBlinkConfig) -> bool {
     snap.is_some_and(|s| {
         s.cursor_visible

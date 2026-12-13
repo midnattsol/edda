@@ -32,16 +32,27 @@ pub fn key_event_to_bytes(event: &KeyDownEvent) -> Option<Vec<u8>> {
 }
 
 /// Converts a GPUI [`KeyDownEvent`] into VT/ANSI or Kitty Keyboard Protocol (`CSI u`) bytes.
+#[allow(dead_code)]
 pub fn key_event_to_bytes_with_kitty(
     event: &KeyDownEvent,
     flags: KittyKeyboardFlags,
 ) -> Option<Vec<u8>> {
+    key_event_to_bytes_for_mode(event, flags, false)
+}
+
+/// Converts a GPUI [`KeyDownEvent`] into VT/ANSI or Kitty (`CSI u`) bytes, honoring `DECCKM`
+/// (`Mode::APP_CURSOR`) so unmodified cursor keys emit SS3 (`\x1bOA`–`\x1bOD`) when enabled.
+pub fn key_event_to_bytes_for_mode(
+    event: &KeyDownEvent,
+    flags: KittyKeyboardFlags,
+    app_cursor: bool,
+) -> Option<Vec<u8>> {
     if !flags.is_empty()
-        && let Some(seq) = encode_kitty_key(event, flags)
+        && let Some(seq) = encode_kitty_key(event, flags, app_cursor)
     {
         return Some(seq);
     }
-    encode_legacy_key(event)
+    encode_legacy_key(event, app_cursor)
 }
 
 fn kitty_modifier_param(shift: bool, alt: bool, ctrl: bool, platform: bool) -> u8 {
@@ -81,7 +92,11 @@ fn format_csi_u(
     out.into_bytes()
 }
 
-fn encode_kitty_key(event: &KeyDownEvent, flags: KittyKeyboardFlags) -> Option<Vec<u8>> {
+fn encode_kitty_key(
+    event: &KeyDownEvent,
+    flags: KittyKeyboardFlags,
+    app_cursor: bool,
+) -> Option<Vec<u8>> {
     let ks = &event.keystroke;
     let shift = ks.modifiers.shift;
     let alt = ks.modifiers.alt;
@@ -129,7 +144,12 @@ fn encode_kitty_key(event: &KeyDownEvent, flags: KittyKeyboardFlags) -> Option<V
             out.push(final_byte as char);
             return Some(out.into_bytes());
         }
-        return Some(vec![0x1b, b'[', final_byte]);
+        let prefix = if app_cursor && matches!(final_byte, b'A' | b'B' | b'C' | b'D') {
+            b'O'
+        } else {
+            b'['
+        };
+        return Some(vec![0x1b, prefix, final_byte]);
     }
 
     let tilde_code: Option<u8> = match ks.key.as_str() {
@@ -191,13 +211,15 @@ fn encode_kitty_key(event: &KeyDownEvent, flags: KittyKeyboardFlags) -> Option<V
 
     if let Some(cp) = base_cp {
         let has_non_shift_mod = ctrl || alt || platform;
-        // Preserve AltGr composed characters (Ctrl+Alt producing non-ASCII/shifted symbol like '@')
-        // unless report_all is explicitly requested.
-        let is_altgr_char = ctrl
-            && alt
+        // Preserve composed Option/AltGr characters (e.g. Option+2 -> '@' on macOS Spanish,
+        // or Ctrl+Alt -> '@' on Windows/Linux) unless report_all is explicitly requested.
+        let is_altgr_char = alt
+            && !platform
             && !report_all
             && ks.key_char.as_deref().is_some_and(|t| {
-                !t.is_empty() && t.chars().all(|c| !c.is_control()) && t != ks.key
+                !t.is_empty()
+                    && t.chars().all(|c| !c.is_control())
+                    && !t.eq_ignore_ascii_case(&ks.key)
             });
 
         if !is_altgr_char && (report_all || (disambiguate && has_non_shift_mod)) {
@@ -215,7 +237,7 @@ fn encode_kitty_key(event: &KeyDownEvent, flags: KittyKeyboardFlags) -> Option<V
     None
 }
 
-fn encode_legacy_key(event: &KeyDownEvent) -> Option<Vec<u8>> {
+fn encode_legacy_key(event: &KeyDownEvent, app_cursor: bool) -> Option<Vec<u8>> {
     let ks = &event.keystroke;
     let ctrl = ks.modifiers.control;
     let alt = ks.modifiers.alt;
@@ -256,28 +278,28 @@ fn encode_legacy_key(event: &KeyDownEvent) -> Option<Vec<u8>> {
         }
         "tab" => return Some(if shift { b"\x1b[Z".to_vec() } else { vec![b'\t'] }),
         "escape" => return Some(vec![0x1b]),
-        "up" => return Some(csi_cursor(b'A', shift, alt, ctrl)),
-        "down" => return Some(csi_cursor(b'B', shift, alt, ctrl)),
-        "right" => return Some(csi_cursor(b'C', shift, alt, ctrl)),
-        "left" => return Some(csi_cursor(b'D', shift, alt, ctrl)),
-        "home" => return Some(csi_cursor(b'H', shift, alt, ctrl)),
-        "end" => return Some(csi_cursor(b'F', shift, alt, ctrl)),
-        "insert" => return Some(csi_tilde(b'2', shift, alt, ctrl)),
-        "delete" => return Some(csi_tilde(b'3', shift, alt, ctrl)),
-        "pageup" => return Some(csi_tilde(b'5', shift, alt, ctrl)),
-        "pagedown" => return Some(csi_tilde(b'6', shift, alt, ctrl)),
-        "f1" => return Some(b"\x1bOP".to_vec()),
-        "f2" => return Some(b"\x1bOQ".to_vec()),
-        "f3" => return Some(b"\x1bOR".to_vec()),
-        "f4" => return Some(b"\x1bOS".to_vec()),
-        "f5" => return Some(b"\x1b[15~".to_vec()),
-        "f6" => return Some(b"\x1b[17~".to_vec()),
-        "f7" => return Some(b"\x1b[18~".to_vec()),
-        "f8" => return Some(b"\x1b[19~".to_vec()),
-        "f9" => return Some(b"\x1b[20~".to_vec()),
-        "f10" => return Some(b"\x1b[21~".to_vec()),
-        "f11" => return Some(b"\x1b[23~".to_vec()),
-        "f12" => return Some(b"\x1b[24~".to_vec()),
+        "up" => return Some(csi_cursor(b'A', shift, alt, ctrl, app_cursor)),
+        "down" => return Some(csi_cursor(b'B', shift, alt, ctrl, app_cursor)),
+        "right" => return Some(csi_cursor(b'C', shift, alt, ctrl, app_cursor)),
+        "left" => return Some(csi_cursor(b'D', shift, alt, ctrl, app_cursor)),
+        "home" => return Some(csi_cursor(b'H', shift, alt, ctrl, false)),
+        "end" => return Some(csi_cursor(b'F', shift, alt, ctrl, false)),
+        "insert" => return Some(csi_tilde("2", shift, alt, ctrl)),
+        "delete" => return Some(csi_tilde("3", shift, alt, ctrl)),
+        "pageup" => return Some(csi_tilde("5", shift, alt, ctrl)),
+        "pagedown" => return Some(csi_tilde("6", shift, alt, ctrl)),
+        "f1" => return Some(csi_ss3(b'P', shift, alt, ctrl)),
+        "f2" => return Some(csi_ss3(b'Q', shift, alt, ctrl)),
+        "f3" => return Some(csi_ss3(b'R', shift, alt, ctrl)),
+        "f4" => return Some(csi_ss3(b'S', shift, alt, ctrl)),
+        "f5" => return Some(csi_tilde("15", shift, alt, ctrl)),
+        "f6" => return Some(csi_tilde("17", shift, alt, ctrl)),
+        "f7" => return Some(csi_tilde("18", shift, alt, ctrl)),
+        "f8" => return Some(csi_tilde("19", shift, alt, ctrl)),
+        "f9" => return Some(csi_tilde("20", shift, alt, ctrl)),
+        "f10" => return Some(csi_tilde("21", shift, alt, ctrl)),
+        "f11" => return Some(csi_tilde("23", shift, alt, ctrl)),
+        "f12" => return Some(csi_tilde("24", shift, alt, ctrl)),
         _ => {}
     }
 
@@ -286,7 +308,15 @@ fn encode_legacy_key(event: &KeyDownEvent) -> Option<Vec<u8>> {
         && !text.chars().any(char::is_control)
         && !platform
     {
-        if !ctrl && alt && text.len() == 1 && text.is_ascii() {
+        // Only send ESC-prefixed Meta key (e.g. Alt+b, Alt+f) when the OS did NOT compose a
+        // different character (preserves macOS Option+2 -> '@', Option+1 -> '|', AltGr symbols).
+        let is_meta_key = !ctrl
+            && alt
+            && !event.prefer_character_input
+            && text.len() == 1
+            && text.is_ascii()
+            && text.eq_ignore_ascii_case(&ks.key);
+        if is_meta_key {
             let mut out = Vec::with_capacity(2);
             out.push(0x1b);
             out.extend_from_slice(text.as_bytes());
@@ -300,21 +330,30 @@ fn encode_legacy_key(event: &KeyDownEvent) -> Option<Vec<u8>> {
     None
 }
 
-fn csi_cursor(final_byte: u8, shift: bool, alt: bool, ctrl: bool) -> Vec<u8> {
+fn csi_cursor(final_byte: u8, shift: bool, alt: bool, ctrl: bool, app_cursor: bool) -> Vec<u8> {
     let modifier = 1 + u8::from(shift) + (u8::from(alt) << 1) + (u8::from(ctrl) << 2);
     if modifier == 1 {
-        vec![0x1b, b'[', final_byte]
+        vec![0x1b, if app_cursor { b'O' } else { b'[' }, final_byte]
     } else {
         vec![0x1b, b'[', b'1', b';', b'0' + modifier, final_byte]
     }
 }
 
-fn csi_tilde(code: u8, shift: bool, alt: bool, ctrl: bool) -> Vec<u8> {
+fn csi_ss3(final_byte: u8, shift: bool, alt: bool, ctrl: bool) -> Vec<u8> {
     let modifier = 1 + u8::from(shift) + (u8::from(alt) << 1) + (u8::from(ctrl) << 2);
     if modifier == 1 {
-        vec![0x1b, b'[', code, b'~']
+        vec![0x1b, b'O', final_byte]
     } else {
-        vec![0x1b, b'[', code, b';', b'0' + modifier, b'~']
+        vec![0x1b, b'[', b'1', b';', b'0' + modifier, final_byte]
+    }
+}
+
+fn csi_tilde(code: &str, shift: bool, alt: bool, ctrl: bool) -> Vec<u8> {
+    let modifier = 1 + u8::from(shift) + (u8::from(alt) << 1) + (u8::from(ctrl) << 2);
+    if modifier == 1 {
+        format!("\x1b[{code}~").into_bytes()
+    } else {
+        format!("\x1b[{code};{modifier}~").into_bytes()
     }
 }
 
@@ -387,6 +426,27 @@ mod tests {
             key_event_to_bytes(&mk("up", None, Modifiers::default())),
             Some(b"\x1b[A".to_vec())
         );
+
+        // macOS / Spanish Option composed ASCII ('@', '|') must NOT be ESC-prefixed,
+        // while readline Meta keys (Alt+b) still send ESC+b.
+        assert_eq!(key_event_to_bytes(&mk("2", Some("@"), alt)), Some(b"@".to_vec()));
+        assert_eq!(key_event_to_bytes(&mk("1", Some("|"), alt)), Some(b"|".to_vec()));
+        assert_eq!(key_event_to_bytes(&mk("b", Some("b"), alt)), Some(b"\x1bb".to_vec()));
+
+        // DECCKM (Mode::APP_CURSOR) emits SS3 for unmodified cursor keys, CSI for modified
+        assert_eq!(
+            key_event_to_bytes_for_mode(&mk("up", None, Modifiers::default()), KittyKeyboardFlags::NONE, true),
+            Some(b"\x1bOA".to_vec())
+        );
+        assert_eq!(
+            key_event_to_bytes_for_mode(&mk("up", None, shift_up), KittyKeyboardFlags::NONE, true),
+            Some(b"\x1b[1;2A".to_vec())
+        );
+
+        // Modified F1..F12 in legacy mode preserve Shift/Ctrl modifiers
+        assert_eq!(key_event_to_bytes(&mk("f1", None, shift_up)), Some(b"\x1b[1;2P".to_vec()));
+        assert_eq!(key_event_to_bytes(&mk("f5", None, ctrl)), Some(b"\x1b[15;5~".to_vec()));
+        assert_eq!(key_event_to_bytes(&mk("f12", None, shift_up)), Some(b"\x1b[24;2~".to_vec()));
     }
 
     #[test]

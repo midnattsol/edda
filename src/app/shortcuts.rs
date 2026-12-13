@@ -3,7 +3,7 @@
 use gpui::{ClipboardItem, Context, KeyDownEvent, Window};
 
 use crate::config::matches_shortcut;
-use crate::keys::{KittyKeyboardFlags, key_event_to_bytes_with_kitty};
+use crate::keys::{KittyKeyboardFlags, key_event_to_bytes_for_mode};
 use crate::pane::{Direction, SplitAxis};
 use crate::pty::PtySession;
 
@@ -364,11 +364,11 @@ impl EddaApp {
         }
 
         if let Some(id) = self.active_pane_id() {
-            let kitty_flags = self
+            let (kitty_flags, app_cursor) = self
                 .panes
                 .get(&id)
-                .map_or(KittyKeyboardFlags::NONE, PtySession::kitty_keyboard_flags);
-            if let Some(bytes) = key_event_to_bytes_with_kitty(event, kitty_flags) {
+                .map_or((KittyKeyboardFlags::NONE, false), |p| (p.kitty_keyboard_flags(), p.app_cursor_mode()));
+            if let Some(bytes) = key_event_to_bytes_for_mode(event, kitty_flags, app_cursor) {
                 if self.selection.take().is_some() {
                     cx.notify();
                 }
