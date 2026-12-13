@@ -209,13 +209,14 @@ __edda_precmd() {
   fi
   __edda_osc7
   printf '\033]133;A\007'
+  return $code
 }
 __edda_preexec() {
   __edda_cmd_running=1
   printf '\033]133;C\007'
 }
-add-zsh-hook precmd __edda_precmd
 add-zsh-hook preexec __edda_preexec
+precmd_functions=(__edda_precmd "${(@)precmd_functions:#__edda_precmd}")
 PS1="${PS1}%{"$'\033]133;B\007'"%}"
 "#;
 
@@ -234,6 +235,7 @@ __edda_osc7() {
 }
 __edda_capture_status() {
   __edda_last_status=$?
+  return "$__edda_last_status"
 }
 __edda_prompt_cmd() {
   local code="${__edda_last_status:-$?}"
@@ -432,6 +434,25 @@ mod tests {
             assert!(stdout.contains("\x1b]133;B\x07"), "zsh PS1 must contain real ESC/BEL: {stdout}");
             assert!(!stdout.contains(r"\033]133;B"), "zsh PS1 must not contain literal \\033");
             assert!(stdout.contains("|ENV=|"), "guard must not be exported: {stdout}");
+
+            // Regression: __edda_precmd must run BEFORE Starship/p10k precmd hooks and preserve $?
+            let hook_out = std::process::Command::new("zsh")
+                .arg("-c")
+                .arg(format!(
+                    "fake_starship() {{ print -r -- \"|STARSHIP=$?|\"; true; }}; \
+                     precmd_functions=(fake_starship); \
+                     source '{}'; \
+                     __edda_preexec; \
+                     (exit 2); \
+                     for fn in \"${{precmd_functions[@]}}\"; do \"$fn\"; done",
+                    zsh_file.display()
+                ))
+                .output()
+                .unwrap();
+            assert!(hook_out.status.success());
+            let hook_stdout = String::from_utf8_lossy(&hook_out.stdout);
+            assert!(hook_stdout.contains("\x1b]133;D;2\x07"), "edda must capture exit 2 before starship: {hook_stdout}");
+            assert!(hook_stdout.contains("|STARSHIP=2|"), "edda must preserve $? for starship: {hook_stdout}");
         }
 
         let _ = std::fs::remove_dir_all(&tmp);
