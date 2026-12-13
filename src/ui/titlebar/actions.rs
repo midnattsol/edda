@@ -16,9 +16,19 @@ pub(super) fn render_status_and_actions(
 ) -> (Div, Div, Div, Div) {
     let op = app.window_opacity();
     let s = crate::i18n::strings(app.language());
-    // Status pills (Broadcast / Zoom) shown only when active
+    // Status pills (Failed command / Broadcast / Zoom) shown only when active
     let is_broadcast = app.broadcast != BroadcastMode::Off;
     let is_zoomed = app.tabs.get(app.active_tab).is_some_and(|tb| tb.zoomed);
+    let failed_exit = app
+        .settings_overlay
+        .is_none()
+        .then(|| app.active_pane_id())
+        .flatten()
+        .and_then(|pid| {
+            let p = app.panes.get(&pid)?;
+            let code = p.last_exit_code()?;
+            (code != 0 && !p.is_exited()).then_some((pid, code))
+        });
 
     let mut status_pills = div()
         .flex_shrink_0()
@@ -28,11 +38,41 @@ pub(super) fn render_status_and_actions(
         .flex()
         .items_center()
         .gap(px(6.0))
-        .pr(px(if is_broadcast || is_zoomed {
+        .pr(px(if is_broadcast || is_zoomed || failed_exit.is_some() {
             8.0
         } else {
             0.0
         }));
+
+    if let Some((pid, code)) = failed_exit {
+        let lbl = if app.language() == crate::i18n::Language::En {
+            format!("✗ Exit {code} · Copy for AI")
+        } else {
+            format!("✗ Exit {code} · Copiar para IA")
+        };
+        status_pills = status_pills.child(
+            div()
+                .id("edda-failed-exit-pill")
+                .h(px(22.0))
+                .px(px(8.0))
+                .rounded(px(999.0))
+                .bg(t.danger_hsla().opacity(0.14))
+                .border_1()
+                .border_color(t.danger_hsla().opacity(0.65))
+                .hover(move |st| st.bg(t.danger_hsla().opacity(0.24)))
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.danger_hsla())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.copy_pane_for_llm(pid, cx);
+                    window.focus(&this.focus, cx);
+                }))
+                .child(SharedString::from(lbl)),
+        );
+    }
 
     if is_broadcast {
         let (label, color) = match app.broadcast {
