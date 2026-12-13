@@ -20,6 +20,7 @@ const MAX_VISIBLE_ROWS: usize = 9;
 pub struct PaletteState {
     pub input: TextInput,
     pub selected: usize,
+    pub snippets_only: bool,
     entries: Vec<PaletteEntry>,
     filtered: Vec<usize>,
 }
@@ -95,6 +96,16 @@ impl PaletteState {
 
     pub fn new_with_snippets(kb: &KeybindingsConfig, snippets: &[SnippetConfig]) -> Self {
         Self::new_for_lang_with_snippets(kb, current_language(), snippets)
+    }
+
+    pub fn new_snippets_only(snippets: &[SnippetConfig]) -> Self {
+        let entries: Vec<PaletteEntry> = snippets.iter().filter(|s| !s.name.trim().is_empty() && !s.text.is_empty()).map(|snip| {
+            let label = match snip.category.as_deref() { Some(cat) => format!("{cat} · {}", snip.name), None => snip.name.clone() };
+            let hint = if snip.run { format!("{} ↵", snip.text) } else { snip.text.clone() };
+            PaletteEntry::new(label, hint, PaletteAction::RunSnippet(snip.clone()))
+        }).collect();
+        let filtered = (0..entries.len()).collect();
+        Self { input: TextInput::default(), selected: 0, snippets_only: true, entries, filtered }
     }
 
     #[cfg(test)]
@@ -234,12 +245,7 @@ impl PaletteState {
         }
 
         let filtered = (0..entries.len()).collect();
-        Self {
-            input: TextInput::default(),
-            selected: 0,
-            entries,
-            filtered,
-        }
+        Self { input: TextInput::default(), selected: 0, snippets_only: false, entries, filtered }
     }
 
     pub fn refilter(&mut self) {
@@ -511,7 +517,7 @@ pub fn render(
                 .text_size(px(13.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(t.fg_hsla())
-                .child(state.input.render_styled(Some(s.pal_placeholder), false, t)),
+                .child(state.input.render_styled(Some(if state.snippets_only { if app.language() == Language::En { "Search snippets..." } else { "Buscar snippets..." } } else { s.pal_placeholder }), false, t)),
         )
         .child(list)
         .child(

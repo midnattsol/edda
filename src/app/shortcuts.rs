@@ -94,7 +94,12 @@ impl EddaApp {
         }
 
         if matches_shortcut(event, &self.config.keybindings.command_palette) {
-            self.toggle_palette(cx);
+            self.toggle_palette(false, cx);
+            return;
+        }
+
+        if matches_shortcut(event, &self.config.keybindings.snippets) {
+            self.toggle_palette(true, cx);
             return;
         }
 

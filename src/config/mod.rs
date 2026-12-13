@@ -206,6 +206,7 @@ pub struct KeybindingsConfig {
     pub toggle_diff: String,
     pub history_search: String,
     pub command_palette: String,
+    pub snippets: String,
     pub toggle_zoom: String,
     pub toggle_broadcast: String,
     pub jump_attention: String,
@@ -278,6 +279,7 @@ impl Default for KeybindingsConfig {
             toggle_diff: os_key("cmd+alt+d", "ctrl+shift+d"),
             history_search: "ctrl+r".to_owned(),
             command_palette: os_key("cmd+shift+p", "ctrl+shift+p"),
+            snippets: os_key("cmd+shift+k", "ctrl+shift+k"),
             toggle_zoom: os_key("cmd+shift+enter", "ctrl+shift+z"),
             toggle_broadcast: os_key("cmd+shift+b", "ctrl+shift+b"),
             jump_attention: os_key("cmd+shift+space", "ctrl+shift+space"),
@@ -556,7 +558,7 @@ mod tests {
         assert!(loaded[2].run);
 
         let serialized = toml::to_string_pretty(&EddaConfig::default()).unwrap();
-        assert!(!serialized.contains("snippets"));
+        assert!(!serialized.contains("snippets = []"));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -277,6 +277,7 @@ pub(super) fn render_shortcuts(app: &EddaApp, lang: Language, t: Theme) -> Div {
             },
             &kb.command_palette,
         ),
+        ("Snippets", &kb.snippets),
         ("Mission Control", &kb.mission_control),
         (if is_en { "New tab" } else { "Nueva pestaña" }, &kb.new_tab),
         (if is_en { "Close pane" } else { "Cerrar panel" }, &kb.close_pane),

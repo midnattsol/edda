@@ -204,14 +204,14 @@ impl EddaApp {
         cx.notify();
     }
 
-    pub fn toggle_palette(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_palette(&mut self, snippets_only: bool, cx: &mut Context<Self>) {
         self.commit_rename(cx);
-        if self.palette.is_some() {
+        if self.palette.as_ref().is_some_and(|p| p.snippets_only == snippets_only) {
             self.palette = None;
         } else {
             self.close_overlays(cx);
             let snippets = self.config.load_all_snippets();
-            self.palette = Some(PaletteState::new_with_snippets(&self.config.keybindings, &snippets));
+            self.palette = Some(if snippets_only { PaletteState::new_snippets_only(&snippets) } else { PaletteState::new_with_snippets(&self.config.keybindings, &snippets) });
         }
         cx.notify();
     }
