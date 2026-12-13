@@ -1,15 +1,36 @@
 //! Global keyboard shortcut resolution and primary `handle_key_down` router.
 
-use gpui::{ClipboardItem, Context, KeyDownEvent, Window};
+use gpui::{ClipboardItem, Context, KeyDownEvent, KeyUpEvent, Window};
 
 use crate::config::matches_shortcut;
-use crate::keys::{KittyKeyboardFlags, key_event_to_bytes_for_mode};
+use crate::keys::{KittyKeyboardFlags, key_event_to_bytes_for_mode, key_up_event_to_bytes};
 use crate::pane::{Direction, SplitAxis};
 use crate::pty::PtySession;
 
 use super::{DIFF_MODAL_VISIBLE_ROWS, EddaApp};
 
 impl EddaApp {
+    pub(super) fn handle_key_up(
+        &mut self,
+        event: &KeyUpEvent,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        if self.has_active_overlay() {
+            return;
+        }
+        let Some(id) = self.active_pane_id() else {
+            return;
+        };
+        let Some(session) = self.panes.get(&id) else {
+            return;
+        };
+        let flags = session.kitty_keyboard_flags();
+        if let Some(bytes) = key_up_event_to_bytes(event, flags) {
+            self.write_to_active_targets(&bytes);
+        }
+    }
+
     pub(super) fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,

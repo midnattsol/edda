@@ -132,11 +132,15 @@ impl PtySession {
         let tmux_events = Arc::new(Mutex::new(Vec::new()));
         let has_tmux_events = Arc::new(AtomicBool::new(false));
         let textures = Arc::new(Mutex::new(HashMap::new()));
+        let retired_textures = Arc::new(Mutex::new(Vec::new()));
+        let has_retired_textures = Arc::new(AtomicBool::new(false));
         let child = Arc::new(Mutex::new(child));
 
         let listener = EddaEventListener {
             writer: Arc::clone(&writer),
             textures: Arc::clone(&textures),
+            retired_textures: Arc::clone(&retired_textures),
+            has_retired_textures: Arc::clone(&has_retired_textures),
             dirty: Arc::clone(&dirty),
             bell: Arc::clone(&bell),
             osc52_clipboard: Arc::clone(&osc52_clipboard),
@@ -232,6 +236,8 @@ impl PtySession {
             title,
             term,
             textures,
+            retired_textures,
+            has_retired_textures,
             dirty,
             bell,
             osc52_clipboard,
@@ -284,10 +290,14 @@ impl PtySession {
         let tmux_events = Arc::new(Mutex::new(Vec::new()));
         let has_tmux_events = Arc::new(AtomicBool::new(false));
         let textures = Arc::new(Mutex::new(HashMap::new()));
+        let retired_textures = Arc::new(Mutex::new(Vec::new()));
+        let has_retired_textures = Arc::new(AtomicBool::new(false));
 
         let listener = EddaEventListener {
             writer: Arc::clone(&writer),
             textures: Arc::clone(&textures),
+            retired_textures: Arc::clone(&retired_textures),
+            has_retired_textures: Arc::clone(&has_retired_textures),
             dirty: Arc::clone(&dirty),
             bell: Arc::clone(&bell),
             osc52_clipboard: Arc::clone(&osc52_clipboard),
@@ -308,6 +318,8 @@ impl PtySession {
             title,
             term,
             textures,
+            retired_textures,
+            has_retired_textures,
             dirty,
             bell,
             osc52_clipboard,

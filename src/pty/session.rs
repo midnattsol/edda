@@ -31,6 +31,8 @@ pub struct PtySession {
     pub(super) title: String,
     pub(super) term: Arc<Mutex<Crosswords<EddaEventListener>>>,
     pub(super) textures: Arc<Mutex<HashMap<u64, Arc<RenderImage>>>>,
+    pub(super) retired_textures: Arc<Mutex<Vec<Arc<RenderImage>>>>,
+    pub(super) has_retired_textures: Arc<AtomicBool>,
     pub(super) dirty: Arc<AtomicBool>,
     pub(super) bell: Arc<AtomicBool>,
     pub(super) osc52_clipboard: Arc<Mutex<Option<String>>>,
@@ -84,6 +86,31 @@ impl PtySession {
 
     pub fn writer_handle(&self) -> Arc<Mutex<Box<dyn Write + Send>>> {
         Arc::clone(&self.writer)
+    }
+
+    /// Drains replaced/evicted `RenderImage` handles that are no longer referenced by any live
+    /// snapshot, so the UI thread can free them from GPUI's GPU atlas without dropping an active frame.
+    pub fn drain_retired_textures(&self) -> Vec<Arc<RenderImage>> {
+        if !self.has_retired_textures.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let Ok(mut slot) = self.retired_textures.lock() else {
+            return Vec::new();
+        };
+        let mut ready = Vec::new();
+        let mut still_in_use = Vec::new();
+        for img in slot.drain(..) {
+            if Arc::strong_count(&img) == 1 {
+                ready.push(img);
+            } else {
+                still_in_use.push(img);
+            }
+        }
+        *slot = still_in_use;
+        if slot.is_empty() {
+            self.has_retired_textures.store(false, Ordering::Release);
+        }
+        ready
     }
 
     pub fn has_pending_tmux_events(&self) -> bool {

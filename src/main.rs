@@ -11,6 +11,7 @@ mod keys;
 mod llm;
 mod pane;
 mod platform;
+mod plugins;
 mod pty;
 mod selection;
 mod session;
@@ -83,6 +84,15 @@ fn parse_cli_args_from(
                 workspace: None,
             });
         }
+        if !first.starts_with('-')
+            && let Some(plugin_path) = plugins::find_plugin(first)
+        {
+            return Ok(LaunchArgs {
+                working_dir: None,
+                command: Some((plugin_path.to_string_lossy().into_owned(), raw_args[1..].to_vec())),
+                workspace: None,
+            });
+        }
     }
 
     let mut args = raw_args.into_iter();
@@ -98,7 +108,8 @@ fn parse_cli_args_from(
                        edda ssh [--no-tmux] <TARGET>  Connect via SSH (ControlMaster + optional tmux -CC)\n  \
                        edda ctl <COMMAND>             Control a running Edda window over local Unix socket\n  \
                        edda mcp                       Run stdio MCP server for AI agents\n  \
-                       edda bench                     Run terminal throughput & latency micro-benchmarks\n\n\
+                       edda bench                     Run terminal throughput & latency micro-benchmarks\n  \
+                       edda <plugin> [ARGS...]        Run an external plugin from ~/.config/edda/plugins/\n\n\
                      OPTIONS:\n  \
                        -w, --working-dir <DIR>   Start in the given working directory\n      \
                        --workspace <NAME>    Open a named workspace from config.toml\n  \

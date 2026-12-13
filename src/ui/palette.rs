@@ -61,6 +61,7 @@ pub enum PaletteAction {
     DetachPaneToTab,
     SendToAgent,
     RunSnippet(SnippetConfig),
+    LaunchPlugin(String, std::path::PathBuf),
 }
 
 #[derive(Debug, Clone)]
@@ -239,12 +240,12 @@ impl PaletteState {
         entries.push(PaletteEntry::new(if is_en { "Send context to AI agent pane" } else { "Enviar contexto al panel del agente IA" }, "ai", PaletteAction::SendToAgent));
         for snip in snippets {
             if !snip.name.trim().is_empty() && !snip.text.is_empty() {
-                let title = match snip.category.as_deref() {
-                    Some(cat) => format!("Snippet · {cat}: {}", snip.name),
-                    None => format!("Snippet: {}", snip.name),
-                };
+                let title = match snip.category.as_deref() { Some(cat) => format!("Snippet · {cat}: {}", snip.name), None => format!("Snippet: {}", snip.name) };
                 entries.push(PaletteEntry::new(title, if snip.run { "↵" } else { "paste" }, PaletteAction::RunSnippet(snip.clone())));
             }
+        }
+        for plugin in crate::plugins::discover_plugins() {
+            entries.push(PaletteEntry::new(format!("Plugin: {}", plugin.name), "plugin", PaletteAction::LaunchPlugin(plugin.name, plugin.path)));
         }
 
         let filtered = (0..entries.len()).collect();
@@ -411,6 +412,7 @@ pub fn execute_action(
         }
         PaletteAction::SendToAgent => app.send_active_to_first_agent(window, cx),
         PaletteAction::RunSnippet(snippet) => app.run_snippet(&snippet, cx),
+        PaletteAction::LaunchPlugin(name, path) => app.launch_plugin(name, &path, window, cx),
     }
 }
 

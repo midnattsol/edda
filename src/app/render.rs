@@ -16,6 +16,12 @@ use super::{EddaApp, TITLEBAR_DRAG_SLOP};
 
 impl Render for EddaApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Free replaced/evicted Kitty/Sixel textures from GPUI's GPU sprite atlas (prevents VRAM growth at 60 FPS).
+        for session in self.panes.values() {
+            for img in session.drain_retired_textures() {
+                let _ = window.drop_image(img);
+            }
+        }
         self.prune_exited_panes(window, cx);
         if self.has_active_overlay() {
             self.hovered_link = None;
@@ -86,6 +92,7 @@ impl Render for EddaApp {
                 }),
             )
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_key_up(cx.listener(Self::handle_key_up))
             .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
                 if !event.modifiers.control {
                     this.clear_hovered_link(cx);

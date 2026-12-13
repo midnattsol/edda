@@ -1,0 +1,9 @@
+[package]
+name = "edda-arcade"
+version = "0.1.0"
+edition = "2024"
+description = "External 60 FPS Kitty Graphics arcade & libretro (NeoGeo/MAME/SNES/GBA) plugin for Edda"
+license = "MIT OR Apache-2.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -425,6 +425,23 @@ impl EddaApp {
         out
     }
 
+    /// Launches an external plugin executable from `~/.config/edda/plugins/` in a dedicated tab.
+    pub fn launch_plugin(
+        &mut self,
+        name: String,
+        path: &std::path::Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cwd = self.active_cwd();
+        self.spawn_tab_with_command(&cwd, Some((&path.to_string_lossy(), &[])));
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.custom_title = Some(name);
+        }
+        self.commit_layout_change(window, cx);
+        window.focus(&self.focus, cx);
+    }
+
     /// Pastes (and optionally executes) a configured snippet in the active pane
     /// (respecting Broadcast mode).
     pub fn run_snippet(&mut self, snippet: &crate::config::SnippetConfig, cx: &mut Context<Self>) {

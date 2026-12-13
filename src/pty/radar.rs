@@ -107,6 +107,8 @@ impl SyncTiming {
 pub(super) struct EddaEventListener {
     pub(super) writer: Arc<Mutex<Box<dyn Write + Send>>>,
     pub(super) textures: Arc<Mutex<HashMap<u64, Arc<RenderImage>>>>,
+    pub(super) retired_textures: Arc<Mutex<Vec<Arc<RenderImage>>>>,
+    pub(super) has_retired_textures: Arc<AtomicBool>,
     pub(super) dirty: Arc<AtomicBool>,
     pub(super) bell: Arc<AtomicBool>,
     pub(super) osc52_clipboard: Arc<Mutex<Option<String>>>,
@@ -149,13 +151,24 @@ impl EventListener for EddaEventListener {
                         updates.push((atlas_image_key(data.id.0), img));
                     }
                 }
+                let mut retired = Vec::new();
                 if let Ok(mut map) = self.textures.lock() {
                     for key in &queues.remove_queue {
-                        map.remove(key);
+                        if let Some(old) = map.remove(key) {
+                            retired.push(old);
+                        }
                     }
                     for (key, img) in updates {
-                        map.insert(key, img);
+                        if let Some(old) = map.insert(key, img) {
+                            retired.push(old);
+                        }
                     }
+                }
+                if !retired.is_empty() {
+                    if let Ok(mut slot) = self.retired_textures.lock() {
+                        slot.extend(retired);
+                    }
+                    self.has_retired_textures.store(true, Ordering::Release);
                 }
                 self.dirty.store(true, Ordering::Release);
                 let _ = self.wake_tx.try_send(());

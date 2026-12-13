@@ -1,6 +1,6 @@
 //! Translates GPUI keyboard events into VT/ANSI or Kitty Keyboard Protocol (CSI u) byte sequences.
 
-use gpui::KeyDownEvent;
+use gpui::{KeyDownEvent, KeyUpEvent};
 
 /// Active Kitty Keyboard Protocol progressive-enhancement flags (synced from `rio-vt` `Mode`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -53,6 +53,58 @@ pub fn key_event_to_bytes_for_mode(
         return Some(seq);
     }
     encode_legacy_key(event, app_cursor)
+}
+
+/// Converts a GPUI [`KeyUpEvent`] into a Kitty Keyboard Protocol release (`:3`) escape sequence
+/// when `REPORT_EVENT_TYPES` is active on the terminal.
+pub fn key_up_event_to_bytes(event: &KeyUpEvent, flags: KittyKeyboardFlags) -> Option<Vec<u8>> {
+    if !flags.contains(KittyKeyboardFlags::REPORT_EVENT_TYPES) {
+        return None;
+    }
+    let ks = &event.keystroke;
+    let m = kitty_modifier_param(
+        ks.modifiers.shift,
+        ks.modifiers.alt,
+        ks.modifiers.control,
+        ks.modifiers.platform,
+    );
+    match ks.key.as_str() {
+        "escape" => return Some(format!("\x1b[27;{m}:3u").into_bytes()),
+        "enter" => return Some(format!("\x1b[13;{m}:3u").into_bytes()),
+        "tab" => return Some(format!("\x1b[9;{m}:3u").into_bytes()),
+        "backspace" => return Some(format!("\x1b[127;{m}:3u").into_bytes()),
+        "up" => return Some(format!("\x1b[1;{m}:3A").into_bytes()),
+        "down" => return Some(format!("\x1b[1;{m}:3B").into_bytes()),
+        "right" => return Some(format!("\x1b[1;{m}:3C").into_bytes()),
+        "left" => return Some(format!("\x1b[1;{m}:3D").into_bytes()),
+        "home" => return Some(format!("\x1b[1;{m}:3H").into_bytes()),
+        "end" => return Some(format!("\x1b[1;{m}:3F").into_bytes()),
+        "insert" => return Some(format!("\x1b[2;{m}:3~").into_bytes()),
+        "delete" => return Some(format!("\x1b[3;{m}:3~").into_bytes()),
+        "pageup" => return Some(format!("\x1b[5;{m}:3~").into_bytes()),
+        "pagedown" => return Some(format!("\x1b[6;{m}:3~").into_bytes()),
+        "f1" => return Some(format!("\x1b[1;{m}:3P").into_bytes()),
+        "f2" => return Some(format!("\x1b[1;{m}:3Q").into_bytes()),
+        "f3" => return Some(format!("\x1b[1;{m}:3R").into_bytes()),
+        "f4" => return Some(format!("\x1b[1;{m}:3S").into_bytes()),
+        "f5" => return Some(format!("\x1b[15;{m}:3~").into_bytes()),
+        "f6" => return Some(format!("\x1b[17;{m}:3~").into_bytes()),
+        "f7" => return Some(format!("\x1b[18;{m}:3~").into_bytes()),
+        "f8" => return Some(format!("\x1b[19;{m}:3~").into_bytes()),
+        "f9" => return Some(format!("\x1b[20;{m}:3~").into_bytes()),
+        "f10" => return Some(format!("\x1b[21;{m}:3~").into_bytes()),
+        "f11" => return Some(format!("\x1b[23;{m}:3~").into_bytes()),
+        "f12" => return Some(format!("\x1b[24;{m}:3~").into_bytes()),
+        "space" => return Some(format!("\x1b[32;{m}:3u").into_bytes()),
+        _ => {}
+    }
+    if ks.key.chars().count() == 1
+        && let Some(ch) = ks.key.chars().next()
+    {
+        let cp = ch.to_ascii_lowercase() as u32;
+        return Some(format!("\x1b[{cp};{m}:3u").into_bytes());
+    }
+    None
 }
 
 fn kitty_modifier_param(shift: bool, alt: bool, ctrl: bool, platform: bool) -> u8 {
@@ -503,5 +555,19 @@ mod tests {
             key_event_to_bytes_with_kitty(&held, rich),
             Some(b"\x1b[97;1:2;97u".to_vec())
         );
+
+        // KeyUp release (:3) when REPORT_EVENT_TYPES is enabled
+        let mk_up = |key: &str| KeyUpEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers::default(),
+                key: key.to_owned(),
+                key_char: None,
+            },
+        };
+        let events_flag = KittyKeyboardFlags(KittyKeyboardFlags::REPORT_EVENT_TYPES);
+        assert_eq!(key_up_event_to_bytes(&mk_up("right"), disambig), None);
+        assert_eq!(key_up_event_to_bytes(&mk_up("right"), events_flag), Some(b"\x1b[1;1:3C".to_vec()));
+        assert_eq!(key_up_event_to_bytes(&mk_up("z"), events_flag), Some(b"\x1b[122;1:3u".to_vec()));
+        assert_eq!(key_up_event_to_bytes(&mk_up("space"), events_flag), Some(b"\x1b[32;1:3u".to_vec()));
     }
 }
