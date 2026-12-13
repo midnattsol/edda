@@ -111,14 +111,12 @@ impl SshOverlayState {
 }
 
 /// Returns the standard OpenSSH `ControlPath` directory (`~/.cache/edda/ssh`), creating it with `0700`.
+#[cfg(unix)]
 pub fn ssh_control_dir() -> Option<PathBuf> {
     let dir = crate::platform::cache_dir()?.join("ssh");
     let _ = std::fs::create_dir_all(&dir);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-    }
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
     Some(dir)
 }
 

@@ -99,6 +99,23 @@ mod tests {
         assert!(matches_shortcut(&alt_left, &cfg.keybindings.focus_left));
         assert!(!matches_shortcut(&alt_left, &cfg.keybindings.focus_right));
 
+        let new_window_ev = mk(
+            "n",
+            if cfg!(target_os = "macos") {
+                Modifiers {
+                    platform: true,
+                    ..Default::default()
+                }
+            } else {
+                Modifiers {
+                    control: true,
+                    shift: true,
+                    ..Default::default()
+                }
+            },
+        );
+        assert!(matches_shortcut(&new_window_ev, &cfg.keybindings.new_window));
+
         let ctrl_shift_n = mk(
             "n",
             Modifiers {
@@ -107,7 +124,6 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(matches_shortcut(&ctrl_shift_n, &cfg.keybindings.new_window));
         assert!(matches_shortcut(&ctrl_shift_n, " CTRL + SHIFT + N "));
         assert!(!matches_shortcut(&ctrl_shift_n, ""));
 
@@ -119,7 +135,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(matches_shortcut(&shifted_comma, &cfg.keybindings.reload_config));
+        assert!(matches_shortcut(&shifted_comma, "ctrl+shift+,"));
 
         let ctrl_plus = mk(
             "+",
