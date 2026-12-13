@@ -140,6 +140,8 @@ pub struct WindowConfig {
     pub padding_y: f32,
     #[serde(default = "default_opacity")]
     pub opacity: f32,
+    #[serde(default)]
+    pub blur: bool,
     pub confirm_close_running: bool,
     pub close_on_exit: bool,
     pub restore_session: bool,
@@ -203,7 +205,7 @@ impl Default for FontConfig {
 
 impl Default for WindowConfig {
     fn default() -> Self {
-        Self { width: 1180.0, height: 760.0, padding_x: 12.0, padding_y: 8.0, opacity: 1.0, confirm_close_running: true, close_on_exit: true, restore_session: true }
+        Self { width: 1180.0, height: 760.0, padding_x: 12.0, padding_y: 8.0, opacity: 1.0, blur: false, confirm_close_running: true, close_on_exit: true, restore_session: true }
     }
 }
 

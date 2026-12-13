@@ -42,6 +42,7 @@ Name: "spanish"; MessagesFile: "compiler:Languages\Spanish.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "addtopath"; Description: "Add Edda to PATH (enables 'edda' from PowerShell / terminal)"; GroupDescription: "System integration"
+Name: "contextmenu"; Description: "Add 'Open in Edda here' to Windows Explorer context menu"; GroupDescription: "System integration"
 
 [Files]
 Source: "{#BinPath}"; DestDir: "{app}"; DestName: "edda.exe"; Flags: ignoreversion
@@ -53,6 +54,12 @@ Name: "{autodesktop}\Edda"; Filename: "{app}\edda.exe"; Tasks: desktopicon
 
 [Registry]
 Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Tasks: addtopath; Check: NeedsAddPath(ExpandConstant('{app}'))
+Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\Edda"; ValueType: string; ValueData: "Open in Edda here"; Tasks: contextmenu; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\Edda"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\edda.exe"; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\Edda\command"; ValueType: string; ValueData: """{app}\edda.exe"" -w ""%V"""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\Edda"; ValueType: string; ValueData: "Open in Edda here"; Tasks: contextmenu; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\Edda"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\edda.exe"; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\Edda\command"; ValueType: string; ValueData: """{app}\edda.exe"" -w ""%1"""; Tasks: contextmenu
 
 [Run]
 Filename: "{app}\edda.exe"; Description: "{cm:LaunchProgram,Edda}"; Flags: nowait postinstall skipifsilent

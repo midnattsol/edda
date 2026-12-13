@@ -394,7 +394,101 @@ impl EddaApp {
         self.force_close_pane(pane_id, window, cx);
     }
 
+    fn record_closed_tab(&mut self, pane_id: PaneId, custom_title: Option<String>) {
+        let Some(session) = self.panes.get(&pane_id) else {
+            return;
+        };
+        if session.is_virtual() {
+            return;
+        }
+        let cwd = session
+            .current_cwd()
+            .filter(|p| p.is_dir())
+            .or_else(crate::platform::home_dir)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        self.closed_tabs.push(super::ClosedTabRecord { cwd, custom_title });
+        if self.closed_tabs.len() > 16 {
+            self.closed_tabs.remove(0);
+        }
+    }
+
+    /// Reopens the most recently closed tab in its previous working directory (`Ctrl+Shift+U`).
+    pub fn reopen_closed_tab(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(rec) = self.closed_tabs.pop() else {
+            return;
+        };
+        let dir = if rec.cwd.is_dir() {
+            rec.cwd
+        } else {
+            self.active_cwd()
+        };
+        self.spawn_tab_at(&dir);
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.custom_title = rec.custom_title;
+        }
+        self.commit_layout_change(window, cx);
+    }
+
+    /// Detaches a split pane into its own standalone tab right after the current tab.
+    pub fn detach_pane_to_tab(&mut self, pane_id: PaneId, window: &Window, cx: &mut Context<Self>) {
+        let Some(tab_idx) = self.tabs.iter().position(|t| t.root.contains(pane_id)) else {
+            return;
+        };
+        if self.tabs[tab_idx].root.leaf_count() <= 1 {
+            return;
+        }
+        let old_tab = self.tabs.remove(tab_idx);
+        let Some(new_root) = old_tab.root.remove(pane_id) else {
+            return;
+        };
+        let next_focus = if old_tab.focused_pane == pane_id {
+            new_root.first_leaf()
+        } else {
+            old_tab.focused_pane
+        };
+        let has_splits = matches!(new_root, PaneNode::Split { .. });
+        self.tabs.insert(
+            tab_idx,
+            Tab {
+                id: old_tab.id,
+                root: new_root,
+                focused_pane: next_focus,
+                zoomed: old_tab.zoomed && has_splits,
+                is_working: old_tab.is_working,
+                needs_attention: old_tab.needs_attention,
+                progress: old_tab.progress,
+                custom_title: old_tab.custom_title,
+                group_id: old_tab.group_id,
+            },
+        );
+        let new_tab_id = self.alloc_id();
+        let insert_at = (tab_idx + 1).min(self.tabs.len());
+        self.tabs.insert(
+            insert_at,
+            Tab {
+                id: new_tab_id,
+                root: PaneNode::Leaf(pane_id),
+                focused_pane: pane_id,
+                zoomed: false,
+                is_working: false,
+                needs_attention: false,
+                progress: None,
+                custom_title: None,
+                group_id: old_tab.group_id,
+            },
+        );
+        self.active_tab = insert_at;
+        self.refresh_visible_snapshots();
+        self.commit_layout_change(window, cx);
+    }
+
     pub(super) fn force_close_pane(&mut self, pane_id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.iter().find(|t| t.root.contains(pane_id))
+            && tab.root.leaf_count() == 1
+        {
+            let title = tab.custom_title.clone();
+            self.record_closed_tab(pane_id, title);
+        }
         self.cleanup_pane(pane_id);
 
         let Some(tab_idx) = self
@@ -470,6 +564,9 @@ impl EddaApp {
         if tab_idx >= self.tabs.len() {
             return;
         }
+        let focused_pid = self.tabs[tab_idx].focused_pane;
+        let title = self.tabs[tab_idx].custom_title.clone();
+        self.record_closed_tab(focused_pid, title);
         let removed = self.tabs.remove(tab_idx);
         self.cleanup_tab_panes(&removed);
         let removed_active = tab_idx == self.active_tab;

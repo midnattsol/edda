@@ -130,6 +130,13 @@ impl Render for EddaApp {
                         window.start_window_move();
                     }
                 }
+                if let Some(sb_pane) = this.scrollbar_drag {
+                    if event.pressed_button != Some(MouseButton::Left) {
+                        this.scrollbar_drag = None;
+                    } else {
+                        this.scroll_pane_to_pointer_y(sb_pane, f32::from(event.position.y), cx);
+                    }
+                }
                 if let Some(drag) = this.split_drag {
                     if event.pressed_button != Some(MouseButton::Left) {
                         this.split_drag = None;
@@ -171,6 +178,7 @@ impl Render for EddaApp {
                     this.finish_tui_mouse_up(event);
                     this.titlebar_drag_origin = None;
                     this.split_drag = None;
+                    this.scrollbar_drag = None;
                     if let Some(sel) = this.selection.as_mut()
                         && sel.dragging
                     {

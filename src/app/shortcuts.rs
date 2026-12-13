@@ -231,6 +231,17 @@ impl EddaApp {
         let shift = ks.modifiers.shift;
         let alt = ks.modifiers.alt;
 
+        // Reopen last closed tab (Ctrl+Shift+U on Linux/Windows, Cmd+Shift+U on macOS)
+        let primary_mod = if cfg!(target_os = "macos") {
+            ks.modifiers.platform && !ctrl
+        } else {
+            ctrl
+        };
+        if primary_mod && shift && !alt && ks.key.eq_ignore_ascii_case("u") {
+            self.reopen_closed_tab(window, cx);
+            return;
+        }
+
         // Resize active split with Alt+Shift+Arrow (5% increments)
         if alt && shift && !ctrl {
             let resize = match ks.key.as_str() {

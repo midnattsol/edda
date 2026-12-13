@@ -43,13 +43,25 @@ impl PtySession {
         lines.join("\n")
     }
 
-    /// Searches case-insensitively across the entire scrollback + visible grid without building styles.
+    /// Searches across scrollback + visible grid with optional case sensitivity and compiled regex.
     /// Returned matches are guaranteed sorted by `(abs_row, start_col)`.
-    pub fn search_all(&self, query: &str) -> Vec<SearchMatch> {
-        let q = query.trim().to_lowercase();
-        if q.is_empty() {
+    pub fn search_all_with_options(
+        &self,
+        query: &str,
+        case_sensitive: bool,
+        regex: Option<&regex::Regex>,
+    ) -> Vec<SearchMatch> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
             return Vec::new();
         }
+        let q = if regex.is_some() {
+            String::new()
+        } else if case_sensitive {
+            trimmed.to_owned()
+        } else {
+            trimmed.to_lowercase()
+        };
         let q_width = display_width(&q);
         let guard = self.lock_term();
         let cols = guard.columns();
@@ -66,8 +78,30 @@ impl PtySession {
             if buf.is_empty() {
                 continue;
             }
-            let (haystack, is_ascii) = lowercase_into(&mut buf, &mut lower_buf);
             let abs_row = base_abs + i64::from(line_i32);
+            if let Some(re) = regex {
+                for m in re.find_iter(&buf) {
+                    if m.start() == m.end() {
+                        continue;
+                    }
+                    let start_col = display_width(&buf[..m.start()]);
+                    let end_col = start_col + display_width(m.as_str());
+                    matches.push(SearchMatch {
+                        abs_row,
+                        start_col,
+                        end_col,
+                    });
+                    if matches.len() >= MAX_SEARCH_MATCHES {
+                        break 'rows;
+                    }
+                }
+                continue;
+            }
+            let (haystack, is_ascii) = if case_sensitive {
+                (buf.as_str(), buf.is_ascii())
+            } else {
+                lowercase_into(&mut buf, &mut lower_buf)
+            };
             let mut search_from = 0usize;
             let mut cell_col = 0usize;
             while let Some(rel) = haystack[search_from..].find(&q) {

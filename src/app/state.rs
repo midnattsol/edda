@@ -132,6 +132,12 @@ pub enum PendingClose {
     Group(TabGroupId),
 }
 
+#[derive(Debug, Clone)]
+pub struct ClosedTabRecord {
+    pub cwd: PathBuf,
+    pub custom_title: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct SplitDragState {
     pub split_id: SplitId,

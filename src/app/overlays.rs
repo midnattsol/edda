@@ -219,7 +219,12 @@ impl EddaApp {
         if let Some(session) = self.panes.get(&pane_id)
             && let Some(state) = self.search.as_mut()
         {
-            state.matches = session.search_all(&state.input.text);
+            let re = state.compile_regex();
+            state.matches = if state.regex_error {
+                Vec::new()
+            } else {
+                session.search_all_with_options(&state.input.text, state.case_sensitive, re.as_ref())
+            };
             state.current = state.matches.len().saturating_sub(1);
             if let Some(m) = state.matches.get(state.current).copied() {
                 new_snap = session.scroll_to_abs_row(m.abs_row);
@@ -286,16 +291,20 @@ impl EddaApp {
             return false;
         }
         let ks = &event.keystroke;
+        if ks.modifiers.alt && !ks.modifiers.control && !ks.modifiers.platform {
+            if ks.key.eq_ignore_ascii_case("r") {
+                if let Some(st) = self.search.as_mut() { st.use_regex = !st.use_regex; }
+                self.refresh_search(cx);
+                return true;
+            } else if ks.key.eq_ignore_ascii_case("c") {
+                if let Some(st) = self.search.as_mut() { st.case_sensitive = !st.case_sensitive; }
+                self.refresh_search(cx);
+                return true;
+            }
+        }
         match ks.key.as_str() {
-            "escape" => {
-                self.search = None;
-                cx.notify();
-                return true;
-            }
-            "enter" => {
-                self.search_step(!ks.modifiers.shift, cx);
-                return true;
-            }
+            "escape" => { self.search = None; cx.notify(); return true; }
+            "enter" => { self.search_step(!ks.modifiers.shift, cx); return true; }
             _ => {}
         }
         let outcome = self

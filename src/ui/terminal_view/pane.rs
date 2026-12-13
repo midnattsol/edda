@@ -521,6 +521,7 @@ pub(super) fn render_terminal_pane(
                     MouseButton::Left,
                     cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
+                        this.scrollbar_drag = Some(pane_id);
                         this.scroll_pane_to_pointer_y(pane_id, f32::from(event.position.y), cx);
                     }),
                 )

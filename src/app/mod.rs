@@ -52,9 +52,9 @@ use crate::ui::text_input::TextInput;
 
 pub use crate::theme::{TAB_GROUP_COLOR_COUNT, group_color, tab_group_color};
 pub use state::{
-    BroadcastMode, DIFF_MODAL_VISIBLE_ROWS, DiffModalState, DiffRow, HoveredLink, LaunchArgs,
-    PanePaintedLayout, PaneProposal, PendingClose, RenameTarget, SplitDragState, Tab, TabGroup,
-    TabGroupId,
+    BroadcastMode, ClosedTabRecord, DIFF_MODAL_VISIBLE_ROWS, DiffModalState, DiffRow, HoveredLink,
+    LaunchArgs, PanePaintedLayout, PaneProposal, PendingClose, RenameTarget, SplitDragState, Tab,
+    TabGroup, TabGroupId,
 };
 use state::{TmuxGatewayState, TmuxPendingCmd};
 use layout::{PT_TO_PX, measure_cell_width};
@@ -94,6 +94,8 @@ pub struct EddaApp {
     layout_version: u64,
     last_synced_layout: Option<(u64, u32, u32, bool)>,
     pub split_drag: Option<SplitDragState>,
+    pub scrollbar_drag: Option<PaneId>,
+    pub closed_tabs: Vec<ClosedTabRecord>,
     pub tui_mouse_down: Option<(PaneId, u8)>,
     pub selection: Option<TextSelection>,
     pub hovered_link: Option<HoveredLink>,
@@ -162,6 +164,8 @@ impl EddaApp {
             layout_version: 1,
             last_synced_layout: None,
             split_drag: None,
+            scrollbar_drag: None,
+            closed_tabs: Vec::new(),
             tui_mouse_down: None,
             selection: None,
             hovered_link: None,
@@ -431,7 +435,11 @@ impl EddaApp {
             session.set_scrollback_lines(effective_sb);
         }
         let bg = if cfg.window.opacity < 1.0 {
-            WindowBackgroundAppearance::Transparent
+            if cfg.window.blur {
+                WindowBackgroundAppearance::Blurred
+            } else {
+                WindowBackgroundAppearance::Transparent
+            }
         } else {
             WindowBackgroundAppearance::Opaque
         };

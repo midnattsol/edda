@@ -56,6 +56,8 @@ pub enum PaletteAction {
     SetLanguage(Language),
     OpenWslTab(usize),
     SplitWslRight(usize),
+    ReopenClosedTab,
+    DetachPaneToTab,
 }
 
 #[derive(Debug, Clone)]
@@ -226,6 +228,17 @@ impl PaletteState {
             entries.push(PaletteEntry::new(split_lbl, "wsl", PaletteAction::SplitWslRight(idx)));
         }
 
+        entries.push(PaletteEntry::new(
+            if lang == Language::En { "Reopen closed tab" } else { "Reabrir pestaña cerrada" },
+            if cfg!(target_os = "macos") { "Cmd+Shift+U" } else { "Ctrl+Shift+U" },
+            PaletteAction::ReopenClosedTab,
+        ));
+        entries.push(PaletteEntry::new(
+            if lang == Language::En { "Detach pane to new tab" } else { "Mover panel a pestaña nueva" },
+            "split",
+            PaletteAction::DetachPaneToTab,
+        ));
+
         let filtered = (0..entries.len()).collect();
         Self {
             input: TextInput::default(),
@@ -383,6 +396,14 @@ pub fn execute_action(
         PaletteAction::SplitWslRight(idx) => {
             if let Some(distro) = crate::wsl::wsl_distros().get(idx) {
                 app.split_wsl(distro, SplitAxis::Horizontal, window, cx);
+            }
+        }
+        PaletteAction::ReopenClosedTab => {
+            app.reopen_closed_tab(window, cx);
+        }
+        PaletteAction::DetachPaneToTab => {
+            if let Some(pid) = app.active_pane_id() {
+                app.detach_pane_to_tab(pid, window, cx);
             }
         }
     }

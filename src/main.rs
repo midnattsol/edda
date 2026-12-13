@@ -195,7 +195,11 @@ pub fn open_window_with_args(cx: &mut App, launch: LaunchArgs) {
     let (win_w, win_h) = config.load_window_size();
     let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
     let window_background = if config.window.opacity < 1.0 {
-        WindowBackgroundAppearance::Transparent
+        if config.window.blur {
+            WindowBackgroundAppearance::Blurred
+        } else {
+            WindowBackgroundAppearance::Transparent
+        }
     } else {
         WindowBackgroundAppearance::Opaque
     };

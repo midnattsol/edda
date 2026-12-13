@@ -279,6 +279,18 @@ pub(super) fn render_appearance(
         cx,
     );
 
+    let blur_toggle = toggle_btn(
+        "settings-blur",
+        app.config.window.blur,
+        lang,
+        t,
+        cx.listener(|this, _, window, cx| {
+            cx.stop_propagation();
+            let next = !this.config.window.blur;
+            this.apply_settings_blur(next, window, cx);
+        }),
+    );
+
     div()
         .flex()
         .flex_col()
@@ -288,5 +300,16 @@ pub(super) fn render_appearance(
         .child(row_shell(if is_en { "Font ligatures" } else { "Ligaduras de fuente" }, None, ligatures_toggle, false, t))
         .child(row_shell(if is_en { "Font size" } else { "Tamaño de fuente" }, None, font_stepper, false, t))
         .child(row_shell(if is_en { "Line height" } else { "Interlineado" }, None, lh_stepper, false, t))
-        .child(row_shell(if is_en { "Window opacity" } else { "Opacidad de ventana" }, None, op_control, true, t))
+        .child(row_shell(if is_en { "Window opacity" } else { "Opacidad de ventana" }, None, op_control, false, t))
+        .child(row_shell(
+            if is_en { "Background blur" } else { "Desenfoque de fondo" },
+            Some(if is_en {
+                "Mica / Vibrancy when opacity < 100%"
+            } else {
+                "Mica / Vibrancy cuando la opacidad es < 100%"
+            }),
+            blur_toggle,
+            true,
+            t,
+        ))
 }

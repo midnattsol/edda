@@ -159,6 +159,25 @@ pub(super) fn populate_pane_menu(
         ));
     }
 
+    if has_splits {
+        let detach_lbl = if app.language() == crate::i18n::Language::En {
+            "Move pane to new tab"
+        } else {
+            "Mover panel a pestaña nueva"
+        };
+        popup = popup.child(item!(cx, mono_font, t;
+            "ctx-detach-pane",
+            detach_lbl,
+            String::new(),
+            true,
+            false,
+            false,
+            Box::new(move |this, window, cx| {
+                this.detach_pane_to_tab(pane_id, window, cx);
+            }),
+        ));
+    }
+
     if show_broadcast {
         popup = popup
             .child(item!(cx, mono_font, t;

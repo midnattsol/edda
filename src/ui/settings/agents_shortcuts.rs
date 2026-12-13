@@ -273,6 +273,10 @@ pub(super) fn render_shortcuts(app: &EddaApp, lang: Language, t: Theme) -> Div {
             &kb.paste_redacted,
         ),
         (if is_en { "Cycle theme" } else { "Cambiar tema" }, &kb.cycle_theme),
+        (
+            if is_en { "Reopen closed tab" } else { "Reabrir pestaña cerrada" },
+            if cfg!(target_os = "macos") { "cmd+shift+u" } else { "ctrl+shift+u" },
+        ),
         (if is_en { "Resize split" } else { "Redimensionar split" }, "alt+shift+arrows"),
         (if is_en { "Block selection" } else { "Selección en bloque" }, "alt+drag"),
     ];

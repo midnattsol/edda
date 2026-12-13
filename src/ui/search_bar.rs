@@ -20,6 +20,30 @@ pub struct SearchState {
     pub input: TextInput,
     pub matches: Vec<SearchMatch>,
     pub current: usize,
+    pub use_regex: bool,
+    pub case_sensitive: bool,
+    pub regex_error: bool,
+}
+
+impl SearchState {
+    pub fn compile_regex(&mut self) -> Option<regex::Regex> {
+        self.regex_error = false;
+        let q = self.input.text.trim();
+        if !self.use_regex || q.is_empty() {
+            return None;
+        }
+        match regex::RegexBuilder::new(q)
+            .case_insensitive(!self.case_sensitive)
+            .size_limit(1 << 20)
+            .build()
+        {
+            Ok(re) => Some(re),
+            Err(_) => {
+                self.regex_error = true;
+                None
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -179,17 +203,69 @@ pub fn render(state: &SearchState, t: Theme, cx: &mut Context<EddaApp>) -> impl 
     let query_empty = state.input.text.is_empty();
     let count_label = if query_empty {
         s.search_type_to_search.to_owned()
+    } else if state.regex_error {
+        s.filter_regex_invalid.to_owned()
     } else if state.matches.is_empty() {
         "0/0".to_owned()
     } else {
         format!("{}/{}", state.current + 1, state.matches.len())
     };
+    let border = if state.regex_error { t.danger_hsla() } else { t.accent_hsla() };
+    let toggle_pill = |id: &'static str, glyph: &'static str, active: bool, on_click: BarAction, cx: &mut Context<EddaApp>| {
+        div()
+            .id(id)
+            .h(px(22.0))
+            .px(px(6.0))
+            .rounded(px(5.0))
+            .bg(if active { t.accent_hsla().opacity(0.22) } else { t.bar_hsla() })
+            .border_1()
+            .border_color(if active { t.accent_hsla() } else { t.border_hsla() })
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .text_size(px(11.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(if active { t.accent_hsla() } else { t.muted_hsla() })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    on_click(this, cx);
+                }),
+            )
+            .child(glyph)
+    };
 
-    floating_bar("edda-search-bar", 340.0, t.accent_hsla(), t)
+    floating_bar("edda-search-bar", 410.0, border, t)
         .child(bar_input_box(&state.input, s.search_placeholder, t))
+        .child(toggle_pill(
+            "search-case",
+            "Aa",
+            state.case_sensitive,
+            Box::new(|this, cx| {
+                if let Some(st) = this.search.as_mut() {
+                    st.case_sensitive = !st.case_sensitive;
+                }
+                this.refresh_search(cx);
+            }),
+            cx,
+        ))
+        .child(toggle_pill(
+            "search-regex",
+            ".*",
+            state.use_regex,
+            Box::new(|this, cx| {
+                if let Some(st) = this.search.as_mut() {
+                    st.use_regex = !st.use_regex;
+                }
+                this.refresh_search(cx);
+            }),
+            cx,
+        ))
         .child(bar_count_label(
             count_label,
-            !query_empty && state.matches.is_empty(),
+            state.regex_error || (!query_empty && state.matches.is_empty()),
             t,
         ))
         .child(bar_icon_btn(

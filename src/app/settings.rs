@@ -364,19 +364,38 @@ impl EddaApp {
         cx.notify();
     }
 
+    pub(crate) fn window_background_appearance(&self) -> WindowBackgroundAppearance {
+        if self.window_opacity() < 1.0 {
+            if self.config.window.blur {
+                WindowBackgroundAppearance::Blurred
+            } else {
+                WindowBackgroundAppearance::Transparent
+            }
+        } else {
+            WindowBackgroundAppearance::Opaque
+        }
+    }
+
     pub fn apply_settings_opacity(
         &mut self,
         opacity: f32,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let op = clamp_window_opacity(opacity);
-        self.config.window.opacity = op;
-        window.set_background_appearance(if op < 1.0 {
-            WindowBackgroundAppearance::Transparent
-        } else {
-            WindowBackgroundAppearance::Opaque
-        });
+        self.config.window.opacity = clamp_window_opacity(opacity);
+        window.set_background_appearance(self.window_background_appearance());
+        self.config.save();
+        cx.notify();
+    }
+
+    pub fn apply_settings_blur(
+        &mut self,
+        enabled: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.config.window.blur = enabled;
+        window.set_background_appearance(self.window_background_appearance());
         self.config.save();
         cx.notify();
     }
