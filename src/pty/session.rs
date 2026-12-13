@@ -318,13 +318,8 @@ impl PtySession {
         self.shell_pid.is_some_and(crate::platform::has_child_process)
     }
 
-    /// Returns command strings (`cmdline` / `comm`) of direct child processes of this shell.
-    pub fn child_commands(&self) -> Vec<String> {
-        if self.is_exited() {
-            return Vec::new();
-        }
-        self.shell_pid
-            .map(crate::platform::child_process_commands)
-            .unwrap_or_default()
+    /// Returns the OS PID of this pane's root shell while it is still running.
+    pub fn shell_pid(&self) -> Option<u32> {
+        (!self.is_exited()).then_some(self.shell_pid).flatten()
     }
 }

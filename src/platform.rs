@@ -336,158 +336,111 @@ fn escape_applescript(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-/// Resolves a human-readable process name for a kernel-verified peer PID.
+/// Resolves a human-readable process name for a PID (Linux, macOS, Windows via `sysinfo`).
 pub fn process_name(pid: u32) -> Option<String> {
-    #[cfg(target_os = "linux")]
-    {
-        std::fs::read_to_string(format!("/proc/{pid}/comm"))
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-    }
-    #[cfg(target_os = "macos")]
-    {
-        macos_proc::process_name(pid)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = pid;
-        None
-    }
+    let mut sys = sysinfo::System::new();
+    let target = sysinfo::Pid::from_u32(pid);
+    sys.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::Some(&[target]),
+        true,
+        sysinfo::ProcessRefreshKind::nothing(),
+    );
+    let name = sys.process(target)?.name().to_string_lossy().trim().to_owned();
+    (!name.is_empty()).then_some(name)
 }
 
-/// Returns the live current working directory of process `pid` when supported by the OS.
+/// Returns the live current working directory of process `pid` (Linux, macOS, Windows via `sysinfo`).
 pub fn process_cwd(pid: u32) -> Option<PathBuf> {
-    #[cfg(target_os = "linux")]
-    {
-        std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
-    }
-    #[cfg(target_os = "macos")]
-    {
-        macos_proc::process_cwd(pid)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = pid;
-        None
-    }
+    let mut sys = sysinfo::System::new();
+    let target = sysinfo::Pid::from_u32(pid);
+    sys.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::Some(&[target]),
+        true,
+        sysinfo::ProcessRefreshKind::nothing().with_cwd(sysinfo::UpdateKind::Always),
+    );
+    sys.process(target)?.cwd().map(Path::to_path_buf)
 }
 
 /// Returns `true` if process `pid` currently has at least one direct child process.
 pub fn has_child_process(pid: u32) -> bool {
     #[cfg(target_os = "linux")]
     {
+        // O(1) fast path for PTY sync hot loop on Linux
         std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
             .ok()
             .is_some_and(|children| !children.trim().is_empty())
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(not(target_os = "linux"))]
     {
-        macos_proc::has_child_process(pid)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = pid;
-        false
+        let mut sys = sysinfo::System::new();
+        sys.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::All,
+            true,
+            sysinfo::ProcessRefreshKind::nothing(),
+        );
+        let parent = sysinfo::Pid::from_u32(pid);
+        sys.processes().values().any(|p| p.parent() == Some(parent))
     }
 }
 
-/// Returns command strings (`cmdline` or `comm`) of direct child processes of `pid`.
-pub fn child_process_commands(pid: u32) -> Vec<String> {
-    #[cfg(target_os = "linux")]
-    {
-        let Ok(children) = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")) else {
-            return Vec::new();
-        };
-        children.split_whitespace().filter_map(|tok| tok.parse::<u32>().ok()).filter_map(|cid| {
-            std::fs::read(format!("/proc/{cid}/cmdline")).ok()
-                .map(|b| String::from_utf8_lossy(&b[..b.len().min(256)]).replace('\0', " ").trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .or_else(|| process_name(cid))
-        }).collect()
-    }
-    #[cfg(target_os = "macos")]
-    { macos_proc::child_process_commands(pid) }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    { let _ = pid; Vec::new() }
+/// One-shot cross-platform snapshot of the OS process tree (built via `sysinfo`) for walking
+/// descendant processes of multiple panes without repeated OS scans.
+pub struct ProcessTreeSnapshot {
+    children: std::collections::HashMap<u32, Vec<u32>>,
+    commands: std::collections::HashMap<u32, String>,
 }
 
-#[cfg(target_os = "macos")]
-mod macos_proc {
-    use std::ffi::CStr;
-    use std::path::PathBuf;
-
-    const PROC_PIDVNODEPATHINFO: libc::c_int = 9;
-    const MAXPATHLEN: usize = 1024;
-
-    #[repr(C)]
-    struct VnodeInfoPath {
-        _vip_vi: [u8; 152],
-        vip_path: [libc::c_char; MAXPATHLEN],
-    }
-
-    #[repr(C)]
-    struct ProcVnodePathInfo {
-        pvi_cdir: VnodeInfoPath,
-        pvi_rdir: VnodeInfoPath,
-    }
-
-    unsafe extern "C" {
-        fn proc_name(pid: libc::c_int, buffer: *mut libc::c_void, buffersize: u32) -> libc::c_int;
-        fn proc_pidinfo(
-            pid: libc::c_int,
-            flavor: libc::c_int,
-            arg: u64,
-            buffer: *mut libc::c_void,
-            buffersize: libc::c_int,
-        ) -> libc::c_int;
-        fn proc_listchildpids(
-            ppid: libc::pid_t,
-            buffer: *mut libc::c_void,
-            buffersize: libc::c_int,
-        ) -> libc::c_int;
-    }
-
-    pub fn process_name(pid: u32) -> Option<String> {
-        let mut buf = [0u8; 256];
-        let len = unsafe { proc_name(pid as libc::c_int, buf.as_mut_ptr().cast(), buf.len() as u32) };
-        if len <= 0 {
-            return None;
+impl ProcessTreeSnapshot {
+    pub fn capture() -> Self {
+        let mut sys = sysinfo::System::new();
+        sys.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::All,
+            true,
+            sysinfo::ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::OnlyIfNotSet),
+        );
+        let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+        let mut commands: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+        for (&pid, proc_) in sys.processes() {
+            let pid_u32 = pid.as_u32();
+            if let Some(parent) = proc_.parent() {
+                children.entry(parent.as_u32()).or_default().push(pid_u32);
+            }
+            let mut label = proc_.name().to_string_lossy().into_owned();
+            for arg in proc_.cmd() {
+                if label.len() >= 256 {
+                    break;
+                }
+                label.push(' ');
+                label.push_str(&arg.to_string_lossy());
+            }
+            commands.insert(pid_u32, label);
         }
-        let s = String::from_utf8_lossy(&buf[..len as usize]).trim().to_owned();
-        (!s.is_empty()).then_some(s)
+        Self { children, commands }
     }
 
-    pub fn process_cwd(pid: u32) -> Option<PathBuf> {
-        let mut info: ProcVnodePathInfo = unsafe { std::mem::zeroed() };
-        let size = std::mem::size_of::<ProcVnodePathInfo>() as libc::c_int;
-        let ret = unsafe {
-            proc_pidinfo(
-                pid as libc::c_int,
-                PROC_PIDVNODEPATHINFO,
-                0,
-                (&mut info as *mut ProcVnodePathInfo).cast(),
-                size,
-            )
-        };
-        if ret <= 0 {
-            return None;
+    /// Walks all descendant processes of `root_pid` (BFS, bounded to depth 6 & 64 nodes)
+    /// and returns their `"<name> <cmdline>"` strings.
+    pub fn descendant_commands(&self, root_pid: u32) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back((root_pid, 0u8));
+        while let Some((pid, depth)) = queue.pop_front() {
+            if depth >= 6 || out.len() >= 64 {
+                break;
+            }
+            if let Some(kids) = self.children.get(&pid) {
+                for &kid in kids {
+                    if let Some(cmd) = self.commands.get(&kid) {
+                        out.push(cmd.as_str());
+                    }
+                    queue.push_back((kid, depth + 1));
+                    if out.len() >= 64 {
+                        break;
+                    }
+                }
+            }
         }
-        let cstr = unsafe { CStr::from_ptr(info.pvi_cdir.vip_path.as_ptr()) };
-        let path_str = cstr.to_str().ok()?;
-        (!path_str.is_empty()).then(|| PathBuf::from(path_str))
-    }
-
-    pub fn has_child_process(pid: u32) -> bool {
-        let count = unsafe { proc_listchildpids(pid as libc::pid_t, std::ptr::null_mut(), 0) };
-        count > 0
-    }
-
-    pub fn child_process_commands(pid: u32) -> Vec<String> {
-        let mut pids = [0 as libc::pid_t; 32];
-        let bytes = unsafe { proc_listchildpids(pid as libc::pid_t, pids.as_mut_ptr().cast(), std::mem::size_of_val(&pids) as libc::c_int) };
-        let count = (bytes.max(0) as usize) / std::mem::size_of::<libc::pid_t>();
-        pids[..count.min(pids.len())].iter().filter_map(|&cid| process_name(cid as u32)).collect()
+        out
     }
 }
 
