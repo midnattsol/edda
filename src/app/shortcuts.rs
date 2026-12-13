@@ -240,7 +240,7 @@ impl EddaApp {
         let primary_mod = if cfg!(target_os = "macos") {
             ks.modifiers.platform && !ctrl
         } else {
-            ctrl
+            ctrl && !ks.modifiers.platform
         };
         if primary_mod && shift && !alt && ks.key.eq_ignore_ascii_case("u") {
             self.reopen_closed_tab(window, cx);
@@ -248,7 +248,7 @@ impl EddaApp {
         }
 
         // Resize active split with Alt+Shift+Arrow (5% increments)
-        if alt && shift && !ctrl {
+        if alt && shift && !ctrl && !ks.modifiers.platform {
             let resize = match ks.key.as_str() {
                 "left" => Some((SplitAxis::Horizontal, -0.05)),
                 "right" => Some((SplitAxis::Horizontal, 0.05)),
@@ -266,8 +266,8 @@ impl EddaApp {
             }
         }
 
-        // OSC 133 prompt navigation (Ctrl+Shift+Up / Down) & tab reordering (Ctrl+Shift+PageUp / PageDown)
-        if ctrl && shift && !alt {
+        // OSC 133 prompt navigation (Ctrl+Shift+Up/Down, Cmd+Shift+Up/Down on macOS) & tab reordering
+        if primary_mod && shift && !alt {
             match ks.key.as_str() {
                 "up" => {
                     if let Some(id) = self.active_pane_id()
@@ -301,7 +301,7 @@ impl EddaApp {
             }
         }
 
-        if ctrl && !shift && !alt {
+        if ctrl && !shift && !alt && !ks.modifiers.platform {
             match ks.key.as_str() {
                 "pageup" => {
                     self.select_tab_relative(-1, window, cx);
@@ -311,6 +311,13 @@ impl EddaApp {
                     self.select_tab_relative(1, window, cx);
                     return;
                 }
+                _ => {}
+            }
+        }
+
+        // Font zoom (Cmd+=/−/0 on macOS, Ctrl+=/−/0 on Linux & Windows)
+        if primary_mod && !shift && !alt {
+            match ks.key.as_str() {
                 "=" | "+" => {
                     self.adjust_font_size(1.0, window, cx);
                     return;
@@ -328,7 +335,14 @@ impl EddaApp {
             }
         }
 
-        if alt && !ctrl && !shift && ks.key.len() == 1 {
+        // Direct tab jump: Cmd+1..9 on macOS (preserves Option+1..4 for '|', '@', '#', '~'),
+        // Alt+1..9 on Linux & Windows.
+        let tab_jump_mod = if cfg!(target_os = "macos") {
+            ks.modifiers.platform && !ctrl && !alt && !shift
+        } else {
+            alt && !ctrl && !shift && !ks.modifiers.platform && !event.prefer_character_input
+        };
+        if tab_jump_mod && ks.key.len() == 1 {
             let b = ks.key.as_bytes()[0];
             if (b'1'..=b'9').contains(&b) {
                 let target = usize::from(b - b'1');

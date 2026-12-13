@@ -41,14 +41,14 @@ All shortcuts below can be customized under `[keybindings]` in `config.toml`.
 
 | Shortcut | Action |
 |---|---|
-| `Ctrl+Shift+Up` / `Ctrl+Shift+Down` | Jump to previous / next `OSC 133` prompt |
+| `Ctrl+Shift+Up` / `Ctrl+Shift+Down` (`Cmd+Shift+Up/Down` on macOS) | Jump to previous / next `OSC 133` prompt |
 | `Ctrl+Shift+PageUp` / `Ctrl+Shift+PageDown` | Move active tab left / right |
 | `Ctrl+PageUp` / `Ctrl+PageDown` | Previous / next tab |
-| `Alt+1`–`Alt+9` | Jump directly to tab 1–9 |
-| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Increase / decrease / reset font size |
+| `Alt+1`–`Alt+9` (`Cmd+1`–`Cmd+9` on macOS) | Jump directly to tab 1–9 |
+| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` (`Cmd+=/-/0` on macOS) | Increase / decrease / reset font size |
 | `Shift+PageUp` / `Shift+PageDown` / Wheel | Scroll terminal history |
 | `Shift+Insert` | Paste from primary selection |
-| `Ctrl+Hover` / `Ctrl+Click` | Highlight & open URL, `OSC 8` link, or `file:line(:col)` in `$EDITOR` |
+| `Ctrl+Hover` / `Ctrl+Click` (`Cmd+Hover/Click` on macOS) | Highlight & open URL, `OSC 8` link, or `file:line(:col)` in `$EDITOR` |
 | Double-click tab | Rename tab inline |
 | Drag split divider | Resize split ratio |
 
