@@ -33,6 +33,12 @@ enum OscScanState {
 }
 
 impl OscStreamScanner {
+    /// Fast check so callers can skip locking `osc133`/`progress`/`osc7` on plain-text chunks.
+    #[inline]
+    pub(super) fn needs_feed(&self, bytes: &[u8]) -> bool {
+        self.state != OscScanState::Ground || bytes.contains(&0x1b)
+    }
+
     pub(super) fn feed(
         &mut self,
         bytes: &[u8],
@@ -42,14 +48,20 @@ impl OscStreamScanner {
         local_host: Option<&str>,
         now: Instant,
     ) {
-        for &b in bytes {
+        let mut idx = 0;
+        while idx < bytes.len() {
             match self.state {
                 OscScanState::Ground => {
-                    if b == 0x1b {
+                    if let Some(rel) = bytes[idx..].iter().position(|&b| b == 0x1b) {
+                        idx += rel + 1;
                         self.state = OscScanState::Esc;
+                    } else {
+                        break;
                     }
                 }
                 OscScanState::Esc => {
+                    let b = bytes[idx];
+                    idx += 1;
                     if b == b']' {
                         self.buf.clear();
                         self.overflowed = false;
@@ -59,6 +71,8 @@ impl OscStreamScanner {
                     }
                 }
                 OscScanState::Osc => {
+                    let b = bytes[idx];
+                    idx += 1;
                     if b == 0x07 {
                         if !self.overflowed {
                             self.commit(osc133, progress, osc7, local_host, now);
@@ -73,6 +87,8 @@ impl OscStreamScanner {
                     }
                 }
                 OscScanState::OscEsc => {
+                    let b = bytes[idx];
+                    idx += 1;
                     if b == b'\\' {
                         if !self.overflowed {
                             self.commit(osc133, progress, osc7, local_host, now);

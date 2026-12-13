@@ -200,8 +200,9 @@ impl PtySession {
 
                             if !passthrough.is_empty() {
                                 let now = Instant::now();
-                                if let (Ok(mut st), Ok(mut prog), Ok(mut o7)) =
-                                    (osc133_bg.lock(), progress_bg.lock(), osc7_bg.lock())
+                                if osc_scanner.needs_feed(&passthrough)
+                                    && let (Ok(mut st), Ok(mut prog), Ok(mut o7)) =
+                                        (osc133_bg.lock(), progress_bg.lock(), osc7_bg.lock())
                                 {
                                     osc_scanner.feed(
                                         &passthrough,

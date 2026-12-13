@@ -170,8 +170,9 @@ impl PtySession {
             && let Ok(mut vp_guard) = vp.lock()
         {
             let (ref mut parser, ref mut osc_scanner) = *vp_guard;
-            if let (Ok(mut st), Ok(mut prog), Ok(mut o7)) =
-                (self.osc133.lock(), self.progress.lock(), self.osc7.lock())
+            if osc_scanner.needs_feed(bytes)
+                && let (Ok(mut st), Ok(mut prog), Ok(mut o7)) =
+                    (self.osc133.lock(), self.progress.lock(), self.osc7.lock())
             {
                 let host = self.local_host.as_deref();
                 osc_scanner.feed(bytes, &mut st, &mut prog, &mut o7, host, now);
