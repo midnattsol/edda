@@ -639,7 +639,7 @@ pub fn render(
 
             if app.config.control.enabled {
                 let grant_scope = app.pane_grant_scope(pane_id);
-                if grant_scope != skald::CapabilityScope::None {
+                if grant_scope != tieline::CapabilityScope::None {
                     popup = popup.child(item(
                         "ctx-share-revoke",
                         "Revocar acceso a agentes (AI)",
@@ -648,7 +648,7 @@ pub fn render(
                         false,
                         false,
                         Box::new(move |this, _, cx| {
-                            this.set_pane_grant(pane_id, skald::CapabilityScope::None, None, cx);
+                            this.set_pane_grant(pane_id, tieline::CapabilityScope::None, None, cx);
                         }),
                     ));
                 } else {
@@ -663,7 +663,7 @@ pub fn render(
                             Box::new(move |this, _, cx| {
                                 this.set_pane_grant(
                                     pane_id,
-                                    skald::CapabilityScope::ReadOnly,
+                                    tieline::CapabilityScope::ReadOnly,
                                     Some(15 * 60),
                                     cx,
                                 );
@@ -679,7 +679,7 @@ pub fn render(
                             Box::new(move |this, _, cx| {
                                 this.set_pane_grant(
                                     pane_id,
-                                    skald::CapabilityScope::ReadWrite,
+                                    tieline::CapabilityScope::ReadWrite,
                                     None,
                                     cx,
                                 );

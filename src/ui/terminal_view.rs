@@ -4,14 +4,14 @@
 use std::ops::Range;
 
 use gpui::{
-    AnyElement, Context, CursorStyle, Div, FontStyle, FontWeight, HighlightStyle,
-    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ObjectFit, ParentElement,
-    ScrollDelta, ScrollEvent, SharedString, Styled, StyledImage, StyledText, UnderlineStyle, div,
-    img, px, relative,
+    AnyElement, Bounds, Context, CursorStyle, Div, FontStyle, FontWeight, HighlightStyle,
+    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ObjectFit, ParentElement, Pixels,
+    ScrollDelta, ScrollEvent, SharedString, Styled, StyledImage, StyledText, TextRun,
+    UnderlineStyle, div, font, img, px, relative,
 };
 use unicode_width::UnicodeWidthChar;
 
-use crate::app::{BroadcastMode, EddaApp, SplitDragState, group_color};
+use crate::app::{BroadcastMode, EddaApp, PanePaintedLayout, SplitDragState, group_color};
 use crate::pane::{PaneId, PaneNode, SplitAxis};
 use crate::pty::{SearchMatch, TermLine};
 use crate::selection::{TextSelection, word_bounds_at};
@@ -214,6 +214,9 @@ fn render_terminal_pane(
         None
     };
 
+    let font_size_px = app.font_size_px();
+    let painted_layouts = app.painted_layouts.clone();
+    let font_for_measure = font_family.clone();
     let mut lines_col = div()
         .flex_1()
         .w_full()
@@ -223,7 +226,7 @@ fn render_terminal_pane(
         .flex()
         .flex_col()
         .font_family(font_family)
-        .text_size(px(app.font_size_px()))
+        .text_size(px(font_size_px))
         .line_height(px(line_h));
 
     let active_live_filter = app
@@ -311,6 +314,43 @@ fn render_terminal_pane(
             ));
         }
     }
+
+    let lines_col = if active_live_filter.is_none() {
+        lines_col.on_children_prepainted(move |children_bounds: Vec<Bounds<Pixels>>, window, _| {
+            if children_bounds.is_empty() {
+                return;
+            }
+            let origin_x = f32::from(children_bounds[0].origin.x);
+            let row_bounds: Vec<(f32, f32)> = children_bounds
+                .iter()
+                .map(|b| (f32::from(b.origin.y), f32::from(b.origin.y + b.size.height)))
+                .collect();
+            let sample = SharedString::from("0123456789");
+            let run = TextRun {
+                len: sample.len(),
+                font: font(font_for_measure.clone()),
+                color: gpui::black(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let shaped = window
+                .text_system()
+                .shape_line(sample, px(font_size_px), &[run], None);
+            let measured_w = f32::from(shaped.width) / 10.0;
+            let cell_w = (measured_w > 3.0 && measured_w < 60.0).then_some(measured_w);
+            painted_layouts.borrow_mut().insert(
+                pane_id,
+                PanePaintedLayout {
+                    origin_x,
+                    cell_w,
+                    row_bounds,
+                },
+            );
+        })
+    } else {
+        lines_col
+    };
 
     let pane_group = app.pane_groups.get(&pane_id).copied();
     let is_broadcast_target = app.is_pane_broadcast_target(pane_id);
@@ -587,7 +627,7 @@ fn render_terminal_pane(
     }
 
     let grant_scope = app.pane_grant_scope(pane_id);
-    let is_shared = grant_scope != skald::CapabilityScope::None;
+    let is_shared = grant_scope != tieline::CapabilityScope::None;
     let has_diff_baseline = diff_baseline.is_some();
     if pane_group.is_some() || is_shared || has_diff_baseline {
         let mut badges = div()
@@ -624,7 +664,7 @@ fn render_terminal_pane(
         }
         if is_shared {
             let (ai_label, ai_color): (&'static str, gpui::Hsla) = match grant_scope {
-                skald::CapabilityScope::ReadOnly => ("AI RO", gpui::rgb(t.ansi[6]).into()),
+                tieline::CapabilityScope::ReadOnly => ("AI RO", gpui::rgb(t.ansi[6]).into()),
                 _ => ("AI RW", t.accent_hsla()),
             };
             badges = badges.child(

@@ -1180,8 +1180,8 @@ dependencies = [
  "rio-vt",
  "serde",
  "serde_json",
- "skald-ipc",
  "smallvec",
+ "tieline",
  "toml 0.8.23",
  "unicode-width",
 ]
@@ -4669,17 +4669,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 
 [[package]]
-name = "skald-ipc"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "71f9631e9c34549fcc175487d0fd1296dc7b2df3b65976757743ad6eeb96cf89"
-dependencies = [
- "libc",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "skrifa"
 version = "0.37.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5024,6 +5013,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "tieline"
+version = "0.2.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

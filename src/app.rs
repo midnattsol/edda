@@ -1,8 +1,10 @@
 //! Core Edda application state and centralized actions (tabs, splits, broadcast, zoom, search,
 //! inline tab rename, clipboard, shortcuts, layout).
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -24,7 +26,8 @@ use crate::tmux::{TmuxEvent, TmuxLayoutNode, TmuxPaneWriter, parse_tmux_layout};
 use crate::ui::context_menu::{ContextMenuState, ContextMenuTarget};
 use crate::ui::history::HistoryOverlayState;
 use crate::ui::mission_control::{
-    MissionControlState, adaptive_grid_cols, collect_mission_cards, render_mission_control,
+    MissionControlState, StatusFilter, adaptive_grid_cols, collect_mission_cards_with_counts,
+    next_grant_scope, render_mission_control,
 };
 use crate::ui::palette::{PaletteState, execute_action};
 use crate::ui::search_bar::{LiveFilterState, SearchState};
@@ -140,6 +143,13 @@ impl DiffModalState {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct PaneProposal {
+    pub text: String,
+    pub reason: Option<String>,
+    pub agent_name: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum PendingClose {
     Pane(PaneId),
@@ -169,6 +179,26 @@ struct TmuxGatewayState {
     saw_initial_guard: bool,
 }
 
+/// Exact painted layout metrics captured from GPUI's prepaint pass for a terminal pane,
+/// ensuring pixel-accurate mouse-to-cell hit testing even under fractional HiDPI scaling.
+#[derive(Debug, Clone, Default)]
+pub struct PanePaintedLayout {
+    pub origin_x: f32,
+    pub cell_w: Option<f32>,
+    /// `(top_y, bottom_y)` in window logical pixels for each rendered row.
+    pub row_bounds: Vec<(f32, f32)>,
+}
+
+impl PanePaintedLayout {
+    pub fn row_at_y(&self, y: f32) -> Option<usize> {
+        if self.row_bounds.is_empty() {
+            return None;
+        }
+        let idx = self.row_bounds.partition_point(|&(_, bottom)| bottom <= y);
+        Some(idx.min(self.row_bounds.len() - 1))
+    }
+}
+
 pub struct EddaApp {
     pub config: EddaConfig,
     pub font_family: SharedString,
@@ -181,11 +211,15 @@ pub struct EddaApp {
     pub panes: HashMap<PaneId, PtySession>,
     pub snapshots: HashMap<PaneId, TermSnapshot>,
     pub pane_groups: HashMap<PaneId, u8>,
-    pub pane_grants: skald::GrantTable,
+    pub pane_grants: tieline::GrantTable,
+    pub pane_owners: HashMap<PaneId, (u32, String)>,
+    pub pending_proposals: HashMap<PaneId, PaneProposal>,
     pub pane_diff_baselines: HashMap<PaneId, Vec<String>>,
+    last_published_status: HashMap<PaneId, &'static str>,
     control_server: Option<ControlServer>,
     pub broadcast: BroadcastMode,
     pane_rects: HashMap<PaneId, (f32, f32, f32, f32)>,
+    pub painted_layouts: Rc<RefCell<HashMap<PaneId, PanePaintedLayout>>>,
     split_rects: HashMap<SplitId, (f32, f32, f32, f32)>,
     layout_version: u64,
     last_synced_layout: Option<(u64, u32, u32, bool)>,
@@ -274,11 +308,15 @@ impl EddaApp {
             panes: HashMap::new(),
             snapshots: HashMap::new(),
             pane_groups: HashMap::new(),
-            pane_grants: skald::GrantTable::default(),
+            pane_grants: tieline::GrantTable::default(),
+            pane_owners: HashMap::new(),
+            pending_proposals: HashMap::new(),
             pane_diff_baselines: HashMap::new(),
+            last_published_status: HashMap::new(),
             control_server: None,
             broadcast: BroadcastMode::Off,
             pane_rects: HashMap::new(),
+            painted_layouts: Rc::new(RefCell::new(HashMap::new())),
             split_rects: HashMap::new(),
             layout_version: 1,
             last_synced_layout: None,
@@ -563,6 +601,22 @@ impl EddaApp {
         cx.notify();
     }
 
+    /// Cycles a tab through existing tab groups (`None` -> group 1 -> ... -> `None`).
+    pub fn cycle_tab_group(&mut self, tab_idx: usize, cx: &mut Context<Self>) {
+        if tab_idx >= self.tabs.len() || self.tab_groups.is_empty() {
+            return;
+        }
+        let current = self.tabs[tab_idx].group_id;
+        let next = match current {
+            None => self.tab_groups.first().map(|g| g.id),
+            Some(gid) => {
+                let pos = self.tab_groups.iter().position(|g| g.id == gid);
+                pos.and_then(|i| self.tab_groups.get(i + 1).map(|g| g.id))
+            }
+        };
+        self.assign_tab_to_group(tab_idx, next, cx);
+    }
+
     pub fn toggle_tab_group_collapsed(
         &mut self,
         group_id: TabGroupId,
@@ -722,6 +776,14 @@ impl EddaApp {
             self.tui_mouse_down = None;
         }
         self.pane_groups.remove(&pane_id);
+        if self.can_read_pane(pane_id)
+            && let Some(srv) = &self.control_server
+        {
+            srv.publish_event("pane.closed", serde_json::json!({ "pane_id": pane_id.0 }));
+        }
+        self.last_published_status.remove(&pane_id);
+        self.pane_owners.remove(&pane_id);
+        self.pending_proposals.remove(&pane_id);
         self.pane_grants.revoke(&pane_id.0.to_string());
         self.pane_diff_baselines.remove(&pane_id);
         if self.live_filter.as_ref().is_some_and(|f| f.pane_id == pane_id) {
@@ -836,7 +898,7 @@ impl EddaApp {
         let cell_h = self.line_height_px().round() as u16;
         let mut owned_env: Vec<(&'static str, String)> = Vec::new();
         if let Some(server) = &self.control_server {
-            owned_env.push(("EDDA_SOCKET", server.socket_path.to_string_lossy().into_owned()));
+            owned_env.push(("EDDA_SOCKET", server.socket_path().to_string_lossy().into_owned()));
             owned_env.push(("EDDA_PANE_ID", pane_id.0.to_string()));
         }
         let extra_env: Vec<(&str, &str)> = owned_env.iter().map(|(k, v)| (*k, v.as_str())).collect();
@@ -974,21 +1036,35 @@ impl EddaApp {
         let Some(pane_id) = self.active_pane_id() else {
             return;
         };
-        let raw = if let Some(sel) = self.selected_text() {
+        if let Some(sel) = self.selected_text() {
             self.selection = None;
-            sel
-        } else if let Some(session) = self.panes.get(&pane_id) {
-            session.capture_last_command_block()
-        } else {
+            self.write_llm_clipboard(pane_id, &sel, cx);
+            return;
+        }
+        self.copy_pane_for_llm(pane_id, cx);
+    }
+
+    /// Copies the last command + output block of any specific `pane_id` formatted as Markdown
+    /// with Secret Shield redaction.
+    pub fn copy_pane_for_llm(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
+        let Some(raw) = self
+            .panes
+            .get(&pane_id)
+            .map(PtySession::capture_last_command_block)
+        else {
             return;
         };
+        self.write_llm_clipboard(pane_id, &raw, cx);
+    }
+
+    fn write_llm_clipboard(&mut self, pane_id: PaneId, raw: &str, cx: &mut Context<Self>) {
         if raw.trim().is_empty() {
             self.show_toast("Nada que copiar en este panel".to_owned(), cx);
             return;
         }
         let cwd = self.panes.get(&pane_id).and_then(PtySession::current_cwd);
         let line_count = raw.lines().count();
-        let (md, redacted) = format_for_llm(cwd.as_deref(), &raw);
+        let (md, redacted) = format_for_llm(cwd.as_deref(), raw);
         cx.write_to_clipboard(ClipboardItem::new_string(md));
         let msg = if redacted > 0 {
             format!("Copiado para LLM · {line_count} líneas · {redacted} secreto(s) redactado(s)")
@@ -1156,27 +1232,85 @@ impl EddaApp {
         }
     }
 
-    pub fn pane_grant_scope(&self, pane_id: PaneId) -> skald::CapabilityScope {
-        self.pane_grants.scope_for(&pane_id.0.to_string())
+    pub fn pane_grant_scope(&self, pane_id: PaneId) -> tieline::CapabilityScope {
+        let owner_pid = self.pane_owners.get(&pane_id).map(|(pid, _)| *pid);
+        self.pane_grants.scope_for_full(
+            &pane_id.0.to_string(),
+            tieline::unix_now_secs(),
+            None,
+            owner_pid,
+        )
+    }
+
+    pub fn pane_owner_name(&self, pane_id: PaneId) -> Option<&str> {
+        self.pane_owners.get(&pane_id).map(|(_, name)| name.as_str())
+    }
+
+    pub fn control_subscriber_count(&self) -> usize {
+        self.control_server
+            .as_ref()
+            .map_or(0, ControlServer::subscriber_count)
+    }
+
+    pub fn approve_pane_proposal(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
+        let Some(proposal) = self.pending_proposals.remove(&pane_id) else {
+            return;
+        };
+        if let Some(session) = self.panes.get(&pane_id) {
+            let mut payload = proposal.text.clone();
+            if !payload.ends_with('\n') && !payload.ends_with('\r') {
+                payload.push('\r');
+            }
+            session.write_input(payload.as_bytes());
+        }
+        if let Some(srv) = &self.control_server {
+            srv.publish_event(
+                "pane.proposal_approved",
+                serde_json::json!({
+                    "pane_id": pane_id.0,
+                    "text": proposal.text,
+                }),
+            );
+            srv.notify_state_changed();
+        }
+        self.show_toast(format!("Ejecutado: {}", proposal.text.trim()), cx);
+    }
+
+    pub fn reject_pane_proposal(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
+        let Some(proposal) = self.pending_proposals.remove(&pane_id) else {
+            return;
+        };
+        if let Some(srv) = &self.control_server {
+            srv.publish_event(
+                "pane.proposal_rejected",
+                serde_json::json!({
+                    "pane_id": pane_id.0,
+                    "text": proposal.text,
+                }),
+            );
+            srv.notify_state_changed();
+        }
+        self.show_toast("Propuesta descartada".to_owned(), cx);
     }
 
     pub fn set_pane_grant(
         &mut self,
         pane_id: PaneId,
-        scope: skald::CapabilityScope,
+        scope: tieline::CapabilityScope,
         ttl_secs: Option<u64>,
         cx: &mut Context<Self>,
     ) {
         let key = pane_id.0.to_string();
+        self.pane_owners.remove(&pane_id);
         match scope {
-            skald::CapabilityScope::None => {
+            tieline::CapabilityScope::None => {
                 self.pane_grants.revoke(&key);
                 self.show_toast("Panel privado (acceso revocado)".to_owned(), cx);
             }
-            skald::CapabilityScope::ReadOnly => {
+            tieline::CapabilityScope::ReadOnly => {
                 let grant = match ttl_secs {
-                    Some(secs) => skald::Grant::with_ttl_secs(scope, secs),
-                    None => skald::Grant::permanent(scope),
+                    Some(secs) => tieline::Grant::with_ttl_secs(scope, secs),
+                    None => tieline::Grant::permanent(scope),
                 };
                 self.pane_grants.set(key, grant);
                 let msg = match ttl_secs {
@@ -1185,10 +1319,10 @@ impl EddaApp {
                 };
                 self.show_toast(msg, cx);
             }
-            skald::CapabilityScope::ReadWrite => {
+            tieline::CapabilityScope::ReadWrite => {
                 let grant = match ttl_secs {
-                    Some(secs) => skald::Grant::with_ttl_secs(scope, secs),
-                    None => skald::Grant::permanent(scope),
+                    Some(secs) => tieline::Grant::with_ttl_secs(scope, secs),
+                    None => tieline::Grant::permanent(scope),
                 };
                 self.pane_grants.set(key, grant);
                 self.show_toast("Panel compartido · Lectura y escritura".to_owned(), cx);
@@ -1207,7 +1341,9 @@ impl EddaApp {
                 cx.spawn(async move |this, cx| {
                     while let Ok(pending) = ctrl_rx.recv().await {
                         let resp = this
-                            .update(cx, |app, cx| app.handle_control_request(pending.request, cx))
+                            .update(cx, |app, cx| {
+                                app.handle_control_request(pending.request, pending.peer_pid, cx)
+                            })
                             .unwrap_or_else(|_| ControlResponse::err("edda window closed"));
                         let _ = pending.reply.send(resp);
                     }
@@ -1221,15 +1357,39 @@ impl EddaApp {
     fn can_read_pane(&self, pane_id: PaneId) -> bool {
         match self.config.control.allow_read {
             ControlScope::None => false,
-            ControlScope::Shared => self.pane_grants.allows_read(&pane_id.0.to_string()),
+            ControlScope::Shared => self.pane_grant_scope(pane_id).allows_read(),
             ControlScope::All => true,
         }
     }
 
-    fn can_send_pane(&self, pane_id: PaneId) -> bool {
+    fn can_read_pane_for(&self, pane_id: PaneId, peer_pid: Option<u32>) -> bool {
+        match self.config.control.allow_read {
+            ControlScope::None => false,
+            ControlScope::Shared => self
+                .pane_grants
+                .scope_for_full(
+                    &pane_id.0.to_string(),
+                    tieline::unix_now_secs(),
+                    None,
+                    peer_pid,
+                )
+                .allows_read(),
+            ControlScope::All => true,
+        }
+    }
+
+    fn can_send_pane_for(&self, pane_id: PaneId, peer_pid: Option<u32>) -> bool {
         match self.config.control.allow_send {
             ControlScope::None => false,
-            ControlScope::Shared => self.pane_grants.allows_write(&pane_id.0.to_string()),
+            ControlScope::Shared => self
+                .pane_grants
+                .scope_for_full(
+                    &pane_id.0.to_string(),
+                    tieline::unix_now_secs(),
+                    None,
+                    peer_pid,
+                )
+                .allows_write(),
             ControlScope::All => true,
         }
     }
@@ -1237,6 +1397,7 @@ impl EddaApp {
     fn handle_control_request(
         &mut self,
         req: ControlRequest,
+        peer_pid: Option<u32>,
         cx: &mut Context<Self>,
     ) -> ControlResponse {
         use serde_json::json;
@@ -1261,7 +1422,9 @@ impl EddaApp {
                     let mut pane_ids = Vec::new();
                     tab.root.for_each_leaf(&mut |id| pane_ids.push(id));
                     for pane_id in pane_ids {
-                        if !self.can_read_pane(pane_id) && !self.can_send_pane(pane_id) {
+                        if !self.can_read_pane_for(pane_id, peer_pid)
+                            && !self.can_send_pane_for(pane_id, peer_pid)
+                        {
                             private_count += 1;
                             continue;
                         }
@@ -1289,7 +1452,7 @@ impl EddaApp {
                             "title": title,
                             "cwd": cwd,
                             "group": group_name,
-                            "shared": self.pane_grant_scope(pane_id) != skald::CapabilityScope::None,
+                            "shared": self.pane_grant_scope(pane_id) != tieline::CapabilityScope::None,
                             "scope": self.pane_grant_scope(pane_id),
                             "activity": activity,
                         }));
@@ -1310,7 +1473,7 @@ impl EddaApp {
                 let Some(target) = pane_id.map(PaneId).or_else(|| self.active_pane_id()) else {
                     return ControlResponse::err("no active pane");
                 };
-                if !self.can_read_pane(target) {
+                if !self.can_read_pane_for(target, peer_pid) {
                     return ControlResponse::err(format!(
                         "pane {} is private (right-click pane -> 'Compartir con agentes (MCP)' to grant access)",
                         target.0
@@ -1326,7 +1489,7 @@ impl EddaApp {
                     .get(&target)
                     .map_or(0, |s| s.history_size as u64);
                 let base_cursor = total_hist.saturating_sub(raw_lines.len() as u64);
-                let delta = skald::slice_delta_lines(
+                let delta = tieline::slice_delta_lines(
                     &raw_lines,
                     base_cursor,
                     cursor,
@@ -1349,7 +1512,7 @@ impl EddaApp {
                 let Some(target) = pane_id.map(PaneId).or_else(|| self.active_pane_id()) else {
                     return ControlResponse::err("no active pane");
                 };
-                if !self.can_read_pane(target) {
+                if !self.can_read_pane_for(target, peer_pid) {
                     return ControlResponse::err(format!("pane {} is private", target.0));
                 }
                 let Some(session) = self.panes.get(&target) else {
@@ -1376,7 +1539,7 @@ impl EddaApp {
             }
             ControlRequest::Send { pane_id, text } => {
                 let target = PaneId(pane_id);
-                if !self.can_send_pane(target) {
+                if !self.can_send_pane_for(target, peer_pid) {
                     return ControlResponse::err(format!(
                         "pane {} is private (right-click pane -> 'Compartir con agentes (MCP)' to grant input)",
                         target.0
@@ -1387,6 +1550,61 @@ impl EddaApp {
                 };
                 session.write_input(text.as_bytes());
                 ControlResponse::ok(json!({ "pane_id": target.0, "bytes": text.len() }))
+            }
+            ControlRequest::ProposeSend {
+                pane_id,
+                text,
+                reason,
+            } => {
+                let target = PaneId(pane_id);
+                if !self.can_read_pane_for(target, peer_pid)
+                    && !self.can_send_pane_for(target, peer_pid)
+                {
+                    return ControlResponse::err(format!(
+                        "pane {} is private (share pane as ReadOnly or ReadWrite to propose commands)",
+                        target.0
+                    ));
+                }
+                if !self.panes.contains_key(&target) {
+                    return ControlResponse::err(format!("pane {} not found", target.0));
+                }
+                let agent_name = peer_pid.and_then(crate::control::resolve_peer_name);
+                let preview = text.trim().to_owned();
+                self.pending_proposals.insert(
+                    target,
+                    PaneProposal {
+                        text: text.clone(),
+                        reason: reason.clone(),
+                        agent_name: agent_name.clone(),
+                    },
+                );
+                if let Some((tab_idx, tab)) = self
+                    .tabs
+                    .iter_mut()
+                    .enumerate()
+                    .find(|(_, t)| t.root.contains(target))
+                    && tab_idx != self.active_tab
+                {
+                    tab.needs_attention = true;
+                }
+                if let Some(srv) = &self.control_server {
+                    srv.publish_event(
+                        "pane.proposal",
+                        json!({
+                            "pane_id": target.0,
+                            "text": text,
+                            "reason": reason,
+                            "agent": agent_name,
+                        }),
+                    );
+                }
+                let who = agent_name.as_deref().unwrap_or("agente");
+                self.show_toast(format!("⚡ Propuesta ({who}): {preview}"), cx);
+                ControlResponse::ok(json!({
+                    "pane_id": target.0,
+                    "proposed": true,
+                    "pending_approval": true,
+                }))
             }
             ControlRequest::SpawnTab {
                 group,
@@ -1406,10 +1624,14 @@ impl EddaApp {
                     return ControlResponse::err("failed to spawn PTY");
                 };
                 if share {
-                    self.pane_grants.set(
-                        pane_id.0.to_string(),
-                        skald::Grant::permanent(skald::CapabilityScope::ReadWrite),
-                    );
+                    let mut grant = tieline::Grant::permanent(tieline::CapabilityScope::ReadWrite);
+                    if let Some(pid) = peer_pid {
+                        grant = grant.with_pid(pid);
+                        let name = crate::control::resolve_peer_name(pid)
+                            .unwrap_or_else(|| format!("pid:{pid}"));
+                        self.pane_owners.insert(pane_id, (pid, name));
+                    }
+                    self.pane_grants.set(pane_id.0.to_string(), grant);
                 }
                 let group = group
                     .map(|name| name.trim().to_owned())
@@ -1510,10 +1732,14 @@ impl EddaApp {
                     return ControlResponse::err("failed to spawn PTY");
                 };
                 if share {
-                    self.pane_grants.set(
-                        new_pane.0.to_string(),
-                        skald::Grant::permanent(skald::CapabilityScope::ReadWrite),
-                    );
+                    let mut grant = tieline::Grant::permanent(tieline::CapabilityScope::ReadWrite);
+                    if let Some(pid) = peer_pid {
+                        grant = grant.with_pid(pid);
+                        let name = crate::control::resolve_peer_name(pid)
+                            .unwrap_or_else(|| format!("pid:{pid}"));
+                        self.pane_owners.insert(new_pane, (pid, name));
+                    }
+                    self.pane_grants.set(new_pane.0.to_string(), grant);
                 }
                 let split_ok = self
                     .tabs
@@ -2775,8 +3001,60 @@ impl EddaApp {
 
         if published && let Some(srv) = &self.control_server {
             srv.notify_state_changed();
+            self.publish_pane_status_events();
         }
         (published, still_pending, any_working || self.toast.is_some())
+    }
+
+    fn publish_pane_status_events(&mut self) {
+        if self.control_server.is_none() {
+            return;
+        }
+        let mut updates: Vec<(PaneId, &'static str, String)> = Vec::new();
+        for tab in &self.tabs {
+            let mut leaf_ids = Vec::new();
+            tab.root.for_each_leaf(&mut |id| leaf_ids.push(id));
+            for pane_id in leaf_ids {
+                if !self.can_read_pane(pane_id) {
+                    continue;
+                }
+                let snap = self.snapshots.get(&pane_id);
+                let status_str = self.panes.get(&pane_id).map_or("idle", |s| {
+                    match s.live_status(snap, tab.needs_attention) {
+                        crate::pty::PaneLiveStatus::Working { .. } => "working",
+                        crate::pty::PaneLiveStatus::NeedsInput { .. } => "needs_input",
+                        crate::pty::PaneLiveStatus::Failed { .. } => "failed",
+                        crate::pty::PaneLiveStatus::Done => "done",
+                        crate::pty::PaneLiveStatus::Idle => "idle",
+                    }
+                });
+                if self.last_published_status.get(&pane_id).copied() != Some(status_str) {
+                    let title = tab
+                        .custom_title
+                        .clone()
+                        .or_else(|| snap.map(|s| s.title.clone()).filter(|s| !s.is_empty()))
+                        .unwrap_or_else(|| "shell".to_owned());
+                    updates.push((pane_id, status_str, title));
+                }
+            }
+        }
+        if updates.is_empty() {
+            return;
+        }
+        for (pane_id, status_str, title) in updates {
+            self.last_published_status.insert(pane_id, status_str);
+            if let Some(srv) = &self.control_server {
+                let topic = format!("pane.{status_str}");
+                srv.publish_event(
+                    &topic,
+                    serde_json::json!({
+                        "pane_id": pane_id.0,
+                        "status": status_str,
+                        "title": title,
+                    }),
+                );
+            }
+        }
     }
 
     fn sync_pane_sizes(&mut self, window: &Window) -> bool {
@@ -2872,6 +3150,27 @@ impl EddaApp {
         pos: Point<Pixels>,
         round_col: bool,
     ) -> Option<(usize, usize)> {
+        let max_row = self
+            .snapshots
+            .get(&pane_id)
+            .map(|s| s.lines.len().saturating_sub(1))
+            .unwrap_or(0);
+
+        let painted = self.painted_layouts.borrow();
+        if let Some(layout) = painted.get(&pane_id)
+            && let Some(row) = layout.row_at_y(f32::from(pos.y))
+        {
+            let cell_w = layout.cell_w.unwrap_or_else(|| self.cell_width_px()).max(4.0);
+            let rel_x = (f32::from(pos.x) - layout.origin_x).max(0.0);
+            let col = if round_col {
+                (rel_x / cell_w).round() as usize
+            } else {
+                (rel_x / cell_w).floor() as usize
+            };
+            return Some((row.min(max_row), col));
+        }
+        drop(painted);
+
         let &(px_x, px_y, _, _) = self.pane_rects.get(&pane_id)?;
         let cell_w = self.cell_width_px();
         let cell_h = self.line_height_px();
@@ -2882,11 +3181,6 @@ impl EddaApp {
         } else {
             (rel_x / cell_w).floor() as usize
         };
-        let max_row = self
-            .snapshots
-            .get(&pane_id)
-            .map(|s| s.lines.len().saturating_sub(1))
-            .unwrap_or(0);
         let row = ((rel_y / cell_h).floor() as usize).min(max_row);
         Some((row, col))
     }
@@ -3248,6 +3542,53 @@ impl EddaApp {
         }
 
         let key = event.keystroke.key.as_str();
+
+        // Live interactive PTY passthrough inside Mission Control.
+        let live_pane = self
+            .mission_control
+            .as_ref()
+            .and_then(|mc| mc.interactive_pane)
+            .filter(|pid| self.panes.contains_key(pid));
+        if let Some(pane_id) = live_pane {
+            if matches_shortcut(event, &self.config.keybindings.mission_control) {
+                self.mission_control = None;
+                window.focus(&self.focus, cx);
+                cx.notify();
+                return true;
+            }
+            if key == "escape" {
+                if event.keystroke.modifiers.shift {
+                    if let Some(session) = self.panes.get(&pane_id) {
+                        session.write_input(b"\x1b");
+                    }
+                } else if let Some(mc) = self.mission_control.as_mut() {
+                    mc.exit_live();
+                }
+                cx.notify();
+                return true;
+            }
+            if matches_shortcut(event, &self.config.keybindings.paste) {
+                self.paste_clipboard(pane_id, cx);
+                return true;
+            }
+            if matches_shortcut(event, &self.config.keybindings.paste_redacted) {
+                self.paste_redacted(pane_id, cx);
+                return true;
+            }
+            if let Some(bytes) = key_event_to_bytes(event) {
+                if self.panes.get(&pane_id).is_some_and(PtySession::is_exited) {
+                    if let Some(mc) = self.mission_control.as_mut() {
+                        mc.exit_live();
+                    }
+                    self.close_pane(pane_id, window, cx);
+                } else if let Some(session) = self.panes.get(&pane_id) {
+                    session.write_input(&bytes);
+                }
+                cx.notify();
+            }
+            return true;
+        }
+
         let replying = self
             .mission_control
             .as_ref()
@@ -3297,23 +3638,97 @@ impl EddaApp {
             }
         }
 
-        if key == "escape" || matches_shortcut(event, &self.config.keybindings.mission_control) {
+        let t = self.theme();
+        let (cards, _) = match self.mission_control.as_ref() {
+            Some(mc) => collect_mission_cards_with_counts(self, mc, t),
+            None => return false,
+        };
+        let total = cards.len();
+
+        let in_broadcast = self
+            .mission_control
+            .as_ref()
+            .is_some_and(|mc| mc.broadcast_mode);
+        if in_broadcast {
+            match key {
+                "escape" => {
+                    if let Some(mc) = self.mission_control.as_mut() {
+                        mc.broadcast_mode = false;
+                        mc.broadcast_input.clear();
+                    }
+                    cx.notify();
+                    return true;
+                }
+                "enter" => {
+                    let text = self
+                        .mission_control
+                        .as_mut()
+                        .map(|mc| {
+                            mc.broadcast_mode = false;
+                            std::mem::take(&mut mc.broadcast_input.text)
+                        })
+                        .unwrap_or_default();
+                    if let Some(mc) = self.mission_control.as_mut() {
+                        mc.broadcast_input.clear();
+                    }
+                    let mut payload = text.into_bytes();
+                    payload.push(b'\r');
+                    let mut sent = 0usize;
+                    for card in &cards {
+                        if let Some(session) = self.panes.get(&card.pane_id) {
+                            session.write_input(&payload);
+                            sent += 1;
+                        }
+                    }
+                    if sent > 0 {
+                        self.show_toast(format!("Broadcast enviado a {sent} panel(es)"), cx);
+                    }
+                    return true;
+                }
+                _ => {
+                    if let Some(mc) = self.mission_control.as_mut() {
+                        match mc.broadcast_input.handle_key(event, cx) {
+                            TextInputOutcome::TextChanged | TextInputOutcome::Updated => {
+                                cx.notify();
+                            }
+                            TextInputOutcome::Ignored => {}
+                        }
+                    }
+                    return true;
+                }
+            }
+        }
+
+        if matches_shortcut(event, &self.config.keybindings.mission_control) {
             self.mission_control = None;
             window.focus(&self.focus, cx);
             cx.notify();
             return true;
         }
 
-        let t = self.theme();
-        let query = self
+        if key == "escape" {
+            if let Some(mc) = self.mission_control.as_mut() {
+                if mc.card_menu.take().is_some() {
+                    cx.notify();
+                    return true;
+                }
+                if mc.filter_focused {
+                    mc.filter_focused = false;
+                    cx.notify();
+                    return true;
+                }
+            }
+            self.mission_control = None;
+            window.focus(&self.focus, cx);
+            cx.notify();
+            return true;
+        }
+
+        let density = self
             .mission_control
             .as_ref()
-            .map(|mc| mc.filter.text.clone())
-            .unwrap_or_default();
-        let cards = collect_mission_cards(self, &query, t);
-        let total = cards.len();
-
-        let cols = adaptive_grid_cols(total) as isize;
+            .map_or(Default::default(), |mc| mc.density);
+        let cols = adaptive_grid_cols(total, density) as isize;
         match key {
             "left" => {
                 if let Some(mc) = self.mission_control.as_mut()
@@ -3323,9 +3738,18 @@ impl EddaApp {
                 }
                 return true;
             }
-            "right" | "tab" => {
+            "right" => {
                 if let Some(mc) = self.mission_control.as_mut()
                     && mc.move_selection(1, total)
+                {
+                    cx.notify();
+                }
+                return true;
+            }
+            "tab" => {
+                let delta = if event.keystroke.modifiers.shift { -1 } else { 1 };
+                if let Some(mc) = self.mission_control.as_mut()
+                    && mc.move_selection(delta, total)
                 {
                     cx.notify();
                 }
@@ -3363,41 +3787,227 @@ impl EddaApp {
             _ => {}
         }
 
-        // Direct 1-9 jump when filter is empty and no modifiers are held.
-        if query.is_empty()
+        // Alt+0..5 quick status filters inside Mission Control.
+        if event.keystroke.modifiers.alt
+            && !event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.platform
+        {
+            let target = match key {
+                "0" => Some(StatusFilter::All),
+                "1" => Some(StatusFilter::Working),
+                "2" => Some(StatusFilter::NeedsInput),
+                "3" => Some(StatusFilter::Failed),
+                "4" => Some(StatusFilter::Done),
+                "5" => Some(StatusFilter::Shared),
+                "6" => Some(StatusFilter::Proposals),
+                _ => None,
+            };
+            if let Some(sf) = target {
+                if let Some(mc) = self.mission_control.as_mut() {
+                    if sf == StatusFilter::All {
+                        mc.status_filter = StatusFilter::All;
+                    } else {
+                        mc.status_filter.toggle(sf);
+                    }
+                    mc.reset_view();
+                    cx.notify();
+                }
+                return true;
+            }
+        }
+
+        let filter_focused = self
+            .mission_control
+            .as_ref()
+            .is_some_and(|mc| mc.filter_focused);
+
+        // Grid-mode single-key shortcuts (only when filter input is NOT focused).
+        if !filter_focused
             && !event.keystroke.modifiers.control
             && !event.keystroke.modifiers.alt
             && !event.keystroke.modifiers.platform
-            && key.len() == 1
-            && let Some(d) = key.chars().next().and_then(|c| c.to_digit(10))
-            && d >= 1
-            && let Some(card) = cards.get((d - 1) as usize)
         {
-            let tab_idx = card.tab_idx;
-            let pane_id = card.pane_id;
-            self.mission_control = None;
-            self.focus_tab_and_pane(tab_idx, pane_id, window, cx);
-            return true;
-        }
-
-        // Ctrl+R inside Mission Control starts inline reply on the selected card.
-        if event.keystroke.modifiers.control && key == "r" {
-            let sel = self.mission_control.as_ref().map_or(0, |mc| mc.selected);
-            if let Some(card) = cards.get(sel)
-                && let Some(mc) = self.mission_control.as_mut()
-            {
-                mc.replying_pane = Some(card.pane_id);
-                mc.reply_input.clear();
-                cx.notify();
+            let key_char = event.keystroke.key_char.as_deref();
+            if key == "?" || key_char == Some("?") {
+                if let Some(mc) = self.mission_control.as_mut() {
+                    mc.show_shortcuts = !mc.show_shortcuts;
+                    cx.notify();
+                }
+                return true;
             }
-            return true;
+            if key == "/" || key_char == Some("/") {
+                if let Some(mc) = self.mission_control.as_mut() {
+                    mc.filter_focused = true;
+                    mc.card_menu = None;
+                    cx.notify();
+                }
+                return true;
+            }
+            if key == "i" {
+                let sel = self.mission_control.as_ref().map_or(0, |mc| mc.selected);
+                if let Some(card) = cards.get(sel)
+                    && let Some(mc) = self.mission_control.as_mut()
+                {
+                    mc.enter_live(card.pane_id);
+                    cx.notify();
+                }
+                return true;
+            }
+            if key == "space" {
+                let sel = self.mission_control.as_ref().map_or(0, |mc| mc.selected);
+                if let Some(card) = cards.get(sel)
+                    && let Some(mc) = self.mission_control.as_mut()
+                {
+                    mc.toggle_pin(card.pane_id);
+                    cx.notify();
+                }
+                return true;
+            }
+            if key == "f" {
+                let sel = self.mission_control.as_ref().map_or(0, |mc| mc.selected);
+                let fallback = cards.get(sel).map(|c| c.pane_id);
+                if let Some(mc) = self.mission_control.as_mut() {
+                    mc.toggle_focus_mode(fallback);
+                    cx.notify();
+                }
+                return true;
+            }
+            if key.len() == 1
+                && let Some(d) = key.chars().next().and_then(|c| c.to_digit(10))
+                && d >= 1
+                && let Some(card) = cards.get((d - 1) as usize)
+            {
+                let tab_idx = card.tab_idx;
+                let pane_id = card.pane_id;
+                self.mission_control = None;
+                self.focus_tab_and_pane(tab_idx, pane_id, window, cx);
+                return true;
+            }
         }
 
-        if let Some(mc) = self.mission_control.as_mut() {
+        // Control shortcuts inside Mission Control.
+        if event.keystroke.modifiers.control && !event.keystroke.modifiers.alt {
+            let sel = self.mission_control.as_ref().map_or(0, |mc| mc.selected);
+            match key {
+                "f" => {
+                    if let Some(mc) = self.mission_control.as_mut() {
+                        mc.filter_focused = true;
+                        mc.card_menu = None;
+                        cx.notify();
+                    }
+                    return true;
+                }
+                "r" => {
+                    if let Some(card) = cards.get(sel)
+                        && let Some(mc) = self.mission_control.as_mut()
+                    {
+                        mc.broadcast_mode = false;
+                        mc.replying_pane = Some(card.pane_id);
+                        mc.reply_input.clear();
+                        cx.notify();
+                    }
+                    return true;
+                }
+                "b" => {
+                    if total > 0
+                        && let Some(mc) = self.mission_control.as_mut()
+                    {
+                        mc.broadcast_mode = true;
+                        mc.replying_pane = None;
+                        mc.broadcast_input.clear();
+                        cx.notify();
+                    }
+                    return true;
+                }
+                "s" => {
+                    if let Some(mc) = self.mission_control.as_mut() {
+                        mc.sort_mode.toggle();
+                        mc.reset_view();
+                        cx.notify();
+                    }
+                    return true;
+                }
+                "g" => {
+                    if let Some(mc) = self.mission_control.as_mut() {
+                        mc.density.toggle();
+                        mc.reset_view();
+                        cx.notify();
+                    }
+                    return true;
+                }
+                "n" => {
+                    let gf = self.mission_control.as_ref().and_then(|mc| mc.group_filter);
+                    if let Some(gid) = gf {
+                        self.new_tab_in_group(gid, window, cx);
+                    } else {
+                        self.new_tab(window, cx);
+                    }
+                    cx.notify();
+                    return true;
+                }
+                "w" => {
+                    if let Some(card) = cards.get(sel) {
+                        self.close_pane(card.pane_id, window, cx);
+                    }
+                    return true;
+                }
+                "l" => {
+                    if let Some(card) = cards.get(sel) {
+                        self.copy_pane_for_llm(card.pane_id, cx);
+                    }
+                    return true;
+                }
+                "d" => {
+                    if let Some(card) = cards.get(sel) {
+                        self.toggle_pane_diff_baseline(card.pane_id, cx);
+                    }
+                    return true;
+                }
+                "m" => {
+                    if let Some(card) = cards.get(sel) {
+                        let next = next_grant_scope(card.grant_scope);
+                        self.set_pane_grant(card.pane_id, next, None, cx);
+                    }
+                    return true;
+                }
+                "y" => {
+                    if let Some(card) = cards.get(sel) {
+                        if card.proposal.is_some() {
+                            self.approve_pane_proposal(card.pane_id, cx);
+                        } else if let Some(session) = self.panes.get(&card.pane_id) {
+                            session.write_input(b"y\r");
+                            self.show_toast(format!("Enviado 'y ↵' a {}", card.title), cx);
+                        }
+                    }
+                    return true;
+                }
+                "x" => {
+                    if let Some(card) = cards.get(sel)
+                        && card.proposal.is_some()
+                    {
+                        self.reject_pane_proposal(card.pane_id, cx);
+                    }
+                    return true;
+                }
+                "k" => {
+                    if let Some(card) = cards.get(sel)
+                        && let Some(session) = self.panes.get(&card.pane_id)
+                    {
+                        session.write_input(b"\x03");
+                        self.show_toast(format!("^C enviado a {}", card.title), cx);
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        if filter_focused
+            && let Some(mc) = self.mission_control.as_mut()
+        {
             match mc.filter.handle_key(event, cx) {
                 TextInputOutcome::TextChanged => {
-                    mc.selected = 0;
-                    mc.scroll_row = 0;
+                    mc.reset_view();
                     cx.notify();
                 }
                 TextInputOutcome::Updated => {
@@ -3482,6 +4092,20 @@ impl EddaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.pending_close.is_some() {
+            match event.keystroke.key.as_str() {
+                "escape" => {
+                    self.pending_close = None;
+                    cx.notify();
+                }
+                "enter" => {
+                    self.confirm_pending_close(window, cx);
+                }
+                _ => {}
+            }
+            return;
+        }
+
         if self.handle_mission_control_key(event, window, cx) {
             return;
         }
@@ -3520,20 +4144,6 @@ impl EddaApp {
                 if moved {
                     cx.notify();
                 }
-            }
-            return;
-        }
-
-        if self.pending_close.is_some() {
-            match event.keystroke.key.as_str() {
-                "escape" => {
-                    self.pending_close = None;
-                    cx.notify();
-                }
-                "enter" => {
-                    self.confirm_pending_close(window, cx);
-                }
-                _ => {}
             }
             return;
         }
@@ -3978,6 +4588,19 @@ impl Render for EddaApp {
             root = root.child(crate::ui::search_bar::render(search, t, cx));
         }
 
+        if self.mission_control.is_none()
+            && let Some(active_id) = self.active_pane_id()
+            && let Some(proposal) = self.pending_proposals.get(&active_id)
+        {
+            root = root.child(render_proposal_bar(
+                active_id,
+                proposal,
+                self.font_family.clone(),
+                t,
+                cx,
+            ));
+        }
+
         if let Some(filter) = &self.live_filter {
             root = root.child(crate::ui::search_bar::render_live_filter(filter, t, cx));
         }
@@ -3992,6 +4615,25 @@ impl Render for EddaApp {
 
         if let Some(menu) = self.context_menu {
             root = root.child(crate::ui::context_menu::render(self, menu, t, window, cx));
+        }
+
+        if let Some(diff) = &self.diff_modal {
+            root = root.child(render_diff_modal(diff, self.font_family.clone(), t, cx));
+        }
+
+        if let Some(mc) = &self.mission_control {
+            root = root.child(render_mission_control(
+                self,
+                mc,
+                self.font_family.clone(),
+                t,
+                window,
+                cx,
+            ));
+        }
+
+        if let Some(ssh) = &self.ssh_overlay {
+            root = root.child(render_ssh_overlay(ssh, t, cx));
         }
 
         if let Some((msg, _)) = &self.toast {
@@ -4020,30 +4662,140 @@ impl Render for EddaApp {
             );
         }
 
-        if let Some(diff) = &self.diff_modal {
-            root = root.child(render_diff_modal(diff, self.font_family.clone(), t, cx));
-        }
-
-        if let Some(mc) = &self.mission_control {
-            root = root.child(render_mission_control(
-                self,
-                mc,
-                self.font_family.clone(),
-                t,
-                cx,
-            ));
-        }
-
-        if let Some(ssh) = &self.ssh_overlay {
-            root = root.child(render_ssh_overlay(ssh, t, cx));
-        }
-
         if let Some(pending) = self.pending_close {
             root = root.child(render_close_confirm(pending, t, cx));
         }
 
         root
     }
+}
+
+fn render_proposal_bar(
+    pane_id: PaneId,
+    proposal: &PaneProposal,
+    mono_font: SharedString,
+    t: Theme,
+    cx: &mut Context<EddaApp>,
+) -> impl IntoElement {
+    let amber: gpui::Hsla = gpui::rgb(t.ansi[3]).into();
+    let green: gpui::Hsla = gpui::rgb(t.ansi[2]).into();
+    let red: gpui::Hsla = gpui::rgb(t.ansi[1]).into();
+    let who = proposal
+        .agent_name
+        .as_deref()
+        .unwrap_or("agente");
+    let header_label = match proposal.reason.as_deref().filter(|r| !r.trim().is_empty()) {
+        Some(reason) => format!("⚡ Propuesta ({who}) · {reason}"),
+        None => format!("⚡ Propuesta ({who})"),
+    };
+
+    div()
+        .id("edda-proposal-bar")
+        .occlude()
+        .absolute()
+        .bottom(px(14.0))
+        .left(px(16.0))
+        .right(px(16.0))
+        .px(px(14.0))
+        .py(px(10.0))
+        .rounded(px(10.0))
+        .bg(t.bar_hsla())
+        .border_1()
+        .border_color(amber.opacity(0.85))
+        .shadow(vec![BoxShadow {
+            color: hsla(0.0, 0.0, 0.0, 0.5),
+            offset: point(px(0.0), px(8.0)),
+            blur_radius: px(20.0),
+            spread_radius: px(0.0),
+            inset: false,
+        }])
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(amber)
+                        .child(SharedString::from(header_label)),
+                )
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(6.0))
+                        .bg(t.bg_hsla())
+                        .border_1()
+                        .border_color(t.border_hsla())
+                        .font_family(mono_font)
+                        .text_size(px(12.0))
+                        .text_color(t.fg_hsla())
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .child(SharedString::from(proposal.text.trim().to_owned())),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .id("edda-proposal-approve")
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(green.opacity(0.22))
+                        .border_1()
+                        .border_color(green.opacity(0.75))
+                        .cursor_pointer()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(green)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.approve_pane_proposal(pane_id, cx);
+                                window.focus(&this.focus, cx);
+                            }),
+                        )
+                        .child("Ejecutar ↵"),
+                )
+                .child(
+                    div()
+                        .id("edda-proposal-reject")
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(red.opacity(0.14))
+                        .border_1()
+                        .border_color(red.opacity(0.45))
+                        .cursor_pointer()
+                        .text_size(px(12.0))
+                        .text_color(red)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.reject_pane_proposal(pane_id, cx);
+                                window.focus(&this.focus, cx);
+                            }),
+                        )
+                        .child("Descartar"),
+                ),
+        )
 }
 
 fn render_close_confirm(
@@ -4794,5 +5546,27 @@ mod tests {
         assert_eq!(shell_escape_path("/tmp/simple_file-1.txt"), "/tmp/simple_file-1.txt");
         assert_eq!(shell_escape_path("/tmp/my file.txt"), "'/tmp/my file.txt'");
         assert_eq!(shell_escape_path("/tmp/it's.txt"), "'/tmp/it'\\''s.txt'");
+    }
+
+    #[test]
+    fn painted_layout_row_at_y_handles_fractional_hidpi_rows() {
+        // Simulate 40 rows painted at 18.45px pitch (e.g. fractional HiDPI rounding vs 19px nominal).
+        let row_bounds: Vec<(f32, f32)> = (0..40)
+            .map(|r| {
+                let top = 44.0 + r as f32 * 18.45;
+                (top, top + 18.45)
+            })
+            .collect();
+        let layout = PanePaintedLayout {
+            origin_x: 12.0,
+            cell_w: Some(9.5),
+            row_bounds,
+        };
+        assert_eq!(layout.row_at_y(0.0), Some(0));
+        assert_eq!(layout.row_at_y(44.5), Some(0));
+        // Clicking the center of row 34 must land on row 34 (not drift to row 33).
+        let row34_mid = 44.0 + 34.5 * 18.45;
+        assert_eq!(layout.row_at_y(row34_mid), Some(34));
+        assert_eq!(layout.row_at_y(5000.0), Some(39));
     }
 }
