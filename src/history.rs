@@ -6,9 +6,11 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 const MAX_HISTORY_ENTRIES: usize = 20_000;
+const MAX_HISTORY_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct HistoryEntry {
@@ -71,8 +73,25 @@ pub fn load_shell_history() -> Vec<HistoryEntry> {
     deduplicate_recent_first(raw)
 }
 
+fn read_history_tail(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    if len <= MAX_HISTORY_FILE_BYTES {
+        let mut buf = Vec::with_capacity(len as usize);
+        file.read_to_end(&mut buf)?;
+        return Ok(buf);
+    }
+    file.seek(SeekFrom::Start(len - MAX_HISTORY_FILE_BYTES))?;
+    let mut buf = Vec::with_capacity(MAX_HISTORY_FILE_BYTES as usize);
+    file.read_to_end(&mut buf)?;
+    if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+        buf.drain(..=pos);
+    }
+    Ok(buf)
+}
+
 fn parse_history_file(path: &Path, out: &mut Vec<(String, Option<u64>)>) {
-    let Ok(bytes) = std::fs::read(path) else {
+    let Ok(bytes) = read_history_tail(path) else {
         return;
     };
     let name = path

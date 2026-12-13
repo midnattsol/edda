@@ -12,7 +12,7 @@ use gpui::{
 };
 
 use crate::app::EddaApp;
-use crate::config::EddaConfig;
+use crate::config::{ControlScope, CursorBlinkConfig, EddaConfig};
 use crate::i18n::Language;
 use crate::theme::Theme;
 use crate::ui::ds::{TITLEBAR_HEIGHT, backdrop, radius, space, text, tooltip};
@@ -21,6 +21,20 @@ use agents_shortcuts::{render_agents, render_shortcuts};
 use sections::render_appearance;
 use terminal_section::render_terminal;
 pub(crate) use terminal_section::shell_profile_options;
+
+pub(crate) const OPACITY_STOPS: [u32; 7] = [100, 95, 90, 85, 80, 75, 70];
+pub(crate) const CURSOR_BLINK_OPTIONS: [CursorBlinkConfig; 3] = [
+    CursorBlinkConfig::Auto,
+    CursorBlinkConfig::On,
+    CursorBlinkConfig::Off,
+];
+pub(crate) const SCROLLBACK_OPTIONS: [usize; 5] = [1_000, 5_000, 10_000, 25_000, 0];
+pub(crate) const NOTIFY_SECS_OPTIONS: [u64; 4] = [0, 10, 30, 60];
+pub(crate) const CONTROL_SCOPE_OPTIONS: [ControlScope; 3] = [
+    ControlScope::None,
+    ControlScope::Shared,
+    ControlScope::All,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsTab {

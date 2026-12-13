@@ -30,7 +30,7 @@ pub(super) fn render_agents(
     cx: &mut Context<EddaApp>,
 ) -> Div {
     let is_en = lang == Language::En;
-    let scopes = [ControlScope::None, ControlScope::Shared, ControlScope::All];
+    let scopes = super::CONTROL_SCOPE_OPTIONS;
 
     let read_scope = app.config.control.allow_read;
     let read_open = state.open_dropdown == Some(SettingsDropdown::AllowRead);

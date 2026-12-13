@@ -9,7 +9,10 @@ use crate::config::{
 };
 use crate::i18n::{Language, set_current_language};
 use crate::theme::THEMES;
-use crate::ui::settings::{SettingsDropdown, SettingsOverlayState};
+use crate::ui::settings::{
+    CONTROL_SCOPE_OPTIONS, CURSOR_BLINK_OPTIONS, NOTIFY_SECS_OPTIONS, OPACITY_STOPS,
+    SCROLLBACK_OPTIONS, SettingsDropdown, SettingsOverlayState,
+};
 
 use super::EddaApp;
 
@@ -96,6 +99,7 @@ impl EddaApp {
     }
 
     pub fn toggle_settings(&mut self, cx: &mut Context<Self>) {
+        self.commit_rename(cx);
         if self.settings_overlay.is_some() {
             self.settings_overlay = None;
         } else {
@@ -174,18 +178,10 @@ impl EddaApp {
                             }
                         }
                         SettingsDropdown::Opacity => {
-                            const STOPS: [u32; 7] = [100, 95, 90, 85, 80, 75, 70];
                             let cur_pct = (self.window_opacity() * 100.0).round() as u32;
-                            let idx = STOPS
-                                .iter()
-                                .position(|&p| p == cur_pct)
-                                .unwrap_or(0);
-                            let next = if forward {
-                                (idx + 1).min(STOPS.len() - 1)
-                            } else {
-                                idx.saturating_sub(1)
-                            };
-                            self.apply_settings_opacity(STOPS[next] as f32 / 100.0, window, cx);
+                            let idx = OPACITY_STOPS.iter().position(|&p| p == cur_pct).unwrap_or(0);
+                            let next = if forward { (idx + 1).min(OPACITY_STOPS.len() - 1) } else { idx.saturating_sub(1) };
+                            self.apply_settings_opacity(OPACITY_STOPS[next] as f32 / 100.0, window, cx);
                         }
                         SettingsDropdown::Shell => {
                             let is_en = self.language == Language::En;
@@ -204,69 +200,28 @@ impl EddaApp {
                             }
                         }
                         SettingsDropdown::CursorBlink => {
-                            const OPTS: [CursorBlinkConfig; 3] = [
-                                CursorBlinkConfig::Auto,
-                                CursorBlinkConfig::On,
-                                CursorBlinkConfig::Off,
-                            ];
-                            let cur = OPTS
-                                .iter()
-                                .position(|&m| m == self.config.terminal.cursor_blink)
-                                .unwrap_or(0);
-                            let next = if forward {
-                                (cur + 1) % OPTS.len()
-                            } else {
-                                (cur + OPTS.len() - 1) % OPTS.len()
-                            };
-                            self.apply_settings_cursor_blink(OPTS[next], cx);
+                            let cur = CURSOR_BLINK_OPTIONS.iter().position(|&m| m == self.config.terminal.cursor_blink).unwrap_or(0);
+                            let next = if forward { (cur + 1) % CURSOR_BLINK_OPTIONS.len() } else { (cur + CURSOR_BLINK_OPTIONS.len() - 1) % CURSOR_BLINK_OPTIONS.len() };
+                            self.apply_settings_cursor_blink(CURSOR_BLINK_OPTIONS[next], cx);
                         }
                         SettingsDropdown::Scrollback => {
-                            const OPTS: [usize; 5] = [1_000, 5_000, 10_000, 25_000, 0];
-                            let cur = OPTS
-                                .iter()
-                                .position(|&n| n == self.config.terminal.scrollback_lines)
-                                .unwrap_or(1);
-                            let next = if forward {
-                                (cur + 1).min(OPTS.len() - 1)
-                            } else {
-                                cur.saturating_sub(1)
-                            };
-                            self.apply_settings_scrollback(OPTS[next], cx);
+                            let cur = SCROLLBACK_OPTIONS.iter().position(|&n| n == self.config.terminal.scrollback_lines).unwrap_or(1);
+                            let next = if forward { (cur + 1).min(SCROLLBACK_OPTIONS.len() - 1) } else { cur.saturating_sub(1) };
+                            self.apply_settings_scrollback(SCROLLBACK_OPTIONS[next], cx);
                         }
                         SettingsDropdown::NotifyLongCommand => {
-                            const OPTS: [u64; 4] = [0, 10, 30, 60];
-                            let cur = OPTS
-                                .iter()
-                                .position(|&s| s == self.config.terminal.notify_long_command_secs)
-                                .unwrap_or(0);
-                            let next = if forward {
-                                (cur + 1).min(OPTS.len() - 1)
-                            } else {
-                                cur.saturating_sub(1)
-                            };
-                            self.apply_settings_notify_secs(OPTS[next], cx);
+                            let cur = NOTIFY_SECS_OPTIONS.iter().position(|&s| s == self.config.terminal.notify_long_command_secs).unwrap_or(0);
+                            let next = if forward { (cur + 1).min(NOTIFY_SECS_OPTIONS.len() - 1) } else { cur.saturating_sub(1) };
+                            self.apply_settings_notify_secs(NOTIFY_SECS_OPTIONS[next], cx);
                         }
                         SettingsDropdown::AllowRead | SettingsDropdown::AllowSend => {
-                            const OPTS: [ControlScope; 3] = [
-                                ControlScope::None,
-                                ControlScope::Shared,
-                                ControlScope::All,
-                            ];
-                            let cur_val = if dd == SettingsDropdown::AllowRead {
-                                self.config.control.allow_read
-                            } else {
-                                self.config.control.allow_send
-                            };
-                            let cur = OPTS.iter().position(|&s| s == cur_val).unwrap_or(1);
-                            let next = if forward {
-                                (cur + 1) % OPTS.len()
-                            } else {
-                                (cur + OPTS.len() - 1) % OPTS.len()
-                            };
+                            let cur_val = if dd == SettingsDropdown::AllowRead { self.config.control.allow_read } else { self.config.control.allow_send };
+                            let cur = CONTROL_SCOPE_OPTIONS.iter().position(|&s| s == cur_val).unwrap_or(1);
+                            let next = if forward { (cur + 1) % CONTROL_SCOPE_OPTIONS.len() } else { (cur + CONTROL_SCOPE_OPTIONS.len() - 1) % CONTROL_SCOPE_OPTIONS.len() };
                             if dd == SettingsDropdown::AllowRead {
-                                self.apply_settings_allow_read(OPTS[next], cx);
+                                self.apply_settings_allow_read(CONTROL_SCOPE_OPTIONS[next], cx);
                             } else {
-                                self.apply_settings_allow_send(OPTS[next], cx);
+                                self.apply_settings_allow_send(CONTROL_SCOPE_OPTIONS[next], cx);
                             }
                         }
                     }

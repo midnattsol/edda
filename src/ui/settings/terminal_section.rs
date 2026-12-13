@@ -72,12 +72,8 @@ pub(super) fn render_terminal(
     let blink = app.config.terminal.cursor_blink;
     let blink_open = state.open_dropdown == Some(SettingsDropdown::CursorBlink);
     let blink_items = if blink_open {
-        [
-            CursorBlinkConfig::Auto,
-            CursorBlinkConfig::On,
-            CursorBlinkConfig::Off,
-        ]
-        .into_iter()
+        super::CURSOR_BLINK_OPTIONS
+            .into_iter()
         .enumerate()
         .map(|(idx, mode)| {
             let active = blink == mode;
@@ -115,7 +111,7 @@ pub(super) fn render_terminal(
     let cur_sb = app.config.terminal.scrollback_lines;
     let sb_open = state.open_dropdown == Some(SettingsDropdown::Scrollback);
     let sb_items = if sb_open {
-        [1_000usize, 5_000, 10_000, 25_000, 0]
+        super::SCROLLBACK_OPTIONS
             .into_iter()
             .map(|lines| {
                 let active = cur_sb == lines;
@@ -153,7 +149,7 @@ pub(super) fn render_terminal(
     let cur_notify = app.config.terminal.notify_long_command_secs;
     let notify_open = state.open_dropdown == Some(SettingsDropdown::NotifyLongCommand);
     let notify_items = if notify_open {
-        [0u64, 10, 30, 60]
+        super::NOTIFY_SECS_OPTIONS
             .into_iter()
             .map(|secs| {
                 let active = cur_notify == secs;

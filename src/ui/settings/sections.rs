@@ -243,7 +243,7 @@ pub(super) fn render_appearance(
     let op_open = state.open_dropdown == Some(SettingsDropdown::Opacity);
     let op_label = |pct: u32| format!("{pct}%");
     let op_items = if op_open {
-        [100u32, 95, 90, 85, 80, 75, 70]
+        super::OPACITY_STOPS
             .into_iter()
             .map(|pct| {
                 let val = pct as f32 / 100.0;

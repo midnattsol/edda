@@ -27,10 +27,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{
-    App, ClipboardItem, Context, FocusHandle, MouseUpEvent, Pixels, Point, SharedString, Window,
-    WindowBackgroundAppearance,
-};
+use gpui::{App, ClipboardItem, Context, FocusHandle, MouseUpEvent, Pixels, Point, SharedString, Window};
 
 use crate::config::{EddaConfig, MAX_FONT_SIZE, MIN_FONT_SIZE};
 use crate::control::ControlServer;
@@ -438,18 +435,9 @@ impl EddaApp {
         for session in self.panes.values() {
             session.set_scrollback_lines(effective_sb);
         }
-        let bg = if cfg.window.opacity < 1.0 {
-            if cfg.window.blur {
-                WindowBackgroundAppearance::Blurred
-            } else {
-                WindowBackgroundAppearance::Transparent
-            }
-        } else {
-            WindowBackgroundAppearance::Opaque
-        };
         self.config = cfg;
         self.sync_ui_language();
-        window.set_background_appearance(bg);
+        window.set_background_appearance(self.window_background_appearance());
         if control_enabled {
             self.start_control_server(cx);
         } else {
