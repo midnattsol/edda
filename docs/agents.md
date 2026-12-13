@@ -1,0 +1,61 @@
+# AI Agents (`edda ctl` & `edda mcp`)
+
+Edda exposes a local **`tieline/1`** IPC server (`$XDG_RUNTIME_DIR/edda.sock`, `0600` permissions) for scripting and AI agent integration.
+
+## Enabling & Permissions
+
+Enable it in **Settings → AI & Agents** (`Ctrl+,`) or in `config.toml`:
+
+```toml
+[control]
+enabled = true
+allow_spawn = true
+allow_read = "shared"   # "none" | "shared" | "all"
+allow_send = "shared"   # "none" | "shared" | "all"
+```
+
+With `"shared"` (default), only panes explicitly shared from Mission Control (`Ctrl+M`) or the pane context menu (or spawned via `ctl`/`mcp` without `--private`) are accessible.
+
+---
+
+## `edda ctl`
+
+```sh
+edda ctl [--socket <path>] <subcommand>
+```
+
+| Command | Description |
+|---|---|
+| `edda ctl describe` | Print the `tieline/1` capability manifest |
+| `edda ctl list` | List accessible tabs, panes, CWDs, grants, and live activity |
+| `edda ctl read [pane_id] [--lines N] [--cursor C] [--max-bytes B] [--raw]` | Read pane output (Secret Shield redacted by default; incremental `--cursor`) |
+| `edda ctl wait [pane_id] [--until idle\|needs_input\|match:<pat>] [--timeout S]` | Block (1–300s) with streaming progress until condition matches |
+| `edda ctl send <pane_id> <text>` | Write text directly to a shared pane (supports `\n`, `\r`, `\t`, `\\`) |
+| `edda ctl propose <pane_id> <text> [--reason <reason>]` | Propose a command for 1-click user approval in Edda's UI |
+| `edda ctl tab [--group <name>] [--color 0..5] [--cwd <dir>] [--cmd <cmd>] [--private]` | Open a new tab (`--private` disables auto-sharing) |
+| `edda ctl split [right\|down] [--pane <id>] [--cwd <dir>] [--cmd <cmd>] [--private]` | Split an existing pane |
+| `edda ctl notify [--pane <id>] <message>` | Show an in-app toast notification |
+
+> `read`, `wait`, `split`, and `notify` default to `$EDDA_PANE_ID` when `pane_id` / `--pane` is omitted.
+
+---
+
+## `edda mcp` (Stdio MCP Server)
+
+`edda mcp [--socket <path>]` runs a stdio MCP JSON-RPC 2.0 bridge backed by `tieline::mcp_bridge`, exposing two tools:
+
+- **`tieline_read`** (`readOnlyHint: true`): Read-only operations (`describe`, `list`, `read`, `wait`, `subscribe`, `notify`). **Secret Shield redaction is always enforced** — passing `redact: false` is rejected.
+- **`tieline_write`** (`readOnlyHint: false`): Mutating / proposal operations (`propose_send`, `send`, `spawn_tab`, `spawn_split`).
+
+### Example MCP Client Config
+
+```json
+{
+  "mcpServers": {
+    "edda": {
+      "command": "edda",
+      "args": ["mcp"]
+    }
+  }
+}
+```
