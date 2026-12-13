@@ -392,6 +392,26 @@ pub fn has_child_process(pid: u32) -> bool {
     }
 }
 
+/// Returns command strings (`cmdline` or `comm`) of direct child processes of `pid`.
+pub fn child_process_commands(pid: u32) -> Vec<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(children) = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")) else {
+            return Vec::new();
+        };
+        children.split_whitespace().filter_map(|tok| tok.parse::<u32>().ok()).filter_map(|cid| {
+            std::fs::read(format!("/proc/{cid}/cmdline")).ok()
+                .map(|b| String::from_utf8_lossy(&b[..b.len().min(256)]).replace('\0', " ").trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .or_else(|| process_name(cid))
+        }).collect()
+    }
+    #[cfg(target_os = "macos")]
+    { macos_proc::child_process_commands(pid) }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    { let _ = pid; Vec::new() }
+}
+
 #[cfg(target_os = "macos")]
 mod macos_proc {
     use std::ffi::CStr;
@@ -461,6 +481,13 @@ mod macos_proc {
     pub fn has_child_process(pid: u32) -> bool {
         let count = unsafe { proc_listchildpids(pid as libc::pid_t, std::ptr::null_mut(), 0) };
         count > 0
+    }
+
+    pub fn child_process_commands(pid: u32) -> Vec<String> {
+        let mut pids = [0 as libc::pid_t; 32];
+        let bytes = unsafe { proc_listchildpids(pid as libc::pid_t, pids.as_mut_ptr().cast(), std::mem::size_of_val(&pids) as libc::c_int) };
+        let count = (bytes.max(0) as usize) / std::mem::size_of::<libc::pid_t>();
+        pids[..count.min(pids.len())].iter().filter_map(|&cid| process_name(cid as u32)).collect()
     }
 }
 

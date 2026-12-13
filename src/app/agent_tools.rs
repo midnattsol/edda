@@ -23,6 +23,8 @@ const KNOWN_AGENTS: &[&str] = &[
     "gemini",
     "copilot",
     "cursor-agent",
+    "antigravity",
+    "agy",
     "amp",
 ];
 
@@ -45,12 +47,27 @@ fn format_utc_hms() -> String {
     format!("{h:02}:{m:02}:{s:02}")
 }
 
+fn contains_word(haystack: &str, needle: &str) -> bool {
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let idx = start + rel;
+        let end = idx + needle.len();
+        let left_ok = haystack[..idx].chars().next_back().is_none_or(|c| !c.is_alphanumeric());
+        let right_ok = haystack[end..].chars().next().is_none_or(|c| !c.is_alphanumeric());
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
 fn looks_like_agent_label(raw: &str) -> Option<&'static str> {
     let lower = raw.to_ascii_lowercase();
     KNOWN_AGENTS
         .iter()
         .copied()
-        .find(|&agent| lower.contains(agent))
+        .find(|&agent| contains_word(&lower, agent))
 }
 
 impl EddaApp {
@@ -99,6 +116,15 @@ impl EddaApp {
                 }
                 if let Some(snap) = self.snapshots.get(&pid)
                     && let Some(agent) = looks_like_agent_label(&snap.title)
+                {
+                    out.push((pid, format!("{agent} (#{})", pid.0)));
+                    continue;
+                }
+                if let Some(session) = self.panes.get(&pid)
+                    && let Some(agent) = session
+                        .child_commands()
+                        .iter()
+                        .find_map(|cmd| looks_like_agent_label(cmd))
                 {
                     out.push((pid, format!("{agent} (#{})", pid.0)));
                 }
@@ -204,6 +230,10 @@ mod tests {
         assert_eq!(looks_like_agent_label("Claude Code"), Some("claude"));
         assert_eq!(looks_like_agent_label("opencode · edda"), Some("opencode"));
         assert_eq!(looks_like_agent_label("aider --model sonnet"), Some("aider"));
+        assert_eq!(looks_like_agent_label("/usr/local/bin/agy"), Some("agy"));
+        assert_eq!(looks_like_agent_label("Antigravity CLI 1.5"), Some("antigravity"));
+        assert_eq!(looks_like_agent_label("strategy"), None);
+        assert_eq!(looks_like_agent_label("example"), None);
         assert_eq!(looks_like_agent_label("zsh"), None);
     }
 }
