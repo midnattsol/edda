@@ -1,0 +1,348 @@
+//! `edda ctl` subcommand CLI parser and runner.
+
+use std::path::PathBuf;
+
+use serde_json::Value;
+
+use super::default_socket_path;
+use super::protocol::{ControlRequest, ControlResponse};
+use super::server::send_request;
+
+
+pub fn run_ctl_cli(args: &[String]) -> i32 {
+    let mut socket = default_socket_path();
+    let mut idx = 0usize;
+    while idx < args.len() {
+        if args[idx] == "--socket" {
+            let Some(path) = args.get(idx + 1) else {
+                eprintln!("edda ctl: --socket requires a path");
+                return 2;
+            };
+            socket = PathBuf::from(path);
+            idx += 2;
+        } else {
+            break;
+        }
+    }
+
+    let sub = args.get(idx).map(String::as_str).unwrap_or("help");
+    let rest = args.get(idx + 1..).unwrap_or(&[]);
+
+    if matches!(sub, "help" | "-h" | "--help") {
+        print_ctl_help();
+        return 0;
+    }
+
+    let req = match parse_ctl_request(sub, rest) {
+        Ok(r) => r,
+        Err(msg) => {
+            eprintln!("edda ctl: {msg}");
+            return 2;
+        }
+    };
+
+    match send_request(&socket, &req) {
+        Ok(ControlResponse::Ok { data, .. }) => {
+            if let Some(text) = data.get("text").and_then(Value::as_str)
+                && matches!(req, ControlRequest::Read { .. })
+            {
+                println!("{text}");
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&data).unwrap_or_else(|_| data.to_string())
+                );
+            }
+            0
+        }
+        Ok(ControlResponse::Error { error, .. }) => {
+            eprintln!("edda ctl error: {error}");
+            1
+        }
+        Err(err) => {
+            eprintln!("edda ctl error: {err}");
+            1
+        }
+    }
+}
+
+fn env_pane_id() -> Option<u64> {
+    std::env::var("EDDA_PANE_ID").ok()?.parse::<u64>().ok()
+}
+
+fn unescape_ctl_send(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+pub(super) fn parse_ctl_request(sub: &str, args: &[String]) -> Result<ControlRequest, String> {
+    match sub {
+        "describe" => {
+            if let Some(extra) = args.first() {
+                return Err(format!("unexpected argument for describe: {extra}"));
+            }
+            Ok(ControlRequest::Describe)
+        }
+        "list" => {
+            if let Some(extra) = args.first() {
+                return Err(format!("unexpected argument for list: {extra}"));
+            }
+            Ok(ControlRequest::List)
+        }
+        "read" => {
+            let mut pane_id = env_pane_id();
+            let mut lines = 120usize;
+            let mut redact = true;
+            let mut cursor = None;
+            let mut max_bytes = None;
+            let mut i = 0;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--lines" | "-n" => {
+                        let val = args.get(i + 1).ok_or("--lines requires a number")?;
+                        lines = val.parse().map_err(|_| "invalid --lines number")?;
+                        i += 2;
+                    }
+                    "--cursor" => {
+                        let val = args.get(i + 1).ok_or("--cursor requires a number")?;
+                        cursor = Some(val.parse().map_err(|_| "invalid --cursor number")?);
+                        i += 2;
+                    }
+                    "--max-bytes" => {
+                        let val = args.get(i + 1).ok_or("--max-bytes requires a number")?;
+                        max_bytes = Some(val.parse().map_err(|_| "invalid --max-bytes number")?);
+                        i += 2;
+                    }
+                    "--raw" => {
+                        redact = false;
+                        i += 1;
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!("unknown flag: {other}"));
+                    }
+                    other => {
+                        pane_id = Some(other.parse().map_err(|_| "invalid pane_id")?);
+                        i += 1;
+                    }
+                }
+            }
+            Ok(ControlRequest::Read {
+                pane_id,
+                lines,
+                redact,
+                cursor,
+                max_bytes,
+            })
+        }
+        "wait" => {
+            let mut pane_id = env_pane_id();
+            let mut until = "idle".to_owned();
+            let mut timeout_secs = 30u64;
+            let mut i = 0;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--until" => {
+                        until = args.get(i + 1).ok_or("--until requires a condition")?.clone();
+                        i += 2;
+                    }
+                    "--timeout" => {
+                        let val = args.get(i + 1).ok_or("--timeout requires seconds")?;
+                        timeout_secs = val.parse().map_err(|_| "invalid --timeout seconds")?;
+                        i += 2;
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!("unknown flag: {other}"));
+                    }
+                    other => {
+                        pane_id = Some(other.parse().map_err(|_| "invalid pane_id")?);
+                        i += 1;
+                    }
+                }
+            }
+            Ok(ControlRequest::Wait {
+                pane_id,
+                until,
+                timeout_secs: timeout_secs.clamp(1, 300),
+            })
+        }
+        "send" => {
+            if args.len() < 2 {
+                return Err("usage: edda ctl send <pane_id> <text>".to_owned());
+            }
+            let pane_id = args[0].parse::<u64>().map_err(|_| "invalid pane_id")?;
+            let text = unescape_ctl_send(&args[1..].join(" "));
+            Ok(ControlRequest::Send { pane_id, text })
+        }
+        "propose" => {
+            if args.len() < 2 {
+                return Err("usage: edda ctl propose <pane_id> <text> [--reason <reason>]".to_owned());
+            }
+            let pane_id = args[0].parse::<u64>().map_err(|_| "invalid pane_id")?;
+            let mut reason = None;
+            let mut parts = Vec::new();
+            let mut i = 1;
+            while i < args.len() {
+                if args[i] == "--reason" {
+                    reason = Some(args.get(i + 1).ok_or("--reason requires a value")?.clone());
+                    i += 2;
+                } else {
+                    parts.push(args[i].as_str());
+                    i += 1;
+                }
+            }
+            if parts.is_empty() {
+                return Err("propose requires a command text".to_owned());
+            }
+            Ok(ControlRequest::ProposeSend {
+                pane_id,
+                text: unescape_ctl_send(&parts.join(" ")),
+                reason,
+            })
+        }
+        "tab" => {
+            let mut group = None;
+            let mut color = None;
+            let mut cwd = None;
+            let mut cmd = None;
+            let mut share = true;
+            let mut i = 0;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--group" => {
+                        group = Some(args.get(i + 1).ok_or("--group requires a name")?.clone());
+                        i += 2;
+                    }
+                    "--color" => {
+                        let val = args.get(i + 1).ok_or("--color requires 0..5")?;
+                        let parsed = val.parse::<u8>().map_err(|_| "invalid --color (0..5)")?;
+                        if parsed > 5 {
+                            return Err("invalid --color (must be 0..5)".to_owned());
+                        }
+                        color = Some(parsed);
+                        i += 2;
+                    }
+                    "--cwd" => {
+                        cwd = Some(args.get(i + 1).ok_or("--cwd requires a path")?.clone());
+                        i += 2;
+                    }
+                    "--cmd" => {
+                        cmd = Some(args.get(i + 1).ok_or("--cmd requires a command")?.clone());
+                        i += 2;
+                    }
+                    "--private" => {
+                        share = false;
+                        i += 1;
+                    }
+                    other => return Err(format!("unknown flag for tab: {other}")),
+                }
+            }
+            Ok(ControlRequest::SpawnTab {
+                group,
+                color,
+                cwd,
+                cmd,
+                share,
+            })
+        }
+        "split" => {
+            let mut axis = "right".to_owned();
+            let mut pane_id = env_pane_id();
+            let mut cwd = None;
+            let mut cmd = None;
+            let mut share = true;
+            let mut i = 0;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "right" | "down" => {
+                        axis = args[i].clone();
+                        i += 1;
+                    }
+                    "--pane" => {
+                        let val = args.get(i + 1).ok_or("--pane requires a pane_id")?;
+                        pane_id = Some(val.parse().map_err(|_| "invalid --pane id")?);
+                        i += 2;
+                    }
+                    "--cwd" => {
+                        cwd = Some(args.get(i + 1).ok_or("--cwd requires a path")?.clone());
+                        i += 2;
+                    }
+                    "--cmd" => {
+                        cmd = Some(args.get(i + 1).ok_or("--cmd requires a command")?.clone());
+                        i += 2;
+                    }
+                    "--private" => {
+                        share = false;
+                        i += 1;
+                    }
+                    other => return Err(format!("unknown argument for split: {other}")),
+                }
+            }
+            Ok(ControlRequest::SpawnSplit {
+                axis,
+                pane_id,
+                cwd,
+                cmd,
+                share,
+            })
+        }
+        "notify" => {
+            let mut pane_id = env_pane_id();
+            let mut parts = Vec::new();
+            let mut i = 0;
+            while i < args.len() {
+                if args[i] == "--pane" {
+                    let val = args.get(i + 1).ok_or("--pane requires a pane_id")?;
+                    pane_id = Some(val.parse().map_err(|_| "invalid --pane id")?);
+                    i += 2;
+                } else {
+                    parts.push(args[i].as_str());
+                    i += 1;
+                }
+            }
+            if parts.is_empty() {
+                return Err("usage: edda ctl notify [--pane <id>] <message>".to_owned());
+            }
+            Ok(ControlRequest::Notify {
+                pane_id,
+                message: parts.join(" "),
+            })
+        }
+        other => Err(format!("unknown subcommand '{other}' (run 'edda ctl help')")),
+    }
+}
+
+fn print_ctl_help() {
+    println!(
+        "edda ctl — local tieline/1 IPC control for Edda\n\
+         \n\
+         Usage:\n\
+         \x20 edda ctl [--socket <path>] describe\n\
+         \x20 edda ctl [--socket <path>] list\n\
+         \x20 edda ctl [--socket <path>] read [pane_id] [--lines N] [--cursor C] [--max-bytes B] [--raw]\n\
+         \x20 edda ctl [--socket <path>] wait [pane_id] [--until idle|needs_input|match:<pat>] [--timeout S]\n\
+         \x20 edda ctl [--socket <path>] send <pane_id> <text>\n\
+         \x20 edda ctl [--socket <path>] propose <pane_id> <text> [--reason <reason>]\n\
+         \x20 edda ctl [--socket <path>] tab [--group <name>] [--color 0..5] [--cwd <dir>] [--cmd <cmd>] [--private]\n\
+         \x20 edda ctl [--socket <path>] split [right|down] [--pane <id>] [--cwd <dir>] [--cmd <cmd>] [--private]\n\
+         \x20 edda ctl [--socket <path>] notify [--pane <id>] <message>"
+    );
+}
+

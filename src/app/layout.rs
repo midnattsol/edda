@@ -1,0 +1,488 @@
+//! Pane layout geometry, cell measurement, HiDPI hit-testing, and snapshot publishing.
+
+use std::collections::HashMap;
+use std::time::Instant;
+
+use gpui::{App, ClipboardItem, Context, Pixels, Point, SharedString, Window, font, px};
+
+use crate::pane::{PaneId, PaneNode, SplitAxis, SplitId};
+use crate::pty::{PaneActivity, PtySession};
+
+use super::{
+    EddaApp, LIVE_FILTER_MAX_LINES, TITLEBAR_HEIGHT, TmuxPendingCmd, send_desktop_notification,
+};
+
+pub(super) const PT_TO_PX: f32 = 96.0 / 72.0;
+
+pub(super) fn measure_cell_width(family: &str, size_px: f32, cx: &App) -> f32 {
+    let font_id = cx
+        .text_system()
+        .resolve_font(&font(SharedString::from(family.to_owned())));
+    cx.text_system()
+        .advance(font_id, px(size_px), 'M')
+        .ok()
+        .map(|sz| f32::from(sz.width))
+        .filter(|&w| w > 3.0 && w < 60.0)
+        .unwrap_or(size_px * 0.6)
+}
+
+impl EddaApp {
+    pub(super) fn refresh_visible_snapshots(&mut self) {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let panes = &self.panes;
+        let snapshots = &mut self.snapshots;
+        let mut refresh_one = |id: PaneId| {
+            if let Some(session) = panes.get(&id) {
+                snapshots.insert(id, session.snapshot());
+            }
+        };
+        if tab.zoomed {
+            refresh_one(tab.focused_pane);
+        } else {
+            tab.root.for_each_leaf(&mut refresh_one);
+        }
+    }
+
+    /// Writes pasted text using Bracketed Paste when enabled, respecting Broadcast mode.
+    pub(super) fn publish_ready_snapshots(&mut self, cx: &mut Context<Self>) -> (bool, bool, bool) {
+        let mut published = false;
+        let mut still_pending = false;
+        let mut any_working = false;
+
+        if self.process_tmux_events(cx) {
+            published = true;
+        }
+
+        if let Some((_, expires)) = &self.toast
+            && Instant::now() >= *expires
+        {
+            self.toast = None;
+            published = true;
+        }
+
+        let notify_threshold = self.config.terminal.notify_long_command_secs;
+        let mut pending_notifications: Vec<(String, u64)> = Vec::new();
+        let mut osc52_payload: Option<String> = None;
+
+        for (tab_idx, tab) in self.tabs.iter_mut().enumerate() {
+            let mut tab_working = false;
+            let was_attention = tab.needs_attention;
+            let mut tab_attention = tab.needs_attention;
+            let mut max_work_secs = 0u64;
+            let active_tab = self.active_tab;
+            let panes = &self.panes;
+            tab.root.for_each_leaf(&mut |pane_id| {
+                if let Some(session) = panes.get(&pane_id) {
+                    if let Some(clip) = session.take_osc52_clipboard() {
+                        osc52_payload = Some(clip);
+                    }
+                    if session.take_bell() && tab_idx != active_tab {
+                        tab_attention = true;
+                    }
+                    match session.activity_state() {
+                        PaneActivity::Working => {
+                            tab_working = true;
+                            any_working = true;
+                        }
+                        PaneActivity::NeedsAttention => {
+                            if tab_idx != active_tab {
+                                tab_attention = true;
+                                max_work_secs =
+                                    max_work_secs.max(session.last_work_duration_secs());
+                            } else {
+                                session.acknowledge_attention();
+                            }
+                        }
+                        PaneActivity::Idle => {}
+                    }
+                }
+            });
+            if tab_idx == active_tab {
+                tab_attention = false;
+            }
+            if !was_attention
+                && tab_attention
+                && notify_threshold > 0
+                && max_work_secs >= notify_threshold
+            {
+                let label = tab
+                    .custom_title
+                    .clone()
+                    .or_else(|| {
+                        self.snapshots
+                            .get(&tab.focused_pane)
+                            .map(|s| s.title.clone())
+                    })
+                    .unwrap_or_else(|| "Edda".to_owned());
+                pending_notifications.push((label, max_work_secs));
+            }
+            if tab.is_working != tab_working || tab.needs_attention != tab_attention {
+                tab.is_working = tab_working;
+                tab.needs_attention = tab_attention;
+                published = true;
+            }
+        }
+
+        if let Some(clip) = osc52_payload {
+            cx.write_to_clipboard(ClipboardItem::new_string(clip));
+        }
+        for (label, secs) in pending_notifications {
+            send_desktop_notification("Edda", &format!("Pestaña «{label}» terminó ({secs}s)"));
+        }
+
+        let filter_pane_id = self
+            .live_filter
+            .as_ref()
+            .filter(|f| !f.input.text.trim().is_empty())
+            .map(|f| f.pane_id);
+        let mut filter_pane_updated = false;
+        if self.mission_control.is_some() {
+            // Mission Control renders live previews of every pane across all tabs.
+            for (&id, session) in &self.panes {
+                if let Some(snap) = session.take_ready_snapshot() {
+                    self.snapshots.insert(id, snap);
+                    published = true;
+                } else if session.is_dirty() {
+                    still_pending = true;
+                }
+            }
+        } else if let Some(tab) = self.tabs.get(self.active_tab) {
+            let panes = &self.panes;
+            let snapshots = &mut self.snapshots;
+            let mut publish_one = |id: PaneId| {
+                if let Some(session) = panes.get(&id) {
+                    if let Some(snap) = session.take_ready_snapshot() {
+                        snapshots.insert(id, snap);
+                        if filter_pane_id == Some(id) {
+                            filter_pane_updated = true;
+                        }
+                        published = true;
+                    } else if session.is_dirty() {
+                        still_pending = true;
+                    }
+                }
+            };
+            if tab.zoomed {
+                publish_one(tab.focused_pane);
+            } else {
+                tab.root.for_each_leaf(&mut publish_one);
+            }
+        }
+
+        if filter_pane_updated
+            && let Some(filter) = self.live_filter.as_mut()
+            && !filter.regex_error
+            && let Some(session) = self.panes.get(&filter.pane_id)
+        {
+            let (lines, total) = session.filter_lines(
+                &filter.input.text,
+                filter.compiled_regex.as_ref(),
+                LIVE_FILTER_MAX_LINES,
+            );
+            filter.matched_lines = lines;
+            filter.total_lines = total;
+            let viewport_rows = self
+                .snapshots
+                .get(&filter.pane_id)
+                .map_or(40, |s| s.lines.len().max(1));
+            let max_offset = filter.matched_lines.len().saturating_sub(viewport_rows);
+            filter.scroll_offset = filter.scroll_offset.min(max_offset);
+        }
+
+        if published && let Some(srv) = &self.control_server {
+            srv.notify_state_changed();
+            self.publish_pane_status_events();
+        }
+        (published, still_pending, any_working || self.toast.is_some())
+    }
+
+    pub(super) fn publish_pane_status_events(&mut self) {
+        if self.control_server.is_none() {
+            return;
+        }
+        let mut updates: Vec<(PaneId, &'static str, String)> = Vec::new();
+        for tab in &self.tabs {
+            let mut leaf_ids = Vec::new();
+            tab.root.for_each_leaf(&mut |id| leaf_ids.push(id));
+            for pane_id in leaf_ids {
+                if !self.can_read_pane(pane_id) {
+                    continue;
+                }
+                let snap = self.snapshots.get(&pane_id);
+                let status_str = self.panes.get(&pane_id).map_or("idle", |s| {
+                    match s.live_status(snap, tab.needs_attention) {
+                        crate::pty::PaneLiveStatus::Working { .. } => "working",
+                        crate::pty::PaneLiveStatus::NeedsInput { .. } => "needs_input",
+                        crate::pty::PaneLiveStatus::Failed { .. } => "failed",
+                        crate::pty::PaneLiveStatus::Done => "done",
+                        crate::pty::PaneLiveStatus::Idle => "idle",
+                    }
+                });
+                if self.last_published_status.get(&pane_id).copied() != Some(status_str) {
+                    let title = tab
+                        .custom_title
+                        .clone()
+                        .or_else(|| snap.map(|s| s.title.clone()).filter(|s| !s.is_empty()))
+                        .unwrap_or_else(|| "shell".to_owned());
+                    updates.push((pane_id, status_str, title));
+                }
+            }
+        }
+        if updates.is_empty() {
+            return;
+        }
+        for (pane_id, status_str, title) in updates {
+            self.last_published_status.insert(pane_id, status_str);
+            if let Some(srv) = &self.control_server {
+                let topic = format!("pane.{status_str}");
+                srv.publish_event(
+                    &topic,
+                    serde_json::json!({
+                        "pane_id": pane_id.0,
+                        "status": status_str,
+                        "title": title,
+                    }),
+                );
+            }
+        }
+    }
+
+    pub(super) fn sync_pane_sizes(&mut self, window: &Window) -> bool {
+        let vp = window.viewport_size();
+        let vp_w = f32::from(vp.width);
+        let vp_h = f32::from(vp.height);
+        let is_max = window.is_maximized();
+        let sync_key = (self.layout_version, vp_w.to_bits(), vp_h.to_bits(), is_max);
+        if self.last_synced_layout == Some(sync_key) {
+            return false;
+        }
+        self.last_synced_layout = Some(sync_key);
+
+        let border = if is_max { 0.0 } else { 1.0 };
+        let avail_w = (vp_w - border * 2.0).max(200.0);
+        let avail_h = (vp_h - TITLEBAR_HEIGHT - border * 2.0).max(100.0);
+        let pad_x = self.config.window.padding_x;
+        let pad_y = self.config.window.padding_y;
+        let cell_w = self.cell_width_px();
+        let cell_h = self.line_height_px();
+
+        if !self.tmux_gateways.is_empty() {
+            let client_cols = ((avail_w - pad_x * 2.0) / cell_w).floor().max(20.0) as u16;
+            let client_rows = ((avail_h - pad_y * 2.0) / cell_h).floor().max(6.0) as u16;
+            if self.last_tmux_client_size != (client_cols, client_rows) {
+                self.last_tmux_client_size = (client_cols, client_rows);
+                let gws: Vec<PaneId> = self.tmux_gateways.keys().copied().collect();
+                for gw_id in gws {
+                    self.send_tmux_cmd(
+                        gw_id,
+                        &format!("refresh-client -C {client_cols}x{client_rows}\n"),
+                        TmuxPendingCmd::Ignore,
+                    );
+                }
+            }
+        }
+
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return false;
+        };
+
+        self.pane_rects.clear();
+        self.split_rects.clear();
+        if tab.zoomed {
+            resize_leaf_into(
+                tab.focused_pane,
+                border,
+                TITLEBAR_HEIGHT + border,
+                avail_w,
+                avail_h,
+                &mut self.pane_rects,
+                &mut self.panes,
+                pad_x,
+                pad_y,
+                cell_w,
+                cell_h,
+            )
+        } else {
+            resize_node_into(
+                &tab.root,
+                border,
+                TITLEBAR_HEIGHT + border,
+                avail_w,
+                avail_h,
+                &mut self.pane_rects,
+                &mut self.split_rects,
+                &mut self.panes,
+                pad_x,
+                pad_y,
+                cell_w,
+                cell_h,
+            )
+        }
+    }
+
+    pub fn point_to_cell(&self, pane_id: PaneId, pos: Point<Pixels>) -> Option<(usize, usize)> {
+        self.point_to_cell_mode(pane_id, pos, true)
+    }
+
+    /// Maps a click point to the exact cell under the cursor (flooring `col` so double-clicking
+    /// the right half of a word's last character still hits that character).
+    pub fn point_to_cell_click(
+        &self,
+        pane_id: PaneId,
+        pos: Point<Pixels>,
+    ) -> Option<(usize, usize)> {
+        self.point_to_cell_mode(pane_id, pos, false)
+    }
+
+    pub(super) fn point_to_cell_mode(
+        &self,
+        pane_id: PaneId,
+        pos: Point<Pixels>,
+        round_col: bool,
+    ) -> Option<(usize, usize)> {
+        let max_row = self
+            .snapshots
+            .get(&pane_id)
+            .map(|s| s.lines.len().saturating_sub(1))
+            .unwrap_or(0);
+
+        let painted = self.painted_layouts.borrow();
+        if let Some(layout) = painted.get(&pane_id)
+            && let Some(row) = layout.row_at_y(f32::from(pos.y))
+        {
+            let cell_w = layout.cell_w.unwrap_or_else(|| self.cell_width_px()).max(4.0);
+            let rel_x = (f32::from(pos.x) - layout.origin_x).max(0.0);
+            let col = if round_col {
+                (rel_x / cell_w).round() as usize
+            } else {
+                (rel_x / cell_w).floor() as usize
+            };
+            return Some((row.min(max_row), col));
+        }
+        drop(painted);
+
+        let &(px_x, px_y, _, _) = self.pane_rects.get(&pane_id)?;
+        let cell_w = self.cell_width_px();
+        let cell_h = self.line_height_px();
+        let rel_x = (f32::from(pos.x) - px_x - self.config.window.padding_x).max(0.0);
+        let rel_y = (f32::from(pos.y) - px_y - self.config.window.padding_y).max(0.0);
+        let col = if round_col {
+            (rel_x / cell_w).round() as usize
+        } else {
+            (rel_x / cell_w).floor() as usize
+        };
+        let row = ((rel_y / cell_h).floor() as usize).min(max_row);
+        Some((row, col))
+    }
+
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resize_leaf_into(
+    id: PaneId,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    pane_rects: &mut HashMap<PaneId, (f32, f32, f32, f32)>,
+    panes: &mut HashMap<PaneId, PtySession>,
+    pad_x: f32,
+    pad_y: f32,
+    cell_w: f32,
+    cell_h: f32,
+) -> bool {
+    pane_rects.insert(id, (x, y, w, h));
+    let inner_w = (w - pad_x * 2.0).max(40.0);
+    let inner_h = (h - pad_y * 2.0).max(40.0);
+    let cols = (inner_w / cell_w).floor().clamp(10.0, 500.0) as u16;
+    let rows = (inner_h / cell_h).floor().clamp(4.0, 200.0) as u16;
+    if let Some(session) = panes.get_mut(&id) {
+        session.resize(cols, rows, cell_w.round() as u16, cell_h.round() as u16)
+    } else {
+        false
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resize_node_into(
+    node: &PaneNode,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    pane_rects: &mut HashMap<PaneId, (f32, f32, f32, f32)>,
+    split_rects: &mut HashMap<SplitId, (f32, f32, f32, f32)>,
+    panes: &mut HashMap<PaneId, PtySession>,
+    pad_x: f32,
+    pad_y: f32,
+    cell_w: f32,
+    cell_h: f32,
+) -> bool {
+    match node {
+        PaneNode::Leaf(id) => resize_leaf_into(
+            *id, x, y, w, h, pane_rects, panes, pad_x, pad_y, cell_w, cell_h,
+        ),
+        PaneNode::Split {
+            id,
+            axis,
+            ratio,
+            first,
+            second,
+        } => {
+            split_rects.insert(*id, (x, y, w, h));
+            let r = (*ratio).clamp(0.15, 0.85);
+            match axis {
+                SplitAxis::Horizontal => {
+                    let usable = (w - 5.0).max(160.0);
+                    let w1 = usable * r;
+                    let w2 = usable - w1;
+                    let a = resize_node_into(
+                        first, x, y, w1, h, pane_rects, split_rects, panes, pad_x, pad_y, cell_w,
+                        cell_h,
+                    );
+                    let b = resize_node_into(
+                        second,
+                        x + w1 + 5.0,
+                        y,
+                        w2,
+                        h,
+                        pane_rects,
+                        split_rects,
+                        panes,
+                        pad_x,
+                        pad_y,
+                        cell_w,
+                        cell_h,
+                    );
+                    a || b
+                }
+                SplitAxis::Vertical => {
+                    let usable = (h - 5.0).max(120.0);
+                    let h1 = usable * r;
+                    let h2 = usable - h1;
+                    let a = resize_node_into(
+                        first, x, y, w, h1, pane_rects, split_rects, panes, pad_x, pad_y, cell_w,
+                        cell_h,
+                    );
+                    let b = resize_node_into(
+                        second,
+                        x,
+                        y + h1 + 5.0,
+                        w,
+                        h2,
+                        pane_rects,
+                        split_rects,
+                        panes,
+                        pad_x,
+                        pad_y,
+                        cell_w,
+                        cell_h,
+                    );
+                    a || b
+                }
+            }
+        }
+    }
+}

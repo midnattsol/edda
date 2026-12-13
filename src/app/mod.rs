@@ -1,0 +1,577 @@
+//! Core Edda application state and module orchestration.
+
+mod control_handler;
+mod diff;
+mod grants;
+mod layout;
+mod mission_control_input;
+mod overlays;
+mod panes;
+mod render;
+mod shortcuts;
+mod state;
+mod tab_groups;
+mod tmux_gateway;
+#[cfg(test)]
+mod tests;
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use gpui::{
+    App, ClipboardItem, Context, FocusHandle, MouseUpEvent, Pixels, Point, SharedString, Window,
+};
+
+use crate::config::EddaConfig;
+use crate::control::ControlServer;
+use crate::llm::{format_for_llm, redact_secrets};
+use crate::pane::{Direction, PaneId, SplitId};
+use crate::pty::{PtySession, TermSnapshot};
+use crate::selection::TextSelection;
+use crate::theme::{THEMES, Theme};
+use crate::ui::context_menu::ContextMenuState;
+use crate::ui::ds::TITLEBAR_HEIGHT as DS_TITLEBAR_HEIGHT;
+use crate::ui::history::HistoryOverlayState;
+use crate::ui::mission_control::MissionControlState;
+use crate::ui::palette::PaletteState;
+use crate::ui::search_bar::{LiveFilterState, SearchState};
+use crate::ui::ssh::SshOverlayState;
+use crate::ui::text_input::TextInput;
+
+pub use crate::theme::{TAB_GROUP_COLOR_COUNT, group_color, tab_group_color};
+pub use state::{
+    BroadcastMode, DIFF_MODAL_VISIBLE_ROWS, DiffModalState, DiffRow, LaunchArgs,
+    PanePaintedLayout, PaneProposal, PendingClose, RenameTarget, SplitDragState, Tab, TabGroup,
+    TabGroupId,
+};
+use state::{TmuxGatewayState, TmuxPendingCmd};
+use layout::{PT_TO_PX, measure_cell_width};
+use tab_groups::next_tab_index;
+
+pub const TITLEBAR_HEIGHT: f32 = DS_TITLEBAR_HEIGHT;
+const TITLEBAR_DRAG_SLOP: f32 = 4.0;
+const COALESCE_TICK_MS: u64 = 4;
+const LIVE_FILTER_MAX_LINES: usize = 400;
+
+pub struct EddaApp {
+    pub config: EddaConfig,
+    pub font_family: SharedString,
+    theme_idx: usize,
+    pub font_size: f32,
+    cell_width: f32,
+    pub tabs: Vec<Tab>,
+    pub tab_groups: Vec<TabGroup>,
+    pub active_tab: usize,
+    pub panes: HashMap<PaneId, PtySession>,
+    pub snapshots: HashMap<PaneId, TermSnapshot>,
+    pub pane_groups: HashMap<PaneId, u8>,
+    pub pane_grants: tieline::GrantTable,
+    pub pane_owners: HashMap<PaneId, (u32, String)>,
+    pub pending_proposals: HashMap<PaneId, PaneProposal>,
+    pub pane_diff_baselines: HashMap<PaneId, Vec<String>>,
+    last_published_status: HashMap<PaneId, &'static str>,
+    control_server: Option<ControlServer>,
+    pub broadcast: BroadcastMode,
+    pane_rects: HashMap<PaneId, (f32, f32, f32, f32)>,
+    pub painted_layouts: Rc<RefCell<HashMap<PaneId, PanePaintedLayout>>>,
+    split_rects: HashMap<SplitId, (f32, f32, f32, f32)>,
+    layout_version: u64,
+    last_synced_layout: Option<(u64, u32, u32, bool)>,
+    pub split_drag: Option<SplitDragState>,
+    pub tui_mouse_down: Option<(PaneId, u8)>,
+    pub selection: Option<TextSelection>,
+    pub context_menu: Option<ContextMenuState>,
+    pub search: Option<SearchState>,
+    pub live_filter: Option<LiveFilterState>,
+    pub history: Option<HistoryOverlayState>,
+    pub palette: Option<PaletteState>,
+    pub diff_modal: Option<DiffModalState>,
+    pub mission_control: Option<MissionControlState>,
+    pub ssh_overlay: Option<SshOverlayState>,
+    recent_ssh_hosts: Vec<String>,
+    pub pending_close: Option<PendingClose>,
+    tmux_gateways: HashMap<PaneId, TmuxGatewayState>,
+    tmux_pane_map: HashMap<PaneId, (PaneId, u64)>,
+    last_tmux_client_size: (u16, u16),
+    pub toast: Option<(String, Instant)>,
+    pub renaming: Option<(RenameTarget, TextInput)>,
+    last_primary: Option<String>,
+    wake_tx: async_channel::Sender<()>,
+    next_id: u64,
+    pub focus: FocusHandle,
+    pub titlebar_drag_origin: Option<Point<Pixels>>,
+}
+
+impl EddaApp {
+    pub fn new(config: EddaConfig, launch: LaunchArgs, cx: &mut Context<Self>) -> Self {
+        let saved_theme = config.load_saved_theme();
+        let theme_idx = Theme::index_by_name(&saved_theme);
+        let font_family: SharedString = config.font.family.clone().into();
+        let font_size = config.font.size;
+        let cell_width = measure_cell_width(&config.font.family, (font_size * PT_TO_PX).round(), cx);
+        let focus = cx.focus_handle();
+        let (wake_tx, wake_rx) = async_channel::bounded::<()>(1);
+
+        let mut app = Self {
+            config,
+            font_family,
+            theme_idx,
+            font_size,
+            cell_width,
+            tabs: Vec::new(),
+            tab_groups: Vec::new(),
+            active_tab: 0,
+            panes: HashMap::new(),
+            snapshots: HashMap::new(),
+            pane_groups: HashMap::new(),
+            pane_grants: tieline::GrantTable::default(),
+            pane_owners: HashMap::new(),
+            pending_proposals: HashMap::new(),
+            pane_diff_baselines: HashMap::new(),
+            last_published_status: HashMap::new(),
+            control_server: None,
+            broadcast: BroadcastMode::Off,
+            pane_rects: HashMap::new(),
+            painted_layouts: Rc::new(RefCell::new(HashMap::new())),
+            split_rects: HashMap::new(),
+            layout_version: 1,
+            last_synced_layout: None,
+            split_drag: None,
+            tui_mouse_down: None,
+            selection: None,
+            context_menu: None,
+            search: None,
+            live_filter: None,
+            history: None,
+            palette: None,
+            diff_modal: None,
+            mission_control: None,
+            ssh_overlay: None,
+            recent_ssh_hosts: Vec::new(),
+            pending_close: None,
+            tmux_gateways: HashMap::new(),
+            tmux_pane_map: HashMap::new(),
+            last_tmux_client_size: (0, 0),
+            toast: None,
+            renaming: None,
+            last_primary: None,
+            wake_tx,
+            next_id: 1,
+            focus,
+            titlebar_drag_origin: None,
+        };
+
+        if app.config.control.enabled {
+            app.start_control_server(cx);
+        }
+
+        let start_dir = launch
+            .working_dir
+            .filter(|p| p.is_dir())
+            .or_else(|| std::env::current_dir().ok())
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let cmd_ref = launch
+            .command
+            .as_ref()
+            .map(|(prog, args)| (prog.as_str(), args.as_slice()));
+        app.spawn_tab_with_command(&start_dir, cmd_ref);
+
+        let (radar_tx, radar_rx) = async_channel::bounded::<()>(1);
+
+        // Task 1: Instant event-driven PTY wakeup (NEVER blocks on slow timers -> 0ms typing latency).
+        let radar_kick = radar_tx.clone();
+        cx.spawn(async move |this, cx| {
+            while wake_rx.recv().await.is_ok() {
+                loop {
+                    let res = this.update(cx, |app, cx| {
+                        let (published, still_pending, radar_active) =
+                            app.publish_ready_snapshots(cx);
+                        if published {
+                            cx.notify();
+                        }
+                        if radar_active {
+                            let _ = radar_kick.try_send(());
+                        }
+                        still_pending
+                    });
+                    match res {
+                        Ok(true) => {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(COALESCE_TICK_MS))
+                                .await;
+                        }
+                        Ok(false) => break,
+                        Err(_) => return,
+                    }
+                }
+            }
+        })
+        .detach();
+
+        // Task 2: Independent low-frequency housekeeping for Agent Radar transitions & toast expiry.
+        // Sleeps indefinitely when idle (0 wakeups / 0% CPU) and never delays PTY frames.
+        cx.spawn(async move |this, cx| {
+            while radar_rx.recv().await.is_ok() {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(400))
+                        .await;
+                    let res = this.update(cx, |app, cx| {
+                        let (published, _, radar_active) = app.publish_ready_snapshots(cx);
+                        if published {
+                            cx.notify();
+                        }
+                        radar_active
+                    });
+                    match res {
+                        Ok(true) => continue,
+                        Ok(false) => break,
+                        Err(_) => return,
+                    }
+                }
+            }
+        })
+        .detach();
+
+        app
+    }
+
+    pub fn focus_handle(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+
+    pub fn theme(&self) -> Theme {
+        THEMES[self.theme_idx]
+    }
+
+    /// Terminal font size converted from typographic points (`pt`, matching Ghostty/Alacritty)
+    /// into integer CSS pixels (`px` at 96 DPI) for crisp pixel-snapped GPUI glyph rendering.
+    pub fn font_size_px(&self) -> f32 {
+        (self.font_size * PT_TO_PX).round().max(8.0)
+    }
+
+    pub fn line_height_px(&self) -> f32 {
+        (self.font_size_px() * self.config.font.line_height)
+            .round()
+            .max(10.0)
+    }
+
+    pub fn cell_width_px(&self) -> f32 {
+        self.cell_width.max(4.0)
+    }
+
+    pub(super) fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    pub(super) fn update_cell_width(&mut self, cx: &App) {
+        self.cell_width = measure_cell_width(&self.config.font.family, self.font_size_px(), cx);
+    }
+
+    pub(super) fn bump_layout_version(&mut self) {
+        self.layout_version = self.layout_version.wrapping_add(1);
+    }
+
+    pub fn active_pane_id(&self) -> Option<PaneId> {
+        self.tabs.get(self.active_tab).map(|t| t.focused_pane)
+    }
+
+    pub fn set_theme_index(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx < THEMES.len() {
+            self.theme_idx = idx;
+            EddaConfig::save_theme(THEMES[idx].id);
+            cx.notify();
+        }
+    }
+
+    pub fn show_toast(&mut self, message: String, cx: &mut Context<Self>) {
+        self.toast = Some((message, Instant::now() + Duration::from_millis(2_400)));
+        let _ = self.wake_tx.try_send(());
+        cx.notify();
+    }
+
+    /// Copies the active selection (or the last command + output block) formatted as Markdown
+    /// with Secret Shield redaction, ready to paste into an LLM.
+    pub fn copy_for_llm(&mut self, cx: &mut Context<Self>) {
+        let Some(pane_id) = self.active_pane_id() else {
+            return;
+        };
+        if let Some(sel) = self.selected_text() {
+            self.selection = None;
+            self.write_llm_clipboard(pane_id, &sel, cx);
+            return;
+        }
+        self.copy_pane_for_llm(pane_id, cx);
+    }
+
+    /// Copies the last command + output block of any specific `pane_id` formatted as Markdown
+    /// with Secret Shield redaction.
+    pub fn copy_pane_for_llm(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
+        let Some(raw) = self
+            .panes
+            .get(&pane_id)
+            .map(PtySession::capture_last_command_block)
+        else {
+            return;
+        };
+        self.write_llm_clipboard(pane_id, &raw, cx);
+    }
+
+    pub(super) fn write_llm_clipboard(&mut self, pane_id: PaneId, raw: &str, cx: &mut Context<Self>) {
+        if raw.trim().is_empty() {
+            self.show_toast("Nada que copiar en este panel".to_owned(), cx);
+            return;
+        }
+        let cwd = self.panes.get(&pane_id).and_then(PtySession::current_cwd);
+        let line_count = raw.lines().count();
+        let (md, redacted) = format_for_llm(cwd.as_deref(), raw);
+        cx.write_to_clipboard(ClipboardItem::new_string(md));
+        let msg = if redacted > 0 {
+            format!("Copiado para LLM · {line_count} líneas · {redacted} secreto(s) redactado(s)")
+        } else {
+            format!("Copiado para LLM · {line_count} líneas")
+        };
+        self.show_toast(msg, cx);
+    }
+
+    pub fn scroll_pane_lines(&mut self, pane_id: PaneId, delta: i32, cx: &mut Context<Self>) {
+        if let Some(session) = self.panes.get(&pane_id) {
+            let snap = session.scroll_lines(delta);
+            self.snapshots.insert(pane_id, snap);
+            cx.notify();
+        }
+    }
+
+    pub fn scroll_pane_page(&mut self, pane_id: PaneId, up: bool, cx: &mut Context<Self>) {
+        if let Some(session) = self.panes.get(&pane_id) {
+            let snap = session.scroll_page(up);
+            self.snapshots.insert(pane_id, snap);
+            cx.notify();
+        }
+    }
+
+    pub fn clear_pane(&self, pane_id: PaneId) {
+        if let Some(session) = self.panes.get(&pane_id) {
+            session.clear_screen();
+        }
+    }
+
+    /// Writes `bytes` to the active pane, or to all broadcast targets when Broadcast is active.
+    pub(super) fn write_to_active_targets(&self, bytes: &[u8]) {
+        match self.broadcast {
+            BroadcastMode::Off => {
+                if let Some(id) = self.active_pane_id()
+                    && let Some(session) = self.panes.get(&id)
+                {
+                    session.write_input(bytes);
+                }
+            }
+            BroadcastMode::Tab | BroadcastMode::Group(_) | BroadcastMode::All => {
+                for (&id, session) in &self.panes {
+                    if self.is_pane_broadcast_target(id) {
+                        session.write_input(bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn cycle_theme(&mut self, cx: &mut Context<Self>) {
+        self.set_theme_index((self.theme_idx + 1) % THEMES.len(), cx);
+    }
+
+    pub fn reload_config(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let cfg = EddaConfig::load_or_create();
+        self.theme_idx = Theme::index_by_name(&cfg.theme);
+        self.font_family = cfg.font.family.clone().into();
+        self.font_size = cfg.font.size;
+        let control_enabled = cfg.control.enabled;
+        self.config = cfg;
+        if control_enabled {
+            self.start_control_server(cx);
+        } else {
+            self.control_server = None;
+        }
+        self.update_cell_width(cx);
+        self.commit_layout_change(window, cx);
+    }
+
+    pub fn adjust_font_size(&mut self, delta_pt: f32, window: &Window, cx: &mut Context<Self>) {
+        let next = (self.font_size + delta_pt).clamp(8.0, 36.0);
+        if (next - self.font_size).abs() > f32::EPSILON {
+            self.set_font_size(next, window, cx);
+        }
+    }
+
+    pub(super) fn set_font_size(&mut self, size: f32, window: &Window, cx: &mut Context<Self>) {
+        self.font_size = size.clamp(8.0, 36.0);
+        self.update_cell_width(cx);
+        self.commit_layout_change(window, cx);
+    }
+
+    pub(super) fn focus_direction(&mut self, dir: Direction, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab)
+            && !tab.zoomed
+            && let Some(next) = tab.root.navigate(tab.focused_pane, dir)
+        {
+            tab.focused_pane = next;
+            if self.live_filter.as_ref().is_some_and(|f| f.pane_id != next) {
+                self.live_filter = None;
+            }
+            if self.search.is_some() {
+                self.refresh_search(cx);
+            }
+        }
+    }
+
+    pub(super) fn write_paste_to_active_targets(&self, text: &str) {
+        match self.broadcast {
+            BroadcastMode::Off => {
+                if let Some(id) = self.active_pane_id()
+                    && let Some(session) = self.panes.get(&id)
+                {
+                    session.write_paste(text);
+                }
+            }
+            BroadcastMode::Tab | BroadcastMode::Group(_) | BroadcastMode::All => {
+                for (&id, session) in &self.panes {
+                    if self.is_pane_broadcast_target(id) {
+                        session.write_paste(text);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Publishes ready snapshots ONLY for panes currently visible in the active tab,
+    /// updates Agent Radar activity states (`is_working` / `needs_attention`), syncs OSC 52
+    /// clipboard payloads, fires optional long-command desktop notifications, and expires toasts.
+    /// Returns `(published_any, still_pending_coalesce, radar_or_toast_active)`.
+    pub fn selected_text(&self) -> Option<String> {
+        let sel = self.selection?;
+        let snap = self.snapshots.get(&sel.pane_id)?;
+        sel.extract_text(snap)
+    }
+
+    pub fn commit_primary_selection(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = self.selected_text() {
+            self.last_primary = Some(text.clone());
+            cx.write_to_primary(ClipboardItem::new_string(text));
+        }
+    }
+
+    pub fn copy_selection_to_clipboard(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(text) = self.selected_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+            self.last_primary = Some(text.clone());
+            cx.write_to_primary(ClipboardItem::new_string(text));
+            self.selection = None;
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn paste_text_to_pane(&self, pane_id: PaneId, text: &str) {
+        if self.is_pane_broadcast_target(pane_id) {
+            self.write_paste_to_active_targets(text);
+        } else if let Some(session) = self.panes.get(&pane_id) {
+            session.write_paste(text);
+        }
+    }
+
+    pub fn paste_primary(&self, pane_id: PaneId, cx: &mut Context<Self>) {
+        let text = cx
+            .read_from_primary()
+            .and_then(|item| item.text())
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.last_primary.clone())
+            .or_else(|| cx.read_from_clipboard().and_then(|item| item.text()));
+        if let Some(text) = text {
+            self.paste_text_to_pane(pane_id, &text);
+        }
+    }
+
+    pub fn paste_clipboard(&self, pane_id: PaneId, cx: &mut Context<Self>) {
+        if let Some(item) = cx.read_from_clipboard()
+            && let Some(text) = item.text()
+        {
+            self.paste_text_to_pane(pane_id, &text);
+        }
+    }
+
+    /// Pastes from clipboard after running Secret Shield redaction (works for any clipboard source).
+    pub fn paste_redacted(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
+        if let Some(item) = cx.read_from_clipboard()
+            && let Some(text) = item.text()
+            && !text.is_empty()
+        {
+            let (redacted, count) = redact_secrets(&text);
+            self.paste_text_to_pane(pane_id, &redacted);
+            let msg = if count > 0 {
+                format!("Pegado · {count} secreto(s) redactado(s)")
+            } else {
+                "Pegado (sin secretos detectados)".to_owned()
+            };
+            self.show_toast(msg, cx);
+        }
+    }
+
+    pub(super) fn finish_tui_mouse_up(&mut self, event: &MouseUpEvent) {
+        if let Some((pane_id, btn)) = self.tui_mouse_down.take()
+            && let Some(session) = self.panes.get(&pane_id)
+            && let Some((row, col)) = self.point_to_cell_click(pane_id, event.position)
+        {
+            session.send_mouse_event(
+                btn,
+                col,
+                row,
+                false,
+                false,
+                event.modifiers.shift,
+                event.modifiers.alt,
+                event.modifiers.control,
+            );
+        }
+    }
+
+}
+
+fn send_desktop_notification(title: &str, body: &str) {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("notify-send")
+            .args(["-a", "Edda", title, body])
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let script = format!(
+            "display notification {:?} with title {:?}",
+            body, title
+        );
+        let _ = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .spawn();
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (title, body);
+    }
+}
+
+fn shell_escape_path(path: &str) -> String {
+    if path
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | ':'))
+    {
+        path.to_owned()
+    } else {
+        format!("'{}'", path.replace('\'', "'\\''"))
+    }
+}

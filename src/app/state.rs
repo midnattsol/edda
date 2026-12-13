@@ -1,0 +1,163 @@
+//! Core application state types for Edda.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+
+use crate::pane::{PaneId, PaneNode, SplitAxis, SplitId};
+
+pub type TabGroupId = u64;
+
+pub struct TabGroup {
+    pub id: TabGroupId,
+    pub name: String,
+    pub color_idx: u8,
+    pub collapsed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenameTarget {
+    Tab(usize),
+    Group(TabGroupId),
+}
+
+pub struct Tab {
+    pub id: u64,
+    pub root: PaneNode,
+    pub focused_pane: PaneId,
+    pub zoomed: bool,
+    pub is_working: bool,
+    pub needs_attention: bool,
+    pub custom_title: Option<String>,
+    pub group_id: Option<TabGroupId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BroadcastMode {
+    Off,
+    Tab,
+    Group(u8),
+    All,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LaunchArgs {
+    pub working_dir: Option<PathBuf>,
+    pub command: Option<(String, Vec<String>)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiffRow {
+    Same(String),
+    Removed(String),
+    Added(String),
+}
+
+pub const DIFF_MODAL_VISIBLE_ROWS: usize = 26;
+
+#[derive(Debug, Clone)]
+pub struct DiffModalState {
+    pub title: String,
+    pub rows: Vec<DiffRow>,
+    pub added: usize,
+    pub removed: usize,
+    pub scroll_offset: usize,
+}
+
+impl DiffModalState {
+    pub fn max_scroll(&self) -> usize {
+        self.rows.len().saturating_sub(DIFF_MODAL_VISIBLE_ROWS)
+    }
+
+    pub fn scroll_by(&mut self, delta: isize) -> bool {
+        let max = self.max_scroll();
+        let next = if delta < 0 {
+            self.scroll_offset.saturating_sub(delta.unsigned_abs())
+        } else {
+            self.scroll_offset.saturating_add(delta as usize).min(max)
+        };
+        if next != self.scroll_offset {
+            self.scroll_offset = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn to_unified_text(&self) -> String {
+        let mut out = String::new();
+        for row in &self.rows {
+            match row {
+                DiffRow::Removed(s) => {
+                    out.push_str("- ");
+                    out.push_str(s);
+                }
+                DiffRow::Added(s) => {
+                    out.push_str("+ ");
+                    out.push_str(s);
+                }
+                DiffRow::Same(s) => {
+                    out.push_str("  ");
+                    out.push_str(s);
+                }
+            }
+            out.push('\n');
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PaneProposal {
+    pub text: String,
+    pub reason: Option<String>,
+    pub agent_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum PendingClose {
+    Pane(PaneId),
+    Tab(usize),
+    Group(TabGroupId),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SplitDragState {
+    pub split_id: SplitId,
+    pub axis: SplitAxis,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum TmuxPendingCmd {
+    Ignore,
+    ListWindows,
+    CapturePane(u64),
+}
+
+pub(super) struct TmuxGatewayState {
+    pub(super) group_id: TabGroupId,
+    pub(super) window_to_tab_id: HashMap<u64, u64>,
+    pub(super) tmux_pane_to_edda: HashMap<u64, PaneId>,
+    pub(super) pending_cmds: VecDeque<TmuxPendingCmd>,
+    /// tmux emits one initial `%begin ... %end` guard block right after `\x1bP1000p`.
+    pub(super) saw_initial_guard: bool,
+}
+
+/// Exact painted layout metrics captured from GPUI's prepaint pass for a terminal pane,
+/// ensuring pixel-accurate mouse-to-cell hit testing even under fractional HiDPI scaling.
+#[derive(Debug, Clone, Default)]
+pub struct PanePaintedLayout {
+    pub origin_x: f32,
+    pub cell_w: Option<f32>,
+    /// `(top_y, bottom_y)` in window logical pixels for each rendered row.
+    pub row_bounds: Vec<(f32, f32)>,
+}
+
+impl PanePaintedLayout {
+    pub fn row_at_y(&self, y: f32) -> Option<usize> {
+        if self.row_bounds.is_empty() {
+            return None;
+        }
+        let idx = self.row_bounds.partition_point(|&(_, bottom)| bottom <= y);
+        Some(idx.min(self.row_bounds.len() - 1))
+    }
+}

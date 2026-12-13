@@ -1,0 +1,500 @@
+//! Mission Control state, filtering, sorting, card collection, and preview extraction.
+
+use gpui::{Hsla, Pixels, Point};
+
+use crate::app::{EddaApp, PaneProposal, TabGroupId};
+use crate::pane::PaneId;
+use crate::pty::{PaneLiveStatus, PtySession, TermLine};
+use crate::theme::{Theme, tab_group_color};
+use crate::ui::text_input::TextInput;
+
+const PREVIEW_LINES_NORMAL: usize = 18;
+const PREVIEW_LINES_COMPACT: usize = 10;
+const PREVIEW_LINES_FOCUS: usize = 34;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StatusFilter {
+    #[default]
+    All,
+    Working,
+    NeedsInput,
+    Failed,
+    Done,
+    Shared,
+    Proposals,
+}
+
+impl StatusFilter {
+    pub fn toggle(&mut self, target: Self) {
+        if *self == target {
+            *self = Self::All;
+        } else {
+            *self = target;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortMode {
+    #[default]
+    TabOrder,
+    Urgency,
+}
+
+impl SortMode {
+    pub fn toggle(&mut self) {
+        *self = match self {
+            Self::TabOrder => Self::Urgency,
+            Self::Urgency => Self::TabOrder,
+        };
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GridDensity {
+    #[default]
+    Normal,
+    Compact,
+}
+
+impl GridDensity {
+    pub fn toggle(&mut self) {
+        *self = match self {
+            Self::Normal => Self::Compact,
+            Self::Compact => Self::Normal,
+        };
+    }
+
+    pub fn visible_rows(self) -> usize {
+        match self {
+            Self::Normal => 2,
+            Self::Compact => 3,
+        }
+    }
+
+    pub fn preview_lines(self) -> usize {
+        match self {
+            Self::Normal => PREVIEW_LINES_NORMAL,
+            Self::Compact => PREVIEW_LINES_COMPACT,
+        }
+    }
+}
+
+/// Chooses an adaptive column count based on total cards and selected grid density.
+pub fn adaptive_grid_cols(total: usize, density: GridDensity) -> usize {
+    match density {
+        GridDensity::Normal => match total {
+            0..=1 => 1,
+            2 | 4 => 2,
+            _ => 3,
+        },
+        GridDensity::Compact => match total {
+            0..=1 => 1,
+            2 | 4 => 2,
+            3 | 5 | 6 => 3,
+            _ => 4,
+        },
+    }
+}
+
+/// Cycles MCP/control capability grants for a pane: `None` -> `ReadOnly` -> `ReadWrite` -> `None`.
+pub fn next_grant_scope(current: tieline::CapabilityScope) -> tieline::CapabilityScope {
+    match current {
+        tieline::CapabilityScope::None => tieline::CapabilityScope::ReadOnly,
+        tieline::CapabilityScope::ReadOnly => tieline::CapabilityScope::ReadWrite,
+        tieline::CapabilityScope::ReadWrite => tieline::CapabilityScope::None,
+    }
+}
+
+/// Returns urgency priority rank (lower = more urgent).
+pub fn urgency_rank(status: &PaneLiveStatus) -> u8 {
+    match status {
+        PaneLiveStatus::NeedsInput { .. } => 0,
+        PaneLiveStatus::Failed { .. } => 1,
+        PaneLiveStatus::Working { .. } => 2,
+        PaneLiveStatus::Done => 3,
+        PaneLiveStatus::Idle => 4,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MissionCardMenu {
+    pub pane_id: PaneId,
+    pub tab_idx: usize,
+    pub position: Point<Pixels>,
+}
+
+#[derive(Default)]
+pub struct MissionControlState {
+    pub filter: TextInput,
+    pub filter_focused: bool,
+    pub reply_input: TextInput,
+    pub replying_pane: Option<PaneId>,
+    pub broadcast_mode: bool,
+    pub broadcast_input: TextInput,
+    pub interactive_pane: Option<PaneId>,
+    pub pinned_panes: Vec<PaneId>,
+    pub focus_mode: bool,
+    pub card_menu: Option<MissionCardMenu>,
+    pub status_filter: StatusFilter,
+    pub group_filter: Option<TabGroupId>,
+    pub sort_mode: SortMode,
+    pub density: GridDensity,
+    pub selected: usize,
+    pub scroll_row: usize,
+    pub show_shortcuts: bool,
+}
+
+impl MissionControlState {
+    pub fn is_pinned(&self, pane_id: PaneId) -> bool {
+        self.pinned_panes.contains(&pane_id)
+    }
+
+    pub fn toggle_pin(&mut self, pane_id: PaneId) {
+        if let Some(pos) = self.pinned_panes.iter().position(|&id| id == pane_id) {
+            self.pinned_panes.remove(pos);
+            if self.pinned_panes.is_empty() {
+                self.focus_mode = false;
+            }
+        } else {
+            self.pinned_panes.push(pane_id);
+        }
+    }
+
+    pub fn toggle_focus_mode(&mut self, fallback_pane: Option<PaneId>) {
+        if self.focus_mode {
+            self.focus_mode = false;
+        } else {
+            if self.pinned_panes.is_empty()
+                && let Some(pid) = fallback_pane
+            {
+                self.pinned_panes.push(pid);
+            }
+            if !self.pinned_panes.is_empty() {
+                self.focus_mode = true;
+                self.reset_view();
+            }
+        }
+    }
+
+    pub fn enter_live(&mut self, pane_id: PaneId) {
+        self.interactive_pane = Some(pane_id);
+        self.filter_focused = false;
+        self.broadcast_mode = false;
+        self.replying_pane = None;
+        self.card_menu = None;
+    }
+
+    pub fn exit_live(&mut self) {
+        self.interactive_pane = None;
+    }
+    pub fn clamp_selection(&mut self, total: usize) {
+        if total == 0 {
+            self.selected = 0;
+            self.scroll_row = 0;
+            return;
+        }
+        let cols = adaptive_grid_cols(total, self.density);
+        let vis_rows = self.density.visible_rows();
+        if self.selected >= total {
+            self.selected = total - 1;
+        }
+        let sel_row = self.selected / cols;
+        if sel_row < self.scroll_row {
+            self.scroll_row = sel_row;
+        } else if sel_row >= self.scroll_row + vis_rows {
+            self.scroll_row = sel_row + 1 - vis_rows;
+        }
+    }
+
+    pub fn move_selection(&mut self, delta: isize, total: usize) -> bool {
+        if total == 0 {
+            return false;
+        }
+        let next = if delta < 0 {
+            self.selected.saturating_sub(delta.unsigned_abs())
+        } else {
+            (self.selected + delta as usize).min(total - 1)
+        };
+        let changed = next != self.selected;
+        self.selected = next;
+        self.clamp_selection(total);
+        changed
+    }
+
+    pub fn scroll_rows(&mut self, delta: isize, total: usize) -> bool {
+        let cols = adaptive_grid_cols(total, self.density);
+        let vis_rows = self.density.visible_rows();
+        let total_rows = total.div_ceil(cols);
+        let max_scroll = total_rows.saturating_sub(vis_rows);
+        let next = if delta < 0 {
+            self.scroll_row.saturating_sub(delta.unsigned_abs())
+        } else {
+            self.scroll_row.saturating_add(delta as usize).min(max_scroll)
+        };
+        if next != self.scroll_row {
+            self.scroll_row = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn reset_view(&mut self) {
+        self.selected = 0;
+        self.scroll_row = 0;
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct MissionCounts {
+    pub total: usize,
+    pub working: usize,
+    pub needs_input: usize,
+    pub failed: usize,
+    pub done: usize,
+    pub shared: usize,
+    pub proposals: usize,
+}
+
+pub struct MissionCard {
+    pub tab_idx: usize,
+    pub pane_id: PaneId,
+    pub title: String,
+    pub cwd: Option<String>,
+    pub group_name: Option<String>,
+    pub group_color: Option<gpui::Hsla>,
+    pub is_tmux: bool,
+    pub is_active: bool,
+    pub grant_scope: tieline::CapabilityScope,
+    pub owner_name: Option<String>,
+    pub proposal: Option<PaneProposal>,
+    pub has_diff_baseline: bool,
+    pub status: PaneLiveStatus,
+    pub preview: Vec<TermLine>,
+    pub cursor: Option<(usize, usize)>,
+}
+
+/// Shortens an absolute directory path for compact display inside a Mission Control card.
+pub fn shorten_cwd(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy();
+    let home = std::env::var("HOME").ok();
+    let display = if let Some(h) = home.as_deref()
+        && !h.is_empty()
+        && let Some(rest) = raw.strip_prefix(h)
+    {
+        if rest.is_empty() {
+            "~".to_owned()
+        } else if rest.starts_with('/') {
+            format!("~{rest}")
+        } else {
+            raw.into_owned()
+        }
+    } else {
+        raw.into_owned()
+    };
+
+    let parts: Vec<&str> = display.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() <= 3 {
+        display
+    } else {
+        let prefix = if display.starts_with("~/") {
+            "~/…/"
+        } else {
+            "…/"
+        };
+        format!("{prefix}{}/{}", parts[parts.len() - 2], parts[parts.len() - 1])
+    }
+}
+
+fn card_matches_status(card: &MissionCard, filter: StatusFilter) -> bool {
+    match filter {
+        StatusFilter::All => true,
+        StatusFilter::Working => matches!(card.status, PaneLiveStatus::Working { .. }),
+        StatusFilter::NeedsInput => matches!(card.status, PaneLiveStatus::NeedsInput { .. }),
+        StatusFilter::Failed => matches!(card.status, PaneLiveStatus::Failed { .. }),
+        StatusFilter::Done => matches!(card.status, PaneLiveStatus::Done),
+        StatusFilter::Shared => card.grant_scope != tieline::CapabilityScope::None,
+        StatusFilter::Proposals => card.proposal.is_some(),
+    }
+}
+
+/// Collects all panes matching the Mission Control query, group filter, and status filter,
+/// returning both the filtered/sorted cards and the pre-status-filter summary counts.
+pub fn collect_mission_cards_with_counts(
+    app: &EddaApp,
+    state: &MissionControlState,
+    t: Theme,
+) -> (Vec<MissionCard>, MissionCounts) {
+    let q = state.filter.text.trim().to_ascii_lowercase();
+    let active_pins = state
+        .pinned_panes
+        .iter()
+        .filter(|pid| app.panes.contains_key(pid))
+        .count();
+    let effective_focus = state.focus_mode && active_pins > 0;
+    let max_lines = if effective_focus && active_pins <= 3 {
+        PREVIEW_LINES_FOCUS
+    } else {
+        state.density.preview_lines()
+    };
+    let mut base_cards = Vec::new();
+    let mut counts = MissionCounts::default();
+
+    for (tab_idx, tab) in app.tabs.iter().enumerate() {
+        if let Some(gf) = state.group_filter
+            && tab.group_id != Some(gf)
+        {
+            continue;
+        }
+
+        let group = tab
+            .group_id
+            .and_then(|gid| app.tab_groups.iter().find(|g| g.id == gid));
+        let group_name = group.map(|g| {
+            if g.name.is_empty() {
+                "Grupo".to_owned()
+            } else {
+                g.name.clone()
+            }
+        });
+        let group_color = group.map(|g| tab_group_color(g.color_idx, t));
+
+        let mut leaf_ids = Vec::new();
+        tab.root.for_each_leaf(&mut |id| leaf_ids.push(id));
+
+        let leaf_count = leaf_ids.len();
+        for (split_idx, pane_id) in leaf_ids.into_iter().enumerate() {
+            let snap = app.snapshots.get(&pane_id);
+            let session = app.panes.get(&pane_id);
+            let base_title = tab
+                .custom_title
+                .clone()
+                .or_else(|| snap.map(|s| s.title.clone()).filter(|s| !s.is_empty()))
+                .unwrap_or_else(|| "shell".to_owned());
+            let title = if leaf_count > 1 {
+                format!("{base_title} · panel {}", split_idx + 1)
+            } else {
+                base_title
+            };
+
+            let status = session.map_or(PaneLiveStatus::Idle, |s| {
+                s.live_status(snap, tab.needs_attention)
+            });
+            let is_tmux = session.is_some_and(|s| s.is_virtual());
+            let cwd = session
+                .and_then(PtySession::current_cwd)
+                .map(|p| shorten_cwd(&p));
+            let grant_scope = app.pane_grant_scope(pane_id);
+            let owner_name = app.pane_owner_name(pane_id).map(str::to_owned);
+            let proposal = app.pending_proposals.get(&pane_id).cloned();
+            let has_diff_baseline = app.pane_diff_baselines.contains_key(&pane_id);
+            let (preview, cursor) = extract_preview_lines_with_cursor(
+                snap.map(|s| s.lines.as_slice()).unwrap_or(&[]),
+                snap.filter(|s| s.cursor_visible)
+                    .map(|s| (s.cursor_row, s.cursor_col)),
+                max_lines,
+            );
+
+            if !q.is_empty() {
+                let title_match = title.to_ascii_lowercase().contains(&q);
+                let group_match = group_name
+                    .as_deref()
+                    .is_some_and(|g| g.to_ascii_lowercase().contains(&q));
+                let cwd_match = cwd
+                    .as_deref()
+                    .is_some_and(|c| c.to_ascii_lowercase().contains(&q));
+                let preview_match = preview
+                    .iter()
+                    .any(|l| l.plain_text().to_ascii_lowercase().contains(&q));
+                if !title_match && !group_match && !cwd_match && !preview_match {
+                    continue;
+                }
+            }
+
+            counts.total += 1;
+            match status {
+                PaneLiveStatus::Working { .. } => counts.working += 1,
+                PaneLiveStatus::NeedsInput { .. } => counts.needs_input += 1,
+                PaneLiveStatus::Failed { .. } => counts.failed += 1,
+                PaneLiveStatus::Done => counts.done += 1,
+                PaneLiveStatus::Idle => {}
+            }
+            if grant_scope != tieline::CapabilityScope::None {
+                counts.shared += 1;
+            }
+            if proposal.is_some() {
+                counts.proposals += 1;
+            }
+
+            base_cards.push(MissionCard {
+                tab_idx,
+                pane_id,
+                title,
+                cwd,
+                group_name: group_name.clone(),
+                group_color,
+                is_tmux,
+                is_active: tab_idx == app.active_tab && pane_id == tab.focused_pane,
+                grant_scope,
+                owner_name,
+                proposal,
+                has_diff_baseline,
+                status,
+                preview,
+                cursor,
+            });
+        }
+    }
+
+    let mut cards: Vec<MissionCard> = base_cards
+        .into_iter()
+        .filter(|c| !effective_focus || state.is_pinned(c.pane_id))
+        .filter(|c| card_matches_status(c, state.status_filter))
+        .collect();
+
+    if state.sort_mode == SortMode::Urgency {
+        cards.sort_by_key(|c| {
+            if c.proposal.is_some() {
+                0
+            } else {
+                urgency_rank(&c.status)
+            }
+        });
+    }
+
+    (cards, counts)
+}
+
+pub(super) fn extract_preview_lines_with_cursor(
+    lines: &[TermLine],
+    cursor: Option<(usize, usize)>,
+    max_lines: usize,
+) -> (Vec<TermLine>, Option<(usize, usize)>) {
+    let last_non_empty = lines
+        .iter()
+        .rposition(|l| !l.spans.is_empty() && !l.plain_text().trim().is_empty());
+    let cursor_row = cursor.map(|(r, _)| r).filter(|&r| r < lines.len());
+    let end_idx = match (last_non_empty, cursor_row) {
+        (Some(a), Some(b)) => a.max(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return (Vec::new(), None),
+    };
+    let end = end_idx + 1;
+    let start = end.saturating_sub(max_lines);
+    let rel_cursor = cursor.and_then(|(r, c)| {
+        if r >= start && r < end {
+            Some((r - start, c))
+        } else {
+            None
+        }
+    });
+    (lines[start..end].to_vec(), rel_cursor)
+}
+
+pub(super) fn adjust_lightness(mut color: Hsla, delta: f32) -> Hsla {
+    color.l = (color.l + delta).clamp(0.0, 1.0);
+    color
+}
+

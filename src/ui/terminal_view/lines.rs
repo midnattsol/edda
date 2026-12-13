@@ -1,0 +1,347 @@
+//! Terminal line shaping, span highlight merging, and live-filter match highlighting.
+
+use std::ops::Range;
+
+use gpui::{
+    Div, FontStyle, FontWeight, HighlightStyle, ParentElement, Styled, StyledText, UnderlineStyle,
+    div, px,
+};
+use unicode_width::UnicodeWidthChar;
+
+use crate::pty::{SearchMatch, TermLine};
+use crate::theme::Theme;
+
+fn push_merged_highlight(
+    highlights: &mut Vec<(Range<usize>, HighlightStyle)>,
+    range: Range<usize>,
+    style: HighlightStyle,
+) {
+    if range.start >= range.end || style == HighlightStyle::default() {
+        return;
+    }
+    if let Some((last_range, last_style)) = highlights.last_mut()
+        && last_range.end == range.start
+        && *last_style == style
+    {
+        last_range.end = range.end;
+        return;
+    }
+    highlights.push((range, style));
+}
+
+fn build_line_text_and_highlights(
+    line: &TermLine,
+    cursor_col: Option<usize>,
+    sel_range: Option<(usize, usize)>,
+    row_matches: &[SearchMatch],
+    row_active_match: Option<(usize, usize)>,
+    t: Theme,
+) -> (String, Vec<(Range<usize>, HighlightStyle)>) {
+    let text_cap: usize = line.spans.iter().map(|s| s.text.len()).sum();
+    let mut text = String::with_capacity(text_cap);
+    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    let mut current_col = 0usize;
+    let mut prev_col = 0usize;
+    let has_row_match = !row_matches.is_empty();
+    let needs_per_char = cursor_col.is_some() || sel_range.is_some() || has_row_match;
+    let mut row_match_idx = 0usize;
+    let default_fg = t.fg_hsla();
+
+    for span in &line.spans {
+        let (fg, bg) = t.resolve_span_colors(span.fg, span.bg);
+        let base_style = HighlightStyle {
+            color: (fg != default_fg).then_some(fg),
+            background_color: bg,
+            font_weight: span.bold.then_some(FontWeight::BOLD),
+            font_style: span.italic.then_some(FontStyle::Italic),
+            underline: span.underline.then(|| UnderlineStyle {
+                thickness: px(1.0),
+                color: Some(fg),
+                wavy: false,
+            }),
+            ..Default::default()
+        };
+
+        if needs_per_char {
+            for ch in span.text.chars() {
+                let w = ch.width().unwrap_or(1);
+                let char_col = if w == 0 {
+                    prev_col
+                } else {
+                    prev_col = current_col;
+                    current_col
+                };
+                let start = text.len();
+                text.push(ch);
+                let end = text.len();
+                let is_cursor = cursor_col == Some(char_col);
+                let is_selected =
+                    sel_range.is_some_and(|(sc, ec)| char_col >= sc && char_col < ec);
+                let is_active_match =
+                    row_active_match.is_some_and(|(sc, ec)| char_col >= sc && char_col < ec);
+                while row_match_idx < row_matches.len()
+                    && row_matches[row_match_idx].end_col <= char_col
+                {
+                    row_match_idx += 1;
+                }
+                let is_any_match = !is_active_match
+                    && row_matches
+                        .get(row_match_idx)
+                        .is_some_and(|m| char_col >= m.start_col && char_col < m.end_col);
+
+                let style = if is_cursor {
+                    HighlightStyle {
+                        color: Some(t.bg_hsla()),
+                        background_color: Some(t.cursor_hsla()),
+                        ..base_style
+                    }
+                } else if is_active_match {
+                    HighlightStyle {
+                        color: Some(t.bar_hsla()),
+                        background_color: Some(t.accent_hsla()),
+                        ..base_style
+                    }
+                } else if is_any_match || is_selected {
+                    HighlightStyle {
+                        color: Some(default_fg),
+                        background_color: Some(t.selection_bg_hsla()),
+                        ..base_style
+                    }
+                } else {
+                    base_style
+                };
+                push_merged_highlight(&mut highlights, start..end, style);
+                current_col += w;
+            }
+        } else {
+            let start = text.len();
+            text.push_str(&span.text);
+            let end = text.len();
+            push_merged_highlight(&mut highlights, start..end, base_style);
+        }
+    }
+
+    if let Some(c_col) = cursor_col
+        && c_col >= current_col
+    {
+        let pad = c_col - current_col;
+        for _ in 0..pad {
+            text.push(' ');
+        }
+        let start = text.len();
+        text.push(' ');
+        let end = text.len();
+        push_merged_highlight(
+            &mut highlights,
+            start..end,
+            HighlightStyle {
+                color: Some(t.bg_hsla()),
+                background_color: Some(t.cursor_hsla()),
+                ..Default::default()
+            },
+        );
+    }
+
+    (text, highlights)
+}
+
+pub(super) fn render_term_line(
+    line: &TermLine,
+    cursor_col: Option<usize>,
+    sel_range: Option<(usize, usize)>,
+    row_matches: &[SearchMatch],
+    row_active_match: Option<(usize, usize)>,
+    line_h: f32,
+    t: Theme,
+) -> Div {
+    if line.spans.is_empty() && cursor_col.is_none() {
+        return div().h(px(line_h)).w_full().flex_shrink_0();
+    }
+
+    let (text, highlights) = build_line_text_and_highlights(
+        line,
+        cursor_col,
+        sel_range,
+        row_matches,
+        row_active_match,
+        t,
+    );
+
+    if text.is_empty() {
+        return div().h(px(line_h)).w_full().flex_shrink_0();
+    }
+
+    let styled = if highlights.is_empty() {
+        StyledText::new(text)
+    } else {
+        StyledText::new(text).with_highlights(highlights)
+    };
+
+    div()
+        .h(px(line_h))
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .whitespace_nowrap()
+        .overflow_hidden()
+        .text_color(t.fg_hsla())
+        .child(styled)
+}
+
+/// Finds all case-insensitive occurrences of `query_lower` (or `regex` when provided) in `line`
+/// and writes their display-column ranges into `out`.
+pub(super) fn find_line_query_matches(
+    line: &TermLine,
+    query_lower: &str,
+    regex: Option<&regex::Regex>,
+    out: &mut Vec<SearchMatch>,
+) {
+    out.clear();
+    if (regex.is_none() && query_lower.is_empty()) || line.spans.is_empty() {
+        return;
+    }
+
+    let cap: usize = line.spans.iter().map(|s| s.text.len()).sum();
+    let mut text = String::with_capacity(cap);
+    let mut byte_to_col: Vec<(usize, usize, usize)> = Vec::with_capacity(cap);
+    let mut col = 0usize;
+
+    for span in &line.spans {
+        for ch in span.text.chars() {
+            let w = ch.width().unwrap_or(1);
+            let start_b = text.len();
+            if regex.is_some() {
+                text.push(ch);
+            } else if ch.is_ascii() {
+                text.push(ch.to_ascii_lowercase());
+            } else {
+                for lc in ch.to_lowercase() {
+                    text.push(lc);
+                }
+            }
+            byte_to_col.push((start_b, col, col + w));
+            col += w;
+        }
+    }
+
+    let push_range = |match_start_b: usize, match_end_b: usize, out: &mut Vec<SearchMatch>| {
+        if match_start_b >= match_end_b {
+            return;
+        }
+        let start_idx = byte_to_col
+            .partition_point(|&(b, _, _)| b <= match_start_b)
+            .saturating_sub(1);
+        let end_idx = byte_to_col
+            .partition_point(|&(b, _, _)| b < match_end_b)
+            .saturating_sub(1);
+        let start_col = byte_to_col[start_idx].1;
+        let end_col = byte_to_col[end_idx].2;
+        if start_col < end_col {
+            out.push(SearchMatch {
+                abs_row: 0,
+                start_col,
+                end_col,
+            });
+        }
+    };
+
+    if let Some(re) = regex {
+        for m in re.find_iter(&text) {
+            push_range(m.start(), m.end(), out);
+        }
+        return;
+    }
+
+    let mut search_from = 0usize;
+    while search_from < text.len() {
+        let Some(rel) = text[search_from..].find(query_lower) else {
+            break;
+        };
+        let match_start_b = search_from + rel;
+        let match_end_b = match_start_b + query_lower.len();
+        push_range(match_start_b, match_end_b, out);
+        search_from = match_end_b;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pty::TermSpan;
+    use crate::theme::TermColor;
+
+    fn line_from_parts(parts: &[&str]) -> TermLine {
+        TermLine {
+            spans: parts
+                .iter()
+                .map(|s| TermSpan {
+                    text: (*s).to_owned(),
+                    fg: TermColor::DefaultFg,
+                    bg: None,
+                    bold: false,
+                    italic: false,
+                    underline: false,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn live_filter_query_matches_across_spans_and_unicode() {
+        let line = line_from_parts(&["ERR", "OR: failed ", "error"]);
+        let mut out = Vec::new();
+        find_line_query_matches(&line, "error", None, &mut out);
+        assert_eq!(out.len(), 2);
+        assert_eq!((out[0].start_col, out[0].end_col), (0, 5));
+        assert_eq!((out[1].start_col, out[1].end_col), (14, 19));
+
+        // CJK wide char (width 2) before match
+        let wide = line_from_parts(&["中", "Test"]);
+        find_line_query_matches(&wide, "test", None, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].start_col, out[0].end_col), (2, 6));
+
+        // Multi-char lowercase expansion ('İ' -> "i\u{0307}") maps interior match start to base col.
+        let expanded = line_from_parts(&["İx"]);
+        find_line_query_matches(&expanded, "\u{0307}x", None, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].start_col, out[0].end_col), (0, 2));
+
+        // Regex mode highlights pattern matches across spans.
+        let re = regex::RegexBuilder::new("err[a-z]+|failed")
+            .case_insensitive(true)
+            .build()
+            .unwrap();
+        find_line_query_matches(&line, "", Some(&re), &mut out);
+        assert_eq!(out.len(), 3);
+        assert_eq!((out[0].start_col, out[0].end_col), (0, 5));
+        assert_eq!((out[1].start_col, out[1].end_col), (7, 13));
+        assert_eq!((out[2].start_col, out[2].end_col), (14, 19));
+    }
+
+    #[test]
+    fn combining_marks_stay_attached_to_base_cell_and_plain_lines_skip_highlights() {
+        let theme = crate::theme::THEMES[0];
+
+        // Plain default-styled line without cursor/selection/search emits zero highlight runs.
+        let plain = line_from_parts(&["hello world"]);
+        let (text, highlights) =
+            build_line_text_and_highlights(&plain, None, None, &[], None, theme);
+        assert_eq!(text, "hello world");
+        assert!(highlights.is_empty());
+
+        // Combining acute on 'e' stays merged with col 0 for cursor and does not leak to col 1.
+        let combining = line_from_parts(&["e\u{0301}x"]);
+        let (text, hl_col0) =
+            build_line_text_and_highlights(&combining, Some(0), None, &[], None, theme);
+        assert_eq!(text, "e\u{0301}x");
+        assert_eq!(hl_col0.len(), 1);
+        assert_eq!(&text[hl_col0[0].0.clone()], "e\u{0301}");
+
+        let (_, hl_col1) =
+            build_line_text_and_highlights(&combining, Some(1), None, &[], None, theme);
+        assert_eq!(hl_col1.len(), 1);
+        assert_eq!(&text[hl_col1[0].0.clone()], "x");
+    }
+}

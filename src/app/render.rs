@@ -1,0 +1,267 @@
+//! Root GPUI `Render` implementation for `EddaApp`.
+
+use gpui::{
+    Context, ExternalPaths, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Render, SharedString, Styled, Window, div, px,
+};
+
+use crate::pane::{PaneNode, SplitAxis};
+use crate::ui::mission_control::render_mission_control;
+use crate::ui::modals::{render_close_confirm, render_diff_modal, render_proposal_bar};
+use crate::ui::ssh::render_ssh_overlay;
+
+use super::{EddaApp, TITLEBAR_DRAG_SLOP, shell_escape_path};
+
+impl Render for EddaApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_pane_sizes(window);
+        let t = self.theme();
+
+        let body = if let Some(tab) = self.tabs.get(self.active_tab) {
+            if tab.zoomed {
+                let single = PaneNode::Leaf(tab.focused_pane);
+                crate::ui::terminal_view::render_pane_node(
+                    self,
+                    &single,
+                    tab.focused_pane,
+                    false,
+                    t,
+                    cx,
+                )
+            } else {
+                let multiple = matches!(tab.root, PaneNode::Split { .. });
+                crate::ui::terminal_view::render_pane_node(
+                    self,
+                    &tab.root,
+                    tab.focused_pane,
+                    multiple,
+                    t,
+                    cx,
+                )
+            }
+        } else {
+            div().flex_1().bg(t.bg_hsla()).into_any_element()
+        };
+
+        let mut root = div()
+            .id("edda-root")
+            .relative()
+            .track_focus(&self.focus)
+            .size_full()
+            .bg(t.bg_hsla())
+            .text_color(t.fg_hsla())
+            .flex()
+            .flex_col()
+            .overflow_hidden();
+
+        if !window.is_maximized() {
+            root = root.border_1().border_color(t.border_hsla().opacity(0.7));
+        }
+
+        let mut root = root
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.commit_rename(cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.commit_rename(cx);
+                }),
+            )
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, _| {
+                let escaped: Vec<String> = paths
+                    .paths()
+                    .iter()
+                    .map(|p| shell_escape_path(&p.to_string_lossy()))
+                    .collect();
+                if !escaped.is_empty() {
+                    let joined = format!("{} ", escaped.join(" "));
+                    this.write_paste_to_active_targets(&joined);
+                }
+            }))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                if let Some((pane_id, btn)) = this.tui_mouse_down
+                    && let Some(session) = this.panes.get(&pane_id)
+                    && session.mouse_drag_active()
+                    && let Some((row, col)) = this.point_to_cell_click(pane_id, event.position)
+                {
+                    session.send_mouse_event(
+                        btn,
+                        col,
+                        row,
+                        true,
+                        true,
+                        event.modifiers.shift,
+                        event.modifiers.alt,
+                        event.modifiers.control,
+                    );
+                }
+                if let Some(origin) = this.titlebar_drag_origin {
+                    if event.pressed_button != Some(MouseButton::Left) {
+                        this.titlebar_drag_origin = None;
+                    } else if (f32::from(event.position.x - origin.x)).abs() >= TITLEBAR_DRAG_SLOP
+                        || (f32::from(event.position.y - origin.y)).abs() >= TITLEBAR_DRAG_SLOP
+                    {
+                        this.titlebar_drag_origin = None;
+                        window.start_window_move();
+                    }
+                }
+                if let Some(drag) = this.split_drag {
+                    if event.pressed_button != Some(MouseButton::Left) {
+                        this.split_drag = None;
+                    } else if let Some(&(sx, sy, sw, sh)) = this.split_rects.get(&drag.split_id) {
+                        let ratio = match drag.axis {
+                            SplitAxis::Horizontal => (f32::from(event.position.x) - sx) / sw.max(1.0),
+                            SplitAxis::Vertical => (f32::from(event.position.y) - sy) / sh.max(1.0),
+                        };
+                        if let Some(tab) = this.tabs.get_mut(this.active_tab)
+                            && tab.root.set_ratio(drag.split_id, ratio)
+                        {
+                            this.bump_layout_version();
+                            cx.notify();
+                        }
+                    }
+                }
+                if let Some(sel) = this.selection
+                    && sel.dragging
+                {
+                    if event.pressed_button != Some(MouseButton::Left) {
+                        if let Some(s) = this.selection.as_mut() {
+                            s.dragging = false;
+                        }
+                        this.commit_primary_selection(cx);
+                    } else if let Some(cell) = this.point_to_cell(sel.pane_id, event.position)
+                        && cell != sel.head
+                    {
+                        if let Some(s) = this.selection.as_mut() {
+                            s.head = cell;
+                        }
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                    this.finish_tui_mouse_up(event);
+                    this.titlebar_drag_origin = None;
+                    this.split_drag = None;
+                    if let Some(sel) = this.selection.as_mut()
+                        && sel.dragging
+                    {
+                        sel.dragging = false;
+                        if sel.is_non_empty() {
+                            this.commit_primary_selection(cx);
+                        } else {
+                            this.selection = None;
+                        }
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseUpEvent, _, _| {
+                    this.finish_tui_mouse_up(event);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(|this, event: &MouseUpEvent, _, _| {
+                    this.finish_tui_mouse_up(event);
+                }),
+            )
+            .child(crate::ui::titlebar::render(self, t, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    .flex()
+                    .overflow_hidden()
+                    .child(body),
+            );
+
+        if let Some(search) = &self.search {
+            root = root.child(crate::ui::search_bar::render(search, t, cx));
+        }
+
+        if self.mission_control.is_none()
+            && let Some(active_id) = self.active_pane_id()
+            && let Some(proposal) = self.pending_proposals.get(&active_id)
+        {
+            root = root.child(render_proposal_bar(
+                active_id,
+                proposal,
+                self.font_family.clone(),
+                t,
+                cx,
+            ));
+        }
+
+        if let Some(filter) = &self.live_filter {
+            root = root.child(crate::ui::search_bar::render_live_filter(filter, t, cx));
+        }
+
+        if let Some(palette) = &self.palette {
+            root = root.child(crate::ui::palette::render(self, palette, t, cx));
+        }
+
+        if let Some(history) = &self.history {
+            root = root.child(crate::ui::history::render(self, history, t, cx));
+        }
+
+        if let Some(menu) = self.context_menu {
+            root = root.child(crate::ui::context_menu::render(self, menu, t, window, cx));
+        }
+
+        if let Some(diff) = &self.diff_modal {
+            root = root.child(render_diff_modal(diff, self.font_family.clone(), t, cx));
+        }
+
+        if let Some(mc) = &self.mission_control {
+            root = root.child(render_mission_control(
+                self,
+                mc,
+                self.font_family.clone(),
+                t,
+                window,
+                cx,
+            ));
+        }
+
+        if let Some(ssh) = &self.ssh_overlay {
+            root = root.child(render_ssh_overlay(ssh, t, cx));
+        }
+
+        if let Some((msg, _)) = &self.toast {
+            root = root.child(
+                div()
+                    .absolute()
+                    .bottom(px(14.0))
+                    .right(px(16.0))
+                    .px(px(12.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .bg(t.tab_active_hsla())
+                    .border_1()
+                    .border_color(t.accent_hsla().opacity(0.75))
+                    .shadow(crate::ui::ds::shadow::popover())
+                    .text_size(crate::ui::ds::text::base())
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.fg_hsla())
+                    .child(SharedString::from(msg.clone())),
+            );
+        }
+
+        if let Some(pending) = self.pending_close {
+            root = root.child(render_close_confirm(pending, t, cx));
+        }
+
+        root
+    }
+}

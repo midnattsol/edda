@@ -1,0 +1,112 @@
+//! PTY session, `rio-vt` terminal state machine, OSC 133 tracking, and snapshot extraction.
+
+mod extract;
+mod osc133;
+mod query;
+mod radar;
+mod session;
+mod spawn;
+#[cfg(test)]
+mod tests;
+
+use std::sync::Arc;
+
+use gpui::RenderImage;
+
+use crate::theme::TermColor;
+
+#[cfg(test)]
+pub use query::find_url_at_col;
+pub use session::PtySession;
+
+/// Quiet window after a PTY write burst before publishing a snapshot (coalesces split ANSI frames).
+const BURST_SETTLE_MS: u64 = 4;
+/// Maximum time to hold a snapshot during a continuous stream (keeps 60fps smooth).
+const MAX_COALESCE_MS: u64 = 16;
+/// Grace window after `SIGWINCH` / `Ctrl+L` so the shell finishes redrawing before we repaint.
+const REDRAW_GRACE_MS: u64 = 35;
+/// Output within this window counts as actively streaming/working.
+const WORKING_WINDOW_MS: u64 = 600;
+/// Minimum continuous output duration to treat a burst without a foreground child as "working"
+/// (ignores brief shell prompt redraws on tab creation / resize).
+const MIN_WORKING_BURST_MS: u64 = 300;
+/// Minimum sustained activity before going quiet triggers "needs attention" on background tabs.
+const SUBSTANTIAL_WORK_MS: u64 = 1_200;
+/// Short TTL for `/proc/.../children` checks inside `activity_state()` to avoid per-keystroke syscalls.
+const CHILD_CHECK_CACHE_MS: u64 = 150;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneActivity {
+    Idle,
+    Working,
+    NeedsAttention,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TermSpan {
+    pub text: String,
+    pub fg: TermColor,
+    pub bg: Option<TermColor>,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TermLine {
+    pub spans: Vec<TermSpan>,
+}
+
+impl TermLine {
+    pub fn plain_text(&self) -> String {
+        let cap: usize = self.spans.iter().map(|s| s.text.len()).sum();
+        let mut out = String::with_capacity(cap);
+        for span in &self.spans {
+            out.push_str(&span.text);
+        }
+        out
+    }
+}
+
+/// A visible Kitty / Sixel / iTerm2 image placement ready for GPUI rendering.
+#[derive(Clone)]
+pub struct TermImagePlacement {
+    pub image: Arc<RenderImage>,
+    pub col: usize,
+    pub vis_row: f32,
+    pub cols: f32,
+    pub rows: f32,
+    pub z_index: i32,
+}
+
+/// A search match in stable absolute row space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchMatch {
+    pub abs_row: i64,
+    pub start_col: usize,
+    pub end_col: usize,
+}
+
+#[derive(Clone)]
+pub struct TermSnapshot {
+    pub title: String,
+    pub cursor_col: usize,
+    pub cursor_row: usize,
+    pub cursor_visible: bool,
+    pub display_offset: usize,
+    pub history_size: usize,
+    pub viewport_top_abs: i64,
+    pub exited: bool,
+    pub lines: Vec<TermLine>,
+    pub images: Vec<TermImagePlacement>,
+}
+
+/// High-level live status for Mission Control and status indicators.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaneLiveStatus {
+    Working { elapsed_secs: u64 },
+    NeedsInput { hint: &'static str },
+    Failed { exit_code: i32 },
+    Done,
+    Idle,
+}

@@ -293,7 +293,7 @@ pub fn render_ssh_overlay(
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> impl IntoElement {
-    let green: gpui::Hsla = gpui::rgb(t.ansi[2]).into();
+    let green = t.success_hsla();
 
     let tmux_toggle = div()
         .id("edda-ssh-tmux-toggle")

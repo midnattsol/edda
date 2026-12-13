@@ -1,0 +1,426 @@
+//! Pane and tab lifecycle: spawning, focusing, splitting, zooming, and closing.
+
+use std::path::{Path, PathBuf};
+
+use gpui::{Context, Window};
+
+use crate::pane::{PaneId, PaneNode, SplitAxis, SplitId};
+use crate::pty::PtySession;
+
+use super::{EddaApp, PendingClose, Tab, TmuxPendingCmd, next_tab_index};
+
+impl EddaApp {
+    pub(super) fn cleanup_pane(&mut self, pane_id: PaneId) {
+        if self.selection.is_some_and(|s| s.pane_id == pane_id) {
+            self.selection = None;
+        }
+        if self.tui_mouse_down.is_some_and(|(id, _)| id == pane_id) {
+            self.tui_mouse_down = None;
+        }
+        self.pane_groups.remove(&pane_id);
+        if self.can_read_pane(pane_id)
+            && let Some(srv) = &self.control_server
+        {
+            srv.publish_event("pane.closed", serde_json::json!({ "pane_id": pane_id.0 }));
+        }
+        self.last_published_status.remove(&pane_id);
+        self.pane_owners.remove(&pane_id);
+        self.pending_proposals.remove(&pane_id);
+        self.pane_grants.revoke(&pane_id.0.to_string());
+        self.pane_diff_baselines.remove(&pane_id);
+        if self.live_filter.as_ref().is_some_and(|f| f.pane_id == pane_id) {
+            self.live_filter = None;
+        }
+        self.panes.remove(&pane_id);
+        self.snapshots.remove(&pane_id);
+    }
+
+    pub(super) fn cleanup_tab_panes(&mut self, tab: &Tab) {
+        tab.root.for_each_leaf(&mut |pane_id| {
+            self.cleanup_pane(pane_id);
+        });
+    }
+
+    pub(super) fn finalize_after_tab_removal(
+        &mut self,
+        removed_active: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tabs.is_empty() {
+            window.remove_window();
+            return;
+        }
+        if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        }
+        self.renaming = None;
+        self.prune_empty_tab_groups();
+
+        if removed_active {
+            self.close_overlays();
+            if self.is_tab_collapsed(self.active_tab) {
+                if let Some(vis) = (0..self.tabs.len()).find(|&i| !self.is_tab_collapsed(i)) {
+                    self.active_tab = vis;
+                } else if let Some(gid) = self.tabs[self.active_tab].group_id
+                    && let Some(g) = self.tab_groups.iter_mut().find(|g| g.id == gid)
+                {
+                    g.collapsed = false;
+                }
+            }
+            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                tab.needs_attention = false;
+                let panes = &self.panes;
+                tab.root.for_each_leaf(&mut |id| {
+                    if let Some(session) = panes.get(&id) {
+                        session.acknowledge_attention();
+                    }
+                });
+            }
+            self.refresh_visible_snapshots();
+        }
+        self.commit_layout_change(window, cx);
+    }
+
+    pub(super) fn active_cwd(&self) -> PathBuf {
+        self.active_pane_id()
+            .and_then(|id| self.panes.get(&id))
+            .and_then(PtySession::current_cwd)
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("/"))
+    }
+
+    pub(super) fn spawn_pane(
+        &mut self,
+        cwd: &Path,
+        command: Option<(&str, &[String])>,
+    ) -> Option<PaneId> {
+        let pane_id = PaneId(self.alloc_id());
+        let cell_w = self.cell_width_px().round() as u16;
+        let cell_h = self.line_height_px().round() as u16;
+        let mut owned_env: Vec<(&'static str, String)> = Vec::new();
+        if let Some(server) = &self.control_server {
+            owned_env.push(("EDDA_SOCKET", server.socket_path().to_string_lossy().into_owned()));
+            owned_env.push(("EDDA_PANE_ID", pane_id.0.to_string()));
+        }
+        let extra_env: Vec<(&str, &str)> = owned_env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        match PtySession::spawn(
+            cwd,
+            100,
+            30,
+            cell_w,
+            cell_h,
+            self.config.terminal.scrollback_lines,
+            self.config.terminal.shell.as_deref(),
+            command,
+            &extra_env,
+            self.wake_tx.clone(),
+        ) {
+            Ok(session) => {
+                let snap = session.snapshot();
+                self.panes.insert(pane_id, session);
+                self.snapshots.insert(pane_id, snap);
+                Some(pane_id)
+            }
+            Err(err) => {
+                eprintln!("edda: failed to spawn PTY: {err}");
+                None
+            }
+        }
+    }
+
+    pub(super) fn spawn_tab_at(&mut self, cwd: &Path) {
+        self.spawn_tab_with_command(cwd, None);
+    }
+
+    pub(super) fn spawn_tab_with_command(&mut self, cwd: &Path, command: Option<(&str, &[String])>) {
+        let Some(pane_id) = self.spawn_pane(cwd, command) else {
+            return;
+        };
+        let tab_id = self.alloc_id();
+        self.tabs.push(Tab {
+            id: tab_id,
+            root: PaneNode::Leaf(pane_id),
+            focused_pane: pane_id,
+            zoomed: false,
+            is_working: false,
+            needs_attention: false,
+            custom_title: None,
+            group_id: None,
+        });
+        self.active_tab = self.tabs.len() - 1;
+    }
+
+    pub fn new_tab(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if let Some(active_id) = self.active_pane_id()
+            && let Some(&(gw_id, _)) = self.tmux_pane_map.get(&active_id)
+        {
+            self.send_tmux_cmd(gw_id, "new-window\n", TmuxPendingCmd::Ignore);
+            return;
+        }
+        let cwd = self.active_cwd();
+        self.spawn_tab_at(&cwd);
+        self.commit_layout_change(window, cx);
+    }
+
+    pub fn focus_tab_and_pane(
+        &mut self,
+        tab_idx: usize,
+        pane_id: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.tabs.get_mut(tab_idx)
+            && tab.root.contains(pane_id)
+        {
+            tab.focused_pane = pane_id;
+        }
+        self.select_tab(tab_idx, window, cx);
+        cx.notify();
+    }
+
+    pub fn select_tab_relative(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(target) = next_tab_index(&self.tabs, &self.tab_groups, self.active_tab, delta) {
+            self.select_tab(target, window, cx);
+        }
+    }
+
+    pub fn select_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if idx < self.tabs.len() {
+            self.active_tab = idx;
+            if let Some(tab) = self.tabs.get_mut(idx) {
+                tab.needs_attention = false;
+                let gid = tab.group_id;
+                tab.root.for_each_leaf(&mut |id| {
+                    if let Some(session) = self.panes.get(&id) {
+                        session.acknowledge_attention();
+                    }
+                });
+                if let Some(gid) = gid
+                    && let Some(g) = self.tab_groups.iter_mut().find(|g| g.id == gid)
+                {
+                    g.collapsed = false;
+                }
+            }
+            self.selection = None;
+            self.close_overlays();
+            self.commit_rename(cx);
+            self.refresh_visible_snapshots();
+            window.focus(&self.focus, cx);
+            self.commit_layout_change(window, cx);
+        }
+    }
+
+    /// Jumps to the next background tab that needs attention (Agent Radar).
+    pub fn jump_to_next_attention(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let len = self.tabs.len();
+        if len < 2 {
+            return;
+        }
+        for step in 1..len {
+            let idx = (self.active_tab + step) % len;
+            if self.tabs[idx].needs_attention {
+                self.select_tab(idx, window, cx);
+                return;
+            }
+        }
+    }
+
+    pub fn focus_pane(&mut self, pane_id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_rename(cx);
+        let changed = self.active_pane_id() != Some(pane_id);
+        if self.live_filter.as_ref().is_some_and(|f| f.pane_id != pane_id) {
+            self.live_filter = None;
+        }
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.focused_pane = pane_id;
+        }
+        if changed && self.search.is_some() {
+            self.refresh_search(cx);
+        }
+        window.focus(&self.focus, cx);
+    }
+
+    /// Single centralized commit point for all layout mutations (`new_tab`, `select_tab`,
+    /// `split_active`, `close_pane`, `close_tab`, `toggle_zoom`, `reload_config`, `set_font_size`).
+    /// Resizes PTYs immediately (`SIGWINCH`); if any PTY resized, defers the repaint to the
+    /// centralized `publish_ready_snapshots()` loop so the new layout and the shell's redrawn
+    /// prompt land in the exact same frame with zero blink.
+    pub fn commit_layout_change(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.bump_layout_version();
+        if !self.sync_pane_sizes(window) {
+            cx.notify();
+        }
+    }
+
+    pub fn split_active(&mut self, axis: SplitAxis, window: &Window, cx: &mut Context<Self>) {
+        let Some(target) = self.active_pane_id() else {
+            return;
+        };
+        if let Some(&(gw_id, tmux_pane_id)) = self.tmux_pane_map.get(&target) {
+            let flag = match axis {
+                SplitAxis::Horizontal => "-h",
+                SplitAxis::Vertical => "-v",
+            };
+            self.send_tmux_cmd(
+                gw_id,
+                &format!("split-window {flag} -t %{tmux_pane_id}\n"),
+                TmuxPendingCmd::Ignore,
+            );
+            return;
+        }
+        let cwd = self.active_cwd();
+        let split_id = SplitId(self.alloc_id());
+        let Some(new_pane) = self.spawn_pane(&cwd, None) else {
+            return;
+        };
+        if let Some(tab) = self.tabs.get_mut(self.active_tab)
+            && tab.root.split(target, axis, split_id, new_pane)
+        {
+            tab.focused_pane = new_pane;
+            tab.zoomed = false;
+        }
+        self.commit_layout_change(window, cx);
+    }
+
+    pub fn toggle_zoom(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            if matches!(tab.root, PaneNode::Split { .. }) {
+                tab.zoomed = !tab.zoomed;
+            } else {
+                tab.zoomed = false;
+            }
+            if tab.zoomed
+                && self
+                    .live_filter
+                    .as_ref()
+                    .is_some_and(|f| f.pane_id != tab.focused_pane)
+            {
+                self.live_filter = None;
+            }
+        }
+        self.commit_layout_change(window, cx);
+    }
+
+    pub fn close_pane(&mut self, pane_id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(&(gw_id, tmux_pane_id)) = self.tmux_pane_map.get(&pane_id) {
+            self.send_tmux_cmd(
+                gw_id,
+                &format!("kill-pane -t %{tmux_pane_id}\n"),
+                TmuxPendingCmd::Ignore,
+            );
+            return;
+        }
+        if self.tmux_gateways.contains_key(&pane_id) {
+            self.send_tmux_cmd(pane_id, "detach-client\n", TmuxPendingCmd::Ignore);
+            self.teardown_tmux_gateway(pane_id, None, cx);
+        }
+        if self.config.window.confirm_close_running
+            && self
+                .panes
+                .get(&pane_id)
+                .is_some_and(PtySession::has_running_child)
+        {
+            self.pending_close = Some(PendingClose::Pane(pane_id));
+            cx.notify();
+            return;
+        }
+        self.force_close_pane(pane_id, window, cx);
+    }
+
+    pub(super) fn force_close_pane(&mut self, pane_id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        self.cleanup_pane(pane_id);
+
+        let Some(tab_idx) = self
+            .tabs
+            .iter()
+            .position(|t| t.root.contains(pane_id))
+        else {
+            return;
+        };
+
+        let old_tab = self.tabs.remove(tab_idx);
+        if let Some(new_root) = old_tab.root.remove(pane_id) {
+            let focused_changed = old_tab.focused_pane == pane_id;
+            let next_focus = if focused_changed {
+                new_root.first_leaf()
+            } else {
+                old_tab.focused_pane
+            };
+            let has_splits = matches!(new_root, PaneNode::Split { .. });
+            self.tabs.insert(
+                tab_idx,
+                Tab {
+                    id: old_tab.id,
+                    root: new_root,
+                    focused_pane: next_focus,
+                    zoomed: old_tab.zoomed && has_splits,
+                    is_working: old_tab.is_working,
+                    needs_attention: old_tab.needs_attention,
+                    custom_title: old_tab.custom_title,
+                    group_id: old_tab.group_id,
+                },
+            );
+            if focused_changed && tab_idx == self.active_tab && self.search.is_some() {
+                self.refresh_search(cx);
+            }
+            self.commit_layout_change(window, cx);
+        } else {
+            let removed_active = tab_idx == self.active_tab;
+            if tab_idx < self.active_tab {
+                self.active_tab -= 1;
+            }
+            self.finalize_after_tab_removal(removed_active, window, cx);
+        }
+    }
+
+    pub fn close_tab(&mut self, tab_idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if tab_idx >= self.tabs.len() {
+            return;
+        }
+        if self.config.window.confirm_close_running {
+            let mut has_active = false;
+            self.tabs[tab_idx].root.for_each_leaf(&mut |id| {
+                if !has_active
+                    && self
+                        .panes
+                        .get(&id)
+                        .is_some_and(PtySession::has_running_child)
+                {
+                    has_active = true;
+                }
+            });
+            if has_active {
+                self.pending_close = Some(PendingClose::Tab(tab_idx));
+                cx.notify();
+                return;
+            }
+        }
+        self.force_close_tab(tab_idx, window, cx);
+    }
+
+    pub(super) fn force_close_tab(&mut self, tab_idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if tab_idx >= self.tabs.len() {
+            return;
+        }
+        let removed = self.tabs.remove(tab_idx);
+        self.cleanup_tab_panes(&removed);
+        let removed_active = tab_idx == self.active_tab;
+        if tab_idx < self.active_tab {
+            self.active_tab -= 1;
+        }
+        self.finalize_after_tab_removal(removed_active, window, cx);
+    }
+
+    pub(crate) fn confirm_pending_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_close.take() else {
+            return;
+        };
+        match pending {
+            PendingClose::Pane(id) => self.force_close_pane(id, window, cx),
+            PendingClose::Tab(idx) => self.force_close_tab(idx, window, cx),
+            PendingClose::Group(gid) => self.force_close_tab_group(gid, window, cx),
+        }
+    }
+
+}

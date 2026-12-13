@@ -1,8 +1,10 @@
 //! Modular GPUI UI components for Edda.
 
 pub mod context_menu;
+pub mod ds;
 pub mod history;
 pub mod mission_control;
+pub mod modals;
 pub mod palette;
 pub mod search_bar;
 pub mod ssh;
@@ -10,9 +12,9 @@ pub mod terminal_view;
 pub mod text_input;
 pub mod titlebar;
 
-use gpui::{FontWeight, IntoElement, ParentElement, ScrollDelta, SharedString, Styled, div, px};
+use gpui::ScrollDelta;
 
-use crate::theme::Theme;
+pub use ds::shortcut_badge;
 
 /// Converts a GPUI mouse-wheel / trackpad `ScrollDelta` into discrete list-navigation steps
 /// (positive = scroll down / next item, negative = scroll up / previous item).
@@ -62,30 +64,6 @@ pub fn format_shortcut(spec: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("+")
-}
-
-/// Shared monospace keycap badge used consistently across context menu and command palette.
-pub fn shortcut_badge(
-    shortcut: impl Into<SharedString>,
-    mono_font: SharedString,
-    enabled: bool,
-    t: Theme,
-) -> impl IntoElement {
-    let fg = if enabled {
-        t.fg_hsla().opacity(0.66)
-    } else {
-        t.fg_hsla().opacity(0.25)
-    };
-    div()
-        .px(px(6.0))
-        .py(px(2.0))
-        .rounded(px(4.0))
-        .bg(t.bar_hsla().opacity(0.75))
-        .font_family(mono_font)
-        .text_size(px(11.0))
-        .font_weight(FontWeight::NORMAL)
-        .text_color(fg)
-        .child(shortcut.into())
 }
 
 #[cfg(test)]

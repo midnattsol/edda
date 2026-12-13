@@ -1,0 +1,393 @@
+//! Global keyboard shortcut resolution and primary `handle_key_down` router.
+
+use gpui::{ClipboardItem, Context, KeyDownEvent, Window};
+
+use crate::config::matches_shortcut;
+use crate::keys::key_event_to_bytes;
+use crate::pane::{Direction, SplitAxis};
+use crate::pty::PtySession;
+
+use super::{DIFF_MODAL_VISIBLE_ROWS, EddaApp};
+
+impl EddaApp {
+    pub(super) fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending_close.is_some() {
+            match event.keystroke.key.as_str() {
+                "escape" => {
+                    self.pending_close = None;
+                    cx.notify();
+                }
+                "enter" => {
+                    self.confirm_pending_close(window, cx);
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if self.handle_mission_control_key(event, window, cx) {
+            return;
+        }
+
+        if self.handle_ssh_key(event, window, cx) {
+            return;
+        }
+
+        if self.diff_modal.is_some() {
+            if event.keystroke.key == "escape"
+                || matches_shortcut(event, &self.config.keybindings.toggle_diff)
+            {
+                self.diff_modal = None;
+                cx.notify();
+                return;
+            }
+            if let Some(diff) = self.diff_modal.as_mut() {
+                let moved = match event.keystroke.key.as_str() {
+                    "up" | "k" => diff.scroll_by(-1),
+                    "down" | "j" => diff.scroll_by(1),
+                    "pageup" => diff.scroll_by(-(DIFF_MODAL_VISIBLE_ROWS as isize / 2)),
+                    "pagedown" => diff.scroll_by(DIFF_MODAL_VISIBLE_ROWS as isize / 2),
+                    "home" => {
+                        let was = diff.scroll_offset;
+                        diff.scroll_offset = 0;
+                        was != 0
+                    }
+                    "end" => {
+                        let max = diff.max_scroll();
+                        let was = diff.scroll_offset;
+                        diff.scroll_offset = max;
+                        was != max
+                    }
+                    _ => false,
+                };
+                if moved {
+                    cx.notify();
+                }
+            }
+            return;
+        }
+
+        if self.context_menu.is_some() {
+            self.context_menu = None;
+            cx.notify();
+            if event.keystroke.key == "escape" {
+                return;
+            }
+        }
+
+        if self.handle_tab_rename_key(event, cx) {
+            return;
+        }
+
+        if matches_shortcut(event, &self.config.keybindings.command_palette) {
+            self.toggle_palette(cx);
+            return;
+        }
+
+        if matches_shortcut(event, &self.config.keybindings.mission_control) {
+            self.toggle_mission_control(cx);
+            return;
+        }
+
+        if matches_shortcut(event, &self.config.keybindings.ssh_connect) {
+            self.open_ssh_overlay(cx);
+            return;
+        }
+
+        if self.handle_palette_key(event, window, cx) {
+            return;
+        }
+
+        if self.handle_history_key(event, window, cx) {
+            return;
+        }
+
+        if matches_shortcut(event, &self.config.keybindings.history_search) {
+            let in_alt_screen = self
+                .active_pane_id()
+                .and_then(|id| self.panes.get(&id))
+                .is_some_and(PtySession::alt_screen_active);
+            if !in_alt_screen {
+                self.open_history(cx);
+                return;
+            }
+        }
+
+        if matches_shortcut(event, &self.config.keybindings.rename_tab) {
+            let in_alt_screen = self
+                .active_pane_id()
+                .and_then(|id| self.panes.get(&id))
+                .is_some_and(PtySession::alt_screen_active);
+            if !in_alt_screen {
+                self.start_tab_rename(self.active_tab, cx);
+                return;
+            }
+        }
+
+        if matches_shortcut(event, &self.config.keybindings.live_filter) {
+            self.open_live_filter(cx);
+            return;
+        }
+
+        if matches_shortcut(event, &self.config.keybindings.toggle_diff) {
+            self.toggle_diff_smart(cx);
+            return;
+        }
+
+        if self.handle_live_filter_key(event, cx) {
+            return;
+        }
+
+        if matches_shortcut(event, &self.config.keybindings.search) {
+            self.open_search(cx);
+            return;
+        }
+
+        if self.handle_search_key(event, cx) {
+            return;
+        }
+
+        if let Some(action) = resolve_shortcut(event, &self.config.keybindings) {
+            match action {
+                ShortcutAction::NewWindow => cx.defer(crate::open_window),
+                ShortcutAction::NewTab => self.new_tab(window, cx),
+                ShortcutAction::ClosePane => {
+                    if let Some(id) = self.active_pane_id() {
+                        self.close_pane(id, window, cx);
+                    }
+                }
+                ShortcutAction::SplitRight => {
+                    self.split_active(SplitAxis::Horizontal, window, cx);
+                }
+                ShortcutAction::SplitDown => {
+                    self.split_active(SplitAxis::Vertical, window, cx);
+                }
+                ShortcutAction::ToggleZoom => self.toggle_zoom(window, cx),
+                ShortcutAction::ToggleBroadcast => self.toggle_broadcast(cx),
+                ShortcutAction::JumpAttention => self.jump_to_next_attention(window, cx),
+                ShortcutAction::CopyForLlm => self.copy_for_llm(cx),
+                ShortcutAction::FocusLeft => {
+                    self.focus_direction(Direction::Left, cx);
+                    cx.notify();
+                }
+                ShortcutAction::FocusRight => {
+                    self.focus_direction(Direction::Right, cx);
+                    cx.notify();
+                }
+                ShortcutAction::FocusUp => {
+                    self.focus_direction(Direction::Up, cx);
+                    cx.notify();
+                }
+                ShortcutAction::FocusDown => {
+                    self.focus_direction(Direction::Down, cx);
+                    cx.notify();
+                }
+                ShortcutAction::NextTab => self.select_tab_relative(1, window, cx),
+                ShortcutAction::PrevTab => self.select_tab_relative(-1, window, cx),
+                ShortcutAction::Copy => {
+                    if self.copy_selection_to_clipboard(cx) {
+                        cx.notify();
+                    } else if let Some(id) = self.active_pane_id()
+                        && let Some(session) = self.panes.get(&id)
+                    {
+                        let text = session.visible_plain_text();
+                        if !text.is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        }
+                    }
+                }
+                ShortcutAction::Paste => {
+                    if let Some(id) = self.active_pane_id() {
+                        self.paste_clipboard(id, cx);
+                    }
+                }
+                ShortcutAction::PasteRedacted => {
+                    if let Some(id) = self.active_pane_id() {
+                        self.paste_redacted(id, cx);
+                    }
+                }
+                ShortcutAction::ReloadConfig => self.reload_config(window, cx),
+                ShortcutAction::CycleTheme => self.cycle_theme(cx),
+            }
+            return;
+        }
+
+        let ks = &event.keystroke;
+        let ctrl = ks.modifiers.control;
+        let shift = ks.modifiers.shift;
+        let alt = ks.modifiers.alt;
+
+        // OSC 133 prompt navigation (Ctrl+Shift+Up / Down) & tab reordering (Ctrl+Shift+PageUp / PageDown)
+        if ctrl && shift && !alt {
+            match ks.key.as_str() {
+                "up" => {
+                    if let Some(id) = self.active_pane_id()
+                        && let Some(session) = self.panes.get(&id)
+                    {
+                        let snap = session.scroll_to_prompt(false);
+                        self.snapshots.insert(id, snap);
+                        cx.notify();
+                    }
+                    return;
+                }
+                "down" => {
+                    if let Some(id) = self.active_pane_id()
+                        && let Some(session) = self.panes.get(&id)
+                    {
+                        let snap = session.scroll_to_prompt(true);
+                        self.snapshots.insert(id, snap);
+                        cx.notify();
+                    }
+                    return;
+                }
+                "pageup" => {
+                    self.move_active_tab(-1, cx);
+                    return;
+                }
+                "pagedown" => {
+                    self.move_active_tab(1, cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if ctrl && !shift && !alt {
+            match ks.key.as_str() {
+                "pageup" => {
+                    self.select_tab_relative(-1, window, cx);
+                    return;
+                }
+                "pagedown" => {
+                    self.select_tab_relative(1, window, cx);
+                    return;
+                }
+                "=" | "+" => {
+                    self.adjust_font_size(1.0, window, cx);
+                    return;
+                }
+                "-" => {
+                    self.adjust_font_size(-1.0, window, cx);
+                    return;
+                }
+                "0" => {
+                    let default_size = self.config.font.size;
+                    self.set_font_size(default_size, window, cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if alt && !ctrl && !shift && ks.key.len() == 1 {
+            let b = ks.key.as_bytes()[0];
+            if (b'1'..=b'9').contains(&b) {
+                let target = usize::from(b - b'1');
+                if target < self.tabs.len() {
+                    self.select_tab(target, window, cx);
+                }
+                return;
+            }
+        }
+
+        if shift && !ctrl && !alt {
+            match ks.key.as_str() {
+                "insert" => {
+                    if let Some(id) = self.active_pane_id() {
+                        self.paste_primary(id, cx);
+                    }
+                    return;
+                }
+                "pageup" => {
+                    if let Some(id) = self.active_pane_id() {
+                        self.scroll_pane_page(id, true, cx);
+                    }
+                    return;
+                }
+                "pagedown" => {
+                    if let Some(id) = self.active_pane_id() {
+                        self.scroll_pane_page(id, false, cx);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(bytes) = key_event_to_bytes(event)
+            && let Some(id) = self.active_pane_id()
+        {
+            if self.selection.take().is_some() {
+                cx.notify();
+            }
+            if self.panes.get(&id).is_some_and(PtySession::is_exited) {
+                self.close_pane(id, window, cx);
+            } else {
+                self.write_to_active_targets(&bytes);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ShortcutAction {
+    NewWindow,
+    NewTab,
+    ClosePane,
+    SplitRight,
+    SplitDown,
+    ToggleZoom,
+    ToggleBroadcast,
+    JumpAttention,
+    CopyForLlm,
+    FocusLeft,
+    FocusRight,
+    FocusUp,
+    FocusDown,
+    NextTab,
+    PrevTab,
+    Copy,
+    Paste,
+    PasteRedacted,
+    ReloadConfig,
+    CycleTheme,
+}
+
+fn resolve_shortcut(
+    event: &KeyDownEvent,
+    kb: &crate::config::KeybindingsConfig,
+) -> Option<ShortcutAction> {
+    let table = [
+        (&kb.new_window, ShortcutAction::NewWindow),
+        (&kb.new_tab, ShortcutAction::NewTab),
+        (&kb.close_pane, ShortcutAction::ClosePane),
+        (&kb.split_right, ShortcutAction::SplitRight),
+        (&kb.split_down, ShortcutAction::SplitDown),
+        (&kb.toggle_zoom, ShortcutAction::ToggleZoom),
+        (&kb.toggle_broadcast, ShortcutAction::ToggleBroadcast),
+        (&kb.jump_attention, ShortcutAction::JumpAttention),
+        (&kb.copy_for_llm, ShortcutAction::CopyForLlm),
+        (&kb.focus_left, ShortcutAction::FocusLeft),
+        (&kb.focus_right, ShortcutAction::FocusRight),
+        (&kb.focus_up, ShortcutAction::FocusUp),
+        (&kb.focus_down, ShortcutAction::FocusDown),
+        (&kb.next_tab, ShortcutAction::NextTab),
+        (&kb.prev_tab, ShortcutAction::PrevTab),
+        (&kb.copy, ShortcutAction::Copy),
+        (&kb.paste, ShortcutAction::Paste),
+        (&kb.paste_redacted, ShortcutAction::PasteRedacted),
+        (&kb.reload_config, ShortcutAction::ReloadConfig),
+        (&kb.cycle_theme, ShortcutAction::CycleTheme),
+    ];
+    for (spec, action) in table {
+        if matches_shortcut(event, spec) {
+            return Some(action);
+        }
+    }
+    None
+}

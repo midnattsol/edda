@@ -1,0 +1,504 @@
+//! Keyboard navigation and command routing inside Mission Control.
+
+use gpui::{Context, KeyDownEvent, Window};
+
+use crate::config::matches_shortcut;
+use crate::keys::key_event_to_bytes;
+use crate::pty::PtySession;
+use crate::ui::mission_control::{
+    StatusFilter, adaptive_grid_cols, collect_mission_cards_with_counts, next_grant_scope,
+};
+use crate::ui::text_input::TextInputOutcome;
+
+use super::EddaApp;
+
+impl EddaApp {
+    pub(super) fn handle_mission_control_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.mission_control.is_none() {
+            return false;
+        }
+
+        let key = event.keystroke.key.as_str();
+
+        // Live interactive PTY passthrough inside Mission Control.
+        let live_pane = self
+            .mission_control
+            .as_ref()
+            .and_then(|mc| mc.interactive_pane)
+            .filter(|pid| self.panes.contains_key(pid));
+        if let Some(pane_id) = live_pane {
+            if matches_shortcut(event, &self.config.keybindings.mission_control) {
+                self.mission_control = None;
+                window.focus(&self.focus, cx);
+                cx.notify();
+                return true;
+            }
+            if key == "escape" {
+                if event.keystroke.modifiers.shift {
+                    if let Some(session) = self.panes.get(&pane_id) {
+                        session.write_input(b"\x1b");
+                    }
+                } else if let Some(mc) = self.mission_control.as_mut() {
+                    mc.exit_live();
+                }
+                cx.notify();
+                return true;
+            }
+            if matches_shortcut(event, &self.config.keybindings.paste) {
+                self.paste_clipboard(pane_id, cx);
+                return true;
+            }
+            if matches_shortcut(event, &self.config.keybindings.paste_redacted) {
+                self.paste_redacted(pane_id, cx);
+                return true;
+            }
+            if let Some(bytes) = key_event_to_bytes(event) {
+                if self.panes.get(&pane_id).is_some_and(PtySession::is_exited) {
+                    if let Some(mc) = self.mission_control.as_mut() {
+                        mc.exit_live();
+                    }
+                    self.close_pane(pane_id, window, cx);
+                } else if let Some(session) = self.panes.get(&pane_id) {
+                    session.write_input(&bytes);
+                }
+                cx.notify();
+            }
+            return true;
+        }
+
+        let replying = self
+            .mission_control
+            .as_ref()
+            .and_then(|mc| mc.replying_pane);
+
+        if let Some(target_pane) = replying {
+            match key {
+                "escape" => {
+                    if let Some(mc) = self.mission_control.as_mut() {
+                        mc.replying_pane = None;
+                        mc.reply_input.clear();
+                    }
+                    cx.notify();
+                    return true;
+                }
+                "enter" => {
+                    let text = self
+                        .mission_control
+                        .as_mut()
+                        .map(|mc| {
+                            mc.replying_pane = None;
+                            std::mem::take(&mut mc.reply_input.text)
+                        })
+                        .unwrap_or_default();
+                    if let Some(mc) = self.mission_control.as_mut() {
+                        mc.reply_input.clear();
+                    }
+                    if let Some(session) = self.panes.get(&target_pane) {
+                        let mut payload = text.into_bytes();
+                        payload.push(b'\r');
+                        session.write_input(&payload);
+                    }
+                    cx.notify();
+                    return true;
+                }
+                _ => {
+                    if let Some(mc) = self.mission_control.as_mut() {
+                        match mc.reply_input.handle_key(event, cx) {
+                            TextInputOutcome::TextChanged | TextInputOutcome::Updated => {
+                                cx.notify();
+                            }
+                            TextInputOutcome::Ignored => {}
+                        }
+                    }
+                    return true;
+                }
+            }
+        }
+
+        let t = self.theme();
+        let (cards, _) = match self.mission_control.as_ref() {
+            Some(mc) => collect_mission_cards_with_counts(self, mc, t),
+            None => return false,
+        };
+        let total = cards.len();
+
+        let in_broadcast = self
+            .mission_control
+            .as_ref()
+            .is_some_and(|mc| mc.broadcast_mode);
+        if in_broadcast {
+            match key {
+                "escape" => {
+                    if let Some(mc) = self.mission_control.as_mut() {
+                        mc.broadcast_mode = false;
+                        mc.broadcast_input.clear();
+                    }
+                    cx.notify();
+                    return true;
+                }
+                "enter" => {
+                    let text = self
+                        .mission_control
+                        .as_mut()
+                        .map(|mc| {
+                            mc.broadcast_mode = false;
+                            std::mem::take(&mut mc.broadcast_input.text)
+                        })
+                        .unwrap_or_default();
+                    if let Some(mc) = self.mission_control.as_mut() {
+                        mc.broadcast_input.clear();
+                    }
+                    let mut payload = text.into_bytes();
+                    payload.push(b'\r');
+                    let mut sent = 0usize;
+                    for card in &cards {
+                        if let Some(session) = self.panes.get(&card.pane_id) {
+                            session.write_input(&payload);
+                            sent += 1;
+                        }
+                    }
+                    if sent > 0 {
+                        self.show_toast(format!("Broadcast enviado a {sent} panel(es)"), cx);
+                    }
+                    return true;
+                }
+                _ => {
+                    if let Some(mc) = self.mission_control.as_mut() {
+                        match mc.broadcast_input.handle_key(event, cx) {
+                            TextInputOutcome::TextChanged | TextInputOutcome::Updated => {
+                                cx.notify();
+                            }
+                            TextInputOutcome::Ignored => {}
+                        }
+                    }
+                    return true;
+                }
+            }
+        }
+
+        if matches_shortcut(event, &self.config.keybindings.mission_control) {
+            self.mission_control = None;
+            window.focus(&self.focus, cx);
+            cx.notify();
+            return true;
+        }
+
+        if key == "escape" {
+            if let Some(mc) = self.mission_control.as_mut() {
+                if mc.card_menu.take().is_some() {
+                    cx.notify();
+                    return true;
+                }
+                if mc.filter_focused {
+                    mc.filter_focused = false;
+                    cx.notify();
+                    return true;
+                }
+            }
+            self.mission_control = None;
+            window.focus(&self.focus, cx);
+            cx.notify();
+            return true;
+        }
+
+        let density = self
+            .mission_control
+            .as_ref()
+            .map_or(Default::default(), |mc| mc.density);
+        let cols = adaptive_grid_cols(total, density) as isize;
+        match key {
+            "left" => {
+                if let Some(mc) = self.mission_control.as_mut()
+                    && mc.move_selection(-1, total)
+                {
+                    cx.notify();
+                }
+                return true;
+            }
+            "right" => {
+                if let Some(mc) = self.mission_control.as_mut()
+                    && mc.move_selection(1, total)
+                {
+                    cx.notify();
+                }
+                return true;
+            }
+            "tab" => {
+                let delta = if event.keystroke.modifiers.shift { -1 } else { 1 };
+                if let Some(mc) = self.mission_control.as_mut()
+                    && mc.move_selection(delta, total)
+                {
+                    cx.notify();
+                }
+                return true;
+            }
+            "up" => {
+                if let Some(mc) = self.mission_control.as_mut()
+                    && mc.move_selection(-cols, total)
+                {
+                    cx.notify();
+                }
+                return true;
+            }
+            "down" => {
+                if let Some(mc) = self.mission_control.as_mut()
+                    && mc.move_selection(cols, total)
+                {
+                    cx.notify();
+                }
+                return true;
+            }
+            "enter" => {
+                let sel = self
+                    .mission_control
+                    .as_ref()
+                    .map_or(0, |mc| mc.selected);
+                if let Some(card) = cards.get(sel) {
+                    let tab_idx = card.tab_idx;
+                    let pane_id = card.pane_id;
+                    self.mission_control = None;
+                    self.focus_tab_and_pane(tab_idx, pane_id, window, cx);
+                }
+                return true;
+            }
+            _ => {}
+        }
+
+        // Alt+0..5 quick status filters inside Mission Control.
+        if event.keystroke.modifiers.alt
+            && !event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.platform
+        {
+            let target = match key {
+                "0" => Some(StatusFilter::All),
+                "1" => Some(StatusFilter::Working),
+                "2" => Some(StatusFilter::NeedsInput),
+                "3" => Some(StatusFilter::Failed),
+                "4" => Some(StatusFilter::Done),
+                "5" => Some(StatusFilter::Shared),
+                "6" => Some(StatusFilter::Proposals),
+                _ => None,
+            };
+            if let Some(sf) = target {
+                if let Some(mc) = self.mission_control.as_mut() {
+                    if sf == StatusFilter::All {
+                        mc.status_filter = StatusFilter::All;
+                    } else {
+                        mc.status_filter.toggle(sf);
+                    }
+                    mc.reset_view();
+                    cx.notify();
+                }
+                return true;
+            }
+        }
+
+        let filter_focused = self
+            .mission_control
+            .as_ref()
+            .is_some_and(|mc| mc.filter_focused);
+
+        // Grid-mode single-key shortcuts (only when filter input is NOT focused).
+        if !filter_focused
+            && !event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.alt
+            && !event.keystroke.modifiers.platform
+        {
+            let key_char = event.keystroke.key_char.as_deref();
+            if key == "?" || key_char == Some("?") {
+                if let Some(mc) = self.mission_control.as_mut() {
+                    mc.show_shortcuts = !mc.show_shortcuts;
+                    cx.notify();
+                }
+                return true;
+            }
+            if key == "/" || key_char == Some("/") {
+                if let Some(mc) = self.mission_control.as_mut() {
+                    mc.filter_focused = true;
+                    mc.card_menu = None;
+                    cx.notify();
+                }
+                return true;
+            }
+            if key == "i" {
+                let sel = self.mission_control.as_ref().map_or(0, |mc| mc.selected);
+                if let Some(card) = cards.get(sel)
+                    && let Some(mc) = self.mission_control.as_mut()
+                {
+                    mc.enter_live(card.pane_id);
+                    cx.notify();
+                }
+                return true;
+            }
+            if key == "space" {
+                let sel = self.mission_control.as_ref().map_or(0, |mc| mc.selected);
+                if let Some(card) = cards.get(sel)
+                    && let Some(mc) = self.mission_control.as_mut()
+                {
+                    mc.toggle_pin(card.pane_id);
+                    cx.notify();
+                }
+                return true;
+            }
+            if key == "f" {
+                let sel = self.mission_control.as_ref().map_or(0, |mc| mc.selected);
+                let fallback = cards.get(sel).map(|c| c.pane_id);
+                if let Some(mc) = self.mission_control.as_mut() {
+                    mc.toggle_focus_mode(fallback);
+                    cx.notify();
+                }
+                return true;
+            }
+            if key.len() == 1
+                && let Some(d) = key.chars().next().and_then(|c| c.to_digit(10))
+                && d >= 1
+                && let Some(card) = cards.get((d - 1) as usize)
+            {
+                let tab_idx = card.tab_idx;
+                let pane_id = card.pane_id;
+                self.mission_control = None;
+                self.focus_tab_and_pane(tab_idx, pane_id, window, cx);
+                return true;
+            }
+        }
+
+        // Control shortcuts inside Mission Control.
+        if event.keystroke.modifiers.control && !event.keystroke.modifiers.alt {
+            let sel = self.mission_control.as_ref().map_or(0, |mc| mc.selected);
+            match key {
+                "f" => {
+                    if let Some(mc) = self.mission_control.as_mut() {
+                        mc.filter_focused = true;
+                        mc.card_menu = None;
+                        cx.notify();
+                    }
+                    return true;
+                }
+                "r" => {
+                    if let Some(card) = cards.get(sel)
+                        && let Some(mc) = self.mission_control.as_mut()
+                    {
+                        mc.broadcast_mode = false;
+                        mc.replying_pane = Some(card.pane_id);
+                        mc.reply_input.clear();
+                        cx.notify();
+                    }
+                    return true;
+                }
+                "b" => {
+                    if total > 0
+                        && let Some(mc) = self.mission_control.as_mut()
+                    {
+                        mc.broadcast_mode = true;
+                        mc.replying_pane = None;
+                        mc.broadcast_input.clear();
+                        cx.notify();
+                    }
+                    return true;
+                }
+                "s" => {
+                    if let Some(mc) = self.mission_control.as_mut() {
+                        mc.sort_mode.toggle();
+                        mc.reset_view();
+                        cx.notify();
+                    }
+                    return true;
+                }
+                "g" => {
+                    if let Some(mc) = self.mission_control.as_mut() {
+                        mc.density.toggle();
+                        mc.reset_view();
+                        cx.notify();
+                    }
+                    return true;
+                }
+                "n" => {
+                    let gf = self.mission_control.as_ref().and_then(|mc| mc.group_filter);
+                    if let Some(gid) = gf {
+                        self.new_tab_in_group(gid, window, cx);
+                    } else {
+                        self.new_tab(window, cx);
+                    }
+                    cx.notify();
+                    return true;
+                }
+                "w" => {
+                    if let Some(card) = cards.get(sel) {
+                        self.close_pane(card.pane_id, window, cx);
+                    }
+                    return true;
+                }
+                "l" => {
+                    if let Some(card) = cards.get(sel) {
+                        self.copy_pane_for_llm(card.pane_id, cx);
+                    }
+                    return true;
+                }
+                "d" => {
+                    if let Some(card) = cards.get(sel) {
+                        self.toggle_pane_diff_baseline(card.pane_id, cx);
+                    }
+                    return true;
+                }
+                "m" => {
+                    if let Some(card) = cards.get(sel) {
+                        let next = next_grant_scope(card.grant_scope);
+                        self.set_pane_grant(card.pane_id, next, None, cx);
+                    }
+                    return true;
+                }
+                "y" => {
+                    if let Some(card) = cards.get(sel) {
+                        if card.proposal.is_some() {
+                            self.approve_pane_proposal(card.pane_id, cx);
+                        } else if let Some(session) = self.panes.get(&card.pane_id) {
+                            session.write_input(b"y\r");
+                            self.show_toast(format!("Enviado 'y ↵' a {}", card.title), cx);
+                        }
+                    }
+                    return true;
+                }
+                "x" => {
+                    if let Some(card) = cards.get(sel)
+                        && card.proposal.is_some()
+                    {
+                        self.reject_pane_proposal(card.pane_id, cx);
+                    }
+                    return true;
+                }
+                "k" => {
+                    if let Some(card) = cards.get(sel)
+                        && let Some(session) = self.panes.get(&card.pane_id)
+                    {
+                        session.write_input(b"\x03");
+                        self.show_toast(format!("^C enviado a {}", card.title), cx);
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        if filter_focused
+            && let Some(mc) = self.mission_control.as_mut()
+        {
+            match mc.filter.handle_key(event, cx) {
+                TextInputOutcome::TextChanged => {
+                    mc.reset_view();
+                    cx.notify();
+                }
+                TextInputOutcome::Updated => {
+                    cx.notify();
+                }
+                TextInputOutcome::Ignored => {}
+            }
+        }
+        true
+    }
+
+}

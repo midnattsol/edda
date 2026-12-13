@@ -1,0 +1,292 @@
+//! Spawning real PTY-backed sessions and virtual tmux-backed sessions.
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Instant;
+
+use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+use rio_vt::ansi::CursorShape;
+use rio_vt::crosswords::Crosswords;
+use rio_vt::event::WindowId;
+use rio_vt::performer::handler::Processor;
+
+use crate::tmux::TmuxControlParser;
+
+use super::extract::{make_crosswords_size, normalize_size};
+use super::osc133::{Osc133Scanner, Osc133State};
+use super::radar::{EddaEventListener, SyncTiming};
+use super::session::PtySession;
+
+impl PtySession {
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn(
+        cwd: &Path,
+        cols: u16,
+        rows: u16,
+        cell_w: u16,
+        cell_h: u16,
+        scrollback_lines: usize,
+        shell_override: Option<&str>,
+        command: Option<(&str, &[String])>,
+        extra_env: &[(&str, &str)],
+        wake_tx: async_channel::Sender<()>,
+    ) -> Result<Self, String> {
+        let (cols, rows, cell_w, cell_h, width_px, height_px) =
+            normalize_size(cols, rows, cell_w, cell_h);
+
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows,
+                cols,
+                pixel_width: width_px,
+                pixel_height: height_px,
+            })
+            .map_err(|e| format!("openpty failed: {e}"))?;
+
+        let (program, cmd_args): (String, &[String]) = match command {
+            Some((prog, args)) => (prog.to_owned(), args),
+            None => {
+                let shell = shell_override
+                    .map(str::to_owned)
+                    .or_else(|| std::env::var("SHELL").ok().filter(|s| !s.is_empty()))
+                    .unwrap_or_else(|| "/bin/sh".to_owned());
+                (shell, &[])
+            }
+        };
+
+        let title = Path::new(&program)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("shell")
+            .to_owned();
+
+        let mut cmd = CommandBuilder::new(&program);
+        for arg in cmd_args {
+            cmd.arg(arg);
+        }
+        cmd.cwd(cwd);
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        cmd.env("TERM_PROGRAM", "edda");
+        for &(k, v) in extra_env {
+            cmd.env(k, v);
+        }
+
+        let child = pair
+            .slave
+            .spawn_command(cmd)
+            .map_err(|e| format!("spawn {program} failed: {e}"))?;
+        let shell_pid = child.process_id();
+        drop(pair.slave);
+
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|e| format!("clone pty reader failed: {e}"))?;
+        let writer = Arc::new(Mutex::new(
+            pair.master
+                .take_writer()
+                .map_err(|e| format!("take pty writer failed: {e}"))?,
+        ));
+
+        let dirty = Arc::new(AtomicBool::new(true));
+        let bell = Arc::new(AtomicBool::new(false));
+        let osc52_clipboard = Arc::new(Mutex::new(None));
+        let exited = Arc::new(AtomicBool::new(false));
+        let timing = Arc::new(Mutex::new(SyncTiming::default()));
+        let osc133 = Arc::new(Mutex::new(Osc133State::default()));
+        let tmux_events = Arc::new(Mutex::new(Vec::new()));
+        let textures = Arc::new(Mutex::new(HashMap::new()));
+        let child = Arc::new(Mutex::new(child));
+
+        let listener = EddaEventListener {
+            writer: Arc::clone(&writer),
+            textures: Arc::clone(&textures),
+            dirty: Arc::clone(&dirty),
+            bell: Arc::clone(&bell),
+            osc52_clipboard: Arc::clone(&osc52_clipboard),
+            wake_tx: wake_tx.clone(),
+        };
+
+        let cw_size = make_crosswords_size(cols, rows, width_px, height_px, cell_w, cell_h);
+        let term = Arc::new(Mutex::new(Crosswords::new(
+            cw_size,
+            CursorShape::Block,
+            listener,
+            WindowId::from(0),
+            0,
+            scrollback_lines,
+        )));
+
+        let term_bg = Arc::clone(&term);
+        let dirty_bg = Arc::clone(&dirty);
+        let exited_bg = Arc::clone(&exited);
+        let timing_bg = Arc::clone(&timing);
+        let osc133_bg = Arc::clone(&osc133);
+        let tmux_bg = Arc::clone(&tmux_events);
+        let wake_bg = wake_tx.clone();
+
+        thread::Builder::new()
+            .name("edda-pty-reader".to_owned())
+            .spawn(move || {
+                let mut parser = Processor::default();
+                let mut osc_scanner = Osc133Scanner::default();
+                let mut tmux_parser = TmuxControlParser::default();
+                let mut passthrough = Vec::with_capacity(4096);
+                let mut parsed_tmux = Vec::new();
+                let mut buf = [0u8; 32 * 1024];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            passthrough.clear();
+                            parsed_tmux.clear();
+                            tmux_parser.feed(&buf[..n], &mut passthrough, &mut parsed_tmux);
+
+                            if !parsed_tmux.is_empty() {
+                                if let Ok(mut q) = tmux_bg.lock() {
+                                    q.append(&mut parsed_tmux);
+                                }
+                                let _ = wake_bg.try_send(());
+                            }
+
+                            if !passthrough.is_empty() {
+                                let now = Instant::now();
+                                if let Ok(mut st) = osc133_bg.lock() {
+                                    osc_scanner.feed(&passthrough, &mut st, now);
+                                }
+                                {
+                                    let mut guard = term_bg
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    parser.advance(&mut *guard, &passthrough);
+                                    guard.send_graphics_updates();
+                                }
+                                if let Ok(mut t) = timing_bg.lock() {
+                                    t.record_output(now, passthrough.len());
+                                }
+                                dirty_bg.store(true, Ordering::Release);
+                                let _ = wake_bg.try_send(());
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                exited_bg.store(true, Ordering::Release);
+                dirty_bg.store(true, Ordering::Release);
+                let _ = wake_bg.try_send(());
+            })
+            .map_err(|e| format!("spawn reader thread failed: {e}"))?;
+
+        #[cfg(target_os = "linux")]
+        let (proc_cwd_path, proc_children_path) = match shell_pid {
+            Some(pid) => (
+                Some(PathBuf::from(format!("/proc/{pid}/cwd"))),
+                Some(PathBuf::from(format!("/proc/{pid}/task/{pid}/children"))),
+            ),
+            None => (None, None),
+        };
+        #[cfg(not(target_os = "linux"))]
+        let _ = shell_pid;
+
+        Ok(Self {
+            title,
+            term,
+            textures,
+            dirty,
+            bell,
+            osc52_clipboard,
+            exited,
+            timing,
+            osc133,
+            tmux_events,
+            virtual_parser: None,
+            wake_tx,
+            writer,
+            master: Some(Mutex::new(pair.master)),
+            child: Some(child),
+            last_size: (cols, rows, cell_w, cell_h),
+            #[cfg(target_os = "linux")]
+            proc_cwd_path,
+            #[cfg(target_os = "linux")]
+            proc_children_path,
+        })
+    }
+
+    /// Creates a virtual `PtySession` backed by an external byte stream (e.g. `tmux -CC` pane)
+    /// instead of a local OS PTY, giving remote panes 100% native Edda rendering, scrollback,
+    /// Search, Live Filter, Diff, Secret Shield, and Mission Control support.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_virtual(
+        title: String,
+        cols: u16,
+        rows: u16,
+        cell_w: u16,
+        cell_h: u16,
+        scrollback_lines: usize,
+        writer: Box<dyn Write + Send>,
+        wake_tx: async_channel::Sender<()>,
+    ) -> Self {
+        let (cols, rows, cell_w, cell_h, width_px, height_px) =
+            normalize_size(cols, rows, cell_w, cell_h);
+
+        let writer: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(writer));
+        let dirty = Arc::new(AtomicBool::new(true));
+        let bell = Arc::new(AtomicBool::new(false));
+        let osc52_clipboard = Arc::new(Mutex::new(None));
+        let exited = Arc::new(AtomicBool::new(false));
+        let timing = Arc::new(Mutex::new(SyncTiming::default()));
+        let osc133 = Arc::new(Mutex::new(Osc133State::default()));
+        let tmux_events = Arc::new(Mutex::new(Vec::new()));
+        let textures = Arc::new(Mutex::new(HashMap::new()));
+
+        let listener = EddaEventListener {
+            writer: Arc::clone(&writer),
+            textures: Arc::clone(&textures),
+            dirty: Arc::clone(&dirty),
+            bell: Arc::clone(&bell),
+            osc52_clipboard: Arc::clone(&osc52_clipboard),
+            wake_tx: wake_tx.clone(),
+        };
+
+        let cw_size = make_crosswords_size(cols, rows, width_px, height_px, cell_w, cell_h);
+        let term = Arc::new(Mutex::new(Crosswords::new(
+            cw_size,
+            CursorShape::Block,
+            listener,
+            WindowId::from(0),
+            0,
+            scrollback_lines,
+        )));
+
+        Self {
+            title,
+            term,
+            textures,
+            dirty,
+            bell,
+            osc52_clipboard,
+            exited,
+            timing,
+            osc133,
+            tmux_events,
+            virtual_parser: Some(Mutex::new((Processor::default(), Osc133Scanner::default()))),
+            wake_tx,
+            writer,
+            master: None,
+            child: None,
+            last_size: (cols, rows, cell_w, cell_h),
+            #[cfg(target_os = "linux")]
+            proc_cwd_path: None,
+            #[cfg(target_os = "linux")]
+            proc_children_path: None,
+        }
+    }
+
+}

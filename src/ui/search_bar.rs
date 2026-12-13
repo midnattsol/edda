@@ -238,7 +238,7 @@ pub fn render_live_filter(
     } else {
         format!("{}/{}", state.matched_lines.len(), state.total_lines)
     };
-    let accent: Hsla = gpui::rgb(t.ansi[2]).into();
+    let accent = t.success_hsla();
     let regex_on = state.use_regex;
 
     floating_bar("edda-live-filter-bar", 400.0, accent, t)

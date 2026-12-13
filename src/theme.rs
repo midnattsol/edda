@@ -4,6 +4,19 @@ use std::sync::OnceLock;
 
 use gpui::{Hsla, rgb};
 
+/// Number of built-in Chrome-style tab group colors.
+pub const TAB_GROUP_COLOR_COUNT: u8 = 6;
+
+/// Returns the theme-matched accent color for broadcast group `1..=4`.
+pub fn group_color(group: u8, t: Theme) -> Hsla {
+    t.group_color(group)
+}
+
+/// Returns the theme-matched color for Chrome-style tab group color index `0..6`.
+pub fn tab_group_color(color_idx: u8, t: Theme) -> Hsla {
+    t.tab_group_color(color_idx)
+}
+
 /// Color value stored in a terminal cell snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TermColor {
@@ -212,12 +225,52 @@ impl Theme {
         rgb(self.danger).into()
     }
 
+    pub fn success_hsla(&self) -> Hsla {
+        rgb(self.ansi[2]).into()
+    }
+
+    pub fn warning_hsla(&self) -> Hsla {
+        rgb(self.ansi[3]).into()
+    }
+
+    pub fn info_hsla(&self) -> Hsla {
+        rgb(self.ansi[6]).into()
+    }
+
+    pub fn error_hsla(&self) -> Hsla {
+        rgb(self.ansi[1]).into()
+    }
+
     pub fn cursor_hsla(&self) -> Hsla {
         rgb(self.cursor).into()
     }
 
     pub fn selection_bg_hsla(&self) -> Hsla {
         rgb(self.selection_bg).into()
+    }
+
+    /// Returns the theme-matched accent color for broadcast group `1..=4`.
+    pub fn group_color(&self, group: u8) -> Hsla {
+        let idx = match group {
+            1 => 4, // blue
+            2 => 2, // green
+            3 => 3, // yellow
+            _ => 5, // magenta
+        };
+        rgb(self.ansi[idx]).into()
+    }
+
+    /// Returns the theme-matched color for Chrome-style tab group color index `0..6`.
+    pub fn tab_group_color(&self, color_idx: u8) -> Hsla {
+        let ansi_idx = match color_idx % TAB_GROUP_COLOR_COUNT {
+            0 => 4, // blue
+            1 => 2, // green
+            2 => 3, // yellow
+            3 => 5, // magenta
+            4 => 6, // cyan
+            _ => 1, // red
+        };
+        rgb(self.ansi[ansi_idx]).into()
     }
 
     fn resolve_rgb(&self, color: TermColor) -> u32 {
