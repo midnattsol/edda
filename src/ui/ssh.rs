@@ -9,6 +9,7 @@
 //!   exists on the remote host and falls back cleanly to a normal login shell otherwise.
 
 use std::collections::HashSet;
+#[cfg(unix)]
 use std::path::PathBuf;
 
 use gpui::{
