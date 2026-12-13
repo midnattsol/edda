@@ -375,6 +375,7 @@ impl EddaApp {
                         needs_attention: false,
                         progress: None,
                         custom_title: None,
+                        active_process: None,
                         group_id,
                     },
                 );

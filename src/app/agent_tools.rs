@@ -145,7 +145,7 @@ fn contains_word(haystack: &str, needle: &str) -> bool {
     false
 }
 
-fn looks_like_agent_label(raw: &str) -> Option<&'static str> {
+pub(super) fn looks_like_agent_label(raw: &str) -> Option<&'static str> {
     let lower = raw.to_ascii_lowercase();
     KNOWN_AGENTS
         .iter()
@@ -355,6 +355,91 @@ impl EddaApp {
             };
             self.show_toast(msg.to_owned(), cx);
         }
+    }
+
+    /// Captures per-pane `(Option<(process_or_agent_label, is_agent)>, subtree_memory_bytes)`
+    /// in a single OS process-tree pass (used when opening Mission Control).
+    pub fn capture_pane_telemetry(
+        &self,
+    ) -> std::collections::HashMap<PaneId, (Option<(String, bool)>, u64)> {
+        let tree = crate::platform::ProcessTreeSnapshot::capture();
+        let mut map = std::collections::HashMap::with_capacity(self.panes.len());
+        for (&pid, session) in &self.panes {
+            let spid = session.shell_pid();
+            let mem = spid.map_or(0, |p| tree.subtree_memory_bytes(p));
+            let badge = self
+                .pane_owners
+                .get(&pid)
+                .map(|(_, owner)| (owner.clone(), true))
+                .or_else(|| {
+                    spid.and_then(|p| {
+                        tree.descendant_commands(p)
+                            .into_iter()
+                            .find_map(looks_like_agent_label)
+                            .map(|a| (a.to_owned(), true))
+                    })
+                })
+                .or_else(|| {
+                    self.snapshots
+                        .get(&pid)
+                        .and_then(|s| detect_agent_from_lines(&s.lines))
+                        .map(|a| (a.to_owned(), true))
+                })
+                .or_else(|| {
+                    spid.and_then(|p| {
+                        tree.direct_child_names(p)
+                            .into_iter()
+                            .next()
+                            .map(|n| (n.to_owned(), false))
+                    })
+                });
+            map.insert(pid, (badge, mem));
+        }
+        map
+    }
+
+    /// Returns deduplicated human-readable names of active processes (preferring detected AI
+    /// agent names like `agy`/`claude` over generic runtimes like `node`) for a pending close.
+    pub fn active_process_names_for_pending(&self, pending: super::PendingClose) -> Vec<String> {
+        let mut pane_ids = Vec::new();
+        match pending {
+            super::PendingClose::Pane(id) => pane_ids.push(id),
+            super::PendingClose::Tab(idx) => {
+                if let Some(tab) = self.tabs.get(idx) {
+                    tab.root.for_each_leaf(&mut |id| pane_ids.push(id));
+                }
+            }
+            super::PendingClose::Group(gid) => {
+                for tab in self.tabs.iter().filter(|tb| tb.group_id == Some(gid)) {
+                    tab.root.for_each_leaf(&mut |id| pane_ids.push(id));
+                }
+            }
+        }
+        let tree = crate::platform::ProcessTreeSnapshot::capture();
+        let mut out = Vec::new();
+        for pid in pane_ids {
+            let Some(spid) = self.panes.get(&pid).and_then(PtySession::shell_pid) else {
+                continue;
+            };
+            if let Some(agent) = tree
+                .descendant_commands(spid)
+                .into_iter()
+                .find_map(looks_like_agent_label)
+            {
+                let s = agent.to_owned();
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+                continue;
+            }
+            for name in tree.direct_child_names(spid) {
+                let s = name.to_owned();
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+        }
+        out
     }
 
     /// Pastes (and optionally executes) a configured snippet in the active pane

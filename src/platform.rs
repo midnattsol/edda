@@ -384,10 +384,12 @@ pub fn has_child_process(pid: u32) -> bool {
 }
 
 /// One-shot cross-platform snapshot of the OS process tree (built via `sysinfo`) for walking
-/// descendant processes of multiple panes without repeated OS scans.
+/// descendant processes, active child names, and subtree memory of multiple panes in one pass.
 pub struct ProcessTreeSnapshot {
     children: std::collections::HashMap<u32, Vec<u32>>,
+    names: std::collections::HashMap<u32, String>,
     commands: std::collections::HashMap<u32, String>,
+    memory_bytes: std::collections::HashMap<u32, u64>,
 }
 
 impl ProcessTreeSnapshot {
@@ -396,16 +398,21 @@ impl ProcessTreeSnapshot {
         sys.refresh_processes_specifics(
             sysinfo::ProcessesToUpdate::All,
             true,
-            sysinfo::ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::OnlyIfNotSet),
+            sysinfo::ProcessRefreshKind::nothing()
+                .with_cmd(sysinfo::UpdateKind::OnlyIfNotSet)
+                .with_memory(),
         );
         let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+        let mut names: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
         let mut commands: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+        let mut memory_bytes: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
         for (&pid, proc_) in sys.processes() {
             let pid_u32 = pid.as_u32();
             if let Some(parent) = proc_.parent() {
                 children.entry(parent.as_u32()).or_default().push(pid_u32);
             }
-            let mut label = proc_.name().to_string_lossy().into_owned();
+            let name = proc_.name().to_string_lossy().into_owned();
+            let mut label = name.clone();
             for arg in proc_.cmd() {
                 if label.len() >= 256 {
                     break;
@@ -413,34 +420,65 @@ impl ProcessTreeSnapshot {
                 label.push(' ');
                 label.push_str(&arg.to_string_lossy());
             }
+            names.insert(pid_u32, name);
             commands.insert(pid_u32, label);
+            memory_bytes.insert(pid_u32, proc_.memory());
         }
-        Self { children, commands }
+        Self { children, names, commands, memory_bytes }
     }
 
-    /// Walks all descendant processes of `root_pid` (BFS, bounded to depth 6 & 64 nodes)
-    /// and returns their `"<name> <cmdline>"` strings.
-    pub fn descendant_commands(&self, root_pid: u32) -> Vec<&str> {
+    fn descendant_pids(&self, root_pid: u32) -> Vec<u32> {
         let mut out = Vec::new();
-        let mut queue = std::collections::VecDeque::new();
-        queue.push_back((root_pid, 0u8));
+        let mut queue = std::collections::VecDeque::from([(root_pid, 0u8)]);
         while let Some((pid, depth)) = queue.pop_front() {
-            if depth >= 6 || out.len() >= 64 {
-                break;
-            }
+            if depth >= 6 || out.len() >= 64 { break; }
             if let Some(kids) = self.children.get(&pid) {
                 for &kid in kids {
-                    if let Some(cmd) = self.commands.get(&kid) {
-                        out.push(cmd.as_str());
-                    }
+                    out.push(kid);
                     queue.push_back((kid, depth + 1));
-                    if out.len() >= 64 {
-                        break;
-                    }
+                    if out.len() >= 64 { break; }
                 }
             }
         }
         out
+    }
+
+    /// Returns `"<name> <cmdline>"` for all descendant processes of `root_pid` (BFS, depth <= 6).
+    pub fn descendant_commands(&self, root_pid: u32) -> Vec<&str> {
+        self.descendant_pids(root_pid).into_iter().filter_map(|p| self.commands.get(&p).map(String::as_str)).collect()
+    }
+
+    /// Returns deduplicated executable names of direct child processes of `root_pid`.
+    pub fn direct_child_names(&self, root_pid: u32) -> Vec<&str> {
+        let mut out = Vec::new();
+        for &kid in self.children.get(&root_pid).into_iter().flatten() {
+            if let Some(name) = self.names.get(&kid) && !name.is_empty() && !out.contains(&name.as_str()) {
+                out.push(name.as_str());
+            }
+        }
+        out
+    }
+
+    /// Sums RSS memory (bytes) of `root_pid` and all its descendants (bounded BFS).
+    pub fn subtree_memory_bytes(&self, root_pid: u32) -> u64 {
+        let root_mem = self.memory_bytes.get(&root_pid).copied().unwrap_or(0);
+        self.descendant_pids(root_pid).into_iter().fold(root_mem, |acc, p| {
+            acc.saturating_add(self.memory_bytes.get(&p).copied().unwrap_or(0))
+        })
+    }
+}
+
+/// Formats a byte count into a compact human-readable memory badge (e.g. `"42 MB"`, `"1.4 GB"`).
+pub fn format_memory_bytes(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.1} GB", b / GIB)
+    } else if b >= MIB {
+        format!("{} MB", (b / MIB).round() as u64)
+    } else {
+        format!("{} KB", (bytes / 1024).max(1))
     }
 }
 

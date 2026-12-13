@@ -143,9 +143,16 @@ pub struct MissionControlState {
     pub selected: usize,
     pub scroll_row: usize,
     pub show_shortcuts: bool,
+    pub pane_telemetry: std::collections::HashMap<PaneId, (Option<(String, bool)>, u64)>,
 }
 
 impl MissionControlState {
+    pub fn with_telemetry(app: &EddaApp) -> Self {
+        Self {
+            pane_telemetry: app.capture_pane_telemetry(),
+            ..Self::default()
+        }
+    }
     pub fn is_pinned(&self, pane_id: PaneId) -> bool {
         self.pinned_panes.contains(&pane_id)
     }
@@ -274,6 +281,8 @@ pub struct MissionCard {
     pub progress: Option<ProgressStatus>,
     pub preview: Vec<TermLine>,
     pub cursor: Option<(usize, usize)>,
+    pub process_badge: Option<(String, bool)>,
+    pub memory_bytes: u64,
 }
 
 fn shorten_path_tail(display: &str) -> String {
@@ -428,8 +437,17 @@ pub fn collect_mission_cards_with_counts(
                 max_lines,
             );
 
+            let (process_badge, memory_bytes) = state
+                .pane_telemetry
+                .get(&pane_id)
+                .cloned()
+                .unwrap_or((None, 0));
+
             if !q.is_empty() {
                 let title_match = title.to_ascii_lowercase().contains(&q);
+                let proc_match = process_badge
+                    .as_ref()
+                    .is_some_and(|(p, _)| p.to_ascii_lowercase().contains(&q));
                 let group_match = group_name
                     .as_deref()
                     .is_some_and(|g| g.to_ascii_lowercase().contains(&q));
@@ -439,7 +457,7 @@ pub fn collect_mission_cards_with_counts(
                 let preview_match = preview
                     .iter()
                     .any(|l| l.plain_text().to_ascii_lowercase().contains(&q));
-                if !title_match && !group_match && !cwd_match && !preview_match {
+                if !title_match && !proc_match && !group_match && !cwd_match && !preview_match {
                     continue;
                 }
             }
@@ -476,6 +494,8 @@ pub fn collect_mission_cards_with_counts(
                 progress,
                 preview,
                 cursor,
+                process_badge,
+                memory_bytes,
             });
         }
     }

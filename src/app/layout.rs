@@ -134,6 +134,49 @@ impl EddaApp {
             }
         }
 
+        // Throttled foreground process title update (only on activity, <= 1/1.5s, 0 idle cost).
+        if published && self.tabs.iter().any(|tb| tb.custom_title.is_none()) {
+            static LAST_SCAN: std::sync::Mutex<Option<std::time::Instant>> =
+                std::sync::Mutex::new(None);
+            let now = std::time::Instant::now();
+            let should_scan = LAST_SCAN.lock().is_ok_and(|mut guard| {
+                let due = guard.is_none_or(|prev| now.duration_since(prev).as_millis() >= 1_500);
+                if due {
+                    *guard = Some(now);
+                }
+                due
+            });
+            if should_scan {
+                let tree = crate::platform::ProcessTreeSnapshot::capture();
+                for tab in &mut self.tabs {
+                    if tab.custom_title.is_some() {
+                        tab.active_process = None;
+                        continue;
+                    }
+                    let next = self
+                        .panes
+                        .get(&tab.focused_pane)
+                        .and_then(crate::pty::PtySession::shell_pid)
+                        .and_then(|spid| {
+                            tree.descendant_commands(spid)
+                                .into_iter()
+                                .find_map(super::agent_tools::looks_like_agent_label)
+                                .map(str::to_owned)
+                                .or_else(|| {
+                                    tree.direct_child_names(spid)
+                                        .into_iter()
+                                        .next()
+                                        .map(str::to_owned)
+                                })
+                        });
+                    if tab.active_process != next {
+                        tab.active_process = next;
+                        published = true;
+                    }
+                }
+            }
+        }
+
         if let Some(clip) = osc52_payload {
             cx.write_to_clipboard(ClipboardItem::new_string(clip));
         }

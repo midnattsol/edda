@@ -163,6 +163,7 @@ impl EddaApp {
             needs_attention: false,
             progress: None,
             custom_title: None,
+            active_process: None,
             group_id: None,
         });
         self.active_tab = self.tabs.len() - 1;
@@ -458,6 +459,7 @@ impl EddaApp {
                 needs_attention: old_tab.needs_attention,
                 progress: old_tab.progress,
                 custom_title: old_tab.custom_title,
+                active_process: None,
                 group_id: old_tab.group_id,
             },
         );
@@ -474,6 +476,7 @@ impl EddaApp {
                 needs_attention: false,
                 progress: None,
                 custom_title: None,
+                active_process: None,
                 group_id: old_tab.group_id,
             },
         );
@@ -519,6 +522,7 @@ impl EddaApp {
                     needs_attention: old_tab.needs_attention,
                     progress: old_tab.progress,
                     custom_title: old_tab.custom_title,
+                    active_process: None,
                     group_id: old_tab.group_id,
                 },
             );

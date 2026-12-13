@@ -23,6 +23,7 @@ use crate::pty::{ProgressStatus, TermCursorShape, TermSnapshot};
             needs_attention: false,
             progress: None,
             custom_title: None,
+            active_process: None,
             group_id,
         }
     }

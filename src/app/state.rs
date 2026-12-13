@@ -30,6 +30,7 @@ pub struct Tab {
     pub needs_attention: bool,
     pub progress: Option<ProgressStatus>,
     pub custom_title: Option<String>,
+    pub active_process: Option<String>,
     pub group_id: Option<TabGroupId>,
 }
 

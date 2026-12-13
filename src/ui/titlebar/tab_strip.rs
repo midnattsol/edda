@@ -245,6 +245,7 @@ pub(super) fn render_tab_strip_and_spacer(
         let base_title = tab
             .custom_title
             .as_deref()
+            .or(tab.active_process.as_deref())
             .or_else(|| app.snapshots.get(&tab.focused_pane).map(|s| s.title.as_str()))
             .unwrap_or("shell");
         let label: SharedString = if pane_count > 1 {

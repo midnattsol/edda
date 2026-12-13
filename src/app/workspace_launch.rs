@@ -60,6 +60,7 @@ impl EddaApp {
                     needs_attention: false,
                     progress: None,
                     custom_title: ws_tab.title.clone(),
+                    active_process: None,
                     group_id,
                 },
             );

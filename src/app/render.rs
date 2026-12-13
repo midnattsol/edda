@@ -285,7 +285,7 @@ impl Render for EddaApp {
         }
 
         if let Some(pending) = self.pending_close {
-            root = root.child(render_close_confirm(pending, t, cx));
+            root = root.child(render_close_confirm(self, pending, t, cx));
         }
 
         if let Some(sb) = self.scrollbar_drag {

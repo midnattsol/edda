@@ -85,7 +85,7 @@ impl EddaApp {
                         .or_insert_with(|| std::sync::Arc::new(session.snapshot()));
                 }
             }
-            self.mission_control = Some(MissionControlState::default());
+            self.mission_control = Some(MissionControlState::with_telemetry(self));
         }
         cx.notify();
     }

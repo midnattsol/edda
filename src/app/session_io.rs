@@ -141,6 +141,7 @@ impl EddaApp {
                 needs_attention: false,
                 progress: None,
                 custom_title: saved_tab.custom_title.clone(),
+                active_process: None,
                 group_id: saved_tab
                     .group_id
                     .and_then(|old| group_id_map.get(&old).copied()),

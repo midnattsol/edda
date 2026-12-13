@@ -340,6 +340,7 @@ impl EddaApp {
                     needs_attention: false,
                     progress: None,
                     custom_title: Some(title.unwrap_or_else(|| format!("tmux @{window_id}"))),
+                    active_process: None,
                     group_id: Some(group_id),
                 },
             );

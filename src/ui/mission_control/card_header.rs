@@ -157,6 +157,38 @@ pub(super) fn render_card_header(
             .whitespace_nowrap()
             .child(SharedString::from(card.title.clone())),
     );
+    if let Some((ref proc_name, is_agent)) = card.process_badge {
+        let (bg, fg) = if is_agent {
+            (t.accent_hsla().opacity(0.20), t.accent_hsla())
+        } else {
+            (t.fg_hsla().opacity(0.08), t.fg_hsla().opacity(0.78))
+        };
+        title_row = title_row.child(
+            div()
+                .flex_shrink_0()
+                .px(px(5.5))
+                .py(px(1.5))
+                .rounded(px(4.0))
+                .bg(bg)
+                .text_size(px(9.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(fg)
+                .child(SharedString::from(proc_name.clone())),
+        );
+    }
+    if card.memory_bytes >= 1024 * 1024 {
+        title_row = title_row.child(
+            div()
+                .flex_shrink_0()
+                .px(px(5.0))
+                .py(px(1.5))
+                .rounded(px(4.0))
+                .bg(t.fg_hsla().opacity(0.06))
+                .text_size(px(9.5))
+                .text_color(t.fg_hsla().opacity(0.62))
+                .child(SharedString::from(crate::platform::format_memory_bytes(card.memory_bytes))),
+        );
+    }
     if let Some(cwd) = card.cwd.as_deref().filter(|c| !c.is_empty() && *c != "-") {
         title_row = title_row.child(
             div()
