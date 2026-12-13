@@ -8,11 +8,10 @@ use gpui::{
     Point, SharedString, Stateful, Styled, Window, div, px,
 };
 
-use crate::app::{EddaApp, TabGroupId};
-use crate::pane::PaneId;
+use crate::app::{BroadcastMode, EddaApp, TabGroupId};
+use crate::pane::{PaneId, PaneNode};
 use crate::theme::Theme;
 use crate::ui::ds::{TITLEBAR_HEIGHT, divider, popover_shell, radius, space, text};
-use crate::ui::shortcut_badge;
 
 pub(super) type MenuAction = Box<dyn Fn(&mut EddaApp, &mut Window, &mut Context<EddaApp>)>;
 
@@ -53,20 +52,32 @@ pub(super) fn menu_item(
 
     let mut row = div()
         .id(id)
-        .h(px(32.0))
+        .h(px(28.0))
         .px(px(10.0))
         .rounded(radius::md())
         .flex()
         .items_center()
         .justify_between()
         .gap(px(14.0))
-        .text_size(text::lg())
+        .text_size(text::md())
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
         .child(label);
 
     if !shortcut.is_empty() {
-        row = row.child(shortcut_badge(shortcut, mono_font, enabled, t));
+        let sc_fg = if enabled {
+            t.muted_hsla().opacity(0.9)
+        } else {
+            t.fg_hsla().opacity(0.22)
+        };
+        row = row.child(
+            div()
+                .font_family(mono_font)
+                .text_size(text::xs())
+                .font_weight(FontWeight::NORMAL)
+                .text_color(sc_fg)
+                .child(shortcut),
+        );
     }
 
     if enabled {
@@ -108,10 +119,30 @@ pub fn render(
 ) -> impl IntoElement {
     let vp = window.viewport_size();
     let (menu_w, menu_h) = match menu.target {
-        ContextMenuTarget::Pane(_) => {
-            // 15 (or 16 w/ MCP) * 32px rows + 4 * 11px dividers + 18 (or 19) * 1px gaps + 14px pad/border
-            let base = if app.config.control.enabled { 590.0f32 } else { 556.0f32 };
-            (286.0f32, base)
+        ContextMenuTarget::Pane(pane_id) => {
+            let has_splits = app
+                .tabs
+                .get(app.active_tab)
+                .is_some_and(|tb| matches!(tb.root, PaneNode::Split { .. }) || tb.zoomed);
+            let show_broadcast = has_splits
+                || app.broadcast != BroadcastMode::Off
+                || app.pane_groups.contains_key(&pane_id)
+                || app.panes.len() > 1;
+            let show_diff = app.pane_diff_baselines.contains_key(&pane_id);
+            let mut rows = 9usize; // 4 clipboard + 3 inspect + 1 split row + 1 close
+            if show_diff {
+                rows += 1;
+            }
+            if has_splits {
+                rows += 1; // zoom
+            }
+            if show_broadcast {
+                rows += 2; // broadcast toggle + group pills
+            }
+            if app.config.control.enabled {
+                rows += 1; // inline AI access pills
+            }
+            (276.0f32, 14.0 + rows as f32 * 29.0 + 3.0 * 9.0)
         }
         ContextMenuTarget::Tab(tab_idx) => {
             let Some(tab) = app.tabs.get(tab_idx) else {

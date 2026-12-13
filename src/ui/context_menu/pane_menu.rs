@@ -1,4 +1,4 @@
-//! Terminal pane context menu items (clipboard, splits, broadcast, diff, AI grants).
+//! Terminal pane context menu items (compact, contextual, with inline split & AI pills).
 
 use gpui::{
     Context, Div, FontWeight, InteractiveElement, MouseButton, ParentElement, SharedString,
@@ -6,9 +6,10 @@ use gpui::{
 };
 
 use crate::app::{BroadcastMode, EddaApp, group_color};
-use crate::i18n::strings;
-use crate::pane::{PaneId, SplitAxis};
+use crate::i18n::{UiStrings, strings};
+use crate::pane::{PaneId, PaneNode, SplitAxis};
 use crate::theme::Theme;
+use crate::ui::ds::text;
 use crate::ui::format_shortcut;
 
 use super::{menu_item, menu_sep};
@@ -27,333 +28,435 @@ pub(super) fn populate_pane_menu(
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> Stateful<Div> {
-            let has_sel = app.selected_text().is_some();
-            let is_broadcast = app.broadcast != BroadcastMode::Off;
-            let is_zoomed = app.tabs.get(app.active_tab).is_some_and(|tb| tb.zoomed);
-            let current_group = app.pane_groups.get(&pane_id).copied();
-            let kb = &app.config.keybindings;
-            let s = strings(app.language());
+    let has_sel = app.selected_text().is_some();
+    let is_broadcast = app.broadcast != BroadcastMode::Off;
+    let active_tab = app.tabs.get(app.active_tab);
+    let is_zoomed = active_tab.is_some_and(|tb| tb.zoomed);
+    let has_splits = active_tab.is_some_and(|tb| matches!(tb.root, PaneNode::Split { .. }));
+    let current_group = app.pane_groups.get(&pane_id).copied();
+    let show_broadcast =
+        has_splits || is_broadcast || current_group.is_some() || app.panes.len() > 1;
+    let has_diff_baseline = app.pane_diff_baselines.contains_key(&pane_id);
+    let kb = &app.config.keybindings;
+    let s = strings(app.language());
 
-            // 1. Clipboard
-            popup = popup
-                .child(item!(cx, mono_font, t;
-                    "ctx-copy",
-                    s.ctx_copy,
-                    format_shortcut(&kb.copy),
-                    has_sel,
-                    false,
-                    true,
-                    Box::new(|this, _, cx| {
-                        this.copy_selection_to_clipboard(cx);
-                    }),
-                ))
-                .child(item!(cx, mono_font, t;
-                    "ctx-paste",
-                    s.ctx_paste,
-                    format_shortcut(&kb.paste),
-                    true,
-                    false,
-                    true,
-                    Box::new(move |this, _, cx| {
-                        this.paste_clipboard(pane_id, cx);
-                    }),
-                ))
-                .child(item!(cx, mono_font, t;
-                    "ctx-paste-redacted",
-                    s.ctx_paste_redacted,
-                    format_shortcut(&kb.paste_redacted),
-                    true,
-                    false,
-                    false,
-                    Box::new(move |this, _, cx| {
-                        this.paste_redacted(pane_id, cx);
-                    }),
-                ))
-                .child(item!(cx, mono_font, t;
-                    "ctx-copy-llm",
-                    s.ctx_copy_llm,
-                    format_shortcut(&kb.copy_for_llm),
-                    true,
-                    false,
-                    true,
-                    Box::new(|this, _, cx| {
-                        this.copy_for_llm(cx);
-                    }),
-                ))
-                .child(menu_sep(t))
-                // 2. Output / Inspection
-                .child(item!(cx, mono_font, t;
-                    "ctx-search",
-                    s.ctx_search_scrollback,
-                    format_shortcut(&kb.search),
-                    true,
-                    false,
-                    false,
-                    Box::new(|this, _, cx| {
-                        this.open_search(cx);
-                    }),
-                ))
-                .child(item!(cx, mono_font, t;
-                    "ctx-live-filter",
-                    s.ctx_live_filter,
-                    format_shortcut(&kb.live_filter),
-                    true,
-                    false,
-                    false,
-                    Box::new(|this, _, cx| {
-                        this.open_live_filter(cx);
-                    }),
-                ))
-                .child(item!(cx, mono_font, t;
-                    "ctx-pane-diff",
-                    if app.pane_diff_baselines.contains_key(&pane_id) {
-                        s.ctx_diff_compare
-                    } else {
-                        s.diff_before_after
-                    },
-                    format_shortcut(&kb.toggle_diff),
-                    true,
-                    false,
-                    false,
-                    Box::new(move |this, _, cx| {
-                        this.toggle_pane_diff_baseline(pane_id, cx);
-                    }),
-                ))
-                .child(item!(cx, mono_font, t;
-                    "ctx-clear",
-                    s.ctx_clear_terminal,
-                    String::new(),
-                    true,
-                    false,
-                    true,
-                    Box::new(move |this, _, _| {
-                        this.clear_pane(pane_id);
-                    }),
-                ))
-                .child(menu_sep(t))
-                // 3. Layout (splits & tabs)
-                .child(item!(cx, mono_font, t;
-                    "ctx-split-h",
-                    s.ctx_split_right,
-                    format_shortcut(&kb.split_right),
-                    true,
-                    false,
-                    false,
-                    Box::new(|this, window, cx| {
-                        this.split_active(SplitAxis::Horizontal, window, cx);
-                    }),
-                ))
-                .child(item!(cx, mono_font, t;
-                    "ctx-split-v",
-                    s.ctx_split_down,
-                    format_shortcut(&kb.split_down),
-                    true,
-                    false,
-                    false,
-                    Box::new(|this, window, cx| {
-                        this.split_active(SplitAxis::Vertical, window, cx);
-                    }),
-                ))
-                .child(item!(cx, mono_font, t;
-                    "ctx-zoom",
-                    if is_zoomed {
-                        s.ctx_zoom_restore
-                    } else {
-                        s.ctx_zoom_pane
-                    },
-                    format_shortcut(&kb.toggle_zoom),
-                    true,
-                    false,
-                    false,
-                    Box::new(|this, window, cx| {
-                        this.toggle_zoom(window, cx);
-                    }),
-                ))
-                .child(item!(cx, mono_font, t;
-                    "ctx-new-tab",
-                    s.ctx_new_tab,
-                    format_shortcut(&kb.new_tab),
-                    true,
-                    false,
-                    false,
-                    Box::new(|this, window, cx| {
-                        this.new_tab(window, cx);
-                    }),
-                ))
-                .child(menu_sep(t))
-                // 4. Broadcast & Agents
-                .child(item!(cx, mono_font, t;
-                    "ctx-broadcast",
-                    if is_broadcast {
-                        s.ctx_broadcast_disable
-                    } else if current_group.is_some() {
-                        s.ctx_broadcast_group
-                    } else {
-                        s.ctx_broadcast_splits
-                    },
-                    format_shortcut(&kb.toggle_broadcast),
-                    true,
-                    false,
-                    false,
-                    Box::new(|this, _, cx| {
-                        this.toggle_broadcast(cx);
-                    }),
-                ))
-                .child({
-                    let mut row = div()
-                        .h(px(32.0))
-                        .px(px(10.0))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.muted_hsla())
-                                .child(s.ctx_broadcast_label),
-                        );
+    // 1. Clipboard
+    popup = popup
+        .child(item!(cx, mono_font, t;
+            "ctx-copy",
+            s.ctx_copy,
+            format_shortcut(&kb.copy),
+            has_sel,
+            false,
+            true,
+            Box::new(|this, _, cx| {
+                this.copy_selection_to_clipboard(cx);
+            }),
+        ))
+        .child(item!(cx, mono_font, t;
+            "ctx-paste",
+            s.ctx_paste,
+            format_shortcut(&kb.paste),
+            true,
+            false,
+            true,
+            Box::new(move |this, _, cx| {
+                this.paste_clipboard(pane_id, cx);
+            }),
+        ))
+        .child(item!(cx, mono_font, t;
+            "ctx-paste-redacted",
+            s.ctx_paste_redacted,
+            format_shortcut(&kb.paste_redacted),
+            true,
+            false,
+            false,
+            Box::new(move |this, _, cx| {
+                this.paste_redacted(pane_id, cx);
+            }),
+        ))
+        .child(item!(cx, mono_font, t;
+            "ctx-copy-llm",
+            s.ctx_copy_llm,
+            format_shortcut(&kb.copy_for_llm),
+            true,
+            false,
+            true,
+            Box::new(|this, _, cx| {
+                this.copy_for_llm(cx);
+            }),
+        ))
+        .child(menu_sep(t))
+        // 2. Output / Inspection
+        .child(item!(cx, mono_font, t;
+            "ctx-search",
+            s.ctx_search_scrollback,
+            format_shortcut(&kb.search),
+            true,
+            false,
+            false,
+            Box::new(|this, _, cx| {
+                this.open_search(cx);
+            }),
+        ))
+        .child(item!(cx, mono_font, t;
+            "ctx-live-filter",
+            s.ctx_live_filter,
+            format_shortcut(&kb.live_filter),
+            true,
+            false,
+            false,
+            Box::new(|this, _, cx| {
+                this.open_live_filter(cx);
+            }),
+        ));
 
-                    let mut pills = div().flex().items_center().gap(px(4.0));
-                    let none_active = current_group.is_none();
-                    pills = pills.child(
-                        div()
-                            .id("ctx-grp-none")
-                            .h(px(22.0))
-                            .px(px(7.0))
-                            .rounded(px(5.0))
-                            .bg(if none_active {
-                                t.border_hsla()
-                            } else {
-                                t.bar_hsla().opacity(0.6)
-                            })
-                            .flex()
-                            .items_center()
-                            .cursor_pointer()
-                            .text_size(px(11.0))
-                            .text_color(if none_active {
-                                t.fg_hsla()
-                            } else {
-                                t.muted_hsla()
-                            })
-                            .hover(move |s| s.bg(t.border_hsla()).text_color(t.fg_hsla()))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.context_menu = None;
-                                    this.set_pane_group(pane_id, None);
-                                    window.focus(&this.focus, cx);
-                                    cx.notify();
-                                }),
-                            )
-                            .child("—"),
-                    );
+    if has_diff_baseline {
+        popup = popup.child(item!(cx, mono_font, t;
+            "ctx-pane-diff",
+            s.ctx_diff_compare,
+            format_shortcut(&kb.toggle_diff),
+            true,
+            false,
+            false,
+            Box::new(move |this, _, cx| {
+                this.toggle_pane_diff_baseline(pane_id, cx);
+            }),
+        ));
+    }
 
-                    for g in 1u8..=4 {
-                        let g_col = group_color(g, t);
-                        let active = current_group == Some(g);
-                        pills = pills.child(
-                            div()
-                                .id(("ctx-grp", u64::from(g)))
-                                .h(px(22.0))
-                                .px(px(7.0))
-                                .rounded(px(5.0))
-                                .bg(g_col.opacity(if active { 0.32 } else { 0.12 }))
-                                .border_1()
-                                .border_color(if active {
-                                    g_col
-                                } else {
-                                    g_col.opacity(0.35)
-                                })
-                                .flex()
-                                .items_center()
-                                .cursor_pointer()
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(g_col)
-                                .hover(move |s| s.bg(g_col.opacity(0.35)))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.context_menu = None;
-                                        this.set_pane_group(pane_id, Some(g));
-                                        window.focus(&this.focus, cx);
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(SharedString::from(format!("G{g}"))),
-                        );
-                    }
-                    row = row.child(pills);
-                    row
-                });
+    popup = popup
+        .child(item!(cx, mono_font, t;
+            "ctx-clear",
+            s.ctx_clear_terminal,
+            String::new(),
+            true,
+            false,
+            true,
+            Box::new(move |this, _, _| {
+                this.clear_pane(pane_id);
+            }),
+        ))
+        .child(menu_sep(t))
+        // 3. Layout & Agents (compact inline controls + contextual items)
+        .child(render_split_row(s, t, cx));
 
-            if app.config.control.enabled {
-                let grant_scope = app.pane_grant_scope(pane_id);
-                if grant_scope != tieline::CapabilityScope::None {
-                    popup = popup.child(item!(cx, mono_font, t;
-                        "ctx-share-revoke",
-                        s.ctx_share_revoke,
-                        String::new(),
-                        true,
-                        false,
-                        false,
-                        Box::new(move |this, _, cx| {
-                            this.set_pane_grant(pane_id, tieline::CapabilityScope::None, None, cx);
-                        }),
-                    ));
+    if has_splits || is_zoomed {
+        popup = popup.child(item!(cx, mono_font, t;
+            "ctx-zoom",
+            if is_zoomed {
+                s.ctx_zoom_restore
+            } else {
+                s.ctx_zoom_pane
+            },
+            format_shortcut(&kb.toggle_zoom),
+            true,
+            false,
+            false,
+            Box::new(|this, window, cx| {
+                this.toggle_zoom(window, cx);
+            }),
+        ));
+    }
+
+    if show_broadcast {
+        popup = popup
+            .child(item!(cx, mono_font, t;
+                "ctx-broadcast",
+                if is_broadcast {
+                    s.ctx_broadcast_disable
+                } else if current_group.is_some() {
+                    s.ctx_broadcast_group
                 } else {
-                    popup = popup
-                        .child(item!(cx, mono_font, t;
-                            "ctx-share-ro",
-                            s.ctx_share_ro,
-                            String::new(),
-                            true,
-                            false,
-                            false,
-                            Box::new(move |this, _, cx| {
-                                this.set_pane_grant(
-                                    pane_id,
-                                    tieline::CapabilityScope::ReadOnly,
-                                    Some(15 * 60),
-                                    cx,
-                                );
-                            }),
-                        ))
-                        .child(item!(cx, mono_font, t;
-                            "ctx-share-rw",
-                            s.ctx_share_rw,
-                            String::new(),
-                            true,
-                            false,
-                            false,
-                            Box::new(move |this, _, cx| {
-                                this.set_pane_grant(
-                                    pane_id,
-                                    tieline::CapabilityScope::ReadWrite,
-                                    None,
-                                    cx,
-                                );
-                            }),
-                        ));
-                }
-            }
-
-            // 5. Destructive action at bottom
-            popup = popup.child(menu_sep(t)).child(item!(cx, mono_font, t;
-                "ctx-close",
-                s.ctx_close_pane,
-                format_shortcut(&kb.close_pane),
-                true,
+                    s.ctx_broadcast_splits
+                },
+                format_shortcut(&kb.toggle_broadcast),
                 true,
                 false,
-                Box::new(move |this, window, cx| {
-                    this.close_pane(pane_id, window, cx);
+                false,
+                Box::new(|this, _, cx| {
+                    this.toggle_broadcast(cx);
                 }),
+            ))
+            .child(render_broadcast_group_row(
+                pane_id,
+                current_group,
+                s.ctx_broadcast_label,
+                t,
+                cx,
             ));
+    }
 
-    popup
+    if app.config.control.enabled {
+        let grant_scope = app.pane_grant_scope(pane_id);
+        popup = popup.child(render_ai_access_row(pane_id, grant_scope, s.ctx_ai_access, t, cx));
+    }
+
+    // 4. Destructive action at bottom
+    popup.child(menu_sep(t)).child(item!(cx, mono_font, t;
+        "ctx-close",
+        s.ctx_close_pane,
+        format_shortcut(&kb.close_pane),
+        true,
+        true,
+        false,
+        Box::new(move |this, window, cx| {
+            this.close_pane(pane_id, window, cx);
+        }),
+    ))
+}
+
+fn render_split_row(s: &UiStrings, t: Theme, cx: &mut Context<EddaApp>) -> Div {
+    let pill = |id: &'static str, text_lbl: &'static str, axis: SplitAxis| {
+        div()
+            .id(id)
+            .h(px(22.0))
+            .px(px(8.0))
+            .rounded(px(5.0))
+            .bg(t.bar_hsla().opacity(0.65))
+            .border_1()
+            .border_color(t.border_hsla().opacity(0.7))
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .text_size(text::xs())
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(t.fg_hsla())
+            .hover(move |s| s.bg(t.border_hsla()).border_color(t.accent_hsla().opacity(0.6)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.context_menu = None;
+                    this.split_active(axis, window, cx);
+                    window.focus(&this.focus, cx);
+                }),
+            )
+            .child(text_lbl)
+    };
+
+    div()
+        .h(px(28.0))
+        .px(px(10.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .child(
+            div()
+                .text_size(text::md())
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.fg_hsla())
+                .child(s.ctx_split_label),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(pill("ctx-split-h", s.ctx_split_right_short, SplitAxis::Horizontal))
+                .child(pill("ctx-split-v", s.ctx_split_down_short, SplitAxis::Vertical)),
+        )
+}
+
+fn render_broadcast_group_row(
+    pane_id: PaneId,
+    current_group: Option<u8>,
+    label: &'static str,
+    t: Theme,
+    cx: &mut Context<EddaApp>,
+) -> Div {
+    let mut pills = div().flex().items_center().gap(px(4.0));
+    let none_active = current_group.is_none();
+    pills = pills.child(
+        div()
+            .id("ctx-grp-none")
+            .h(px(22.0))
+            .px(px(7.0))
+            .rounded(px(5.0))
+            .bg(if none_active {
+                t.border_hsla()
+            } else {
+                t.bar_hsla().opacity(0.6)
+            })
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .text_size(text::xs())
+            .text_color(if none_active {
+                t.fg_hsla()
+            } else {
+                t.muted_hsla()
+            })
+            .hover(move |s| s.bg(t.border_hsla()).text_color(t.fg_hsla()))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.context_menu = None;
+                    this.set_pane_group(pane_id, None);
+                    window.focus(&this.focus, cx);
+                    cx.notify();
+                }),
+            )
+            .child("—"),
+    );
+
+    for g in 1u8..=4 {
+        let g_col = group_color(g, t);
+        let active = current_group == Some(g);
+        pills = pills.child(
+            div()
+                .id(("ctx-grp", u64::from(g)))
+                .h(px(22.0))
+                .px(px(7.0))
+                .rounded(px(5.0))
+                .bg(g_col.opacity(if active { 0.32 } else { 0.12 }))
+                .border_1()
+                .border_color(if active { g_col } else { g_col.opacity(0.35) })
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .text_size(text::xs())
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(g_col)
+                .hover(move |s| s.bg(g_col.opacity(0.35)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.context_menu = None;
+                        this.set_pane_group(pane_id, Some(g));
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    }),
+                )
+                .child(SharedString::from(format!("G{g}"))),
+        );
+    }
+
+    div()
+        .h(px(28.0))
+        .px(px(10.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .child(
+            div()
+                .text_size(text::base())
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.muted_hsla())
+                .child(label),
+        )
+        .child(pills)
+}
+
+fn render_ai_access_row(
+    pane_id: PaneId,
+    current: tieline::CapabilityScope,
+    label: &'static str,
+    t: Theme,
+    cx: &mut Context<EddaApp>,
+) -> Div {
+    let cyan = t.info_hsla();
+    let accent = t.accent_hsla();
+
+    let scope_pill = |id: &'static str,
+                      lbl: &'static str,
+                      target: tieline::CapabilityScope,
+                      ttl: Option<u64>,
+                      color: Option<gpui::Hsla>| {
+        let active = current == target;
+        let bg = match (color, active) {
+            (Some(c), true) => c.opacity(0.30),
+            (Some(c), false) => c.opacity(0.10),
+            (None, true) => t.border_hsla(),
+            (None, false) => t.bar_hsla().opacity(0.6),
+        };
+        let border = match (color, active) {
+            (Some(c), true) => c,
+            (Some(c), false) => c.opacity(0.35),
+            (None, true) => t.border_hsla(),
+            (None, false) => t.border_hsla().opacity(0.5),
+        };
+        let fg = match (color, active) {
+            (Some(c), _) => c,
+            (None, true) => t.fg_hsla(),
+            (None, false) => t.muted_hsla(),
+        };
+        div()
+            .id(id)
+            .h(px(22.0))
+            .px(px(7.5))
+            .rounded(px(5.0))
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .text_size(text::xs())
+            .font_weight(if active {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            })
+            .text_color(fg)
+            .hover(move |s| {
+                s.bg(color.map_or_else(|| t.border_hsla(), |c| c.opacity(0.35)))
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.context_menu = None;
+                    this.set_pane_grant(pane_id, target, ttl, cx);
+                    window.focus(&this.focus, cx);
+                }),
+            )
+            .child(lbl)
+    };
+
+    div()
+        .h(px(28.0))
+        .px(px(10.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .child(
+            div()
+                .text_size(text::base())
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.muted_hsla())
+                .child(label),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .child(scope_pill(
+                    "ctx-ai-off",
+                    "Off",
+                    tieline::CapabilityScope::None,
+                    None,
+                    None,
+                ))
+                .child(scope_pill(
+                    "ctx-ai-ro",
+                    "RO",
+                    tieline::CapabilityScope::ReadOnly,
+                    Some(15 * 60),
+                    Some(cyan),
+                ))
+                .child(scope_pill(
+                    "ctx-ai-rw",
+                    "RW",
+                    tieline::CapabilityScope::ReadWrite,
+                    None,
+                    Some(accent),
+                )),
+        )
 }
