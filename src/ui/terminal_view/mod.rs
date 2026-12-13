@@ -114,12 +114,14 @@ pub fn render_pane_node(
             };
 
             // Draggable split divider (5px hit area with crisp 1px center line)
+            let div_bg = t.bg_hsla().opacity(app.window_opacity());
             let divider = if is_horiz {
                 div()
                     .id(("edda-split-div", sid.0))
                     .w(px(5.0))
                     .h_full()
                     .flex_shrink_0()
+                    .bg(div_bg)
                     .flex()
                     .justify_center()
                     .cursor(CursorStyle::ResizeLeftRight)
@@ -140,6 +142,7 @@ pub fn render_pane_node(
                     .h(px(5.0))
                     .w_full()
                     .flex_shrink_0()
+                    .bg(div_bg)
                     .flex()
                     .items_center()
                     .cursor(CursorStyle::ResizeUpDown)

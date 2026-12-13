@@ -61,6 +61,10 @@ impl Render for EddaApp {
             .flex_col()
             .overflow_hidden();
 
+        if op >= 1.0 {
+            root = root.bg(t.bg_hsla());
+        }
+
         if !window.is_maximized() {
             root = root.border_1().border_color(t.border_hsla().opacity(0.7));
         }
