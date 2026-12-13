@@ -476,10 +476,7 @@ impl EddaApp {
         });
 
         let Some(target) = ssh_target else {
-            let escaped: Vec<String> = paths
-                .iter()
-                .map(|p| super::render::shell_escape_path(&p.to_string_lossy()))
-                .collect();
+            let escaped: Vec<String> = paths.iter().map(|p| super::render::shell_escape_path(&p.to_string_lossy())).collect();
             self.write_paste_to_active_targets(&format!("{} ", escaped.join(" ")));
             return;
         };
@@ -489,10 +486,15 @@ impl EddaApp {
             .and_then(PtySession::osc7_location)
             .filter(|loc| loc.is_remote && loc.path.starts_with('/'))
             .map(|loc| loc.path);
-        let (snap_title, visible_lines) = active_id
-            .and_then(|id| self.snapshots.get(&id))
-            .map(|s| (s.title.clone(), s.lines.iter().map(|l| l.plain_text()).collect::<Vec<_>>()))
-            .unwrap_or_default();
+        let (snap_title, visible_lines) = if osc7_remote.is_none()
+            && let Some(s) = active_id.and_then(|id| self.snapshots.get(&id))
+        {
+            let mut tail: Vec<String> = s.lines.iter().rev().map(|l| l.plain_text()).filter(|l| !l.trim().is_empty()).take(4).collect();
+            tail.reverse();
+            (s.title.clone(), tail)
+        } else {
+            (String::new(), Vec::new())
+        };
         let remote_dir = crate::ssh_transfer::resolve_remote_cwd(osc7_remote.as_deref(), &snap_title, &visible_lines);
         let label = crate::ssh_transfer::summarize_drop_label(paths);
         let dest_display = format!("{}:{remote_dir}", target.destination);

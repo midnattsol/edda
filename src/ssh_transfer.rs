@@ -176,15 +176,23 @@ pub fn resolve_remote_cwd(
     if let Some(p) = extract_path_from_title(window_title) {
         return p;
     }
-    for line in visible_lines.iter().rev() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(p) = extract_path_from_prompt(trimmed) {
+    let mut non_empty = visible_lines.iter().rev().map(|l| l.trim()).filter(|l| !l.is_empty());
+    if let Some(last) = non_empty.next() {
+        if let Some(p) = extract_path_from_prompt(last) {
             return p;
         }
-        break;
+        // Two-line prompts (Starship / Powerlevel10k): line N is just `❯` / `$`, path is on line N-1.
+        let is_sigil_only = matches!(last, "❯" | "➜" | "$" | "#" | "%" | ">")
+            || last.starts_with("❯ ")
+            || last.starts_with("➜ ")
+            || last.starts_with("$ ")
+            || last.starts_with("# ");
+        if is_sigil_only
+            && let Some(prev) = non_empty.next()
+            && let Some(p) = extract_path_from_prompt(prev)
+        {
+            return p;
+        }
     }
     "~".to_owned()
 }
@@ -404,6 +412,10 @@ mod tests {
         assert_eq!(
             resolve_remote_cwd(None, "ssh:prod", &["~/projects ❯ ".to_owned()]),
             "~/projects"
+        );
+        assert_eq!(
+            resolve_remote_cwd(None, "ssh:prod", &["/tmp on main".to_owned(), "❯ ".to_owned()]),
+            "/tmp"
         );
         assert_eq!(resolve_remote_cwd(None, "ssh:prod", &[]), "~");
     }
