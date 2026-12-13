@@ -49,12 +49,8 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
         .overflow_x_scroll();
 
     let mut prev_group: Option<TabGroupId> = None;
-    let mut waiting_count = 0usize;
 
     for (idx, tab) in app.tabs.iter().enumerate() {
-        if idx != app.active_tab && tab.needs_attention {
-            waiting_count += 1;
-        }
         let group_info = tab.group_id.and_then(|gid| app.tab_group(gid));
 
         // Emit Chrome-style group header pill once at the start of each contiguous group.
@@ -533,7 +529,7 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
             }),
         );
 
-    // Status pills (Agent Radar / Broadcast / Zoom) shown only when active
+    // Status pills (Broadcast / Zoom) shown only when active
     let is_broadcast = app.broadcast != BroadcastMode::Off;
     let is_zoomed = app.tabs.get(app.active_tab).is_some_and(|tb| tb.zoomed);
 
@@ -545,40 +541,11 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
         .flex()
         .items_center()
         .gap(px(6.0))
-        .pr(px(if waiting_count > 0 || is_broadcast || is_zoomed {
+        .pr(px(if is_broadcast || is_zoomed {
             8.0
         } else {
             0.0
         }));
-
-    if waiting_count > 0 {
-        let amber: gpui::Hsla = gpui::rgb(t.ansi[3]).into();
-        let label = if waiting_count == 1 {
-            "⚡ 1 esperando".to_owned()
-        } else {
-            format!("⚡ {waiting_count} esperando")
-        };
-        status_pills = status_pills.child(
-            div()
-                .id("edda-radar-pill")
-                .h(px(22.0))
-                .px(px(8.0))
-                .rounded(px(999.0))
-                .bg(amber.opacity(0.18))
-                .border_1()
-                .border_color(amber)
-                .flex()
-                .items_center()
-                .cursor_pointer()
-                .text_size(px(10.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(amber)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.jump_to_next_attention(window, cx);
-                }))
-                .child(SharedString::from(label)),
-        );
-    }
 
     if is_broadcast {
         let (label, color) = match app.broadcast {

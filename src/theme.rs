@@ -23,7 +23,6 @@ pub struct Theme {
     pub tab_active: u32,
     pub tab_hover: u32,
     pub border: u32,
-    pub border_active: u32,
     pub fg: u32,
     pub muted: u32,
     pub accent: u32,
@@ -42,7 +41,6 @@ pub const THEMES: &[Theme] = &[
         tab_active: 0x1E1E2E,
         tab_hover: 0x242436,
         border: 0x313244,
-        border_active: 0xCBA6F7,
         fg: 0xCDD6F4,
         muted: 0x6C7086,
         accent: 0xCBA6F7,
@@ -62,7 +60,6 @@ pub const THEMES: &[Theme] = &[
         tab_active: 0x2C313A,
         tab_hover: 0x323842,
         border: 0x3B4048,
-        border_active: 0x61AFEF,
         fg: 0xDCDFE4,
         muted: 0x7F848E,
         accent: 0x61AFEF,
@@ -82,7 +79,6 @@ pub const THEMES: &[Theme] = &[
         tab_active: 0x2A2A37,
         tab_hover: 0x252532,
         border: 0x363646,
-        border_active: 0x7E9CD8,
         fg: 0xDCD7BA,
         muted: 0x727169,
         accent: 0x7E9CD8,
@@ -102,7 +98,6 @@ pub const THEMES: &[Theme] = &[
         tab_active: 0x24283B,
         tab_hover: 0x1F2335,
         border: 0x292E42,
-        border_active: 0x7AA2F7,
         fg: 0xC0CAF5,
         muted: 0x565F89,
         accent: 0x7AA2F7,
@@ -122,7 +117,6 @@ pub const THEMES: &[Theme] = &[
         tab_active: 0x2E3440,
         tab_hover: 0x343B48,
         border: 0x3B4252,
-        border_active: 0x88C0D0,
         fg: 0xECEFF4,
         muted: 0x7B88A1,
         accent: 0x88C0D0,
@@ -142,7 +136,6 @@ pub const THEMES: &[Theme] = &[
         tab_active: 0x26233A,
         tab_hover: 0x1F1D2E,
         border: 0x403D52,
-        border_active: 0xC4A7E7,
         fg: 0xE0DEF4,
         muted: 0x6E6A86,
         accent: 0xC4A7E7,
@@ -162,7 +155,6 @@ pub const THEMES: &[Theme] = &[
         tab_active: 0x1A1A1A,
         tab_hover: 0x161616,
         border: 0x262626,
-        border_active: 0xFFC799,
         fg: 0xFFFFFF,
         muted: 0x7E7E7E,
         accent: 0xFFC799,
@@ -202,10 +194,6 @@ impl Theme {
 
     pub fn border_hsla(&self) -> Hsla {
         rgb(self.border).into()
-    }
-
-    pub fn border_active_hsla(&self) -> Hsla {
-        rgb(self.border_active).into()
     }
 
     pub fn fg_hsla(&self) -> Hsla {

@@ -314,16 +314,7 @@ fn render_terminal_pane(
 
     let pane_group = app.pane_groups.get(&pane_id).copied();
     let is_broadcast_target = app.is_pane_broadcast_target(pane_id);
-    let top_border_color = if is_broadcast_target {
-        match app.broadcast {
-            BroadcastMode::Group(g) => group_color(g, t),
-            _ => t.danger_hsla(),
-        }
-    } else if multiple_panes && is_focused {
-        t.border_active_hsla()
-    } else {
-        t.bg_hsla()
-    };
+    let is_dimmed = multiple_panes && !is_focused && !is_broadcast_target;
 
     let mut pane = div()
         .id(("edda-pane", pane_id.0))
@@ -336,8 +327,6 @@ fn render_terminal_pane(
         .overflow_hidden()
         .cursor(CursorStyle::IBeam)
         .bg(t.bg_hsla())
-        .border_t_2()
-        .border_color(top_border_color)
         .px(px(app.config.window.padding_x))
         .py(px(app.config.window.padding_y))
         .flex()
@@ -495,80 +484,6 @@ fn render_terminal_pane(
         }))
         .child(lines_col);
 
-    let grant_scope = app.pane_grant_scope(pane_id);
-    let is_shared = grant_scope != skald::CapabilityScope::None;
-    let has_diff_baseline = diff_baseline.is_some();
-    if pane_group.is_some() || is_shared || has_diff_baseline {
-        let mut badges = div()
-            .absolute()
-            .top(px(6.0))
-            .right(px(10.0))
-            .flex()
-            .items_center()
-            .gap(px(4.0));
-        if has_diff_baseline {
-            let diff_color: gpui::Hsla = gpui::rgb(t.ansi[2]).into();
-            badges = badges.child(
-                div()
-                    .id(("pane-diff-badge", pane_id.0))
-                    .px(px(6.0))
-                    .py(px(1.0))
-                    .rounded(px(4.0))
-                    .bg(diff_color.opacity(0.20))
-                    .border_1()
-                    .border_color(diff_color.opacity(0.75))
-                    .cursor_pointer()
-                    .text_size(px(10.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(diff_color)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.clear_pane_diff_baseline(pane_id, cx);
-                        }),
-                    )
-                    .child("DIFF listo ×"),
-            );
-        }
-        if is_shared {
-            let (ai_label, ai_color): (&'static str, gpui::Hsla) = match grant_scope {
-                skald::CapabilityScope::ReadOnly => ("AI RO", gpui::rgb(t.ansi[6]).into()),
-                _ => ("AI RW", t.accent_hsla()),
-            };
-            badges = badges.child(
-                div()
-                    .px(px(6.0))
-                    .py(px(1.0))
-                    .rounded(px(4.0))
-                    .bg(ai_color.opacity(0.20))
-                    .border_1()
-                    .border_color(ai_color.opacity(0.75))
-                    .text_size(px(10.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(ai_color)
-                    .child(ai_label),
-            );
-        }
-        if let Some(group) = pane_group {
-            let g_color = group_color(group, t);
-            badges = badges.child(
-                div()
-                    .px(px(6.0))
-                    .py(px(1.0))
-                    .rounded(px(4.0))
-                    .bg(g_color.opacity(if is_broadcast_target { 0.28 } else { 0.14 }))
-                    .border_1()
-                    .border_color(g_color.opacity(if is_broadcast_target { 1.0 } else { 0.55 }))
-                    .text_size(px(10.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(g_color)
-                    .child(SharedString::from(format!("G{group}"))),
-            );
-        }
-        pane = pane.child(badges);
-    }
-
     if active_live_filter.is_none()
         && let Some(snap) = snap
     {
@@ -648,6 +563,101 @@ fn render_terminal_pane(
                     .child("Proceso terminado — pulsa cualquier tecla para cerrar"),
             );
         }
+    }
+
+    if is_dimmed {
+        pane = pane.child(
+            div()
+                .absolute()
+                .inset_0()
+                .bg(t.bar_hsla().opacity(0.32)),
+        );
+    } else if is_broadcast_target {
+        let broadcast_color = match app.broadcast {
+            BroadcastMode::Group(g) => group_color(g, t),
+            _ => t.danger_hsla(),
+        };
+        pane = pane.child(
+            div()
+                .absolute()
+                .inset_0()
+                .border_2()
+                .border_color(broadcast_color.opacity(0.75)),
+        );
+    }
+
+    let grant_scope = app.pane_grant_scope(pane_id);
+    let is_shared = grant_scope != skald::CapabilityScope::None;
+    let has_diff_baseline = diff_baseline.is_some();
+    if pane_group.is_some() || is_shared || has_diff_baseline {
+        let mut badges = div()
+            .absolute()
+            .top(px(6.0))
+            .right(px(10.0))
+            .flex()
+            .items_center()
+            .gap(px(4.0));
+        if has_diff_baseline {
+            let diff_color: gpui::Hsla = gpui::rgb(t.ansi[2]).into();
+            badges = badges.child(
+                div()
+                    .id(("pane-diff-badge", pane_id.0))
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(diff_color.opacity(0.20))
+                    .border_1()
+                    .border_color(diff_color.opacity(0.75))
+                    .cursor_pointer()
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(diff_color)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.clear_pane_diff_baseline(pane_id, cx);
+                        }),
+                    )
+                    .child("DIFF listo ×"),
+            );
+        }
+        if is_shared {
+            let (ai_label, ai_color): (&'static str, gpui::Hsla) = match grant_scope {
+                skald::CapabilityScope::ReadOnly => ("AI RO", gpui::rgb(t.ansi[6]).into()),
+                _ => ("AI RW", t.accent_hsla()),
+            };
+            badges = badges.child(
+                div()
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(ai_color.opacity(0.20))
+                    .border_1()
+                    .border_color(ai_color.opacity(0.75))
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(ai_color)
+                    .child(ai_label),
+            );
+        }
+        if let Some(group) = pane_group {
+            let g_color = group_color(group, t);
+            badges = badges.child(
+                div()
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(g_color.opacity(if is_broadcast_target { 0.28 } else { 0.14 }))
+                    .border_1()
+                    .border_color(g_color.opacity(if is_broadcast_target { 1.0 } else { 0.55 }))
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(g_color)
+                    .child(SharedString::from(format!("G{group}"))),
+            );
+        }
+        pane = pane.child(badges);
     }
 
     pane

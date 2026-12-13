@@ -382,6 +382,7 @@ pub fn render_mission_control(
 
     div()
         .id("edda-mission-control-backdrop")
+        .occlude()
         .absolute()
         .top(px(TITLEBAR_HEIGHT))
         .left_0()
@@ -396,6 +397,7 @@ pub fn render_mission_control(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
                 this.mission_control = None;
                 window.focus(&this.focus, cx);
                 cx.notify();
@@ -736,6 +738,7 @@ fn render_pane_card(
                 cx.stop_propagation();
                 this.mission_control = None;
                 this.focus_tab_and_pane(tab_idx, pane_id, window, cx);
+                cx.notify();
             }),
         )
         .child(card_header)

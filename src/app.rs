@@ -912,6 +912,7 @@ impl EddaApp {
             tab.focused_pane = pane_id;
         }
         self.select_tab(tab_idx, window, cx);
+        cx.notify();
     }
 
     pub fn select_tab_relative(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
@@ -2875,7 +2876,7 @@ impl EddaApp {
         let cell_w = self.cell_width_px();
         let cell_h = self.line_height_px();
         let rel_x = (f32::from(pos.x) - px_x - self.config.window.padding_x).max(0.0);
-        let rel_y = (f32::from(pos.y) - px_y - 2.0 - self.config.window.padding_y).max(0.0);
+        let rel_y = (f32::from(pos.y) - px_y - self.config.window.padding_y).max(0.0);
         let col = if round_col {
             (rel_x / cell_w).round() as usize
         } else {
@@ -4508,7 +4509,7 @@ fn resize_leaf_into(
 ) -> bool {
     pane_rects.insert(id, (x, y, w, h));
     let inner_w = (w - pad_x * 2.0).max(40.0);
-    let inner_h = (h - pad_y * 2.0 - 2.0).max(40.0);
+    let inner_h = (h - pad_y * 2.0).max(40.0);
     let cols = (inner_w / cell_w).floor().clamp(10.0, 500.0) as u16;
     let rows = (inner_h / cell_h).floor().clamp(4.0, 200.0) as u16;
     if let Some(session) = panes.get_mut(&id) {
