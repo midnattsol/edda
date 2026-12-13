@@ -7,6 +7,7 @@ use gpui::{
 
 use crate::app::{EddaApp, TITLEBAR_HEIGHT};
 use crate::config::KeybindingsConfig;
+use crate::i18n::{Language, current_language, strings};
 use crate::pane::SplitAxis;
 use crate::theme::{THEMES, Theme};
 use crate::ui::ds::{backdrop, modal_backdrop, modal_shell, shadow, space, text};
@@ -51,6 +52,7 @@ pub enum PaletteAction {
     OpenSshConnect,
     DetachTmux,
     SetTheme(usize),
+    SetLanguage(Language),
 }
 
 #[derive(Debug, Clone)]
@@ -80,126 +82,99 @@ impl PaletteEntry {
 
 impl PaletteState {
     pub fn new(kb: &KeybindingsConfig) -> Self {
-        let mut entries = Vec::with_capacity(22 + THEMES.len());
+        Self::new_for_lang(kb, current_language())
+    }
+
+    pub fn new_for_lang(kb: &KeybindingsConfig, lang: Language) -> Self {
+        let s = strings(lang);
+        let mut entries = Vec::with_capacity(27 + THEMES.len());
         entries.extend([
+            PaletteEntry::new(s.ctx_new_tab, format_shortcut(&kb.new_tab), PaletteAction::NewTab),
             PaletteEntry::new(
-                "Nueva pestaña",
-                format_shortcut(&kb.new_tab),
-                PaletteAction::NewTab,
-            ),
-            PaletteEntry::new(
-                "Nueva ventana",
+                s.pal_new_window,
                 format_shortcut(&kb.new_window),
                 PaletteAction::NewWindow,
             ),
             PaletteEntry::new(
-                "Dividir a la derecha",
+                s.ctx_split_right,
                 format_shortcut(&kb.split_right),
                 PaletteAction::SplitRight,
             ),
             PaletteEntry::new(
-                "Dividir abajo",
+                s.ctx_split_down,
                 format_shortcut(&kb.split_down),
                 PaletteAction::SplitDown,
             ),
             PaletteEntry::new(
-                "Zoom / Restaurar panel",
+                s.pal_toggle_zoom,
                 format_shortcut(&kb.toggle_zoom),
                 PaletteAction::ToggleZoom,
             ),
             PaletteEntry::new(
-                "Broadcast (grupo / splits)",
+                s.pal_toggle_broadcast,
                 format_shortcut(&kb.toggle_broadcast),
                 PaletteAction::ToggleBroadcast,
             ),
+            PaletteEntry::new(s.pal_toggle_broadcast_all, "", PaletteAction::ToggleBroadcastAll),
             PaletteEntry::new(
-                "Broadcast a toda la ventana",
-                "",
-                PaletteAction::ToggleBroadcastAll,
-            ),
-            PaletteEntry::new(
-                "Copiar para LLM (Secret Shield)",
+                s.pal_copy_llm,
                 format_shortcut(&kb.copy_for_llm),
                 PaletteAction::CopyForLlm,
             ),
             PaletteEntry::new(
-                "Pegar redactado (Secret Shield)",
+                s.pal_paste_redacted,
                 format_shortcut(&kb.paste_redacted),
                 PaletteAction::PasteRedacted,
             ),
             PaletteEntry::new(
-                "Ir a pestaña esperando (Agent Radar)",
+                s.pal_jump_attention,
                 format_shortcut(&kb.jump_attention),
                 PaletteAction::JumpAttention,
             ),
             PaletteEntry::new(
-                "Buscar en scrollback",
+                s.ctx_search_scrollback,
                 format_shortcut(&kb.search),
                 PaletteAction::OpenSearch,
             ),
             PaletteEntry::new(
-                "Filtrar salida en vivo (Live Filter)",
+                s.pal_live_filter,
                 format_shortcut(&kb.live_filter),
                 PaletteAction::OpenLiveFilter,
             ),
             PaletteEntry::new(
-                "Diff Antes / Después (congelar referencia)",
+                s.pal_diff_before_after,
                 format_shortcut(&kb.toggle_diff),
                 PaletteAction::TogglePaneDiff,
             ),
+            PaletteEntry::new(s.pal_split_diff, "", PaletteAction::ToggleSplitDiff),
             PaletteEntry::new(
-                "Comparar paneles (Split Diff)",
-                "",
-                PaletteAction::ToggleSplitDiff,
-            ),
-            PaletteEntry::new(
-                "Mission Control (vista general en vivo)",
+                s.pal_mission_control,
                 format_shortcut(&kb.mission_control),
                 PaletteAction::ToggleMissionControl,
             ),
             PaletteEntry::new(
-                "Conectar por SSH (ControlMaster / auto tmux -CC)",
+                s.pal_ssh_connect,
                 format_shortcut(&kb.ssh_connect),
                 PaletteAction::OpenSshConnect,
             ),
+            PaletteEntry::new(s.pal_detach_tmux, "", PaletteAction::DetachTmux),
             PaletteEntry::new(
-                "Desconectar sesión tmux -CC (detach)",
-                "",
-                PaletteAction::DetachTmux,
-            ),
-            PaletteEntry::new(
-                "Buscar en historial (fuzzy)",
+                s.pal_history_search,
                 format_shortcut(&kb.history_search),
                 PaletteAction::OpenHistory,
             ),
-            PaletteEntry::new("Limpiar terminal", "", PaletteAction::ClearTerminal),
+            PaletteEntry::new(s.ctx_clear_terminal, "", PaletteAction::ClearTerminal),
+            PaletteEntry::new(s.pal_move_tab_left, "Ctrl+Shift+PgUp", PaletteAction::MoveTabLeft),
+            PaletteEntry::new(s.pal_move_tab_right, "Ctrl+Shift+PgDn", PaletteAction::MoveTabRight),
+            PaletteEntry::new(s.pal_group_active_tab, "", PaletteAction::GroupActiveTab),
             PaletteEntry::new(
-                "Mover pestaña a la izquierda",
-                "Ctrl+Shift+PgUp",
-                PaletteAction::MoveTabLeft,
-            ),
-            PaletteEntry::new(
-                "Mover pestaña a la derecha",
-                "Ctrl+Shift+PgDn",
-                PaletteAction::MoveTabRight,
-            ),
-            PaletteEntry::new(
-                "Agrupar pestaña actual (nuevo grupo)",
-                "",
-                PaletteAction::GroupActiveTab,
-            ),
-            PaletteEntry::new(
-                "Colapsar / Expandir grupo actual",
+                s.pal_toggle_group_collapsed,
                 "",
                 PaletteAction::ToggleActiveGroupCollapsed,
             ),
+            PaletteEntry::new(s.pal_ungroup_active_tab, "", PaletteAction::UngroupActiveTab),
             PaletteEntry::new(
-                "Sacar pestaña actual del grupo",
-                "",
-                PaletteAction::UngroupActiveTab,
-            ),
-            PaletteEntry::new(
-                "Recargar configuración",
+                s.pal_reload_config,
                 format_shortcut(&kb.reload_config),
                 PaletteAction::ReloadConfig,
             ),
@@ -207,11 +182,22 @@ impl PaletteState {
 
         for (idx, theme) in THEMES.iter().enumerate() {
             entries.push(PaletteEntry::new(
-                format!("Tema: {}", theme.label),
+                format!("{}: {}", s.pal_theme_prefix, theme.label),
                 theme.id,
                 PaletteAction::SetTheme(idx),
             ));
         }
+
+        entries.push(PaletteEntry::new(
+            "Idioma: Español",
+            Language::Es.code(),
+            PaletteAction::SetLanguage(Language::Es),
+        ));
+        entries.push(PaletteEntry::new(
+            "Language: English",
+            Language::En.code(),
+            PaletteAction::SetLanguage(Language::En),
+        ));
 
         let filtered = (0..entries.len()).collect();
         Self {
@@ -356,6 +342,9 @@ pub fn execute_action(
         PaletteAction::SetTheme(idx) => {
             app.set_theme_index(idx, cx);
         }
+        PaletteAction::SetLanguage(lang) => {
+            app.set_language(lang, cx);
+        }
     }
 }
 
@@ -365,6 +354,7 @@ pub fn render(
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> impl IntoElement {
+    let s = strings(app.language());
     let total = state.filtered.len();
     let selected = state.selected.min(total.saturating_sub(1));
     let mono_font = app.font_family.clone();
@@ -431,9 +421,9 @@ pub fn render(
     }
 
     let footer_text = if total == 0 {
-        "Sin resultados · Esc cerrar".to_owned()
+        s.pal_empty_footer.to_owned()
     } else {
-        format!("{}/{total} · ↑↓ navegar · Enter ejecutar · Esc cerrar", selected + 1)
+        format!("{}/{total} · {}", selected + 1, s.pal_footer_hint)
     };
 
     let modal = modal_shell("edda-palette", px(480.0), t)
@@ -464,7 +454,7 @@ pub fn render(
                 .text_size(px(13.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(t.fg_hsla())
-                .child(state.input.render_styled(Some("Escribe un comando o tema..."), false, t)),
+                .child(state.input.render_styled(Some(s.pal_placeholder), false, t)),
         )
         .child(list)
         .child(
@@ -524,5 +514,22 @@ mod tests {
         assert_eq!(st.filtered.len(), st.entries.len());
         assert!(st.move_selection(-1, true));
         assert_eq!(st.selected, st.entries.len() - 1);
+    }
+
+    #[test]
+    fn palette_localizes_entries_for_en_and_es() {
+        let kb = KeybindingsConfig::default();
+        let en = PaletteState::new_for_lang(&kb, Language::En);
+        let es = PaletteState::new_for_lang(&kb, Language::Es);
+
+        assert!(en.entries.iter().any(|e| e.label.as_ref() == "New tab"));
+        assert!(en.entries.iter().any(|e| e.label.as_ref().starts_with("Theme: ")));
+        assert!(es.entries.iter().any(|e| e.label.as_ref() == "Nueva pestaña"));
+        assert!(es.entries.iter().any(|e| e.label.as_ref().starts_with("Tema: ")));
+
+        for st in [&en, &es] {
+            assert!(st.entries.iter().any(|e| matches!(e.action, PaletteAction::SetLanguage(Language::En)) && e.label.as_ref() == "Language: English"));
+            assert!(st.entries.iter().any(|e| matches!(e.action, PaletteAction::SetLanguage(Language::Es)) && e.label.as_ref() == "Idioma: Español"));
+        }
     }
 }

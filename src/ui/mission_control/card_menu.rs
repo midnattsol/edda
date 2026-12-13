@@ -21,6 +21,7 @@ pub(super) fn render_card_context_menu(
     window: &Window,
     cx: &mut Context<EddaApp>,
 ) -> impl IntoElement {
+    let s = crate::i18n::strings(app.language());
     let pane_id = menu.pane_id;
     let tab_idx = menu.tab_idx;
     let is_pinned = state.is_pinned(pane_id);
@@ -28,9 +29,9 @@ pub(super) fn render_card_context_menu(
     let grant_scope = app.pane_grant_scope(pane_id);
     let has_groups = !app.tab_groups.is_empty();
     let mcp_label = match grant_scope {
-        tieline::CapabilityScope::None => "MCP: Activar (Solo lectura)",
-        tieline::CapabilityScope::ReadOnly => "MCP: Cambiar a Lectura/Escritura",
-        tieline::CapabilityScope::ReadWrite => "MCP: Desactivar acceso",
+        tieline::CapabilityScope::None => s.mc_cm_mcp_enable,
+        tieline::CapabilityScope::ReadOnly => s.mc_cm_mcp_rw,
+        tieline::CapabilityScope::ReadWrite => s.mc_cm_mcp_disable,
     };
 
     let vp = window.viewport_size();
@@ -52,7 +53,7 @@ pub(super) fn render_card_context_menu(
     type CardMenuAction = Box<dyn Fn(&mut EddaApp, &mut Window, &mut Context<EddaApp>)>;
 
     let row_item = |id: &'static str,
-                    label: &'static str,
+                    label: SharedString,
                     key: &'static str,
                     danger: bool,
                     on_click: CardMenuAction| {
@@ -130,7 +131,7 @@ pub(super) fn render_card_context_menu(
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .child(row_item(
             "mc-cm-open",
-            "⤢ Abrir en pantalla completa",
+            s.mc_cm_open.into(),
             "Enter",
             false,
             Box::new(move |this, window, cx| {
@@ -140,7 +141,7 @@ pub(super) fn render_card_context_menu(
         ))
         .child(row_item(
             "mc-cm-live",
-            "⌨ Interactuar en vivo",
+            s.mc_cm_live.into(),
             "i",
             false,
             Box::new(move |this, _, _| {
@@ -152,10 +153,11 @@ pub(super) fn render_card_context_menu(
         .child(row_item(
             "mc-cm-pin",
             if is_pinned {
-                "◎ Quitar de Focus"
+                s.mc_cm_unpin
             } else {
-                "◎ Fijar en Focus"
-            },
+                s.mc_cm_pin
+            }
+            .into(),
             "Space",
             false,
             Box::new(move |this, _, _| {
@@ -167,7 +169,7 @@ pub(super) fn render_card_context_menu(
         .child(divider())
         .child(row_item(
             "mc-cm-llm",
-            "Copiar para LLM",
+            s.ctx_copy_llm.into(),
             "^L",
             false,
             Box::new(move |this, _, cx| {
@@ -177,9 +179,9 @@ pub(super) fn render_card_context_menu(
         .child(row_item(
             "mc-cm-diff",
             if has_diff {
-                "± Ver Diff"
+                SharedString::from(s.mc_cm_diff_view)
             } else {
-                "± Diff Antes / Después"
+                SharedString::from(format!("± {}", s.diff_before_after))
             },
             "^D",
             false,
@@ -189,7 +191,7 @@ pub(super) fn render_card_context_menu(
         ))
         .child(row_item(
             "mc-cm-mcp",
-            mcp_label,
+            mcp_label.into(),
             "^M",
             false,
             Box::new(move |this, _, cx| {
@@ -200,7 +202,7 @@ pub(super) fn render_card_context_menu(
     if has_groups {
         panel = panel.child(row_item(
             "mc-cm-group",
-            "Cambiar grupo",
+            s.mc_cm_change_group.into(),
             "",
             false,
             Box::new(move |this, _, cx| {
@@ -213,19 +215,20 @@ pub(super) fn render_card_context_menu(
         .child(divider())
         .child(row_item(
             "mc-cm-ctrlc",
-            "Enviar ^C",
+            s.mc_cm_send_ctrlc.into(),
             "^K",
             false,
             Box::new(move |this, _, cx| {
                 if let Some(session) = this.panes.get(&pane_id) {
                     session.write_input(b"\x03");
-                    this.show_toast("^C enviado al panel".to_owned(), cx);
+                    let s = crate::i18n::strings(this.language());
+                    this.show_toast(format!("{} 1 {}", s.mc_toast_ctrlc_sent, s.mc_pane_sg), cx);
                 }
             }),
         ))
         .child(row_item(
             "mc-cm-close",
-            "Cerrar panel",
+            s.ctx_close_pane.into(),
             "^W",
             true,
             Box::new(move |this, window, cx| {

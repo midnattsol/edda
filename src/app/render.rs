@@ -1,8 +1,9 @@
 //! Root GPUI `Render` implementation for `EddaApp`.
 
 use gpui::{
-    Context, ExternalPaths, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Render, SharedString, Styled, Window, div, px,
+    Context, ExternalPaths, FontWeight, InteractiveElement, IntoElement, ModifiersChangedEvent,
+    MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Render, SharedString, Styled, Window,
+    div, px,
 };
 
 use crate::pane::{PaneNode, SplitAxis};
@@ -10,12 +11,19 @@ use crate::ui::mission_control::render_mission_control;
 use crate::ui::modals::{render_close_confirm, render_diff_modal, render_proposal_bar};
 use crate::ui::ssh::render_ssh_overlay;
 
-use super::{EddaApp, TITLEBAR_DRAG_SLOP, shell_escape_path};
+use super::{EddaApp, TITLEBAR_DRAG_SLOP};
 
 impl Render for EddaApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_ui_language();
+        if self.has_active_overlay() {
+            self.hovered_link = None;
+        } else if !self.cursor_blink_task_active && self.active_cursor_blinking() {
+            self.ensure_cursor_blink_task(cx);
+        }
         self.sync_pane_sizes(window);
         let t = self.theme();
+        let op = self.window_opacity();
 
         let body = if let Some(tab) = self.tabs.get(self.active_tab) {
             if tab.zoomed {
@@ -40,7 +48,7 @@ impl Render for EddaApp {
                 )
             }
         } else {
-            div().flex_1().bg(t.bg_hsla()).into_any_element()
+            div().flex_1().bg(t.bg_hsla().opacity(op)).into_any_element()
         };
 
         let mut root = div()
@@ -48,7 +56,6 @@ impl Render for EddaApp {
             .relative()
             .track_focus(&self.focus)
             .size_full()
-            .bg(t.bg_hsla())
             .text_color(t.fg_hsla())
             .flex()
             .flex_col()
@@ -72,6 +79,11 @@ impl Render for EddaApp {
                 }),
             )
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
+                if !event.modifiers.control {
+                    this.clear_hovered_link(cx);
+                }
+            }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, _| {
                 let escaped: Vec<String> = paths
                     .paths()
@@ -143,6 +155,7 @@ impl Render for EddaApp {
                         cx.notify();
                     }
                 }
+                this.update_hovered_link(event.position, event.modifiers.control, cx);
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -263,5 +276,16 @@ impl Render for EddaApp {
         }
 
         root
+    }
+}
+
+pub(super) fn shell_escape_path(path: &str) -> String {
+    if path
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | ':'))
+    {
+        path.to_owned()
+    } else {
+        format!("'{}'", path.replace('\'', "'\\''"))
     }
 }

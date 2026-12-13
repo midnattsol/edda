@@ -7,6 +7,7 @@ use gpui::{
 };
 
 use crate::app::{BroadcastMode, EddaApp, group_color};
+use crate::i18n::strings;
 use crate::pane::PaneId;
 use crate::pty::SearchMatch;
 use crate::selection::{TextSelection, word_bounds_at};
@@ -14,6 +15,7 @@ use crate::theme::Theme;
 use crate::ui::context_menu::ContextMenuTarget;
 
 use super::canvas::render_terminal_canvas;
+use super::decor::resolve_cursor_paint_spec;
 use super::lines::{find_line_query_matches, render_term_line};
 
 pub(super) fn render_terminal_pane(
@@ -24,10 +26,11 @@ pub(super) fn render_terminal_pane(
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> impl IntoElement {
+    let s = strings(app.language());
     let line_h = app.line_height_px();
     let font_family = app.font_family.clone();
     let snap = app.snapshots.get(&pane_id);
-    let active_sel = app.selection.filter(|s| s.pane_id == pane_id);
+    let active_sel = app.selection.filter(|sel| sel.pane_id == pane_id);
 
     let search_matches: &[SearchMatch] = if is_focused {
         app.search
@@ -53,6 +56,11 @@ pub(super) fn render_terminal_pane(
         .live_filter
         .as_ref()
         .filter(|f| f.pane_id == pane_id && !f.input.text.trim().is_empty());
+    let hover_link = app
+        .hovered_link
+        .as_ref()
+        .filter(|h| h.pane_id == pane_id && active_live_filter.is_none() && !app.has_active_overlay())
+        .map(|h| (h.row, h.start_col, h.end_col));
     let diff_baseline = app.pane_diff_baselines.get(&pane_id);
 
     let lines_col: AnyElement = if let Some(filter) = active_live_filter {
@@ -73,8 +81,10 @@ pub(super) fn render_terminal_pane(
                     .pt(px(8.0))
                     .text_color(t.muted_hsla())
                     .child(SharedString::from(format!(
-                        "Sin líneas coincidentes para «{}» (Esc para volver)",
-                        filter.input.text.trim()
+                        "{} «{}» {}",
+                        s.pane_no_matching_lines,
+                        filter.input.text.trim(),
+                        s.pane_esc_to_return
                     ))),
             );
         } else {
@@ -105,12 +115,19 @@ pub(super) fn render_terminal_pane(
         }
         col.into_any_element()
     } else if let Some(snap) = snap {
-        let cursor =
-            (snap.cursor_visible && is_focused).then_some((snap.cursor_row, snap.cursor_col));
+        let cursor = resolve_cursor_paint_spec(
+            snap.cursor_visible,
+            is_focused,
+            snap.cursor_shape,
+            app.cursor_blink_visible(),
+            snap.cursor_row,
+            snap.cursor_col,
+        );
         render_terminal_canvas(
             pane_id,
             &snap.lines,
             cursor,
+            hover_link,
             active_sel,
             snap.viewport_top_abs,
             search_matches,
@@ -139,8 +156,12 @@ pub(super) fn render_terminal_pane(
         .min_w_0()
         .min_h_0()
         .overflow_hidden()
-        .cursor(CursorStyle::IBeam)
-        .bg(t.bg_hsla())
+        .cursor(if hover_link.is_some() {
+            CursorStyle::PointingHand
+        } else {
+            CursorStyle::IBeam
+        })
+        .bg(t.bg_hsla().opacity(app.window_opacity()))
         .px(px(app.config.window.padding_x))
         .py(px(app.config.window.padding_y))
         .flex()
@@ -159,14 +180,14 @@ pub(super) fn render_terminal_pane(
                     return;
                 }
                 if let Some((row, col)) = this.point_to_cell_click(pane_id, event.position) {
-                    // Ctrl + Left-click opens URL / OSC 8 hyperlink
+                    // Ctrl + Left-click opens URL / OSC 8 hyperlink / file:line(:col) in $EDITOR
                     if event.modifiers.control
-                        && let Some(url) = this
+                        && let Some(link) = this
                             .panes
                             .get(&pane_id)
-                            .and_then(|s| s.url_at(row, col))
+                            .and_then(|p| p.link_at(row, col))
                     {
-                        open_external_url(&url);
+                        this.open_detected_link(pane_id, link, window, cx);
                         return;
                     }
 
@@ -374,7 +395,7 @@ pub(super) fn render_terminal_pane(
                     .border_color(t.danger_hsla())
                     .text_size(px(11.0))
                     .text_color(t.danger_hsla())
-                    .child("Proceso terminado — pulsa cualquier tecla para cerrar"),
+                    .child(s.pane_process_exited),
             );
         }
     }
@@ -433,7 +454,7 @@ pub(super) fn render_terminal_pane(
                             this.clear_pane_diff_baseline(pane_id, cx);
                         }),
                     )
-                    .child("DIFF listo ×"),
+                    .child(s.pane_diff_ready),
             );
         }
         if is_shared {
@@ -506,9 +527,5 @@ fn try_forward_tui_mouse_down(
         event.modifiers.control,
     );
     true
-}
-
-fn open_external_url(url: &str) {
-    crate::platform::open_url(url);
 }
 

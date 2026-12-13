@@ -17,13 +17,14 @@ impl EddaApp {
             .map(str::to_owned)
             .collect();
 
+        let s = crate::i18n::strings(self.language());
         if let Some(before) = self.pane_diff_baselines.remove(&pane_id) {
             let rows = compute_line_diff(&before, &current);
             let added = rows.iter().filter(|r| matches!(r, DiffRow::Added(_))).count();
             let removed = rows.iter().filter(|r| matches!(r, DiffRow::Removed(_))).count();
-            self.close_overlays();
+            self.close_overlays(cx);
             self.diff_modal = Some(DiffModalState {
-                title: "Diff Antes / Después".to_owned(),
+                title: s.diff_before_after.to_owned(),
                 rows,
                 added,
                 removed,
@@ -34,14 +35,11 @@ impl EddaApp {
         }
 
         if current.is_empty() {
-            self.show_toast("Ejecuta un comando primero para guardar referencia".to_owned(), cx);
+            self.show_toast(s.diff_run_cmd_first.to_owned(), cx);
             return;
         }
         self.pane_diff_baselines.insert(pane_id, current);
-        self.show_toast(
-            "Referencia guardada · ejecuta el 2º comando y pulsa Ctrl+Shift+D".to_owned(),
-            cx,
-        );
+        self.show_toast(s.diff_baseline_saved.to_owned(), cx);
     }
 
     pub fn clear_pane_diff_baseline(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
@@ -52,15 +50,16 @@ impl EddaApp {
 
     /// Compares the last command block of two splits in the active tab using the standard `-`/`+` diff modal.
     pub fn toggle_split_diff(&mut self, cx: &mut Context<Self>) {
+        let s = crate::i18n::strings(self.language());
         let Some(tab) = self.tabs.get(self.active_tab) else {
             return;
         };
         if tab.root.leaf_count() < 2 {
-            self.show_toast("Divide el panel (Ctrl+Shift+O) para Split Diff".to_owned(), cx);
+            self.show_toast(s.diff_split_needed.to_owned(), cx);
             return;
         }
         if tab.zoomed {
-            self.show_toast("Restaura los splits para usar Split Diff".to_owned(), cx);
+            self.show_toast(s.diff_unzoom_needed.to_owned(), cx);
             return;
         }
         let left_id = tab.root.first_leaf();
@@ -92,7 +91,7 @@ impl EddaApp {
             .unwrap_or_default();
 
         if left_lines.is_empty() && right_lines.is_empty() {
-            self.show_toast("Ejecuta un comando en los paneles para comparar".to_owned(), cx);
+            self.show_toast(s.diff_run_cmd_compare.to_owned(), cx);
             return;
         }
 
@@ -101,18 +100,18 @@ impl EddaApp {
             .get(&left_id)
             .map(|s| s.title.clone())
             .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| "Panel 1".to_owned());
+            .unwrap_or_else(|| s.diff_pane_1.to_owned());
         let right_title = self
             .snapshots
             .get(&right_id)
             .map(|s| s.title.clone())
             .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| "Panel 2".to_owned());
+            .unwrap_or_else(|| s.diff_pane_2.to_owned());
 
         let rows = compute_line_diff(&left_lines, &right_lines);
         let added = rows.iter().filter(|r| matches!(r, DiffRow::Added(_))).count();
         let removed = rows.iter().filter(|r| matches!(r, DiffRow::Removed(_))).count();
-        self.close_overlays();
+        self.close_overlays(cx);
         self.diff_modal = Some(DiffModalState {
             title: format!("Split Diff  ({left_title} ↔ {right_title})"),
             rows,

@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Edda
+GenericName=Terminal Emulator
+Comment=Fast, lightweight Rust terminal manager built on rio-vt and GPUI
+Exec=edda
+Icon=edda
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=terminal;shell;pty;command;prompt;tmux;
+StartupNotify=true
+StartupWMClass=edda

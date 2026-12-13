@@ -6,6 +6,7 @@ mod config;
 mod control;
 mod gpu;
 mod history;
+mod i18n;
 mod keys;
 mod llm;
 mod pane;
@@ -16,19 +17,38 @@ mod session;
 mod theme;
 mod tmux;
 mod ui;
+mod workspaces;
 
 use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 
 use gpui::{
-    App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions, px,
-    size,
+    App, AppContext, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
+    WindowDecorations, WindowOptions, px, size,
 };
 
 use crate::app::{EddaApp, LaunchArgs};
 use crate::config::EddaConfig;
 
-fn parse_cli_args() -> Result<LaunchArgs, i32> {
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+fn app_icon() -> Option<Arc<image::RgbaImage>> {
+    static ICON: OnceLock<Option<Arc<image::RgbaImage>>> = OnceLock::new();
+    ICON.get_or_init(|| {
+        const PNG: &[u8] = include_bytes!("../assets/edda.png");
+        image::load_from_memory_with_format(PNG, image::ImageFormat::Png)
+            .ok()
+            .map(|img| Arc::new(img.into_rgba8()))
+    })
+    .clone()
+}
+
+fn validate_workspace_arg(config: &EddaConfig, name: &str, fallback_dir: &std::path::Path) -> Result<(), String> {
+    workspaces::resolve_workspace_plan(config, name, fallback_dir).map(|_| ())
+}
+
+fn parse_cli_args_from(
+    raw_args: Vec<String>,
+    load_config: impl FnOnce() -> EddaConfig,
+) -> Result<LaunchArgs, i32> {
     if let Some(first) = raw_args.first().map(String::as_str) {
         if first == "ctl" {
             return Err(control::run_ctl_cli(&raw_args[1..]));
@@ -50,7 +70,7 @@ fn parse_cli_args() -> Result<LaunchArgs, i32> {
                 }
             }
             if target_parts.is_empty() {
-                eprintln!("edda ssh: indica un destino (ej: edda ssh usuario@servidor)");
+                eprintln!("edda ssh: specify a destination (e.g. edda ssh user@host)");
                 return Err(2);
             }
             let target = target_parts.join(" ");
@@ -58,6 +78,7 @@ fn parse_cli_args() -> Result<LaunchArgs, i32> {
             return Ok(LaunchArgs {
                 working_dir: None,
                 command: Some(cmd),
+                workspace: None,
             });
         }
     }
@@ -77,7 +98,8 @@ fn parse_cli_args() -> Result<LaunchArgs, i32> {
                        edda mcp                       Run stdio MCP server for AI agents\n  \
                        edda bench                     Run terminal throughput & latency micro-benchmarks\n\n\
                      OPTIONS:\n  \
-                       -w, --working-dir <DIR>   Start in the given working directory\n  \
+                       -w, --working-dir <DIR>   Start in the given working directory\n      \
+                       --workspace <NAME>    Open a named workspace from config.toml\n  \
                        -e, --command <CMD...>    Run command instead of default shell (must be last)\n  \
                        -V, --version             Print version\n  \
                        -h, --help                Print help",
@@ -102,6 +124,26 @@ fn parse_cli_args() -> Result<LaunchArgs, i32> {
                     out.working_dir = Some(PathBuf::from(dir));
                 }
             }
+            "--workspace" => {
+                let Some(name) = args.next() else {
+                    eprintln!("edda: --workspace requires a workspace name");
+                    return Err(2);
+                };
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    eprintln!("edda: --workspace requires a non-empty workspace name");
+                    return Err(2);
+                }
+                out.workspace = Some(trimmed.to_owned());
+            }
+            s if s.starts_with("--workspace=") => {
+                let name = s["--workspace=".len()..].trim();
+                if name.is_empty() {
+                    eprintln!("edda: --workspace= requires a non-empty workspace name");
+                    return Err(2);
+                }
+                out.workspace = Some(name.to_owned());
+            }
             "-e" | "--command" => {
                 let Some(prog) = args.next() else {
                     eprintln!("edda: {arg} requires a command");
@@ -118,7 +160,26 @@ fn parse_cli_args() -> Result<LaunchArgs, i32> {
         }
     }
 
+    if let Some(ws_name) = out.workspace.as_deref() {
+        let cfg = load_config();
+        let fallback_dir = out
+            .working_dir
+            .clone()
+            .filter(|p| p.is_dir())
+            .or_else(|| std::env::current_dir().ok())
+            .or_else(platform::home_dir)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        if let Err(err) = validate_workspace_arg(&cfg, ws_name, &fallback_dir) {
+            eprintln!("edda: {err}");
+            return Err(2);
+        }
+    }
+
     Ok(out)
+}
+
+fn parse_cli_args() -> Result<LaunchArgs, i32> {
+    parse_cli_args_from(std::env::args().skip(1).collect(), EddaConfig::load_or_create)
 }
 
 /// Opens a new Edda terminal window using default launch args.
@@ -126,11 +187,16 @@ pub fn open_window(cx: &mut App) {
     open_window_with_args(cx, LaunchArgs::default());
 }
 
-/// Opens a new Edda terminal window with optional CLI `--working-dir` / `--command`.
+/// Opens a new Edda terminal window with optional CLI `--working-dir` / `--command` / `--workspace`.
 pub fn open_window_with_args(cx: &mut App, launch: LaunchArgs) {
     let config = EddaConfig::load_or_create();
     let (win_w, win_h) = config.load_window_size();
     let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
+    let window_background = if config.window.opacity < 1.0 {
+        WindowBackgroundAppearance::Transparent
+    } else {
+        WindowBackgroundAppearance::Opaque
+    };
 
     cx.open_window(
         WindowOptions {
@@ -144,6 +210,8 @@ pub fn open_window_with_args(cx: &mut App, launch: LaunchArgs) {
                 #[cfg(not(target_os = "macos"))]
                 traffic_light_position: None,
             }),
+            window_background,
+            icon: app_icon(),
             app_id: Some("edda".to_owned()),
             ..Default::default()
         },
@@ -182,4 +250,65 @@ fn main() {
         .detach();
         open_window_with_args(cx, launch.clone());
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_config_with_workspace() -> EddaConfig {
+        toml::from_str(
+            r#"
+[workspaces.api]
+[[workspaces.api.tabs]]
+title = "Server"
+"#,
+        )
+        .expect("valid test config")
+    }
+
+    #[test]
+    fn parses_and_validates_workspace_cli_flags() {
+        let ok1 = parse_cli_args_from(
+            vec!["--workspace".to_owned(), "api".to_owned()],
+            test_config_with_workspace,
+        )
+        .expect("--workspace api should pass");
+        assert_eq!(ok1.workspace.as_deref(), Some("api"));
+
+        let ok2 = parse_cli_args_from(
+            vec!["--workspace=api".to_owned()],
+            test_config_with_workspace,
+        )
+        .expect("--workspace=api should pass");
+        assert_eq!(ok2.workspace.as_deref(), Some("api"));
+
+        assert_eq!(
+            parse_cli_args_from(vec!["--workspace".to_owned()], test_config_with_workspace)
+                .unwrap_err(),
+            2
+        );
+        assert_eq!(
+            parse_cli_args_from(
+                vec!["--workspace=".to_owned()],
+                test_config_with_workspace
+            )
+            .unwrap_err(),
+            2
+        );
+        assert_eq!(
+            parse_cli_args_from(
+                vec!["--workspace".to_owned(), "missing".to_owned()],
+                test_config_with_workspace,
+            )
+            .unwrap_err(),
+            2
+        );
+    }
+
+    #[test]
+    fn embedded_app_icon_decodes_cleanly() {
+        let icon = app_icon().expect("assets/edda.png should decode");
+        assert!(icon.width() > 0 && icon.height() > 0);
+    }
 }

@@ -92,6 +92,174 @@ fn command_in_path(exe: &str) -> bool {
     std::env::split_paths(&path_var).any(|dir| dir.join(exe).is_file())
 }
 
+/// Resolves the local machine's hostname across Unix and Windows.
+pub fn local_hostname() -> Option<String> {
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 256];
+        let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast::<libc::c_char>(), buf.len()) };
+        if rc != 0 {
+            return None;
+        }
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let host = std::str::from_utf8(&buf[..end]).ok()?.trim();
+        (!host.is_empty()).then(|| host.to_owned())
+    }
+    #[cfg(windows)]
+    {
+        std::env::var("COMPUTERNAME")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
+}
+
+fn editor_basename(program: &str) -> String {
+    let trimmed = program.trim_end_matches(['/', '\\']);
+    let base = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    base.strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".cmd"))
+        .or_else(|| base.strip_suffix(".bat"))
+        .unwrap_or(&base)
+        .to_owned()
+}
+
+fn split_editor_command(raw: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => cur.push(ch),
+            None if ch == '\'' || ch == '"' => quote = Some(ch),
+            None if ch == '\\' => {
+                if cfg!(windows) || looks_like_windows_path(&cur) {
+                    cur.push(ch);
+                } else if matches!(chars.peek(), Some(' ' | '\t' | '\'' | '"' | '\\')) {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                } else {
+                    cur.push(ch);
+                }
+            }
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    parts.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    parts
+}
+
+fn looks_like_windows_path(prefix: &str) -> bool {
+    let b = prefix.as_bytes();
+    (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') || prefix.starts_with("\\\\")
+}
+
+/// Returns `true` if `program` is a standalone GUI editor that should be spawned detached.
+pub fn is_gui_editor(program: &str) -> bool {
+    matches!(
+        editor_basename(program).as_str(),
+        "code"
+            | "code-insiders"
+            | "codium"
+            | "cursor"
+            | "zed"
+            | "subl"
+            | "atom"
+            | "kate"
+            | "gedit"
+            | "gvim"
+            | "notepad++"
+    )
+}
+
+/// Builds `(program, args)` to open `file` at `line` (and optional `col`) in `$EDITOR`/`$VISUAL`.
+pub fn build_editor_command(
+    editor_env: Option<&str>,
+    visual_env: Option<&str>,
+    file: &Path,
+    line: usize,
+    col: Option<usize>,
+) -> (String, Vec<String>) {
+    let fallback = if cfg!(windows) { "code" } else { "nvim" };
+    let raw = editor_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| visual_env.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or(fallback);
+
+    let mut words = split_editor_command(raw);
+    let program = if words.is_empty() {
+        fallback.to_owned()
+    } else {
+        words.remove(0)
+    };
+    let mut args = words;
+
+    let line = line.max(1);
+    let col = col.map(|c| c.max(1));
+    let file_str = file.to_string_lossy().into_owned();
+    let loc_str = match col {
+        Some(c) => format!("{file_str}:{line}:{c}"),
+        None => format!("{file_str}:{line}"),
+    };
+
+    match editor_basename(&program).as_str() {
+        "nvim" | "vim" | "vi" => {
+            args.push(format!("+call cursor({line}, {})", col.unwrap_or(1)));
+            args.push(file_str);
+        }
+        "code" | "code-insiders" | "codium" | "cursor" | "zed" => {
+            args.push("--goto".to_owned());
+            args.push(loc_str);
+        }
+        "hx" | "helix" | "subl" => {
+            args.push(loc_str);
+        }
+        "emacs" | "emacsclient" | "nano" => {
+            if let Some(c) = col {
+                args.push(format!("+{line},{c}"));
+            } else {
+                args.push(format!("+{line}"));
+            }
+            args.push(file_str);
+        }
+        _ => {
+            args.push(format!("+{line}"));
+            args.push(file_str);
+        }
+    }
+
+    (program, args)
+}
+
+/// Spawns a detached external command with working directory `cwd`.
+pub fn spawn_command(program: &str, args: &[String], cwd: &Path) -> Result<(), String> {
+    std::process::Command::new(program)
+        .args(args)
+        .current_dir(cwd)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("failed to spawn {program}: {e}"))
+}
+
 /// Opens an external URL in the system default browser.
 pub fn open_url(url: &str) {
     #[cfg(target_os = "linux")]
@@ -283,5 +451,97 @@ mod tests {
             assert!(config_dir().is_some());
             assert!(cache_dir().is_some());
         }
+        #[cfg(unix)]
+        assert!(local_hostname().is_some_and(|h| !h.is_empty()));
+    }
+
+    #[test]
+    fn build_editor_command_handles_variants_and_flags() {
+        let file = Path::new("src/main.rs");
+
+        assert_eq!(
+            build_editor_command(Some("nvim"), None, file, 42, Some(10)),
+            (
+                "nvim".to_owned(),
+                vec!["+call cursor(42, 10)".to_owned(), "src/main.rs".to_owned()]
+            )
+        );
+        assert_eq!(
+            build_editor_command(None, Some("vim"), file, 7, None),
+            (
+                "vim".to_owned(),
+                vec!["+call cursor(7, 1)".to_owned(), "src/main.rs".to_owned()]
+            )
+        );
+        assert_eq!(
+            build_editor_command(Some("code --wait"), None, file, 42, Some(10)),
+            (
+                "code".to_owned(),
+                vec![
+                    "--wait".to_owned(),
+                    "--goto".to_owned(),
+                    "src/main.rs:42:10".to_owned()
+                ]
+            )
+        );
+        assert_eq!(
+            build_editor_command(Some("zed"), None, file, 15, None),
+            (
+                "zed".to_owned(),
+                vec!["--goto".to_owned(), "src/main.rs:15".to_owned()]
+            )
+        );
+        assert_eq!(
+            build_editor_command(Some("hx"), None, file, 42, Some(3)),
+            ("hx".to_owned(), vec!["src/main.rs:42:3".to_owned()])
+        );
+        assert_eq!(
+            build_editor_command(Some("nano"), None, file, 12, Some(5)),
+            (
+                "nano".to_owned(),
+                vec!["+12,5".to_owned(), "src/main.rs".to_owned()]
+            )
+        );
+        assert_eq!(
+            build_editor_command(Some("myedit"), None, file, 9, Some(2)),
+            (
+                "myedit".to_owned(),
+                vec!["+9".to_owned(), "src/main.rs".to_owned()]
+            )
+        );
+        assert_eq!(
+            build_editor_command(Some(r"C:\nvim\nvim.exe"), None, file, 14, Some(3)),
+            (
+                r"C:\nvim\nvim.exe".to_owned(),
+                vec!["+call cursor(14, 3)".to_owned(), "src/main.rs".to_owned()]
+            )
+        );
+        assert_eq!(
+            build_editor_command(
+                Some(r#""C:\Program Files\Neovim\bin\nvim.exe" --wait"#),
+                None,
+                file,
+                21,
+                None
+            ),
+            (
+                r"C:\Program Files\Neovim\bin\nvim.exe".to_owned(),
+                vec![
+                    "--wait".to_owned(),
+                    "+call cursor(21, 1)".to_owned(),
+                    "src/main.rs".to_owned()
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn is_gui_editor_classifies_gui_vs_terminal_editors() {
+        assert!(is_gui_editor("code"));
+        assert!(is_gui_editor("/usr/bin/cursor"));
+        assert!(is_gui_editor("Zed.exe"));
+        assert!(!is_gui_editor("nvim"));
+        assert!(!is_gui_editor("hx"));
+        assert!(!is_gui_editor("nano"));
     }
 }

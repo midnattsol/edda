@@ -6,11 +6,9 @@ use std::time::Instant;
 use gpui::{App, ClipboardItem, Context, Pixels, Point, SharedString, Window, font, px};
 
 use crate::pane::{PaneId, PaneNode, SplitAxis, SplitId};
-use crate::pty::{PaneActivity, PtySession};
+use crate::pty::{PaneActivity, ProgressStatus, PtySession};
 
-use super::{
-    EddaApp, LIVE_FILTER_MAX_LINES, TITLEBAR_HEIGHT, TmuxPendingCmd, send_desktop_notification,
-};
+use super::{EddaApp, LIVE_FILTER_MAX_LINES, TITLEBAR_HEIGHT, TmuxPendingCmd};
 
 pub(super) const PT_TO_PX: f32 = 96.0 / 72.0;
 
@@ -66,15 +64,22 @@ impl EddaApp {
         let mut pending_notifications: Vec<(String, u64)> = Vec::new();
         let mut osc52_payload: Option<String> = None;
 
+        let active_id = self.active_pane_id();
+        let prev_cursor = active_id
+            .and_then(|id| self.snapshots.get(&id))
+            .map(|s| (s.cursor_visible, s.cursor_shape, s.cursor_blinking, s.cursor_row, s.cursor_col));
+
         for (tab_idx, tab) in self.tabs.iter_mut().enumerate() {
             let mut tab_working = false;
             let was_attention = tab.needs_attention;
             let mut tab_attention = tab.needs_attention;
+            let mut tab_progress: Option<ProgressStatus> = None;
             let mut max_work_secs = 0u64;
             let active_tab = self.active_tab;
             let panes = &self.panes;
             tab.root.for_each_leaf(&mut |pane_id| {
                 if let Some(session) = panes.get(&pane_id) {
+                    tab_progress = merge_progress(tab_progress, session.progress());
                     if let Some(clip) = session.take_osc52_clipboard() {
                         osc52_payload = Some(clip);
                     }
@@ -118,9 +123,13 @@ impl EddaApp {
                     .unwrap_or_else(|| "Edda".to_owned());
                 pending_notifications.push((label, max_work_secs));
             }
-            if tab.is_working != tab_working || tab.needs_attention != tab_attention {
+            if tab.is_working != tab_working
+                || tab.needs_attention != tab_attention
+                || tab.progress != tab_progress
+            {
                 tab.is_working = tab_working;
                 tab.needs_attention = tab_attention;
+                tab.progress = tab_progress;
                 published = true;
             }
         }
@@ -128,8 +137,14 @@ impl EddaApp {
         if let Some(clip) = osc52_payload {
             cx.write_to_clipboard(ClipboardItem::new_string(clip));
         }
-        for (label, secs) in pending_notifications {
-            send_desktop_notification("Edda", &format!("Pestaña «{label}» terminó ({secs}s)"));
+        if !pending_notifications.is_empty() {
+            let s = crate::i18n::strings(self.language());
+            for (label, secs) in pending_notifications {
+                crate::platform::send_desktop_notification(
+                    "Edda",
+                    &format!("{} «{label}» {} ({secs}s)", s.notify_tab_prefix, s.notify_tab_finished),
+                );
+            }
         }
 
         let filter_pane_id = self
@@ -189,6 +204,15 @@ impl EddaApp {
                 .map_or(40, |s| s.lines.len().max(1));
             let max_offset = filter.matched_lines.len().saturating_sub(viewport_rows);
             filter.scroll_offset = filter.scroll_offset.min(max_offset);
+        }
+
+        if published {
+            let next_cursor = active_id
+                .and_then(|id| self.snapshots.get(&id))
+                .map(|s| (s.cursor_visible, s.cursor_shape, s.cursor_blinking, s.cursor_row, s.cursor_col));
+            if prev_cursor != next_cursor {
+                self.reset_cursor_blink(cx);
+            }
         }
 
         if published && let Some(srv) = &self.control_server {
@@ -482,6 +506,32 @@ pub(super) fn resize_node_into(
                     );
                     a || b
                 }
+            }
+        }
+    }
+}
+
+fn progress_rank(p: ProgressStatus) -> u8 {
+    match p {
+        ProgressStatus::Error(_) => 4,
+        ProgressStatus::Set(_) => 3,
+        ProgressStatus::Pause(_) => 2,
+        ProgressStatus::Indeterminate => 1,
+    }
+}
+
+pub(super) fn merge_progress(
+    acc: Option<ProgressStatus>,
+    next: Option<ProgressStatus>,
+) -> Option<ProgressStatus> {
+    match (acc, next) {
+        (None, n) => n,
+        (a, None) => a,
+        (Some(a), Some(n)) => {
+            if progress_rank(n) > progress_rank(a) {
+                Some(n)
+            } else {
+                Some(a)
             }
         }
     }

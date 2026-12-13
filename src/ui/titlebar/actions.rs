@@ -14,6 +14,8 @@ pub(super) fn render_status_and_actions(
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> (Div, Div, Div, Div) {
+    let op = app.window_opacity();
+    let s = crate::i18n::strings(app.language());
     // Status pills (Broadcast / Zoom) shown only when active
     let is_broadcast = app.broadcast != BroadcastMode::Off;
     let is_zoomed = app.tabs.get(app.active_tab).is_some_and(|tb| tb.zoomed);
@@ -34,9 +36,9 @@ pub(super) fn render_status_and_actions(
 
     if is_broadcast {
         let (label, color) = match app.broadcast {
-            BroadcastMode::Tab => ("BROADCAST · TAB".to_owned(), t.danger_hsla()),
+            BroadcastMode::Tab => (s.pill_broadcast_tab.to_owned(), t.danger_hsla()),
             BroadcastMode::Group(g) => (format!("BROADCAST · G{g}"), group_color(g, t)),
-            BroadcastMode::All => ("BROADCAST · ALL".to_owned(), t.danger_hsla()),
+            BroadcastMode::All => (s.pill_broadcast_all.to_owned(), t.danger_hsla()),
             BroadcastMode::Off => unreachable!(),
         };
         status_pills = status_pills.child(
@@ -82,7 +84,7 @@ pub(super) fn render_status_and_actions(
                     this.toggle_zoom(window, cx);
                     window.focus(&this.focus, cx);
                 }))
-                .child("ZOOM"),
+                .child(s.pill_zoom),
         );
     }
 
@@ -131,7 +133,7 @@ pub(super) fn render_status_and_actions(
         .child(div().flex().justify_between().child(mc_cell()).child(mc_cell()))
         .into_any_element();
 
-    let actions = div()
+    let mut actions = div()
         .flex_shrink_0()
         .h_full()
         .border_b_1()
@@ -167,7 +169,7 @@ pub(super) fn render_status_and_actions(
             }),
         ));
 
-    let sep = div()
+    let mut sep = div()
         .h_full()
         .border_b_1()
         .border_color(t.border_hsla())
@@ -197,7 +199,7 @@ pub(super) fn render_status_and_actions(
         .child("×")
         .into_any_element();
 
-    let win_controls = div()
+    let mut win_controls = div()
         .flex_shrink_0()
         .h_full()
         .pl(px(8.0))
@@ -231,6 +233,14 @@ pub(super) fn render_status_and_actions(
             t,
             cx.listener(|_, _, window, _| window.remove_window()),
         ));
+
+    if op < 1.0 {
+        let bar_bg = t.bar_hsla().opacity(op);
+        status_pills = status_pills.bg(bar_bg);
+        actions = actions.bg(bar_bg);
+        sep = sep.bg(bar_bg);
+        win_controls = win_controls.bg(bar_bg);
+    }
 
     (status_pills, actions, sep, win_controls)
 }

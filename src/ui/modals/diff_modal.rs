@@ -6,6 +6,7 @@ use gpui::{
 };
 
 use crate::app::{DIFF_MODAL_VISIBLE_ROWS, DiffModalState, DiffRow, EddaApp};
+use crate::i18n::{current_language, strings};
 use crate::theme::Theme;
 use crate::ui::ds::{
     ButtonTone, backdrop, compact_button, modal_backdrop, modal_shell, radius, shadow, space, text,
@@ -17,6 +18,7 @@ pub fn render_diff_modal(
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> impl IntoElement {
+    let s = strings(current_language());
     let green = t.success_hsla();
     let red = t.error_hsla();
 
@@ -37,7 +39,7 @@ pub fn render_diff_modal(
                 .py(px(14.0))
                 .px(px(10.0))
                 .text_color(t.muted_hsla())
-                .child("Sin diferencias entre ambos bloques."),
+                .child(s.diff_no_differences),
         );
     } else {
         for row in diff
@@ -81,21 +83,22 @@ pub fn render_diff_modal(
     }
     if total_rows > 0 {
         header_actions = header_actions.child(
-            compact_button("edda-diff-copy", "Copiar diff", ButtonTone::Accent, t).on_mouse_down(
+            compact_button("edda-diff-copy", s.diff_copy_btn, ButtonTone::Accent, t).on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     cx.stop_propagation();
                     if let Some(diff) = &this.diff_modal {
                         let text = diff.to_unified_text();
                         cx.write_to_clipboard(ClipboardItem::new_string(text));
-                        this.show_toast("Diff copiado al portapapeles".to_owned(), cx);
+                        let msg = strings(this.language()).diff_copied_toast.to_owned();
+                        this.show_toast(msg, cx);
                     }
                 }),
             ),
         );
     }
     header_actions = header_actions.child(
-        compact_button("edda-diff-close", "Esc cerrar", ButtonTone::Neutral, t).on_mouse_down(
+        compact_button("edda-diff-close", s.hint_esc_close, ButtonTone::Neutral, t).on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _, window, cx| {
                 cx.stop_propagation();

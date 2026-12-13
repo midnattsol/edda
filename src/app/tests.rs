@@ -1,9 +1,17 @@
 //! Unit tests for core application helpers.
 
+use std::path::Path;
+
 use super::*;
 use super::diff::compute_line_diff;
+use super::hover::{resolve_link_path, should_blink_cursor};
+use super::layout::merge_progress;
+use super::render::shell_escape_path;
+use super::settings::clamp_window_opacity;
 use super::tab_groups::{move_tab_with_groups, next_tab_index};
+use crate::config::{CursorBlinkConfig, EddaConfig};
 use crate::pane::PaneNode;
+use crate::pty::{ProgressStatus, TermCursorShape, TermSnapshot};
 
     fn dummy_tab(id: u64, group_id: Option<TabGroupId>) -> Tab {
         Tab {
@@ -13,6 +21,7 @@ use crate::pane::PaneNode;
             zoomed: false,
             is_working: false,
             needs_attention: false,
+            progress: None,
             custom_title: None,
             group_id,
         }
@@ -117,4 +126,125 @@ use crate::pane::PaneNode;
         let row34_mid = 44.0 + 34.5 * 18.45;
         assert_eq!(layout.row_at_y(row34_mid), Some(34));
         assert_eq!(layout.row_at_y(5000.0), Some(39));
+    }
+
+    fn dummy_snapshot(
+        cursor_visible: bool,
+        cursor_shape: TermCursorShape,
+        cursor_blinking: bool,
+    ) -> TermSnapshot {
+        TermSnapshot {
+            title: String::new(),
+            cursor_col: 0,
+            cursor_row: 0,
+            cursor_visible,
+            cursor_shape,
+            cursor_blinking,
+            display_offset: 0,
+            history_size: 0,
+            viewport_top_abs: 0,
+            exited: false,
+            progress: None,
+            osc7: None,
+            lines: Vec::new(),
+            images: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn merge_progress_enforces_error_set_pause_indeterminate_priority() {
+        let mut acc = None;
+        acc = merge_progress(acc, Some(ProgressStatus::Indeterminate));
+        assert_eq!(acc, Some(ProgressStatus::Indeterminate));
+
+        acc = merge_progress(acc, Some(ProgressStatus::Pause(40)));
+        assert_eq!(acc, Some(ProgressStatus::Pause(40)));
+
+        // Lower priority must not overwrite Pause.
+        assert_eq!(
+            merge_progress(acc, Some(ProgressStatus::Indeterminate)),
+            Some(ProgressStatus::Pause(40))
+        );
+
+        acc = merge_progress(acc, Some(ProgressStatus::Set(75)));
+        assert_eq!(acc, Some(ProgressStatus::Set(75)));
+        assert_eq!(
+            merge_progress(acc, Some(ProgressStatus::Pause(90))),
+            Some(ProgressStatus::Set(75))
+        );
+
+        acc = merge_progress(acc, Some(ProgressStatus::Error(12)));
+        assert_eq!(acc, Some(ProgressStatus::Error(12)));
+        assert_eq!(
+            merge_progress(acc, Some(ProgressStatus::Set(100))),
+            Some(ProgressStatus::Error(12))
+        );
+        assert_eq!(merge_progress(acc, None), Some(ProgressStatus::Error(12)));
+    }
+
+    #[test]
+    fn cursor_blink_respects_config_shape_and_visibility() {
+        let steady_block = dummy_snapshot(true, TermCursorShape::Block, false);
+        let blink_beam = dummy_snapshot(true, TermCursorShape::Beam, true);
+        let hidden_shape = dummy_snapshot(true, TermCursorShape::Hidden, true);
+        let invisible = dummy_snapshot(false, TermCursorShape::Block, true);
+
+        assert!(!should_blink_cursor(None, CursorBlinkConfig::On));
+        assert!(!should_blink_cursor(Some(&hidden_shape), CursorBlinkConfig::On));
+        assert!(!should_blink_cursor(Some(&invisible), CursorBlinkConfig::On));
+
+        assert!(!should_blink_cursor(Some(&steady_block), CursorBlinkConfig::Auto));
+        assert!(should_blink_cursor(Some(&blink_beam), CursorBlinkConfig::Auto));
+        assert!(should_blink_cursor(Some(&steady_block), CursorBlinkConfig::On));
+        assert!(!should_blink_cursor(Some(&blink_beam), CursorBlinkConfig::Off));
+    }
+
+    #[test]
+    fn window_opacity_clamps_and_rejects_non_finite() {
+        assert_eq!(clamp_window_opacity(1.0), 1.0);
+        assert!((clamp_window_opacity(0.75) - 0.75).abs() < 1e-6);
+        assert_eq!(clamp_window_opacity(0.05), 0.2);
+        assert_eq!(clamp_window_opacity(2.5), 1.0);
+        assert_eq!(clamp_window_opacity(f32::NAN), 1.0);
+        assert_eq!(clamp_window_opacity(f32::INFINITY), 1.0);
+    }
+
+    #[test]
+    fn workspace_launch_plan_resolves_nested_layout_and_link_paths() {
+        let cfg: EddaConfig = toml::from_str(
+            r#"
+[workspaces.dev]
+root = "/tmp"
+[[workspaces.dev.tabs]]
+title = "Code"
+group = "Dev"
+color = 3
+  [workspaces.dev.tabs.layout]
+  type = "split"
+  axis = "vertical"
+  ratio = 0.7
+  [workspaces.dev.tabs.layout.first]
+  type = "leaf"
+  command = "nvim"
+  focus = true
+  [workspaces.dev.tabs.layout.second]
+  type = "leaf"
+  cwd = "sub"
+  command = "cargo watch"
+"#,
+        )
+        .expect("valid workspace config");
+        let plan = crate::workspaces::resolve_workspace_plan(&cfg, "dev", Path::new("/"))
+            .expect("workspace plan should resolve");
+        assert_eq!(plan.tabs.len(), 1);
+        assert_eq!(plan.tabs[0].group.as_deref(), Some("Dev"));
+        assert_eq!(plan.tabs[0].color_idx, Some(3));
+        assert_eq!(
+            resolve_link_path("src/main.rs", Path::new("/repo")),
+            PathBuf::from("/repo/src/main.rs")
+        );
+        assert_eq!(
+            resolve_link_path("/etc/hosts", Path::new("/repo")),
+            PathBuf::from("/etc/hosts")
+        );
     }

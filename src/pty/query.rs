@@ -1,7 +1,7 @@
 //! Snapshot construction, scrollback search, live filtering, command block capture, and URL lookup.
 
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -15,7 +15,9 @@ use rio_vt::event::EventListener;
 use super::extract::{display_width, extract_line};
 use super::radar::EddaEventListener;
 use super::session::PtySession;
-use super::{SearchMatch, TermImagePlacement, TermLine, TermSnapshot};
+use super::{
+    Osc7Location, ProgressStatus, SearchMatch, TermImagePlacement, TermLine, TermSnapshot,
+};
 
 impl PtySession {
     pub fn visible_plain_text(&self) -> String {
@@ -107,7 +109,45 @@ impl PtySession {
         snap.map(|s| self.finish_snapshot(s))
     }
 
+    pub fn osc7_location(&self) -> Option<Osc7Location> {
+        self.osc7.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn progress(&self) -> Option<ProgressStatus> {
+        if self.exited.load(Ordering::Acquire) {
+            return None;
+        }
+        self.progress.lock().ok().and_then(|g| *g)
+    }
+
+    pub fn current_cwd(&self) -> Option<PathBuf> {
+        if let Some(loc) = self.osc7_location()
+            && !loc.is_remote
+        {
+            return Some(PathBuf::from(loc.path));
+        }
+        self.shell_pid.and_then(crate::platform::process_cwd)
+    }
+
+    pub fn display_cwd(&self) -> Option<String> {
+        if let Some(loc) = self.osc7_location()
+            && loc.is_remote
+        {
+            let host = loc.host.as_deref().unwrap_or("remote");
+            return Some(format!("{host}:{}", loc.path));
+        }
+        self.current_cwd()
+            .map(|p| p.to_string_lossy().into_owned())
+    }
+
     fn live_title(&self) -> String {
+        if let Some(loc) = self.osc7_location()
+            && loc.is_remote
+        {
+            let host = loc.host.as_deref().unwrap_or("remote");
+            let base = remote_path_basename(&loc.path).unwrap_or(&loc.path);
+            return format!("{host}:{base}");
+        }
         self.current_cwd()
             .and_then(|p| {
                 p.file_name()
@@ -116,28 +156,6 @@ impl PtySession {
             })
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| self.title.clone())
-    }
-
-    /// Resolves a URL at visible `(row, col)` from either native OSC 8 hyperlinks or `http(s)://` text.
-    pub fn url_at(&self, vis_row: usize, col: usize) -> Option<String> {
-        let mut buf = String::new();
-        {
-            let guard = self.lock_term();
-            let cols = guard.columns();
-            if vis_row >= guard.screen_lines() || col >= cols {
-                return None;
-            }
-            let offset = guard.display_offset() as i32;
-            let line_idx = Line(vis_row as i32 - offset);
-            if let Some(hl) = guard.cell_hyperlink(line_idx, Column(col)) {
-                let uri = hl.uri();
-                if !uri.is_empty() {
-                    return Some(uri.to_owned());
-                }
-            }
-            extract_plain_line(&guard, line_idx, cols, &mut buf);
-        }
-        find_url_at_col(&buf, col)
     }
 
     pub fn snapshot(&self) -> TermSnapshot {
@@ -220,10 +238,14 @@ impl PtySession {
             cursor_col: cursor.col.0,
             cursor_row: cursor.row.0.max(0) as usize,
             cursor_visible,
+            cursor_shape: guard.cursor_shape.into(),
+            cursor_blinking: guard.blinking_cursor,
             display_offset,
             history_size,
             viewport_top_abs,
             exited,
+            progress: if exited { None } else { self.progress() },
+            osc7: self.osc7_location(),
             lines,
             images,
         }
@@ -471,35 +493,13 @@ pub(super) fn is_command_prompt_line(line: &str) -> bool {
 }
 
 
-pub fn find_url_at_col(line: &str, target_col: usize) -> Option<String> {
-    let mut scan = 0usize;
-    while scan < line.len() {
-        let rest = &line[scan..];
-        let rel = match (rest.find("https://"), rest.find("http://")) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) => break,
-        };
-        let byte_start = scan + rel;
-        let tail = &line[byte_start..];
-        let mut byte_len = tail
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`'))
-            .unwrap_or(tail.len());
-        let mut candidate = &tail[..byte_len];
-        // Strip common trailing punctuation not part of URLs.
-        while candidate.ends_with(['.', ',', ';', ':', ')', ']', '}']) {
-            byte_len -= 1;
-            candidate = &tail[..byte_len];
-        }
-        let col_start = display_width(&line[..byte_start]);
-        let col_end = col_start + display_width(candidate);
-        let min_len = if candidate.starts_with("https://") { 8 } else { 7 };
-        if target_col >= col_start && target_col < col_end && candidate.len() > min_len {
-            return Some(candidate.to_owned());
-        }
-        scan = byte_start + byte_len.max(1);
+fn remote_path_basename(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return (!raw.is_empty()).then_some("/");
     }
-    None
+    let name = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    (!name.is_empty()).then_some(name)
 }
+
 

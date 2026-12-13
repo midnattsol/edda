@@ -14,7 +14,7 @@ use crate::ui::text_input::TextInputOutcome;
 use super::{EddaApp, LIVE_FILTER_MAX_LINES};
 
 impl EddaApp {
-    pub fn close_overlays(&mut self) {
+    pub fn close_overlays(&mut self, cx: &mut Context<Self>) {
         self.context_menu = None;
         self.search = None;
         self.live_filter = None;
@@ -23,6 +23,8 @@ impl EddaApp {
         self.diff_modal = None;
         self.mission_control = None;
         self.ssh_overlay = None;
+        self.hovered_link = None;
+        self.ensure_cursor_blink_task(cx);
     }
 
     pub fn open_ssh_overlay(&mut self, cx: &mut Context<Self>) {
@@ -30,7 +32,7 @@ impl EddaApp {
         if self.ssh_overlay.is_some() {
             self.ssh_overlay = None;
         } else {
-            self.close_overlays();
+            self.close_overlays(cx);
             self.ssh_overlay = Some(SshOverlayState::load(&self.recent_ssh_hosts));
         }
         cx.notify();
@@ -56,7 +58,7 @@ impl EddaApp {
 
         let (prog, args) = build_ssh_command(target, auto_tmux);
         let cwd = self.active_cwd();
-        self.close_overlays();
+        self.close_overlays(cx);
         self.spawn_tab_with_command(&cwd, Some((&prog, &args)));
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             let short = target.split_whitespace().next().unwrap_or(target);
@@ -71,7 +73,7 @@ impl EddaApp {
         if self.mission_control.is_some() {
             self.mission_control = None;
         } else {
-            self.close_overlays();
+            self.close_overlays(cx);
             // Refresh snapshots for all panes immediately so every card starts up to date.
             for (&pane_id, session) in &self.panes {
                 if let Some(snap) = session.take_ready_snapshot() {
@@ -97,6 +99,7 @@ impl EddaApp {
         self.commit_rename(cx);
         self.palette = None;
         self.history = None;
+        self.hovered_link = None;
         self.context_menu = Some(ContextMenuState { target, position });
         cx.notify();
     }
@@ -106,7 +109,7 @@ impl EddaApp {
             return;
         };
         self.commit_rename(cx);
-        self.close_overlays();
+        self.close_overlays(cx);
         self.live_filter = Some(LiveFilterState::new(pane_id));
         cx.notify();
     }
@@ -191,7 +194,7 @@ impl EddaApp {
     /// - 2nd call: captures the new command output block and opens a real `-`/`+` diff modal.
     pub fn open_search(&mut self, cx: &mut Context<Self>) {
         self.commit_rename(cx);
-        self.close_overlays();
+        self.close_overlays(cx);
         self.search = Some(SearchState::default());
         cx.notify();
     }
@@ -201,7 +204,7 @@ impl EddaApp {
         if self.palette.is_some() {
             self.palette = None;
         } else {
-            self.close_overlays();
+            self.close_overlays(cx);
             self.palette = Some(PaletteState::new(&self.config.keybindings));
         }
         cx.notify();
@@ -372,7 +375,7 @@ impl EddaApp {
 
     pub fn open_history(&mut self, cx: &mut Context<Self>) {
         self.commit_rename(cx);
-        self.close_overlays();
+        self.close_overlays(cx);
         self.history = Some(HistoryOverlayState::open());
         cx.notify();
     }

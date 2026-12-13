@@ -39,6 +39,7 @@ pub(super) fn render_tab_strip_and_spacer(
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> (Stateful<Div>, Stateful<Div>, Div) {
+    let op = app.window_opacity();
     let mut tab_strip = div()
         .id("edda-tab-strip")
         .min_w_0()
@@ -82,7 +83,7 @@ pub(super) fn render_tab_strip_and_spacer(
             let pill_label = &group.name;
 
             let pill_bg = if is_renaming_group {
-                t.bg_hsla()
+                t.bg_hsla().opacity(op)
             } else {
                 g_color
             };
@@ -197,7 +198,7 @@ pub(super) fn render_tab_strip_and_spacer(
                 .pr(px(6.0))
                 .flex()
                 .items_center()
-                .bg(t.bar_hsla())
+                .bg(t.bar_hsla().opacity(op))
                 .drag_over::<TabDrag>(move |style, _, _, _| {
                     style.bg(g_color.opacity(0.18))
                 })
@@ -312,7 +313,7 @@ pub(super) fn render_tab_strip_and_spacer(
         let mut has_right_border = false;
         if active {
             tab_el = tab_el
-                .bg(t.bg_hsla())
+                .bg(t.bg_hsla().opacity(op))
                 .text_color(t.fg_hsla())
                 .font_weight(FontWeight::MEDIUM)
                 .border_r_1()
@@ -324,7 +325,7 @@ pub(super) fn render_tab_strip_and_spacer(
             }
         } else {
             tab_el = tab_el
-                .bg(t.bar_hsla())
+                .bg(t.bar_hsla().opacity(op))
                 .text_color(t.muted_hsla())
                 .border_color(t.border_hsla())
                 .hover(move |s| s.bg(t.tab_hover_hsla()).text_color(t.fg_hsla()));
@@ -440,7 +441,7 @@ pub(super) fn render_tab_strip_and_spacer(
                 this.insert_tab_at(drag.0, idx + 1, cx);
             }));
 
-        let tab_el = tab_el
+        let mut tab_el = tab_el
             .relative()
             .child(left_drop)
             .child(right_drop)
@@ -471,11 +472,14 @@ pub(super) fn render_tab_strip_and_spacer(
                     )
                     .child("×"),
             );
+        if let Some(progress) = tab.progress {
+            tab_el = tab_el.child(super::progress::render_tab_progress_bar(progress, t));
+        }
         tab_strip = tab_strip.child(tab_el);
     }
 
     let tab_count = app.tabs.len();
-    let new_tab_btn = div()
+    let mut new_tab_btn = div()
         .id("edda-new-tab-drop")
         .h_full()
         .px(px(6.0))
@@ -508,8 +512,11 @@ pub(super) fn render_tab_strip_and_spacer(
                 }))
                 .child("+"),
         );
+    if op < 1.0 {
+        new_tab_btn = new_tab_btn.bg(t.bar_hsla().opacity(op));
+    }
 
-    let drag_space = div()
+    let mut drag_space = div()
         .flex_1()
         .min_w(px(32.0))
         .h_full()
@@ -527,6 +534,9 @@ pub(super) fn render_tab_strip_and_spacer(
                 }
             }),
         );
+    if op < 1.0 {
+        drag_space = drag_space.bg(t.bar_hsla().opacity(op));
+    }
 
 
     (tab_strip, new_tab_btn, drag_space)

@@ -158,10 +158,8 @@ impl EddaApp {
                     return ControlResponse::err("no active pane");
                 };
                 if !self.can_read_pane_for(target, peer_pid) {
-                    return ControlResponse::err(format!(
-                        "pane {} is private (right-click pane -> 'Compartir con agentes (MCP)' to grant access)",
-                        target.0
-                    ));
+                    let hint = crate::i18n::strings(self.language()).ctl_mcp_disabled_hint;
+                    return ControlResponse::err(format!("pane {} is private ({hint})", target.0));
                 }
                 let Some(session) = self.panes.get(&target) else {
                     return ControlResponse::err(format!("pane {} not found", target.0));
@@ -224,10 +222,8 @@ impl EddaApp {
             ControlRequest::Send { pane_id, text } => {
                 let target = PaneId(pane_id);
                 if !self.can_send_pane_for(target, peer_pid) {
-                    return ControlResponse::err(format!(
-                        "pane {} is private (right-click pane -> 'Compartir con agentes (MCP)' to grant input)",
-                        target.0
-                    ));
+                    let hint = crate::i18n::strings(self.language()).ctl_mcp_disabled_hint;
+                    return ControlResponse::err(format!("pane {} is private ({hint})", target.0));
                 }
                 let Some(session) = self.panes.get(&target) else {
                     return ControlResponse::err(format!("pane {} not found", target.0));
@@ -282,8 +278,9 @@ impl EddaApp {
                         }),
                     );
                 }
-                let who = agent_name.as_deref().unwrap_or("agente");
-                self.show_toast(format!("⚡ Propuesta ({who}): {preview}"), cx);
+                let s = crate::i18n::strings(self.language());
+                let who = agent_name.as_deref().unwrap_or(s.agent_fallback);
+                self.show_toast(format!("⚡ {} ({who}): {preview}", s.proposal_prefix), cx);
                 ControlResponse::ok(json!({
                     "pane_id": target.0,
                     "proposed": true,
@@ -361,13 +358,14 @@ impl EddaApp {
                         zoomed: false,
                         is_working: false,
                         needs_attention: false,
+                        progress: None,
                         custom_title: None,
                         group_id,
                     },
                 );
                 self.active_tab = insert_at;
                 self.selection = None;
-                self.close_overlays();
+                self.close_overlays(cx);
                 if let Some(cmd_str) = cmd
                     && !cmd_str.trim().is_empty()
                     && let Some(session) = self.panes.get(&pane_id)

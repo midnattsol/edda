@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::io::{Cursor, Write};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -18,15 +17,16 @@ use rio_vt::performer::handler::Processor;
 use crate::tmux::TmuxEvent;
 
 use super::extract::{make_crosswords_size, normalize_size};
-use super::osc133::{Osc133Scanner, Osc133State};
+use super::osc133::{Osc133State, OscStreamScanner};
 use super::query::{
     extract_last_command_block_from_lines, extract_plain_line, filter_lines_locked,
     recent_plain_text_locked,
 };
 use super::radar::{EddaEventListener, SyncTiming, detect_needs_input};
 use super::{
-    BURST_SETTLE_MS, CHILD_CHECK_CACHE_MS, MAX_COALESCE_MS, MIN_WORKING_BURST_MS, PaneActivity,
-    PaneLiveStatus, REDRAW_GRACE_MS, TermLine, TermSnapshot, WORKING_WINDOW_MS,
+    BURST_SETTLE_MS, CHILD_CHECK_CACHE_MS, MAX_COALESCE_MS, MIN_WORKING_BURST_MS, Osc7Location,
+    PaneActivity, PaneLiveStatus, ProgressStatus, REDRAW_GRACE_MS, TermLine, TermSnapshot,
+    WORKING_WINDOW_MS,
 };
 
 pub struct PtySession {
@@ -39,8 +39,11 @@ pub struct PtySession {
     pub(super) exited: Arc<AtomicBool>,
     pub(super) timing: Arc<Mutex<SyncTiming>>,
     pub(super) osc133: Arc<Mutex<Osc133State>>,
+    pub(super) progress: Arc<Mutex<Option<ProgressStatus>>>,
+    pub(super) osc7: Arc<Mutex<Option<Osc7Location>>>,
+    pub(super) local_host: Option<String>,
     pub(super) tmux_events: Arc<Mutex<Vec<TmuxEvent>>>,
-    pub(super) virtual_parser: Option<Mutex<(Processor, Osc133Scanner)>>,
+    pub(super) virtual_parser: Option<Mutex<(Processor, OscStreamScanner)>>,
     pub(super) wake_tx: async_channel::Sender<()>,
     pub(super) writer: Arc<Mutex<Box<dyn Write + Send>>>,
     pub(super) master: Option<Mutex<Box<dyn MasterPty + Send>>>,
@@ -91,8 +94,11 @@ impl PtySession {
             && let Ok(mut vp_guard) = vp.lock()
         {
             let (ref mut parser, ref mut osc_scanner) = *vp_guard;
-            if let Ok(mut st) = self.osc133.lock() {
-                osc_scanner.feed(bytes, &mut st, now);
+            if let (Ok(mut st), Ok(mut prog), Ok(mut o7)) =
+                (self.osc133.lock(), self.progress.lock(), self.osc7.lock())
+            {
+                let host = self.local_host.as_deref();
+                osc_scanner.feed(bytes, &mut st, &mut prog, &mut o7, host, now);
             }
             {
                 let mut guard = self.lock_term();
@@ -576,9 +582,4 @@ impl PtySession {
         }
         self.shell_pid.is_some_and(crate::platform::has_child_process)
     }
-
-    pub fn current_cwd(&self) -> Option<PathBuf> {
-        self.shell_pid.and_then(crate::platform::process_cwd)
-    }
-
 }

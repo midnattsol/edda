@@ -6,6 +6,7 @@ use gpui::{
 };
 
 use crate::app::{EddaApp, TabGroupId};
+use crate::i18n::{Language, strings};
 use crate::theme::Theme;
 
 use super::state::MissionControlState;
@@ -18,27 +19,29 @@ pub(super) fn render_footer_and_drawer(
     vis_rows: usize,
     is_live_any: bool,
     mono_font: SharedString,
+    lang: Language,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> (Option<Div>, Div) {
+    let s = strings(lang);
     let green = t.success_hsla();
     let shortcuts_drawer = if state.show_shortcuts {
         let items: &[(&str, &str)] = &[
             ("i", "live"),
-            ("Space", "fijar"),
+            ("Space", s.mc_sc_pin),
             ("F", "focus"),
-            ("/", "filtrar"),
+            ("/", s.mc_sc_filter),
             ("^B", "broadcast"),
-            ("^S", "orden"),
-            ("^G", "densidad"),
+            ("^S", s.mc_sc_sort),
+            ("^G", s.mc_sc_density),
             ("^M", "MCP"),
-            ("^L", "copiar LLM"),
+            ("^L", s.mc_sc_copy_llm),
             ("^D", "diff"),
-            ("^Y", "aprobar sí"),
-            ("^K", "enviar ^C"),
-            ("^W", "cerrar"),
-            ("^N", "nuevo"),
-            ("Alt+0–6", "filtros"),
+            ("^Y", s.mc_sc_approve),
+            ("^K", s.mc_sc_send_ctrlc),
+            ("^W", s.mc_sc_close),
+            ("^N", s.mc_sc_new),
+            ("Alt+0–6", s.mc_sc_filters),
         ];
         let mut row = div()
             .flex_shrink_0()
@@ -80,47 +83,47 @@ pub(super) fn render_footer_and_drawer(
                     .child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(green))
                     .child("LIVE"),
             )
-            .child(shortcut_hint("Esc", "salir de live", mono_font.clone(), t))
+            .child(shortcut_hint("Esc", s.mc_sc_exit_live, mono_font.clone(), t))
             .child(shortcut_hint(
                 "Shift+Esc",
-                "enviar Esc",
+                s.mc_sc_send_esc,
                 mono_font.clone(),
                 t,
             ))
             .child(shortcut_hint(
-                "Click otro",
-                "cambiar panel",
+                s.mc_sc_click_other,
+                s.mc_sc_switch_pane,
                 mono_font.clone(),
                 t,
             ))
-            .child(shortcut_hint("⤢", "pantalla completa", mono_font.clone(), t));
+            .child(shortcut_hint("⤢", s.mc_sc_fullscreen, mono_font.clone(), t));
     } else if state.filter_focused {
         left_hints = left_hints
-            .child(shortcut_hint("Enter", "abrir", mono_font.clone(), t))
-            .child(shortcut_hint("Esc", "salir del filtro", mono_font.clone(), t));
+            .child(shortcut_hint("Enter", s.mc_sc_open, mono_font.clone(), t))
+            .child(shortcut_hint("Esc", s.mc_sc_exit_filter, mono_font.clone(), t));
     } else if state.broadcast_mode {
         left_hints = left_hints
             .child(shortcut_hint(
                 "Enter",
-                "enviar a visibles",
+                s.mc_sc_send_visible,
                 mono_font.clone(),
                 t,
             ))
-            .child(shortcut_hint("Esc", "cancelar", mono_font.clone(), t));
+            .child(shortcut_hint("Esc", s.mc_sc_cancel, mono_font.clone(), t));
     } else if state.replying_pane.is_some() {
         left_hints = left_hints
-            .child(shortcut_hint("Enter", "enviar", mono_font.clone(), t))
-            .child(shortcut_hint("Esc", "cancelar", mono_font.clone(), t));
+            .child(shortcut_hint("Enter", s.mc_sc_send, mono_font.clone(), t))
+            .child(shortcut_hint("Esc", s.mc_sc_cancel, mono_font.clone(), t));
     } else {
         left_hints = left_hints
             .child(shortcut_hint("Click / i", "live", mono_font.clone(), t))
-            .child(shortcut_hint("2× / Enter", "abrir", mono_font.clone(), t))
-            .child(shortcut_hint("Space", "fijar", mono_font.clone(), t))
+            .child(shortcut_hint("2× / Enter", s.mc_sc_open, mono_font.clone(), t))
+            .child(shortcut_hint("Space", s.mc_sc_pin, mono_font.clone(), t))
             .child(shortcut_hint("F", "focus", mono_font.clone(), t))
-            .child(shortcut_hint("/", "filtrar", mono_font.clone(), t))
-            .child(shortcut_hint("Click der.", "menú", mono_font.clone(), t));
+            .child(shortcut_hint("/", s.mc_sc_filter, mono_font.clone(), t))
+            .child(shortcut_hint(s.mc_sc_right_click, s.mc_sc_menu, mono_font.clone(), t));
         if total_rows > vis_rows {
-            left_hints = left_hints.child(shortcut_hint("Rueda", "scroll", mono_font.clone(), t));
+            left_hints = left_hints.child(shortcut_hint(s.mc_sc_wheel, s.mc_sc_scroll_desc, mono_font.clone(), t));
         }
     }
 
@@ -164,9 +167,9 @@ pub(super) fn render_footer_and_drawer(
         )
         .child(kbd_chip("?", mono_font.clone(), t))
         .child(if shortcuts_open {
-            "Ocultar atajos"
+            s.mc_sc_hide_shortcuts
         } else {
-            "Más atajos"
+            s.mc_sc_more_shortcuts
         });
 
     let footer_bar = div()
@@ -185,9 +188,11 @@ pub(super) fn render_footer_and_drawer(
 pub(super) fn render_new_pane_ghost_card(
     group_for_new: Option<TabGroupId>,
     mono_font: SharedString,
+    lang: Language,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> impl IntoElement {
+    let s = strings(lang);
     let accent = t.accent_hsla();
     div()
         .id("mc-ghost-new-card")
@@ -240,7 +245,7 @@ pub(super) fn render_new_pane_ghost_card(
                 .text_size(px(12.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(t.muted_hsla())
-                .child("Nuevo panel"),
+                .child(s.mc_ghost_new_pane),
         )
         .child(kbd_chip("^N", mono_font, t))
 }

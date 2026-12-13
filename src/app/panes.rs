@@ -17,6 +17,9 @@ impl EddaApp {
         if self.tui_mouse_down.is_some_and(|(id, _)| id == pane_id) {
             self.tui_mouse_down = None;
         }
+        if self.hovered_link.as_ref().is_some_and(|h| h.pane_id == pane_id) {
+            self.hovered_link = None;
+        }
         self.pane_groups.remove(&pane_id);
         if self.can_read_pane(pane_id)
             && let Some(srv) = &self.control_server
@@ -60,7 +63,7 @@ impl EddaApp {
         self.prune_empty_tab_groups();
 
         if removed_active {
-            self.close_overlays();
+            self.close_overlays(cx);
             if self.is_tab_collapsed(self.active_tab) {
                 if let Some(vis) = (0..self.tabs.len()).find(|&i| !self.is_tab_collapsed(i)) {
                     self.active_tab = vis;
@@ -106,18 +109,35 @@ impl EddaApp {
             owned_env.push(("EDDA_PANE_ID", pane_id.0.to_string()));
         }
         let extra_env: Vec<(&str, &str)> = owned_env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        match PtySession::spawn(
-            cwd,
-            100,
-            30,
-            cell_w,
-            cell_h,
-            self.config.terminal.scrollback_lines,
-            self.config.terminal.shell.as_deref(),
-            command,
-            &extra_env,
-            self.wake_tx.clone(),
-        ) {
+        let session_res = if self.config.terminal.shell_integration {
+            PtySession::spawn_with_shell_integration(
+                cwd,
+                100,
+                30,
+                cell_w,
+                cell_h,
+                self.config.terminal.scrollback_lines,
+                self.config.terminal.shell.as_deref(),
+                command,
+                &extra_env,
+                self.wake_tx.clone(),
+                self.config.terminal.shell_integration,
+            )
+        } else {
+            PtySession::spawn(
+                cwd,
+                100,
+                30,
+                cell_w,
+                cell_h,
+                self.config.terminal.scrollback_lines,
+                self.config.terminal.shell.as_deref(),
+                command,
+                &extra_env,
+                self.wake_tx.clone(),
+            )
+        };
+        match session_res {
             Ok(session) => {
                 let snap = session.snapshot();
                 self.panes.insert(pane_id, session);
@@ -147,6 +167,7 @@ impl EddaApp {
             zoomed: false,
             is_working: false,
             needs_attention: false,
+            progress: None,
             custom_title: None,
             group_id: None,
         });
@@ -205,7 +226,7 @@ impl EddaApp {
                 }
             }
             self.selection = None;
-            self.close_overlays();
+            self.close_overlays(cx);
             self.commit_rename(cx);
             self.refresh_visible_snapshots();
             window.focus(&self.focus, cx);
@@ -240,6 +261,9 @@ impl EddaApp {
         if changed && self.search.is_some() {
             self.refresh_search(cx);
         }
+        if changed {
+            self.reset_cursor_blink(cx);
+        }
         window.focus(&self.focus, cx);
     }
 
@@ -250,6 +274,7 @@ impl EddaApp {
     /// prompt land in the exact same frame with zero blink.
     pub fn commit_layout_change(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.bump_layout_version();
+        self.ensure_cursor_blink_task(cx);
         if !self.sync_pane_sizes(window) {
             cx.notify();
         }
@@ -272,8 +297,22 @@ impl EddaApp {
             return;
         }
         let cwd = self.active_cwd();
+        self.split_active_with_command(axis, &cwd, None, window, cx);
+    }
+
+    pub(crate) fn split_active_with_command(
+        &mut self,
+        axis: SplitAxis,
+        cwd: &Path,
+        command: Option<(&str, &[String])>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self.active_pane_id() else {
+            return;
+        };
         let split_id = SplitId(self.alloc_id());
-        let Some(new_pane) = self.spawn_pane(&cwd, None) else {
+        let Some(new_pane) = self.spawn_pane(cwd, command) else {
             return;
         };
         if let Some(tab) = self.tabs.get_mut(self.active_tab)
@@ -282,6 +321,7 @@ impl EddaApp {
             tab.focused_pane = new_pane;
             tab.zoomed = false;
         }
+        self.reset_cursor_blink(cx);
         self.commit_layout_change(window, cx);
     }
 
@@ -359,6 +399,7 @@ impl EddaApp {
                     zoomed: old_tab.zoomed && has_splits,
                     is_working: old_tab.is_working,
                     needs_attention: old_tab.needs_attention,
+                    progress: old_tab.progress,
                     custom_title: old_tab.custom_title,
                     group_id: old_tab.group_id,
                 },

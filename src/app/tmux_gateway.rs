@@ -22,7 +22,7 @@ impl EddaApp {
             })
             .or_else(|| self.tmux_gateways.keys().next().copied());
         let Some(gw_id) = gw_id else {
-            self.show_toast("No hay ninguna sesión tmux -CC activa".to_owned(), cx);
+            self.show_toast(crate::i18n::strings(self.language()).tmux_no_active.to_owned(), cx);
             return;
         };
         self.send_tmux_cmd(gw_id, "detach-client\n", TmuxPendingCmd::Ignore);
@@ -88,8 +88,7 @@ impl EddaApp {
                             TmuxPendingCmd::ListWindows,
                         );
                         self.show_toast(
-                            "tmux -CC conectado · ventanas sincronizadas como pestañas nativas"
-                                .to_owned(),
+                            crate::i18n::strings(self.language()).tmux_connected.to_owned(),
                             cx,
                         );
                     }
@@ -336,6 +335,7 @@ impl EddaApp {
                     zoomed: false,
                     is_working: false,
                     needs_attention: false,
+                    progress: None,
                     custom_title: Some(title.unwrap_or_else(|| format!("tmux @{window_id}"))),
                     group_id: Some(group_id),
                 },
@@ -434,9 +434,10 @@ impl EddaApp {
             self.active_tab = self.tabs.len() - 1;
         }
         self.bump_layout_version();
+        let base = crate::i18n::strings(self.language()).tmux_disconnected;
         let msg = match reason {
-            Some(r) => format!("tmux -CC desconectado ({r})"),
-            None => "tmux -CC desconectado".to_owned(),
+            Some(r) => format!("{base} ({r})"),
+            None => base.to_owned(),
         };
         self.show_toast(msg, cx);
     }

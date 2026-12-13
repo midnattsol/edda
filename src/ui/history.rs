@@ -10,6 +10,7 @@ use gpui::{
 
 use crate::app::EddaApp;
 use crate::history::{HistoryEntry, HistoryMatch, filter_history, load_shell_history};
+use crate::i18n::strings;
 use crate::theme::Theme;
 use crate::ui::ds::{backdrop, modal_backdrop, modal_shell, radius, shadow, space, text};
 use crate::ui::scroll_delta_steps;
@@ -157,6 +158,7 @@ pub fn render(
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> impl IntoElement {
+    let s = strings(app.language());
     let total_entries = state.entries.len();
     let matched_count = state.matches.len();
     let selected = state.selected.min(matched_count.saturating_sub(1));
@@ -252,20 +254,17 @@ pub fn render(
                 .text_size(px(12.5))
                 .text_color(t.muted_hsla())
                 .child(if total_entries == 0 {
-                    "No se encontró historial de shell"
+                    s.hist_none_found
                 } else {
-                    "Sin coincidencias"
+                    s.hist_no_matches
                 }),
         );
     }
 
     let footer_text = if matched_count == 0 {
-        "Esc cerrar".to_owned()
+        s.hint_esc_close.to_owned()
     } else {
-        format!(
-            "{}/{matched_count} · Enter insertar · Ctrl+Enter ejecutar · ↑↓ navegar · Esc cerrar",
-            selected + 1
-        )
+        format!("{}/{matched_count} · {}", selected + 1, s.hist_footer_hint)
     };
 
     let modal = modal_shell("edda-history-overlay", px(680.0), t)
@@ -303,7 +302,7 @@ pub fn render(
                         .text_size(text::lg())
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(t.fg_hsla())
-                        .child(state.input.render_styled(Some("Buscar en historial..."), false, t)),
+                        .child(state.input.render_styled(Some(s.hist_placeholder), false, t)),
                 )
                 .child(
                     div()

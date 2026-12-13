@@ -115,7 +115,7 @@ pub fn word_bounds_at(line: &str, target_col: usize) -> Option<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pty::{TermLine, TermSpan};
+    use crate::pty::{TermCursorShape, TermLine, TermSpan};
     use crate::theme::TermColor;
 
     fn snap_with_lines(rows: &[&str]) -> TermSnapshot {
@@ -124,20 +124,21 @@ mod tests {
             cursor_col: 0,
             cursor_row: 0,
             cursor_visible: false,
+            cursor_shape: TermCursorShape::Block,
+            cursor_blinking: false,
             display_offset: 0,
             history_size: 0,
             viewport_top_abs: 0,
             exited: false,
+            progress: None,
+            osc7: None,
             lines: rows
                 .iter()
                 .map(|s| TermLine {
                     spans: vec![TermSpan {
                         text: (*s).to_owned(),
                         fg: TermColor::DefaultFg,
-                        bg: None,
-                        bold: false,
-                        italic: false,
-                        underline: false,
+                        ..Default::default()
                     }],
                 })
                 .collect(),

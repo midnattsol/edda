@@ -1,6 +1,7 @@
 //! Recursive GPUI split-tree terminal renderer.
 
 mod canvas;
+mod decor;
 mod lines;
 mod pane;
 

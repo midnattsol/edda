@@ -4,6 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 
 use crate::pane::{PaneId, PaneNode, SplitAxis, SplitId};
+use crate::pty::{DetectedLink, ProgressStatus};
 
 pub type TabGroupId = u64;
 
@@ -27,8 +28,18 @@ pub struct Tab {
     pub zoomed: bool,
     pub is_working: bool,
     pub needs_attention: bool,
+    pub progress: Option<ProgressStatus>,
     pub custom_title: Option<String>,
     pub group_id: Option<TabGroupId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HoveredLink {
+    pub pane_id: PaneId,
+    pub row: usize,
+    pub start_col: usize,
+    pub end_col: usize,
+    pub link: DetectedLink,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +54,7 @@ pub enum BroadcastMode {
 pub struct LaunchArgs {
     pub working_dir: Option<PathBuf>,
     pub command: Option<(String, Vec<String>)>,
+    pub workspace: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -6,6 +6,7 @@ use gpui::{
 };
 
 use crate::app::{EddaApp, TITLEBAR_HEIGHT};
+use crate::i18n::{current_language, strings};
 use crate::pane::PaneId;
 use crate::pty::{SearchMatch, TermLine};
 use crate::theme::Theme;
@@ -174,9 +175,10 @@ fn bar_icon_btn(
 }
 
 pub fn render(state: &SearchState, t: Theme, cx: &mut Context<EddaApp>) -> impl IntoElement {
+    let s = strings(current_language());
     let query_empty = state.input.text.is_empty();
     let count_label = if query_empty {
-        "Escribe para buscar".to_owned()
+        s.search_type_to_search.to_owned()
     } else if state.matches.is_empty() {
         "0/0".to_owned()
     } else {
@@ -184,7 +186,7 @@ pub fn render(state: &SearchState, t: Theme, cx: &mut Context<EddaApp>) -> impl 
     };
 
     floating_bar("edda-search-bar", 340.0, t.accent_hsla(), t)
-        .child(bar_input_box(&state.input, "Buscar en scrollback...", t))
+        .child(bar_input_box(&state.input, s.search_placeholder, t))
         .child(bar_count_label(
             count_label,
             !query_empty && state.matches.is_empty(),
@@ -221,15 +223,16 @@ pub fn render_live_filter(
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> impl IntoElement {
+    let s = strings(current_language());
     let query_empty = state.input.text.trim().is_empty();
     let count_label = if query_empty {
         if state.use_regex {
             "Regex".to_owned()
         } else {
-            "Live Filter".to_owned()
+            s.filter_title.to_owned()
         }
     } else if state.regex_error {
-        "regex inválida".to_owned()
+        s.filter_regex_invalid.to_owned()
     } else {
         format!("{}/{}", state.matched_lines.len(), state.total_lines)
     };
@@ -246,14 +249,14 @@ pub fn render_live_filter(
                 .text_size(px(10.0))
                 .font_weight(FontWeight::BOLD)
                 .text_color(accent)
-                .child("FILTER"),
+                .child(s.filter_badge),
         )
         .child(bar_input_box(
             &state.input,
             if regex_on {
-                "Regex en vivo (Alt+R)..."
+                s.filter_regex_placeholder
             } else {
-                "Filtrar líneas en vivo..."
+                s.filter_placeholder
             },
             t,
         ))
@@ -319,10 +322,7 @@ mod tests {
             spans: vec![TermSpan {
                 text: s.to_owned(),
                 fg: TermColor::DefaultFg,
-                bg: None,
-                bold: false,
-                italic: false,
-                underline: false,
+                ..Default::default()
             }],
         }
     }

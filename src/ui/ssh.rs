@@ -17,6 +17,7 @@ use gpui::{
 };
 
 use crate::app::EddaApp;
+use crate::i18n::{current_language, strings};
 use crate::theme::Theme;
 use crate::ui::ds::{backdrop, modal_backdrop, modal_shell, shadow, space, text};
 use crate::ui::scroll_delta_steps;
@@ -158,6 +159,7 @@ pub fn build_ssh_command(target: &str, auto_tmux: bool) -> (String, Vec<String>)
 }
 
 fn discover_ssh_hosts(recent: &[String]) -> Vec<SshHostEntry> {
+    let s = strings(current_language());
     let mut out = Vec::new();
     let mut seen = HashSet::new();
 
@@ -166,8 +168,8 @@ fn discover_ssh_hosts(recent: &[String]) -> Vec<SshHostEntry> {
         if !h.is_empty() && seen.insert(h.to_ascii_lowercase()) {
             out.push(SshHostEntry {
                 host: h.to_owned(),
-                detail: "reciente".to_owned(),
-                source: "Reciente",
+                detail: s.ssh_recent_detail.to_owned(),
+                source: s.ssh_recent_source,
             });
         }
     }
@@ -293,6 +295,7 @@ pub fn render_ssh_overlay(
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> impl IntoElement {
+    let s = strings(current_language());
     let green = t.success_hsla();
 
     let tmux_toggle = div()
@@ -326,9 +329,9 @@ pub fn render_ssh_overlay(
             }),
         )
         .child(if state.auto_tmux {
-            "✓ Auto tmux -CC (Alt+T)"
+            s.ssh_auto_tmux
         } else {
-            "○ Solo SSH (Alt+T)"
+            s.ssh_only_ssh
         });
 
     let input_row = div()
@@ -348,7 +351,7 @@ pub fn render_ssh_overlay(
                 .flex_1()
                 .overflow_hidden()
                 .child(state.input.render_styled(
-                    Some("Escribe usuario@host (o elige uno de la lista)..."),
+                    Some(s.ssh_placeholder),
                     false,
                     t,
                 )),
@@ -359,9 +362,9 @@ pub fn render_ssh_overlay(
     if state.filtered.is_empty() {
         let typed = state.input.text.trim();
         let hint = if typed.is_empty() {
-            "No hay hosts en ~/.ssh/config · escribe usuario@servidor y pulsa Enter".to_owned()
+            s.ssh_no_hosts.to_owned()
         } else {
-            format!("Pulsa Enter para conectar a «{typed}» (ControlMaster activo)")
+            format!("{} «{typed}» {}", s.ssh_press_enter, s.ssh_controlmaster_active)
         };
         list = list.child(
             div()
@@ -471,13 +474,13 @@ pub fn render_ssh_overlay(
                         .text_size(text::lg())
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(t.fg_hsla())
-                        .child("Conectar por SSH (ControlMaster reutilizable)"),
+                        .child(s.ssh_title),
                 )
                 .child(
                     div()
                         .text_size(text::xs())
                         .text_color(t.muted_hsla())
-                        .child("Enter conectar · Esc cerrar"),
+                        .child(s.ssh_footer_hint),
                 ),
         )
         .child(input_row)

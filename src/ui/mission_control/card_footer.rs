@@ -6,6 +6,7 @@ use gpui::{
 };
 
 use crate::app::EddaApp;
+use crate::i18n::{Language, strings};
 use crate::pty::{PaneLiveStatus, TermLine};
 use crate::theme::Theme;
 use crate::ui::text_input::TextInput;
@@ -18,9 +19,11 @@ pub(super) fn render_card_footer(
     is_replying: bool,
     reply_input: &TextInput,
     terminal_bg: Hsla,
+    lang: Language,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> Option<Div> {
+    let s = strings(lang);
     let pane_id = card.pane_id;
     let green = t.success_hsla();
     let amber = t.warning_hsla();
@@ -121,13 +124,13 @@ pub(super) fn render_card_footer(
                 .text_size(px(11.0))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(reply_input.render_styled(
-                    Some("Escribe comando o respuesta y Enter..."),
+                    Some(s.mc_reply_placeholder),
                     false,
                     t,
                 )),
         )
     } else if let Some(proposal) = &card.proposal {
-        let who = proposal.agent_name.as_deref().unwrap_or("agente");
+        let who = proposal.agent_name.as_deref().unwrap_or(s.agent_fallback);
         Some(
             div()
                 .flex_shrink_0()
@@ -182,7 +185,7 @@ pub(super) fn render_card_footer(
                                         this.approve_pane_proposal(pane_id, cx);
                                     }),
                                 )
-                                .child("Ejecutar ↵"),
+                                .child(s.proposal_run_btn),
                         )
                         .child(
                             div()
@@ -227,7 +230,7 @@ pub(super) fn render_card_footer(
                 .flex()
                 .items_center()
                 .gap(px(5.0))
-                .child(quick_btn("mc-ctrlc", "^C Detener", b"\x03", red, false)),
+                .child(quick_btn("mc-ctrlc", s.mc_stop_ctrlc, b"\x03", red, false)),
         )
     } else if matches!(card.status, PaneLiveStatus::Failed { .. }) {
         Some(
@@ -236,7 +239,7 @@ pub(super) fn render_card_footer(
                 .flex()
                 .items_center()
                 .gap(px(5.0))
-                .child(llm_btn(red, "Copiar error LLM")),
+                .child(llm_btn(red, s.mc_copy_error_llm)),
         )
     } else {
         None

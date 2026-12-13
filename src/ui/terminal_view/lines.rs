@@ -8,8 +8,36 @@ use gpui::{
 };
 use unicode_width::UnicodeWidthChar;
 
-use crate::pty::{SearchMatch, TermLine};
+use crate::pty::{SearchMatch, TermLine, TermUnderline};
 use crate::theme::Theme;
+
+use super::decor::UnderlineDecor;
+
+pub(super) type HighlightSpan = (Range<usize>, HighlightStyle);
+pub(super) type LineHighlightsWithDecors = (String, Vec<HighlightSpan>, Vec<UnderlineDecor>);
+
+fn span_display_width(text: &str) -> usize {
+    if text.is_ascii() {
+        text.len()
+    } else {
+        text.chars().map(|ch| ch.width().unwrap_or(1)).sum()
+    }
+}
+
+fn push_merged_decor(decors: &mut Vec<UnderlineDecor>, decor: UnderlineDecor) {
+    if decor.start_col >= decor.end_col {
+        return;
+    }
+    if let Some(last) = decors.last_mut()
+        && last.end_col == decor.start_col
+        && last.kind == decor.kind
+        && last.color == decor.color
+    {
+        last.end_col = decor.end_col;
+        return;
+    }
+    decors.push(decor);
+}
 
 fn push_merged_highlight(
     highlights: &mut Vec<(Range<usize>, HighlightStyle)>,
@@ -29,38 +57,61 @@ fn push_merged_highlight(
     highlights.push((range, style));
 }
 
-pub(super) fn build_line_text_and_highlights(
+pub(super) fn build_line_text_and_highlights_with_decors(
     line: &TermLine,
     cursor_col: Option<usize>,
     sel_range: Option<(usize, usize)>,
     row_matches: &[SearchMatch],
     row_active_match: Option<(usize, usize)>,
     t: Theme,
-) -> (String, Vec<(Range<usize>, HighlightStyle)>) {
+) -> LineHighlightsWithDecors {
     let text_cap: usize = line.spans.iter().map(|s| s.text.len()).sum();
     let mut text = String::with_capacity(text_cap);
     let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    let mut decors: Vec<UnderlineDecor> = Vec::new();
     let mut current_col = 0usize;
     let mut prev_col = 0usize;
     let has_row_match = !row_matches.is_empty();
+    let has_custom_underline = line.spans.iter().any(|s| {
+        matches!(
+            s.underline,
+            TermUnderline::Dotted | TermUnderline::Dashed | TermUnderline::Double
+        )
+    });
     let needs_per_char = cursor_col.is_some() || sel_range.is_some() || has_row_match;
     let mut row_match_idx = 0usize;
     let default_fg = t.fg_hsla();
 
     for span in &line.spans {
         let (fg, bg) = t.resolve_span_colors(span.fg, span.bg);
+        let ul_col = span
+            .underline_color
+            .map_or(fg, |uc| t.resolve_span_colors(uc, span.bg).0);
+        let gpui_underline = match span.underline {
+            TermUnderline::Single => Some(UnderlineStyle {
+                thickness: px(1.0),
+                color: Some(ul_col),
+                wavy: false,
+            }),
+            TermUnderline::Curly => Some(UnderlineStyle {
+                thickness: px(1.0),
+                color: Some(ul_col),
+                wavy: true,
+            }),
+            TermUnderline::None
+            | TermUnderline::Dotted
+            | TermUnderline::Dashed
+            | TermUnderline::Double => None,
+        };
         let base_style = HighlightStyle {
             color: (fg != default_fg).then_some(fg),
             background_color: bg,
             font_weight: span.bold.then_some(FontWeight::BOLD),
             font_style: span.italic.then_some(FontStyle::Italic),
-            underline: span.underline.then(|| UnderlineStyle {
-                thickness: px(1.0),
-                color: Some(fg),
-                wavy: false,
-            }),
+            underline: gpui_underline,
             ..Default::default()
         };
+        let span_start_col = current_col;
 
         if needs_per_char {
             for ch in span.text.chars() {
@@ -118,6 +169,24 @@ pub(super) fn build_line_text_and_highlights(
             text.push_str(&span.text);
             let end = text.len();
             push_merged_highlight(&mut highlights, start..end, base_style);
+            if has_custom_underline {
+                current_col += span_display_width(&span.text);
+            }
+        }
+
+        if matches!(
+            span.underline,
+            TermUnderline::Dotted | TermUnderline::Dashed | TermUnderline::Double
+        ) {
+            push_merged_decor(
+                &mut decors,
+                UnderlineDecor {
+                    start_col: span_start_col,
+                    end_col: current_col,
+                    kind: span.underline,
+                    color: ul_col,
+                },
+            );
         }
     }
 
@@ -142,6 +211,25 @@ pub(super) fn build_line_text_and_highlights(
         );
     }
 
+    (text, highlights, decors)
+}
+
+pub(super) fn build_line_text_and_highlights(
+    line: &TermLine,
+    cursor_col: Option<usize>,
+    sel_range: Option<(usize, usize)>,
+    row_matches: &[SearchMatch],
+    row_active_match: Option<(usize, usize)>,
+    t: Theme,
+) -> (String, Vec<(Range<usize>, HighlightStyle)>) {
+    let (text, highlights, _) = build_line_text_and_highlights_with_decors(
+        line,
+        cursor_col,
+        sel_range,
+        row_matches,
+        row_active_match,
+        t,
+    );
     (text, highlights)
 }
 
@@ -278,10 +366,7 @@ mod tests {
                 .map(|s| TermSpan {
                     text: (*s).to_owned(),
                     fg: TermColor::DefaultFg,
-                    bg: None,
-                    bold: false,
-                    italic: false,
-                    underline: false,
+                    ..Default::default()
                 })
                 .collect(),
         }
@@ -343,5 +428,139 @@ mod tests {
             build_line_text_and_highlights(&combining, Some(1), None, &[], None, theme);
         assert_eq!(hl_col1.len(), 1);
         assert_eq!(&text[hl_col1[0].0.clone()], "x");
+    }
+
+    #[test]
+    fn curly_underline_uses_wavy_true_and_sgr58_color() {
+        let theme = crate::theme::THEMES[0];
+        let ul_rgb = TermColor::Rgb(255, 80, 90);
+        let line = TermLine {
+            spans: vec![TermSpan {
+                text: "err".to_owned(),
+                fg: TermColor::DefaultFg,
+                underline: TermUnderline::Curly,
+                underline_color: Some(ul_rgb),
+                ..Default::default()
+            }],
+        };
+
+        let (text, highlights, decors) =
+            build_line_text_and_highlights_with_decors(&line, None, None, &[], None, theme);
+        assert_eq!(text, "err");
+        assert!(decors.is_empty());
+        assert_eq!(highlights.len(), 1);
+        let ul = highlights[0].1.underline.expect("curly underline style");
+        assert!(ul.wavy);
+        assert_eq!(ul.color, Some(theme.resolve_span_colors(ul_rgb, None).0));
+    }
+
+    #[test]
+    fn dotted_dashed_double_extract_underline_decors_and_skip_text_run() {
+        let theme = crate::theme::THEMES[0];
+        let ul_rgb = TermColor::Rgb(240, 190, 70);
+        let line = TermLine {
+            spans: vec![
+                TermSpan {
+                    text: "ab".to_owned(),
+                    fg: TermColor::DefaultFg,
+                    underline: TermUnderline::Dotted,
+                    underline_color: Some(ul_rgb),
+                    ..Default::default()
+                },
+                TermSpan {
+                    text: "c".to_owned(),
+                    fg: TermColor::Ansi(4),
+                    underline: TermUnderline::Dotted,
+                    underline_color: Some(ul_rgb),
+                    ..Default::default()
+                },
+                TermSpan {
+                    text: "中d".to_owned(),
+                    fg: TermColor::DefaultFg,
+                    underline: TermUnderline::Dashed,
+                    ..Default::default()
+                },
+            ],
+        };
+
+        let (_, highlights, decors) =
+            build_line_text_and_highlights_with_decors(&line, None, None, &[], None, theme);
+        for (_, style) in &highlights {
+            assert!(style.underline.is_none());
+        }
+        assert_eq!(decors.len(), 2);
+        assert_eq!(decors[0].start_col, 0);
+        assert_eq!(decors[0].end_col, 3);
+        assert_eq!(decors[0].kind, TermUnderline::Dotted);
+        assert_eq!(decors[0].color, theme.resolve_span_colors(ul_rgb, None).0);
+        assert_eq!(decors[1].start_col, 3);
+        assert_eq!(decors[1].end_col, 6);
+        assert_eq!(decors[1].kind, TermUnderline::Dashed);
+    }
+
+    #[test]
+    fn unfocused_cursor_uses_hollow_block_and_only_focused_blink_on_block_inverts() {
+        use super::super::decor::{CursorPaintKind, CursorPaintSpec, resolve_cursor_paint_spec};
+        use crate::pty::TermCursorShape;
+
+        assert_eq!(
+            resolve_cursor_paint_spec(true, false, TermCursorShape::Block, true, 2, 4),
+            Some(CursorPaintSpec {
+                row: 2,
+                col: 4,
+                kind: CursorPaintKind::HollowBlock,
+            })
+        );
+        assert_eq!(
+            resolve_cursor_paint_spec(true, false, TermCursorShape::Beam, false, 1, 3),
+            Some(CursorPaintSpec {
+                row: 1,
+                col: 3,
+                kind: CursorPaintKind::HollowBlock,
+            })
+        );
+        assert_eq!(
+            resolve_cursor_paint_spec(true, true, TermCursorShape::Block, false, 0, 0),
+            None
+        );
+        assert_eq!(
+            resolve_cursor_paint_spec(true, true, TermCursorShape::Beam, true, 0, 1),
+            Some(CursorPaintSpec {
+                row: 0,
+                col: 1,
+                kind: CursorPaintKind::Beam,
+            })
+        );
+        assert_eq!(
+            resolve_cursor_paint_spec(true, true, TermCursorShape::Underline, true, 0, 2),
+            Some(CursorPaintSpec {
+                row: 0,
+                col: 2,
+                kind: CursorPaintKind::Underline,
+            })
+        );
+        assert_eq!(
+            resolve_cursor_paint_spec(false, false, TermCursorShape::Block, true, 0, 0),
+            None
+        );
+
+        let theme = crate::theme::THEMES[0];
+        let line = line_from_parts(&["abc"]);
+        let unfocused_spec =
+            resolve_cursor_paint_spec(true, false, TermCursorShape::Block, true, 0, 1).unwrap();
+        let block_col = (unfocused_spec.kind == CursorPaintKind::Block).then_some(unfocused_spec.col);
+        assert_eq!(block_col, None);
+        let (_, hl_unfocused, _) =
+            build_line_text_and_highlights_with_decors(&line, block_col, None, &[], None, theme);
+        assert!(hl_unfocused.is_empty());
+
+        let focused_spec =
+            resolve_cursor_paint_spec(true, true, TermCursorShape::Block, true, 0, 1).unwrap();
+        let block_col = (focused_spec.kind == CursorPaintKind::Block).then_some(focused_spec.col);
+        assert_eq!(block_col, Some(1));
+        let (_, hl_focused, _) =
+            build_line_text_and_highlights_with_decors(&line, block_col, None, &[], None, theme);
+        assert_eq!(hl_focused.len(), 1);
+        assert_eq!(hl_focused[0].1.background_color, Some(theme.cursor_hsla()));
     }
 }

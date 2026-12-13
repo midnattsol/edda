@@ -3,16 +3,19 @@
 mod control_handler;
 mod diff;
 mod grants;
+mod hover;
 mod layout;
 mod mission_control_input;
 mod overlays;
 mod panes;
 mod render;
 mod session_io;
+mod settings;
 mod shortcuts;
 mod state;
 mod tab_groups;
 mod tmux_gateway;
+mod workspace_launch;
 #[cfg(test)]
 mod tests;
 
@@ -24,10 +27,12 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     App, ClipboardItem, Context, FocusHandle, MouseUpEvent, Pixels, Point, SharedString, Window,
+    WindowBackgroundAppearance,
 };
 
 use crate::config::EddaConfig;
 use crate::control::ControlServer;
+use crate::i18n::{Language, strings};
 use crate::llm::{format_for_llm, redact_secrets};
 use crate::pane::{Direction, PaneId, SplitId};
 use crate::pty::{PtySession, TermSnapshot};
@@ -45,7 +50,7 @@ use crate::ui::text_input::TextInput;
 
 pub use crate::theme::{TAB_GROUP_COLOR_COUNT, group_color, tab_group_color};
 pub use state::{
-    BroadcastMode, DIFF_MODAL_VISIBLE_ROWS, DiffModalState, DiffRow, LaunchArgs,
+    BroadcastMode, DIFF_MODAL_VISIBLE_ROWS, DiffModalState, DiffRow, HoveredLink, LaunchArgs,
     PanePaintedLayout, PaneProposal, PendingClose, RenameTarget, SplitDragState, Tab, TabGroup,
     TabGroupId,
 };
@@ -62,6 +67,7 @@ pub struct EddaApp {
     pub config: EddaConfig,
     pub font_family: SharedString,
     theme_idx: usize,
+    language: Language,
     pub font_size: f32,
     cell_width: f32,
     pub tabs: Vec<Tab>,
@@ -86,6 +92,10 @@ pub struct EddaApp {
     pub split_drag: Option<SplitDragState>,
     pub tui_mouse_down: Option<(PaneId, u8)>,
     pub selection: Option<TextSelection>,
+    pub hovered_link: Option<HoveredLink>,
+    cursor_blink_on: bool,
+    cursor_blink_gen: u64,
+    cursor_blink_task_active: bool,
     pub context_menu: Option<ContextMenuState>,
     pub search: Option<SearchState>,
     pub live_filter: Option<LiveFilterState>,
@@ -112,6 +122,7 @@ impl EddaApp {
     pub fn new(config: EddaConfig, launch: LaunchArgs, cx: &mut Context<Self>) -> Self {
         let saved_theme = config.load_saved_theme();
         let theme_idx = Theme::index_by_name(&saved_theme);
+        let language = config.load_saved_language();
         let font_family: SharedString = config.font.family.clone().into();
         let font_size = config.font.size;
         let cell_width = measure_cell_width(&config.font.family, (font_size * PT_TO_PX).round(), cx);
@@ -122,6 +133,7 @@ impl EddaApp {
             config,
             font_family,
             theme_idx,
+            language,
             font_size,
             cell_width,
             tabs: Vec::new(),
@@ -146,6 +158,10 @@ impl EddaApp {
             split_drag: None,
             tui_mouse_down: None,
             selection: None,
+            hovered_link: None,
+            cursor_blink_on: true,
+            cursor_blink_gen: 0,
+            cursor_blink_task_active: false,
             context_menu: None,
             search: None,
             live_filter: None,
@@ -168,27 +184,34 @@ impl EddaApp {
             titlebar_drag_origin: None,
         };
 
+        app.sync_ui_language();
         if app.config.control.enabled {
             app.start_control_server(cx);
         }
 
-        let has_explicit_launch = launch.working_dir.is_some() || launch.command.is_some();
+        let has_explicit_launch =
+            launch.working_dir.is_some() || launch.command.is_some() || launch.workspace.is_some();
         let start_dir = launch
             .working_dir
             .filter(|p| p.is_dir())
             .or_else(|| std::env::current_dir().ok())
             .or_else(crate::platform::home_dir)
             .unwrap_or_else(|| PathBuf::from("/"));
-        let restored = app.config.window.restore_session
-            && !has_explicit_launch
-            && app.try_restore_workspace_session(&start_dir);
-        if !restored {
+        let launched = if let Some(ws_name) = launch.workspace.as_deref() {
+            app.launch_workspace(ws_name, &start_dir)
+        } else {
+            app.config.window.restore_session
+                && !has_explicit_launch
+                && app.try_restore_workspace_session(&start_dir)
+        };
+        if !launched {
             let cmd_ref = launch
                 .command
                 .as_ref()
                 .map(|(prog, args)| (prog.as_str(), args.as_slice()));
             app.spawn_tab_with_command(&start_dir, cmd_ref);
         }
+        app.ensure_cursor_blink_task(cx);
 
         let (radar_tx, radar_rx) = async_channel::bounded::<()>(1);
 
@@ -198,22 +221,13 @@ impl EddaApp {
             while wake_rx.recv().await.is_ok() {
                 loop {
                     let res = this.update(cx, |app, cx| {
-                        let (published, still_pending, radar_active) =
-                            app.publish_ready_snapshots(cx);
-                        if published {
-                            cx.notify();
-                        }
-                        if radar_active {
-                            let _ = radar_kick.try_send(());
-                        }
+                        let (published, still_pending, radar_active) = app.publish_ready_snapshots(cx);
+                        if published { cx.notify(); }
+                        if radar_active { let _ = radar_kick.try_send(()); }
                         still_pending
                     });
                     match res {
-                        Ok(true) => {
-                            cx.background_executor()
-                                .timer(Duration::from_millis(COALESCE_TICK_MS))
-                                .await;
-                        }
+                        Ok(true) => cx.background_executor().timer(Duration::from_millis(COALESCE_TICK_MS)).await,
                         Ok(false) => break,
                         Err(_) => return,
                     }
@@ -223,18 +237,13 @@ impl EddaApp {
         .detach();
 
         // Task 2: Independent low-frequency housekeeping for Agent Radar transitions & toast expiry.
-        // Sleeps indefinitely when idle (0 wakeups / 0% CPU) and never delays PTY frames.
         cx.spawn(async move |this, cx| {
             while radar_rx.recv().await.is_ok() {
                 loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(400))
-                        .await;
+                    cx.background_executor().timer(Duration::from_millis(400)).await;
                     let res = this.update(cx, |app, cx| {
                         let (published, _, radar_active) = app.publish_ready_snapshots(cx);
-                        if published {
-                            cx.notify();
-                        }
+                        if published { cx.notify(); }
                         radar_active
                     });
                     match res {
@@ -334,8 +343,9 @@ impl EddaApp {
     }
 
     pub(super) fn write_llm_clipboard(&mut self, pane_id: PaneId, raw: &str, cx: &mut Context<Self>) {
+        let s = strings(self.language());
         if raw.trim().is_empty() {
-            self.show_toast("Nada que copiar en este panel".to_owned(), cx);
+            self.show_toast(s.toast_nothing_to_copy.to_owned(), cx);
             return;
         }
         let cwd = self.panes.get(&pane_id).and_then(PtySession::current_cwd);
@@ -343,9 +353,9 @@ impl EddaApp {
         let (md, redacted) = format_for_llm(cwd.as_deref(), raw);
         cx.write_to_clipboard(ClipboardItem::new_string(md));
         let msg = if redacted > 0 {
-            format!("Copiado para LLM · {line_count} líneas · {redacted} secreto(s) redactado(s)")
+            format!("{} · {line_count} {} · {redacted} {}", s.toast_copied_llm, s.toast_lines_word, s.toast_secrets_redacted)
         } else {
-            format!("Copiado para LLM · {line_count} líneas")
+            format!("{} · {line_count} {}", s.toast_copied_llm, s.toast_lines_word)
         };
         self.show_toast(msg, cx);
     }
@@ -399,16 +409,25 @@ impl EddaApp {
     pub fn reload_config(&mut self, window: &Window, cx: &mut Context<Self>) {
         let cfg = EddaConfig::load_or_create();
         self.theme_idx = Theme::index_by_name(&cfg.theme);
+        self.language = cfg.load_saved_language();
         self.font_family = cfg.font.family.clone().into();
         self.font_size = cfg.font.size;
         let control_enabled = cfg.control.enabled;
+        let bg = if cfg.window.opacity < 1.0 {
+            WindowBackgroundAppearance::Transparent
+        } else {
+            WindowBackgroundAppearance::Opaque
+        };
         self.config = cfg;
+        self.sync_ui_language();
+        window.set_background_appearance(bg);
         if control_enabled {
             self.start_control_server(cx);
         } else {
             self.control_server = None;
         }
         self.update_cell_width(cx);
+        self.reset_cursor_blink(cx);
         self.commit_layout_change(window, cx);
     }
 
@@ -437,6 +456,7 @@ impl EddaApp {
             if self.search.is_some() {
                 self.refresh_search(cx);
             }
+            self.reset_cursor_blink(cx);
         }
     }
 
@@ -459,10 +479,6 @@ impl EddaApp {
         }
     }
 
-    /// Publishes ready snapshots ONLY for panes currently visible in the active tab,
-    /// updates Agent Radar activity states (`is_working` / `needs_attention`), syncs OSC 52
-    /// clipboard payloads, fires optional long-command desktop notifications, and expires toasts.
-    /// Returns `(published_any, still_pending_coalesce, radar_or_toast_active)`.
     pub fn selected_text(&self) -> Option<String> {
         let sel = self.selection?;
         let snap = self.snapshots.get(&sel.pane_id)?;
@@ -521,12 +537,13 @@ impl EddaApp {
             && let Some(text) = item.text()
             && !text.is_empty()
         {
+            let s = strings(self.language());
             let (redacted, count) = redact_secrets(&text);
             self.paste_text_to_pane(pane_id, &redacted);
             let msg = if count > 0 {
-                format!("Pegado · {count} secreto(s) redactado(s)")
+                format!("{} · {count} {}", s.toast_pasted, s.toast_secrets_redacted)
             } else {
-                "Pegado (sin secretos detectados)".to_owned()
+                s.toast_pasted_no_secrets.to_owned()
             };
             self.show_toast(msg, cx);
         }
@@ -537,32 +554,8 @@ impl EddaApp {
             && let Some(session) = self.panes.get(&pane_id)
             && let Some((row, col)) = self.point_to_cell_click(pane_id, event.position)
         {
-            session.send_mouse_event(
-                btn,
-                col,
-                row,
-                false,
-                false,
-                event.modifiers.shift,
-                event.modifiers.alt,
-                event.modifiers.control,
-            );
+            let m = &event.modifiers;
+            session.send_mouse_event(btn, col, row, false, false, m.shift, m.alt, m.control);
         }
-    }
-
-}
-
-fn send_desktop_notification(title: &str, body: &str) {
-    crate::platform::send_desktop_notification(title, body);
-}
-
-fn shell_escape_path(path: &str) -> String {
-    if path
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | ':'))
-    {
-        path.to_owned()
-    } else {
-        format!("'{}'", path.replace('\'', "'\\''"))
     }
 }

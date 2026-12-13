@@ -28,6 +28,7 @@ pub(super) fn render_header_bar(
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> Div {
+    let s = crate::i18n::strings(app.language());
     let total = cards.len();
     let green = t.success_hsla();
     let amber = t.warning_hsla();
@@ -39,7 +40,7 @@ pub(super) fn render_header_bar(
         format!(
             "{} {}",
             counts.total,
-            if counts.total == 1 { "panel" } else { "paneles" }
+            if counts.total == 1 { s.mc_pane_sg } else { s.mc_pane_pl }
         ),
         None,
         t.fg_hsla(),
@@ -110,7 +111,7 @@ pub(super) fn render_header_bar(
     if counts.working > 0 || state.status_filter == StatusFilter::Working {
         summary_pills = summary_pills.child(filter_pill(
             "mc-sf-working",
-            format!("{} trabajando", counts.working),
+            format!("{} {}", counts.working, s.mc_working),
             Some(green),
             green,
             state.status_filter == StatusFilter::Working,
@@ -127,7 +128,7 @@ pub(super) fn render_header_bar(
     if counts.needs_input > 0 || state.status_filter == StatusFilter::NeedsInput {
         summary_pills = summary_pills.child(filter_pill(
             "mc-sf-input",
-            format!("{} esperando", counts.needs_input),
+            format!("{} {}", counts.needs_input, s.mc_waiting),
             Some(amber),
             amber,
             state.status_filter == StatusFilter::NeedsInput,
@@ -144,7 +145,11 @@ pub(super) fn render_header_bar(
     if counts.failed > 0 || state.status_filter == StatusFilter::Failed {
         summary_pills = summary_pills.child(filter_pill(
             "mc-sf-failed",
-            format!("{} error", counts.failed),
+            format!(
+                "{} {}",
+                counts.failed,
+                if counts.failed == 1 { s.mc_errors_singular } else { s.mc_errors_plural }
+            ),
             Some(red),
             red,
             state.status_filter == StatusFilter::Failed,
@@ -161,7 +166,7 @@ pub(super) fn render_header_bar(
     if counts.done > 0 || state.status_filter == StatusFilter::Done {
         summary_pills = summary_pills.child(filter_pill(
             "mc-sf-done",
-            format!("{} listo", counts.done),
+            format!("{} {}", counts.done, s.mc_done),
             Some(t.accent_hsla()),
             t.accent_hsla(),
             state.status_filter == StatusFilter::Done,
@@ -198,11 +203,7 @@ pub(super) fn render_header_bar(
             format!(
                 "{} {}",
                 counts.proposals,
-                if counts.proposals == 1 {
-                    "propuesta"
-                } else {
-                    "propuestas"
-                }
+                if counts.proposals == 1 { s.mc_proposal_sg } else { s.mc_proposal_pl }
             ),
             Some(amber),
             amber,
@@ -222,11 +223,7 @@ pub(super) fn render_header_bar(
         summary_pills = summary_pills.child(status_badge(
             format!(
                 "{subscribers} {}",
-                if subscribers == 1 {
-                    "suscriptor"
-                } else {
-                    "suscriptores"
-                }
+                if subscribers == 1 { s.mc_subscriber_sg } else { s.mc_subscriber_pl }
             ),
             cyan,
         ));
@@ -244,8 +241,8 @@ pub(super) fn render_header_bar(
         .child(toolbar_toggle(
             "mc-sort-toggle",
             match state.sort_mode {
-                SortMode::Urgency => "↕ Urgencia".to_owned(),
-                SortMode::TabOrder => "↕ Pestañas".to_owned(),
+                SortMode::Urgency => s.mc_sort_urgency.to_owned(),
+                SortMode::TabOrder => s.mc_sort_tabs.to_owned(),
             },
             state.sort_mode == SortMode::Urgency,
             t,
@@ -375,7 +372,8 @@ pub(super) fn render_header_bar(
                                 session.write_input(b"\x03");
                             }
                         }
-                        this.show_toast(format!("^C enviado a {count} panel(es)"), cx);
+                        let s = crate::i18n::strings(this.language());
+                        this.show_toast(format!("{} {count} {}", s.mc_toast_ctrlc_sent, s.mc_pane_unit), cx);
                     }),
                 )
                 .child(SharedString::from(format!("^C ({count})"))),
@@ -415,14 +413,12 @@ pub(super) fn render_header_bar(
                             }
                         }
                         if closed > 0 {
-                            this.show_toast(
-                                format!("Cerrado(s) {closed} panel(es) terminado(s)"),
-                                cx,
-                            );
+                            let s = crate::i18n::strings(this.language());
+                            this.show_toast(format!("{} {closed} {}", s.mc_toast_closed_prefix, s.mc_toast_done_panes), cx);
                         }
                     }),
                 )
-                .child(SharedString::from(format!("Limpiar ({count})"))),
+                .child(SharedString::from(format!("{} ({count})", s.mc_clean))),
         );
     }
 
@@ -475,7 +471,7 @@ pub(super) fn render_header_bar(
                 .min_w(px(0.0))
                 .overflow_hidden()
                 .child(state.filter.render_styled(
-                    Some("Filtrar (/)…"),
+                    Some(s.mc_filter_placeholder),
                     false,
                     t,
                 )),
@@ -510,7 +506,7 @@ pub(super) fn render_header_bar(
                 cx.notify();
             }),
         )
-        .child("+ Nuevo");
+        .child(s.mc_new_btn);
 
     let close_mc_btn = div()
         .id("mc-close")

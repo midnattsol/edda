@@ -167,7 +167,8 @@ impl EddaApp {
                         }
                     }
                     if sent > 0 {
-                        self.show_toast(format!("Broadcast enviado a {sent} panel(es)"), cx);
+                        let s = crate::i18n::strings(self.language());
+                        self.show_toast(format!("{} {sent} {}", s.mc_toast_broadcast_sent, s.mc_pane_unit), cx);
                     }
                     return true;
                 }
@@ -462,7 +463,8 @@ impl EddaApp {
                             self.approve_pane_proposal(card.pane_id, cx);
                         } else if let Some(session) = self.panes.get(&card.pane_id) {
                             session.write_input(b"y\r");
-                            self.show_toast(format!("Enviado 'y ↵' a {}", card.title), cx);
+                            let s = crate::i18n::strings(self.language());
+                            self.show_toast(format!("{} {}", s.mc_toast_sent_y, card.title), cx);
                         }
                     }
                     return true;
@@ -480,7 +482,8 @@ impl EddaApp {
                         && let Some(session) = self.panes.get(&card.pane_id)
                     {
                         session.write_input(b"\x03");
-                        self.show_toast(format!("^C enviado a {}", card.title), cx);
+                        let s = crate::i18n::strings(self.language());
+                        self.show_toast(format!("{} {}", s.mc_toast_ctrlc_sent, card.title), cx);
                     }
                     return true;
                 }

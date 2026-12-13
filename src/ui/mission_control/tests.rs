@@ -1,10 +1,15 @@
 //! Unit tests for Mission Control state, layout math, and preview helpers.
 
+use std::io::sink;
 use std::path::Path;
 
+use crate::i18n::{Language, strings};
 use crate::pane::PaneId;
-use crate::pty::{PaneLiveStatus, TermLine};
+use crate::pty::{PaneLiveStatus, ProgressStatus, PtySession, TermCursorShape, TermLine, TermSnapshot};
+use crate::theme::THEMES;
 
+use super::card::card_status_pill;
+use super::card_header::progress_badge_label;
 use super::state::*;
 
     #[test]
@@ -128,10 +133,7 @@ use super::state::*;
                 spans: vec![crate::pty::TermSpan {
                     text: "hello".to_owned(),
                     fg: crate::theme::TermColor::DefaultFg,
-                    bg: None,
-                    bold: false,
-                    italic: false,
-                    underline: false,
+                    ..Default::default()
                 }],
             },
             TermLine { spans: Vec::new() },
@@ -139,4 +141,150 @@ use super::state::*;
         let (preview, cursor) = extract_preview_lines_with_cursor(&lines, Some((1, 4)), 10);
         assert_eq!(preview.len(), 2);
         assert_eq!(cursor, Some((1, 4)));
+    }
+
+    fn spawn_test_virtual() -> PtySession {
+        let (tx, _rx) = async_channel::unbounded();
+        PtySession::spawn_virtual("test".to_owned(), 80, 10, 8, 16, 100, Box::new(sink()), tx)
+    }
+
+    fn dummy_snapshot(progress: Option<ProgressStatus>, exited: bool) -> TermSnapshot {
+        TermSnapshot {
+            title: String::new(),
+            cursor_col: 0,
+            cursor_row: 0,
+            cursor_visible: true,
+            cursor_shape: TermCursorShape::Block,
+            cursor_blinking: false,
+            display_offset: 0,
+            history_size: 0,
+            viewport_top_abs: 0,
+            exited,
+            progress,
+            osc7: None,
+            lines: Vec::new(),
+            images: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn card_progress_propagates_from_pty_session_and_snapshot() {
+        let session = spawn_test_virtual();
+        assert_eq!(resolve_card_progress(Some(&session), None), None);
+
+        session.feed_output(b"\x1b]9;4;1;42\x07");
+        assert_eq!(
+            resolve_card_progress(Some(&session), None),
+            Some(ProgressStatus::Set(42))
+        );
+
+        session.feed_output(b"\x1b]9;4;4;65\x07");
+        assert_eq!(
+            resolve_card_progress(Some(&session), None),
+            Some(ProgressStatus::Pause(65))
+        );
+
+        session.feed_output(b"\x1b]9;4;2;88\x07");
+        assert_eq!(
+            resolve_card_progress(Some(&session), None),
+            Some(ProgressStatus::Error(88))
+        );
+
+        session.feed_output(b"\x1b]9;4;3\x07");
+        assert_eq!(
+            resolve_card_progress(Some(&session), None),
+            Some(ProgressStatus::Indeterminate)
+        );
+
+        session.feed_output(b"\x1b]9;4;0\x07");
+        assert_eq!(resolve_card_progress(Some(&session), None), None);
+
+        let snap = dummy_snapshot(Some(ProgressStatus::Set(70)), false);
+        assert_eq!(
+            resolve_card_progress(None, Some(&snap)),
+            Some(ProgressStatus::Set(70))
+        );
+        let exited_snap = dummy_snapshot(Some(ProgressStatus::Set(70)), true);
+        assert_eq!(resolve_card_progress(Some(&session), Some(&exited_snap)), None);
+    }
+
+    #[test]
+    fn progress_badge_formats_all_osc94_states() {
+        assert_eq!(progress_badge_label(ProgressStatus::Set(42)), "42%");
+        assert_eq!(progress_badge_label(ProgressStatus::Set(140)), "100%");
+        assert_eq!(progress_badge_label(ProgressStatus::Pause(60)), "⏸ 60%");
+        assert_eq!(progress_badge_label(ProgressStatus::Error(80)), "! 80%");
+        assert_eq!(progress_badge_label(ProgressStatus::Indeterminate), "···");
+    }
+
+    #[test]
+    fn shorten_display_cwd_preserves_remote_osc7_host() {
+        let session = spawn_test_virtual();
+        session.feed_output(b"\x1b]7;file://prod-web/var/log/nginx/sites/edda\x07");
+        let raw = session.display_cwd().expect("remote OSC 7 should populate display_cwd");
+        assert_eq!(raw, "prod-web:/var/log/nginx/sites/edda");
+        assert_eq!(shorten_display_cwd(&raw), "prod-web:…/sites/edda");
+
+        assert_eq!(shorten_display_cwd("prod-web:/srv/api"), "prod-web:/srv/api");
+        assert_eq!(shorten_display_cwd("C:/Users/alice"), "C:/Users/alice");
+        assert_eq!(
+            shorten_display_cwd("/var/log/nginx/sites/edda"),
+            "…/sites/edda"
+        );
+    }
+
+    #[test]
+    fn mission_control_i18n_renders_distinct_en_and_es_strings() {
+        let t = THEMES[0];
+
+        let (lbl_en, _) = card_status_pill(
+            &PaneLiveStatus::NeedsInput {
+                hint: "Esperando contraseña",
+            },
+            Language::En,
+            t,
+        )
+        .expect("needs input pill");
+        let (lbl_es, _) = card_status_pill(
+            &PaneLiveStatus::NeedsInput {
+                hint: "Esperando contraseña",
+            },
+            Language::Es,
+            t,
+        )
+        .expect("needs input pill");
+        assert_eq!(lbl_en, "Waiting for password");
+        assert_eq!(lbl_es, "Esperando contraseña");
+
+        assert_eq!(
+            card_status_pill(&PaneLiveStatus::Working { elapsed_secs: 0 }, Language::En, t)
+                .map(|(s, _)| s),
+            Some("Working".to_owned())
+        );
+        assert_eq!(
+            card_status_pill(&PaneLiveStatus::Done, Language::En, t).map(|(s, _)| s),
+            Some("Done".to_owned())
+        );
+        assert_eq!(
+            card_status_pill(&PaneLiveStatus::Failed { exit_code: 2 }, Language::En, t)
+                .map(|(s, _)| s),
+            Some("Exit 2".to_owned())
+        );
+        assert_eq!(
+            card_status_pill(&PaneLiveStatus::Failed { exit_code: 2 }, Language::Es, t)
+                .map(|(s, _)| s),
+            Some("Salida 2".to_owned())
+        );
+
+        let en = strings(Language::En);
+        let es = strings(Language::Es);
+        assert_eq!(en.mc_empty_filters, "No panes match the active filters.");
+        assert_eq!(
+            es.mc_empty_filters,
+            "No hay paneles que coincidan con los filtros activos."
+        );
+        assert_eq!(en.mc_new_btn, "+ New");
+        assert_eq!(es.mc_new_btn, "+ Nuevo");
+        assert_eq!(en.mc_card_current, "Current");
+        assert_eq!(es.mc_card_current, "Actual");
     }

@@ -332,6 +332,7 @@ impl EddaApp {
                     self.close_pane(id, window, cx);
                 } else {
                     self.write_to_active_targets(&bytes);
+                    self.reset_cursor_blink(cx);
                 }
             }
         }

@@ -1,0 +1,474 @@
+//! Optional automatic shell integration (`zsh`, `bash`, `fish`, `pwsh`) emitting OSC 133 + OSC 7.
+
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellKind {
+    Zsh,
+    Bash,
+    Fish,
+    Pwsh,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellLaunchPlan {
+    pub program: String,
+    pub args: Vec<String>,
+    pub extra_env: Vec<(String, String)>,
+}
+
+/// Detects a supported shell kind from a program path or executable name.
+pub fn detect_shell_kind(program: &str) -> Option<ShellKind> {
+    let base = Path::new(program)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    let base = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".cmd"))
+        .unwrap_or(&base);
+    match base {
+        "zsh" => Some(ShellKind::Zsh),
+        "bash" => Some(ShellKind::Bash),
+        "fish" => Some(ShellKind::Fish),
+        "pwsh" | "powershell" => Some(ShellKind::Pwsh),
+        _ => None,
+    }
+}
+
+/// Returns the minimal shell integration script for `shell` emitting `OSC 133` and `OSC 7`.
+#[cfg(test)]
+pub fn generate_script(shell: ShellKind) -> &'static str {
+    match shell {
+        ShellKind::Zsh => ZSH_SCRIPT,
+        ShellKind::Bash => BASH_SCRIPT,
+        ShellKind::Fish => FISH_SCRIPT,
+        ShellKind::Pwsh => PWSH_SCRIPT,
+    }
+}
+
+/// Prepares shell launch arguments and environment overrides for optional automatic shell
+/// integration. When `enabled` is `false` or the shell is unsupported, returns `program` untouched.
+pub fn prepare_shell_launch(
+    program: &str,
+    enabled: bool,
+    cache_base: Option<&Path>,
+) -> ShellLaunchPlan {
+    let untouched = || ShellLaunchPlan {
+        program: program.to_owned(),
+        args: Vec::new(),
+        extra_env: Vec::new(),
+    };
+
+    if !enabled {
+        return untouched();
+    }
+    let Some(kind) = detect_shell_kind(program) else {
+        return untouched();
+    };
+    let Some(base) = cache_base else {
+        return untouched();
+    };
+
+    let root = base.join("shell-integration");
+    match kind {
+        ShellKind::Zsh => prepare_zsh(program, &root).unwrap_or_else(untouched),
+        ShellKind::Bash => prepare_bash(program, &root).unwrap_or_else(untouched),
+        ShellKind::Fish => prepare_fish(program, &root).unwrap_or_else(untouched),
+        ShellKind::Pwsh => prepare_pwsh(program, &root).unwrap_or_else(untouched),
+    }
+}
+
+fn prepare_zsh(program: &str, root: &Path) -> Option<ShellLaunchPlan> {
+    let dir = root.join("zsh");
+    std::fs::create_dir_all(&dir).ok()?;
+    let edda_zsh = dir.join("edda.zsh");
+    std::fs::write(&edda_zsh, ZSH_SCRIPT).ok()?;
+
+    let zshenv = concat!(
+        "if [[ -n \"$EDDA_ORIG_ZDOTDIR\" ]]; then\n",
+        "  [[ -f \"$EDDA_ORIG_ZDOTDIR/.zshenv\" ]] && source \"$EDDA_ORIG_ZDOTDIR/.zshenv\"\n",
+        "elif [[ -f \"$HOME/.zshenv\" ]]; then\n",
+        "  source \"$HOME/.zshenv\"\n",
+        "fi\n",
+    );
+    std::fs::write(dir.join(".zshenv"), zshenv).ok()?;
+
+    let zshrc = format!(
+        "if [[ -n \"$EDDA_ORIG_ZDOTDIR\" ]]; then\n\
+           export ZDOTDIR=\"$EDDA_ORIG_ZDOTDIR\"\n\
+           [[ -f \"$ZDOTDIR/.zshrc\" ]] && source \"$ZDOTDIR/.zshrc\"\n\
+         else\n\
+           unset ZDOTDIR\n\
+           [[ -f \"$HOME/.zshrc\" ]] && source \"$HOME/.zshrc\"\n\
+         fi\n\
+         [[ -f '{}' ]] && source '{}'\n",
+        escape_single_quotes(&edda_zsh),
+        escape_single_quotes(&edda_zsh),
+    );
+    std::fs::write(dir.join(".zshrc"), zshrc).ok()?;
+
+    let mut extra_env = vec![("ZDOTDIR".to_owned(), dir.to_string_lossy().into_owned())];
+    if let Ok(orig) = std::env::var("ZDOTDIR")
+        && !orig.is_empty()
+    {
+        extra_env.push(("EDDA_ORIG_ZDOTDIR".to_owned(), orig));
+    }
+
+    Some(ShellLaunchPlan {
+        program: program.to_owned(),
+        args: Vec::new(),
+        extra_env,
+    })
+}
+
+fn prepare_bash(program: &str, root: &Path) -> Option<ShellLaunchPlan> {
+    let dir = root.join("bash");
+    std::fs::create_dir_all(&dir).ok()?;
+    let edda_bash = dir.join("edda.bash");
+    std::fs::write(&edda_bash, BASH_SCRIPT).ok()?;
+
+    let rcfile = dir.join("edda-bashrc");
+    let rc_content = format!(
+        "[ -r /etc/bash.bashrc ] && . /etc/bash.bashrc\n\
+         [ -r ~/.bashrc ] && . ~/.bashrc\n\
+         . '{}'\n",
+        escape_single_quotes(&edda_bash),
+    );
+    std::fs::write(&rcfile, rc_content).ok()?;
+
+    Some(ShellLaunchPlan {
+        program: program.to_owned(),
+        args: vec![
+            "--rcfile".to_owned(),
+            rcfile.to_string_lossy().into_owned(),
+        ],
+        extra_env: Vec::new(),
+    })
+}
+
+fn prepare_fish(program: &str, root: &Path) -> Option<ShellLaunchPlan> {
+    let dir = root.join("fish");
+    std::fs::create_dir_all(&dir).ok()?;
+    let edda_fish = dir.join("edda.fish");
+    std::fs::write(&edda_fish, FISH_SCRIPT).ok()?;
+
+    Some(ShellLaunchPlan {
+        program: program.to_owned(),
+        args: vec![
+            "-C".to_owned(),
+            format!("source '{}'", escape_single_quotes(&edda_fish)),
+        ],
+        extra_env: Vec::new(),
+    })
+}
+
+fn prepare_pwsh(program: &str, root: &Path) -> Option<ShellLaunchPlan> {
+    let dir = root.join("pwsh");
+    std::fs::create_dir_all(&dir).ok()?;
+    let edda_ps1 = dir.join("edda.ps1");
+    std::fs::write(&edda_ps1, PWSH_SCRIPT).ok()?;
+
+    let escaped = edda_ps1.to_string_lossy().replace('\'', "''");
+    Some(ShellLaunchPlan {
+        program: program.to_owned(),
+        args: vec![
+            "-NoExit".to_owned(),
+            "-Command".to_owned(),
+            format!(". '{escaped}'"),
+        ],
+        extra_env: Vec::new(),
+    })
+}
+
+fn escape_single_quotes(path: &Path) -> String {
+    path.to_string_lossy().replace('\'', "'\\''")
+}
+
+const ZSH_SCRIPT: &str = r#"[[ -n "$EDDA_SHELL_INTEGRATION_LOADED" ]] && return
+EDDA_SHELL_INTEGRATION_LOADED=1
+autoload -Uz add-zsh-hook
+__edda_osc7() {
+  emulate -L zsh
+  local LC_ALL=C str="$PWD" out="" i ch hex
+  for (( i = 1; i <= ${#str}; i++ )); do
+    ch="$str[i]"
+    case "$ch" in
+      [a-zA-Z0-9._~/-]) out+="$ch" ;;
+      *) printf -v hex '%%%02X' "'$ch"; out+="$hex" ;;
+    esac
+  done
+  printf '\033]7;file://%s%s\007' "${HOST:-localhost}" "$out"
+}
+__edda_precmd() {
+  local code=$?
+  if [[ -n "$__edda_cmd_running" ]]; then
+    unset __edda_cmd_running
+    printf '\033]133;D;%s\007' "$code"
+  fi
+  __edda_osc7
+  printf '\033]133;A\007'
+}
+__edda_preexec() {
+  __edda_cmd_running=1
+  printf '\033]133;C\007'
+}
+add-zsh-hook precmd __edda_precmd
+add-zsh-hook preexec __edda_preexec
+PS1="${PS1}%{"$'\033]133;B\007'"%}"
+"#;
+
+const BASH_SCRIPT: &str = r#"[[ -n "$EDDA_SHELL_INTEGRATION_LOADED" ]] && return
+EDDA_SHELL_INTEGRATION_LOADED=1
+__edda_osc7() {
+  local LC_ALL=C str="$PWD" out="" i ch hex
+  for (( i = 0; i < ${#str}; i++ )); do
+    ch="${str:i:1}"
+    case "$ch" in
+      [a-zA-Z0-9._~/-]) out+="$ch" ;;
+      *) printf -v hex '%%%02X' "'$ch"; out+="$hex" ;;
+    esac
+  done
+  printf '\033]7;file://%s%s\007' "${HOSTNAME:-localhost}" "$out"
+}
+__edda_capture_status() {
+  __edda_last_status=$?
+}
+__edda_prompt_cmd() {
+  local code="${__edda_last_status:-$?}"
+  if [[ -n "$__edda_cmd_running" ]]; then
+    unset __edda_cmd_running
+    printf '\033]133;D;%s\007' "$code"
+  fi
+  __edda_osc7
+  printf '\033]133;A\007'
+  __edda_in_prompt=1
+}
+__edda_preexec() {
+  if [[ -n "$__edda_in_prompt" ]]; then
+    if [[ "$BASH_COMMAND" == "__edda_capture_status"* || "$BASH_COMMAND" == "__edda_prompt_cmd"* ]]; then
+      unset __edda_in_prompt
+      return
+    fi
+    unset __edda_in_prompt
+    __edda_cmd_running=1
+    printf '\033]133;C\007'
+  fi
+}
+trap '__edda_preexec' DEBUG
+if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
+  PROMPT_COMMAND=(__edda_capture_status "${PROMPT_COMMAND[@]}" __edda_prompt_cmd)
+elif [[ -n "$PROMPT_COMMAND" ]]; then
+  __edda_orig_prompt_cmd="$PROMPT_COMMAND"
+  PROMPT_COMMAND='__edda_capture_status; eval "$__edda_orig_prompt_cmd"; __edda_prompt_cmd'
+else
+  PROMPT_COMMAND='__edda_capture_status; __edda_prompt_cmd'
+fi
+PS1="${PS1}\[\033]133;B\007\]"
+"#;
+
+const FISH_SCRIPT: &str = r#"if not set -q EDDA_SHELL_INTEGRATION_LOADED
+    set -g EDDA_SHELL_INTEGRATION_LOADED 1
+    function __edda_osc7
+        set -l encoded (string replace -ai '%2f' '/' -- (string escape --style=url -- "$PWD"))
+        printf '\033]7;file://%s%s\007' (hostname) "$encoded"
+    end
+    function __edda_fish_prompt --on-event fish_prompt
+        set -l code $status
+        if set -q __edda_cmd_running
+            set -e __edda_cmd_running
+            printf '\033]133;D;%s\007' $code
+        end
+        __edda_osc7
+        printf '\033]133;A\007'
+        printf '\033]133;B\007'
+    end
+    function __edda_fish_preexec --on-event fish_preexec
+        set -g __edda_cmd_running 1
+        printf '\033]133;C\007'
+    end
+end
+"#;
+
+const PWSH_SCRIPT: &str = r#"if (-not $global:EDDA_SHELL_INTEGRATION_LOADED) {
+    $global:EDDA_SHELL_INTEGRATION_LOADED = $true
+    if (-not (Test-Path Variable:Global:__eddaOrigPrompt)) {
+        $global:__eddaOrigPrompt = $function:prompt
+    }
+    if (Get-Command PSConsoleHostReadLine -ErrorAction SilentlyContinue) {
+        if (-not (Test-Path Variable:Global:__eddaOrigReadLine)) {
+            $global:__eddaOrigReadLine = $function:PSConsoleHostReadLine
+            function global:PSConsoleHostReadLine {
+                $line = & $global:__eddaOrigReadLine
+                $esc = [char]27
+                $bel = [char]7
+                $global:__eddaCmdRunning = $true
+                [Console]::Write("$esc]133;C$bel")
+                return $line
+            }
+        }
+    }
+    function global:prompt {
+        $code = $LASTEXITCODE
+        $esc = [char]27
+        $bel = [char]7
+        if ($global:__eddaCmdRunning) {
+            $global:__eddaCmdRunning = $false
+            [Console]::Write("$esc]133;D;$code$bel")
+        }
+        $cwdPath = ($ExecutionContext.SessionState.Path.CurrentFileSystemLocation.Path -replace '\\', '/')
+        if ($cwdPath -match '^[A-Za-z]:') { $cwdPath = "/$cwdPath" }
+        $encodedPath = ($cwdPath.Split('/') | ForEach-Object {
+            if ($_ -match '^[A-Za-z]:$') { $_ } else { [System.Uri]::EscapeDataString($_) }
+        }) -join '/'
+        $hostName = if ($env:COMPUTERNAME) { $env:COMPUTERNAME } else { [System.Net.Dns]::GetHostName() }
+        [Console]::Write("$esc]7;file://$hostName$encodedPath$bel")
+        [Console]::Write("$esc]133;A$bel")
+        $out = & $global:__eddaOrigPrompt
+        return "$out$esc]133;B$bel"
+    }
+}
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_shells_and_generates_osc_scripts() {
+        assert_eq!(detect_shell_kind("/bin/zsh"), Some(ShellKind::Zsh));
+        assert_eq!(detect_shell_kind("/usr/bin/bash"), Some(ShellKind::Bash));
+        assert_eq!(detect_shell_kind("/opt/homebrew/bin/fish"), Some(ShellKind::Fish));
+        assert_eq!(detect_shell_kind("pwsh.exe"), Some(ShellKind::Pwsh));
+        assert_eq!(detect_shell_kind("powershell.exe"), Some(ShellKind::Pwsh));
+        assert_eq!(detect_shell_kind("cmd.exe"), None);
+
+        for kind in [ShellKind::Zsh, ShellKind::Bash, ShellKind::Fish, ShellKind::Pwsh] {
+            let script = generate_script(kind);
+            assert!(script.contains("EDDA_SHELL_INTEGRATION_LOADED"));
+            assert!(!script.contains("export EDDA_SHELL_INTEGRATION_LOADED"));
+            assert!(!script.contains("set -gx EDDA_SHELL_INTEGRATION_LOADED"));
+            assert!(!script.contains("$env:EDDA_SHELL_INTEGRATION_LOADED"));
+            assert!(script.contains("133;A"));
+            assert!(script.contains("133;B"));
+            assert!(script.contains("133;C"));
+            assert!(script.contains("133;D"));
+            assert!(script.contains("7;file://"));
+        }
+
+        // Regression: zsh must use ANSI-C quoting for ESC/BEL in PS1, not literal \033.
+        let zsh = generate_script(ShellKind::Zsh);
+        assert!(zsh.contains(r#"$'\033]133;B\007'"#));
+        assert!(!zsh.contains(r#"%{\033]133;B\007%}"#));
+
+        // Regression: fish must guard with `if not set -q` and never `exit 0`.
+        let fish = generate_script(ShellKind::Fish);
+        assert!(fish.contains("if not set -q EDDA_SHELL_INTEGRATION_LOADED"));
+        assert!(!fish.contains("exit 0"));
+
+        // Regression: bash must capture exit status before user PROMPT_COMMAND and run __edda_prompt_cmd last.
+        let bash = generate_script(ShellKind::Bash);
+        assert!(bash.contains("__edda_capture_status"));
+        assert!(bash.contains("__edda_orig_prompt_cmd"));
+        assert!(bash.contains(r#"__edda_capture_status; eval "$__edda_orig_prompt_cmd"; __edda_prompt_cmd"#));
+        assert!(generate_script(ShellKind::Pwsh).contains("EscapeDataString"));
+    }
+
+    #[test]
+    fn bash_and_zsh_scripts_pass_syntax_and_osc7_encoding() {
+        let tmp = std::env::temp_dir().join(format!("edda-si-syntax-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let special_dir = tmp.join("a b%#?dir");
+        std::fs::create_dir_all(&special_dir).unwrap();
+
+        if std::process::Command::new("bash").arg("--version").output().is_ok() {
+            let bash_file = tmp.join("edda.bash");
+            std::fs::write(&bash_file, generate_script(ShellKind::Bash)).unwrap();
+            let syntax = std::process::Command::new("bash")
+                .arg("-n")
+                .arg(&bash_file)
+                .status()
+                .unwrap();
+            assert!(syntax.success());
+
+            let out = std::process::Command::new("bash")
+                .arg("-c")
+                .arg(format!(
+                    "PROMPT_COMMAND='true'; source '{}'; cd '{}'; __edda_osc7; echo \"|ENV=$(printenv EDDA_SHELL_INTEGRATION_LOADED || true)|\"",
+                    bash_file.display(),
+                    special_dir.display()
+                ))
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(stdout.contains("a%20b%25%23%3Fdir"), "bash stdout: {stdout}");
+            assert!(stdout.contains("|ENV=|"), "guard must not be exported: {stdout}");
+        }
+
+        if std::process::Command::new("zsh").arg("--version").output().is_ok() {
+            let zsh_file = tmp.join("edda.zsh");
+            std::fs::write(&zsh_file, generate_script(ShellKind::Zsh)).unwrap();
+            let syntax = std::process::Command::new("zsh")
+                .arg("-n")
+                .arg(&zsh_file)
+                .status()
+                .unwrap();
+            assert!(syntax.success());
+
+            let out = std::process::Command::new("zsh")
+                .arg("-c")
+                .arg(format!(
+                    "PS1='> '; source '{}'; cd '{}'; __edda_osc7; print -r -- \"|$PS1|ENV=$(printenv EDDA_SHELL_INTEGRATION_LOADED || true)|\"",
+                    zsh_file.display(),
+                    special_dir.display()
+                ))
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(stdout.contains("a%20b%25%23%3Fdir"), "zsh stdout: {stdout}");
+            assert!(stdout.contains("\x1b]133;B\x07"), "zsh PS1 must contain real ESC/BEL: {stdout}");
+            assert!(!stdout.contains(r"\033]133;B"), "zsh PS1 must not contain literal \\033");
+            assert!(stdout.contains("|ENV=|"), "guard must not be exported: {stdout}");
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn disabled_shell_integration_makes_zero_modifications() {
+        let tmp = std::env::temp_dir().join(format!("edda-si-off-{}", std::process::id()));
+        let plan = prepare_shell_launch("/bin/zsh", false, Some(&tmp));
+        assert_eq!(plan.program, "/bin/zsh");
+        assert!(plan.args.is_empty());
+        assert!(plan.extra_env.is_empty());
+        assert!(!tmp.exists());
+    }
+
+    #[test]
+    fn enabled_shell_integration_creates_scripts_for_all_shells() {
+        let tmp = std::env::temp_dir().join(format!("edda-si-on-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let zsh = prepare_shell_launch("/bin/zsh", true, Some(&tmp));
+        assert!(zsh.extra_env.iter().any(|(k, _)| k == "ZDOTDIR"));
+        assert!(tmp.join("shell-integration/zsh/.zshrc").is_file());
+        assert!(tmp.join("shell-integration/zsh/edda.zsh").is_file());
+
+        let bash = prepare_shell_launch("/bin/bash", true, Some(&tmp));
+        assert_eq!(bash.args.first().map(String::as_str), Some("--rcfile"));
+        assert!(tmp.join("shell-integration/bash/edda-bashrc").is_file());
+
+        let fish = prepare_shell_launch("fish", true, Some(&tmp));
+        assert_eq!(fish.args.first().map(String::as_str), Some("-C"));
+        assert!(tmp.join("shell-integration/fish/edda.fish").is_file());
+
+        let pwsh = prepare_shell_launch("pwsh.exe", true, Some(&tmp));
+        assert_eq!(pwsh.args.first().map(String::as_str), Some("-NoExit"));
+        assert!(tmp.join("shell-integration/pwsh/edda.ps1").is_file());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

@@ -44,6 +44,8 @@ pub fn render_mission_control(
     cx: &mut Context<EddaApp>,
 ) -> impl IntoElement {
     let (cards, counts) = collect_mission_cards_with_counts(app, state, t);
+    let lang = app.language();
+    let s = crate::i18n::strings(lang);
     let total = cards.len();
     let cols = adaptive_grid_cols(total, state.density);
     let vis_rows = state.density.visible_rows();
@@ -106,7 +108,7 @@ pub fn render_mission_control(
                 .justify_center()
                 .text_size(px(13.5))
                 .text_color(t.muted_hsla())
-                .child("No hay paneles que coincidan con los filtros activos."),
+                .child(s.mc_empty_filters),
         );
     } else {
         let start_idx = state.scroll_row * cols;
@@ -146,6 +148,7 @@ pub fn render_mission_control(
                     &state.reply_input,
                     mono_font.clone(),
                     terminal_bg,
+                    lang,
                     t,
                     cx,
                 ));
@@ -156,6 +159,7 @@ pub fn render_mission_control(
                     row_el = row_el.child(render_new_pane_ghost_card(
                         group_for_new,
                         mono_font.clone(),
+                        lang,
                         t,
                         cx,
                     ));
@@ -175,6 +179,7 @@ pub fn render_mission_control(
         vis_rows,
         is_live_any,
         mono_font.clone(),
+        lang,
         t,
         cx,
     );

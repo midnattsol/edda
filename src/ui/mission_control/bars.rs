@@ -19,11 +19,12 @@ pub(super) fn render_secondary_bars(
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> (Option<Div>, Option<Div>) {
+    let s = crate::i18n::strings(app.language());
     let group_bar = if !app.tab_groups.is_empty() {
         let mut bar = div().flex_shrink_0().flex().items_center().gap(px(6.0));
         bar = bar.child(filter_pill(
             "mc-gf-all",
-            "Todos los grupos".to_owned(),
+            s.mc_all_groups.to_owned(),
             None,
             t.fg_hsla(),
             state.group_filter.is_none(),
@@ -40,7 +41,7 @@ pub(super) fn render_secondary_bars(
             let gid = group.id;
             let gcol = tab_group_color(group.color_idx, t);
             let label = if group.name.is_empty() {
-                "Grupo".to_owned()
+                s.mc_group_default.to_owned()
             } else {
                 group.name.clone()
             };
@@ -100,11 +101,14 @@ pub(super) fn render_secondary_bars(
                         .text_size(px(10.5))
                         .font_weight(FontWeight::BOLD)
                         .text_color(t.accent_hsla())
-                        .child(SharedString::from(format!("BROADCAST → {total} paneles"))),
+                        .child(SharedString::from(format!(
+                            "BROADCAST → {total} {}",
+                            if total == 1 { s.mc_pane_sg } else { s.mc_pane_pl }
+                        ))),
                 )
                 .child(div().flex_1().text_size(px(12.0)).child(
                     state.broadcast_input.render_styled(
-                        Some("Escribe un comando y pulsa Enter para enviarlo a todos los paneles visibles..."),
+                        Some(s.mc_broadcast_placeholder),
                         false,
                         t,
                     ),

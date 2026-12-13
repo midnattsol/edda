@@ -6,6 +6,7 @@ use gpui::{
 };
 
 use crate::app::{BroadcastMode, EddaApp, group_color};
+use crate::i18n::strings;
 use crate::pane::{PaneId, SplitAxis};
 use crate::theme::Theme;
 use crate::ui::format_shortcut;
@@ -31,12 +32,13 @@ pub(super) fn populate_pane_menu(
             let is_zoomed = app.tabs.get(app.active_tab).is_some_and(|tb| tb.zoomed);
             let current_group = app.pane_groups.get(&pane_id).copied();
             let kb = &app.config.keybindings;
+            let s = strings(app.language());
 
             // 1. Clipboard
             popup = popup
                 .child(item!(cx, mono_font, t;
                     "ctx-copy",
-                    "Copiar",
+                    s.ctx_copy,
                     format_shortcut(&kb.copy),
                     has_sel,
                     false,
@@ -47,7 +49,7 @@ pub(super) fn populate_pane_menu(
                 ))
                 .child(item!(cx, mono_font, t;
                     "ctx-paste",
-                    "Pegar",
+                    s.ctx_paste,
                     format_shortcut(&kb.paste),
                     true,
                     false,
@@ -58,7 +60,7 @@ pub(super) fn populate_pane_menu(
                 ))
                 .child(item!(cx, mono_font, t;
                     "ctx-paste-redacted",
-                    "Pegar redactado",
+                    s.ctx_paste_redacted,
                     format_shortcut(&kb.paste_redacted),
                     true,
                     false,
@@ -69,7 +71,7 @@ pub(super) fn populate_pane_menu(
                 ))
                 .child(item!(cx, mono_font, t;
                     "ctx-copy-llm",
-                    "Copiar para LLM",
+                    s.ctx_copy_llm,
                     format_shortcut(&kb.copy_for_llm),
                     true,
                     false,
@@ -82,7 +84,7 @@ pub(super) fn populate_pane_menu(
                 // 2. Output / Inspection
                 .child(item!(cx, mono_font, t;
                     "ctx-search",
-                    "Buscar en scrollback",
+                    s.ctx_search_scrollback,
                     format_shortcut(&kb.search),
                     true,
                     false,
@@ -93,7 +95,7 @@ pub(super) fn populate_pane_menu(
                 ))
                 .child(item!(cx, mono_font, t;
                     "ctx-live-filter",
-                    "Filtrar salida en vivo",
+                    s.ctx_live_filter,
                     format_shortcut(&kb.live_filter),
                     true,
                     false,
@@ -105,9 +107,9 @@ pub(super) fn populate_pane_menu(
                 .child(item!(cx, mono_font, t;
                     "ctx-pane-diff",
                     if app.pane_diff_baselines.contains_key(&pane_id) {
-                        "Comparar con referencia"
+                        s.ctx_diff_compare
                     } else {
-                        "Diff Antes / Después"
+                        s.diff_before_after
                     },
                     format_shortcut(&kb.toggle_diff),
                     true,
@@ -119,7 +121,7 @@ pub(super) fn populate_pane_menu(
                 ))
                 .child(item!(cx, mono_font, t;
                     "ctx-clear",
-                    "Limpiar terminal",
+                    s.ctx_clear_terminal,
                     String::new(),
                     true,
                     false,
@@ -132,7 +134,7 @@ pub(super) fn populate_pane_menu(
                 // 3. Layout (splits & tabs)
                 .child(item!(cx, mono_font, t;
                     "ctx-split-h",
-                    "Dividir a la derecha",
+                    s.ctx_split_right,
                     format_shortcut(&kb.split_right),
                     true,
                     false,
@@ -143,7 +145,7 @@ pub(super) fn populate_pane_menu(
                 ))
                 .child(item!(cx, mono_font, t;
                     "ctx-split-v",
-                    "Dividir abajo",
+                    s.ctx_split_down,
                     format_shortcut(&kb.split_down),
                     true,
                     false,
@@ -155,9 +157,9 @@ pub(super) fn populate_pane_menu(
                 .child(item!(cx, mono_font, t;
                     "ctx-zoom",
                     if is_zoomed {
-                        "Restaurar splits"
+                        s.ctx_zoom_restore
                     } else {
-                        "Zoom de panel"
+                        s.ctx_zoom_pane
                     },
                     format_shortcut(&kb.toggle_zoom),
                     true,
@@ -169,7 +171,7 @@ pub(super) fn populate_pane_menu(
                 ))
                 .child(item!(cx, mono_font, t;
                     "ctx-new-tab",
-                    "Nueva pestaña",
+                    s.ctx_new_tab,
                     format_shortcut(&kb.new_tab),
                     true,
                     false,
@@ -183,11 +185,11 @@ pub(super) fn populate_pane_menu(
                 .child(item!(cx, mono_font, t;
                     "ctx-broadcast",
                     if is_broadcast {
-                        "Desactivar Broadcast"
+                        s.ctx_broadcast_disable
                     } else if current_group.is_some() {
-                        "Broadcast al grupo"
+                        s.ctx_broadcast_group
                     } else {
-                        "Broadcast a splits"
+                        s.ctx_broadcast_splits
                     },
                     format_shortcut(&kb.toggle_broadcast),
                     true,
@@ -210,7 +212,7 @@ pub(super) fn populate_pane_menu(
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(t.muted_hsla())
-                                .child("Grupo Broadcast"),
+                                .child(s.ctx_broadcast_label),
                         );
 
                     let mut pills = div().flex().items_center().gap(px(4.0));
@@ -294,7 +296,7 @@ pub(super) fn populate_pane_menu(
                 if grant_scope != tieline::CapabilityScope::None {
                     popup = popup.child(item!(cx, mono_font, t;
                         "ctx-share-revoke",
-                        "Revocar acceso a agentes (AI)",
+                        s.ctx_share_revoke,
                         String::new(),
                         true,
                         false,
@@ -307,7 +309,7 @@ pub(super) fn populate_pane_menu(
                     popup = popup
                         .child(item!(cx, mono_font, t;
                             "ctx-share-ro",
-                            "Compartir · Solo lectura (15m)",
+                            s.ctx_share_ro,
                             String::new(),
                             true,
                             false,
@@ -323,7 +325,7 @@ pub(super) fn populate_pane_menu(
                         ))
                         .child(item!(cx, mono_font, t;
                             "ctx-share-rw",
-                            "Compartir · Lectura y escritura",
+                            s.ctx_share_rw,
                             String::new(),
                             true,
                             false,
@@ -343,7 +345,7 @@ pub(super) fn populate_pane_menu(
             // 5. Destructive action at bottom
             popup = popup.child(menu_sep(t)).child(item!(cx, mono_font, t;
                 "ctx-close",
-                "Cerrar panel",
+                s.ctx_close_pane,
                 format_shortcut(&kb.close_pane),
                 true,
                 true,

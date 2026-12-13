@@ -6,6 +6,7 @@ use gpui::{
 };
 
 use crate::app::{EddaApp, PaneProposal};
+use crate::i18n::{current_language, strings};
 use crate::pane::PaneId;
 use crate::theme::Theme;
 use crate::ui::ds::{ButtonTone, action_button, radius, shadow, space, text};
@@ -17,11 +18,12 @@ pub fn render_proposal_bar(
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> impl IntoElement {
+    let s = strings(current_language());
     let amber = t.warning_hsla();
-    let who = proposal.agent_name.as_deref().unwrap_or("agente");
+    let who = proposal.agent_name.as_deref().unwrap_or(s.agent_fallback);
     let header_label = match proposal.reason.as_deref().filter(|r| !r.trim().is_empty()) {
-        Some(reason) => format!("⚡ Propuesta ({who}) · {reason}"),
-        None => format!("⚡ Propuesta ({who})"),
+        Some(reason) => format!("⚡ {} ({who}) · {reason}", s.proposal_prefix),
+        None => format!("⚡ {} ({who})", s.proposal_prefix),
     };
 
     div()
@@ -80,7 +82,7 @@ pub fn render_proposal_bar(
                 .items_center()
                 .gap(space::md())
                 .child(
-                    action_button("edda-proposal-approve", "Ejecutar ↵", ButtonTone::Success, t)
+                    action_button("edda-proposal-approve", s.proposal_run_btn, ButtonTone::Success, t)
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, window, cx| {
@@ -91,7 +93,7 @@ pub fn render_proposal_bar(
                         ),
                 )
                 .child(
-                    action_button("edda-proposal-reject", "Descartar", ButtonTone::Danger, t)
+                    action_button("edda-proposal-reject", s.proposal_discard_btn, ButtonTone::Danger, t)
                         .px(px(10.0))
                         .on_mouse_down(
                             MouseButton::Left,

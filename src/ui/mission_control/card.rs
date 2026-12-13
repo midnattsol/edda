@@ -1,18 +1,80 @@
 //! Mission Control individual pane card shell and live terminal preview body.
 
 use gpui::{
-    BoxShadow, Context, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, Styled, div, hsla, point, px,
+    BoxShadow, Context, Div, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    SharedString, Styled, div, hsla, point, px, relative,
 };
 
 use crate::app::EddaApp;
-use crate::pty::PaneLiveStatus;
+use crate::i18n::{Language, strings, translate_input_hint};
+use crate::pty::{PaneLiveStatus, ProgressStatus};
 use crate::theme::Theme;
 use crate::ui::text_input::TextInput;
 
 use super::card_footer::{render_card_footer, render_preview_line};
 use super::card_header::render_card_header;
 use super::state::{GridDensity, MissionCard, MissionCardMenu};
+
+pub(super) fn card_status_pill(
+    status: &PaneLiveStatus,
+    lang: Language,
+    t: Theme,
+) -> Option<(String, Hsla)> {
+    let s = strings(lang);
+    match status {
+        PaneLiveStatus::Working { elapsed_secs } => {
+            let lbl = if *elapsed_secs > 0 {
+                format!("{elapsed_secs}s")
+            } else {
+                s.mc_status_working.to_owned()
+            };
+            Some((lbl, t.success_hsla()))
+        }
+        PaneLiveStatus::NeedsInput { hint } => {
+            Some((translate_input_hint(hint, lang).to_owned(), t.warning_hsla()))
+        }
+        PaneLiveStatus::Failed { exit_code } => {
+            Some((format!("{} {exit_code}", s.mc_exit_prefix), t.error_hsla()))
+        }
+        PaneLiveStatus::Done => Some((s.mc_status_done.to_owned(), t.accent_hsla())),
+        PaneLiveStatus::Idle => None,
+    }
+}
+
+fn render_card_top_bar(progress: Option<ProgressStatus>, fallback_col: Hsla, t: Theme) -> Div {
+    let Some(prog) = progress else {
+        return div().flex_shrink_0().w_full().h(px(2.5)).bg(fallback_col);
+    };
+    let color = match prog {
+        ProgressStatus::Error(_) => t.danger_hsla(),
+        ProgressStatus::Pause(_) => t.warning_hsla(),
+        ProgressStatus::Set(_) | ProgressStatus::Indeterminate => t.accent_hsla(),
+    };
+    let mut bar = div()
+        .relative()
+        .flex_shrink_0()
+        .w_full()
+        .h(px(2.5))
+        .bg(color.opacity(0.22));
+    match prog {
+        ProgressStatus::Set(pct) | ProgressStatus::Error(pct) | ProgressStatus::Pause(pct) => {
+            let ratio = f32::from(pct.min(100)) / 100.0;
+            bar = bar.child(div().h_full().w(relative(ratio)).bg(color));
+        }
+        ProgressStatus::Indeterminate => {
+            bar = bar.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(relative(0.3))
+                    .w(relative(0.4))
+                    .bg(color),
+            );
+        }
+    }
+    bar
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_pane_card(
@@ -27,9 +89,11 @@ pub(super) fn render_pane_card(
     reply_input: &TextInput,
     mono_font: SharedString,
     terminal_bg: Hsla,
+    lang: Language,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> impl IntoElement {
+    let s = strings(lang);
     let card_num = global_idx + 1;
     let green = t.success_hsla();
     let amber = t.warning_hsla();
@@ -40,20 +104,7 @@ pub(super) fn render_pane_card(
         card.proposal.is_some() || matches!(card.status, PaneLiveStatus::NeedsInput { .. });
     let is_failed = matches!(card.status, PaneLiveStatus::Failed { .. });
 
-    let status_pill: Option<(String, Hsla)> = match &card.status {
-        PaneLiveStatus::Working { elapsed_secs } => {
-            let lbl = if *elapsed_secs > 0 {
-                format!("{elapsed_secs}s")
-            } else {
-                "Trabajando".to_owned()
-            };
-            Some((lbl, green))
-        }
-        PaneLiveStatus::NeedsInput { hint } => Some(((*hint).to_owned(), amber)),
-        PaneLiveStatus::Failed { exit_code } => Some((format!("Exit {exit_code}"), red)),
-        PaneLiveStatus::Done => Some(("Listo".to_owned(), t.accent_hsla())),
-        PaneLiveStatus::Idle => None,
-    };
+    let status_pill = card_status_pill(&card.status, lang, t);
 
     let top_strip_col = if is_live {
         green
@@ -155,6 +206,7 @@ pub(super) fn render_pane_card(
         has_groups,
         header_tint,
         status_pill,
+        lang,
         t,
         cx,
     );
@@ -213,7 +265,7 @@ pub(super) fn render_pane_card(
             preview_box = preview_box.child(
                 div()
                     .text_color(t.muted_hsla().opacity(0.55))
-                    .child("(panel vacío)"),
+                    .child(s.mc_empty_pane),
             );
         }
     } else {
@@ -228,7 +280,7 @@ pub(super) fn render_pane_card(
     }
 
 
-    let footer = render_card_footer(card, is_replying, reply_input, terminal_bg, t, cx);
+    let footer = render_card_footer(card, is_replying, reply_input, terminal_bg, lang, t, cx);
     let mut body = div()
         .flex_1()
         .min_h(px(0.0))
@@ -284,7 +336,7 @@ pub(super) fn render_pane_card(
                 }
             }),
         )
-        .child(div().flex_shrink_0().w_full().h(px(2.5)).bg(top_strip_col))
+        .child(render_card_top_bar(card.progress, top_strip_col, t))
         .child(card_header)
         .child(body)
 }

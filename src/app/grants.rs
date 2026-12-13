@@ -81,7 +81,8 @@ impl EddaApp {
             );
             srv.notify_state_changed();
         }
-        self.show_toast(format!("Ejecutado: {}", proposal.text.trim()), cx);
+        let s = crate::i18n::strings(self.language());
+        self.show_toast(format!("{}: {}", s.grant_executed_prefix, proposal.text.trim()), cx);
     }
 
     pub fn reject_pane_proposal(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
@@ -98,7 +99,8 @@ impl EddaApp {
             );
             srv.notify_state_changed();
         }
-        self.show_toast("Propuesta descartada".to_owned(), cx);
+        let s = crate::i18n::strings(self.language());
+        self.show_toast(s.grant_proposal_rejected.to_owned(), cx);
     }
 
     pub fn set_pane_grant(
@@ -108,12 +110,13 @@ impl EddaApp {
         ttl_secs: Option<u64>,
         cx: &mut Context<Self>,
     ) {
+        let s = crate::i18n::strings(self.language());
         let key = pane_id.0.to_string();
         self.pane_owners.remove(&pane_id);
         match scope {
             tieline::CapabilityScope::None => {
                 self.pane_grants.revoke(&key);
-                self.show_toast("Panel privado (acceso revocado)".to_owned(), cx);
+                self.show_toast(s.grant_pane_private.to_owned(), cx);
             }
             tieline::CapabilityScope::ReadOnly => {
                 let grant = match ttl_secs {
@@ -122,8 +125,8 @@ impl EddaApp {
                 };
                 self.pane_grants.set(key, grant);
                 let msg = match ttl_secs {
-                    Some(secs) => format!("Panel compartido · Solo lectura ({} min)", secs / 60),
-                    None => "Panel compartido · Solo lectura".to_owned(),
+                    Some(secs) => format!("{} ({} min)", s.grant_shared_ro, secs / 60),
+                    None => s.grant_shared_ro.to_owned(),
                 };
                 self.show_toast(msg, cx);
             }
@@ -133,7 +136,7 @@ impl EddaApp {
                     None => tieline::Grant::permanent(scope),
                 };
                 self.pane_grants.set(key, grant);
-                self.show_toast("Panel compartido · Lectura y escritura".to_owned(), cx);
+                self.show_toast(s.grant_shared_rw.to_owned(), cx);
             }
         }
     }

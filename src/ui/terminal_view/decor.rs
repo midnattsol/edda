@@ -1,0 +1,173 @@
+//! Terminal canvas overlay decorations: dotted/dashed/double underlines, hover links, and cursor shapes.
+
+use gpui::{BorderStyle, Bounds, Edges, Hsla, Pixels, Point, Window, fill, outline, point, px, size};
+
+use crate::pty::{TermCursorShape, TermUnderline};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct UnderlineDecor {
+    pub start_col: usize,
+    pub end_col: usize,
+    pub kind: TermUnderline,
+    pub color: Hsla,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CursorPaintKind {
+    /// Solid inverted block (painted via cell fg/bg inversion in `lines.rs`).
+    Block,
+    /// 1.5px hollow outline block for unfocused panes.
+    HollowBlock,
+    /// 2px vertical bar on the left edge of the cell.
+    Beam,
+    /// 2px horizontal bar on the bottom edge of the cell.
+    Underline,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CursorPaintSpec {
+    pub row: usize,
+    pub col: usize,
+    pub kind: CursorPaintKind,
+}
+
+pub(super) fn resolve_cursor_paint_spec(
+    cursor_visible: bool,
+    is_focused: bool,
+    shape: TermCursorShape,
+    blink_visible: bool,
+    row: usize,
+    col: usize,
+) -> Option<CursorPaintSpec> {
+    if !cursor_visible || shape == TermCursorShape::Hidden {
+        return None;
+    }
+    if !is_focused {
+        return Some(CursorPaintSpec {
+            row,
+            col,
+            kind: CursorPaintKind::HollowBlock,
+        });
+    }
+    if !blink_visible {
+        return None;
+    }
+    let kind = match shape {
+        TermCursorShape::Block => CursorPaintKind::Block,
+        TermCursorShape::Beam => CursorPaintKind::Beam,
+        TermCursorShape::Underline => CursorPaintKind::Underline,
+        TermCursorShape::Hidden => return None,
+    };
+    Some(CursorPaintSpec { row, col, kind })
+}
+
+pub(super) fn paint_underlines(
+    row_origin: Point<Pixels>,
+    cell_w: f32,
+    line_h: f32,
+    decors: &[UnderlineDecor],
+    window: &mut Window,
+) {
+    let origin_x = f32::from(row_origin.x);
+    let y_single = row_origin.y + px((line_h - 2.0).max(0.0));
+    for decor in decors {
+        if decor.end_col <= decor.start_col {
+            continue;
+        }
+        let x_start = origin_x + decor.start_col as f32 * cell_w;
+        let x_end = origin_x + decor.end_col as f32 * cell_w;
+        match decor.kind {
+            TermUnderline::Dotted => {
+                let mut x = x_start;
+                while x < x_end {
+                    let w = (x_end - x).min(2.0);
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(x), y_single), size(px(w), px(1.5))),
+                        decor.color,
+                    ));
+                    x += 4.0;
+                }
+            }
+            TermUnderline::Dashed => {
+                let mut x = x_start;
+                while x < x_end {
+                    let w = (x_end - x).min(4.0);
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(x), y_single), size(px(w), px(1.5))),
+                        decor.color,
+                    ));
+                    x += 7.0;
+                }
+            }
+            TermUnderline::Double => {
+                let width = px(x_end - x_start);
+                let y1 = row_origin.y + px((line_h - 3.5).max(0.0));
+                let y2 = row_origin.y + px((line_h - 1.5).max(0.0));
+                window.paint_quad(fill(
+                    Bounds::new(point(px(x_start), y1), size(width, px(1.0))),
+                    decor.color,
+                ));
+                window.paint_quad(fill(
+                    Bounds::new(point(px(x_start), y2), size(width, px(1.0))),
+                    decor.color,
+                ));
+            }
+            TermUnderline::None | TermUnderline::Single | TermUnderline::Curly => {}
+        }
+    }
+}
+
+pub(super) fn paint_hover_underline(
+    row_origin: Point<Pixels>,
+    cell_w: f32,
+    line_h: f32,
+    start_col: usize,
+    end_col: usize,
+    color: Hsla,
+    window: &mut Window,
+) {
+    if end_col <= start_col {
+        return;
+    }
+    let x = row_origin.x + px(start_col as f32 * cell_w);
+    let y = row_origin.y + px((line_h - 2.0).max(0.0));
+    let width = px((end_col - start_col) as f32 * cell_w);
+    window.paint_quad(fill(
+        Bounds::new(point(x, y), size(width, px(1.0))),
+        color,
+    ));
+}
+
+pub(super) fn paint_cursor(
+    row_origin: Point<Pixels>,
+    cell_w: f32,
+    line_h: f32,
+    spec: CursorPaintSpec,
+    color: Hsla,
+    window: &mut Window,
+) {
+    let x = row_origin.x + px(spec.col as f32 * cell_w);
+    let y = row_origin.y;
+    match spec.kind {
+        CursorPaintKind::Block => {}
+        CursorPaintKind::Beam => {
+            window.paint_quad(fill(
+                Bounds::new(point(x, y), size(px(2.0), px(line_h))),
+                color,
+            ));
+        }
+        CursorPaintKind::Underline => {
+            let uy = y + px((line_h - 2.0).max(0.0));
+            window.paint_quad(fill(
+                Bounds::new(point(x, uy), size(px(cell_w), px(2.0))),
+                color,
+            ));
+        }
+        CursorPaintKind::HollowBlock => {
+            let bounds = Bounds::new(point(x, y), size(px(cell_w), px(line_h)));
+            window.paint_quad(
+                outline(bounds, color, BorderStyle::Solid).border_widths(Edges::all(px(1.5))),
+            );
+        }
+    }
+}

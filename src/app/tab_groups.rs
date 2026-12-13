@@ -229,6 +229,7 @@ impl EddaApp {
                 zoomed: false,
                 is_working: false,
                 needs_attention: false,
+                progress: None,
                 custom_title: None,
                 group_id: Some(group_id),
             },
@@ -356,7 +357,7 @@ impl EddaApp {
             .clone()
             .or_else(|| self.snapshots.get(&tab.focused_pane).map(|s| s.title.clone()))
             .unwrap_or_default();
-        self.close_overlays();
+        self.close_overlays(cx);
         self.renaming = Some((RenameTarget::Tab(idx), TextInput::new(current, true)));
         cx.notify();
     }

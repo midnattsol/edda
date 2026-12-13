@@ -25,7 +25,14 @@ use crate::pty::{SearchMatch, TermLine};
 use crate::selection::TextSelection;
 use crate::theme::Theme;
 
-use super::lines::build_line_text_and_highlights;
+use super::decor::{
+    self, CursorPaintKind, CursorPaintSpec, UnderlineDecor,
+};
+use super::lines::build_line_text_and_highlights_with_decors;
+
+type UnderlineDecors = Arc<Vec<UnderlineDecor>>;
+type CachedRowEntry = (u64, Option<Arc<ShapedLine>>, UnderlineDecors);
+type PreparedRow = (Option<Arc<ShapedLine>>, UnderlineDecors);
 
 /// Cached shaped rows for a single terminal pane.
 #[derive(Default)]
@@ -34,7 +41,7 @@ pub struct PaneLineCache {
     theme_id: &'static str,
     font_family: SharedString,
     cell_w: Option<f32>,
-    rows: Vec<(u64, Option<Arc<ShapedLine>>)>,
+    rows: Vec<CachedRowEntry>,
 }
 
 /// Shared per-pane line shaping caches owned by `EddaApp`.
@@ -56,6 +63,7 @@ fn hash_row(
     sel_range: Option<(usize, usize)>,
     row_matches: &[SearchMatch],
     row_active_match: Option<(usize, usize)>,
+    row_hover: Option<(usize, usize)>,
 ) -> u64 {
     let mut h = DefaultHasher::new();
     line.spans.len().hash(&mut h);
@@ -88,10 +96,24 @@ fn hash_row(
             }
         }
         (s.bold, s.italic, s.underline).hash(&mut h);
+        match s.underline_color {
+            None => 0u8.hash(&mut h),
+            Some(crate::theme::TermColor::DefaultFg) => 1u8.hash(&mut h),
+            Some(crate::theme::TermColor::DefaultBg) => 2u8.hash(&mut h),
+            Some(crate::theme::TermColor::Ansi(c)) => {
+                3u8.hash(&mut h);
+                c.hash(&mut h);
+            }
+            Some(crate::theme::TermColor::Rgb(r, g, b)) => {
+                4u8.hash(&mut h);
+                (r, g, b).hash(&mut h);
+            }
+        }
     }
     cursor_col.hash(&mut h);
     sel_range.hash(&mut h);
     row_active_match.hash(&mut h);
+    row_hover.hash(&mut h);
     row_matches.len().hash(&mut h);
     for m in row_matches {
         (m.start_col, m.end_col).hash(&mut h);
@@ -99,8 +121,8 @@ fn hash_row(
     h.finish()
 }
 
-/// Builds `(text, Vec<TextRun>)` for GPUI's `TextSystem::shape_line` from a terminal row.
-pub fn build_line_text_and_runs(
+/// Builds `(text, Vec<TextRun>, Vec<UnderlineDecor>)` for GPUI's `TextSystem::shape_line` and overlay painting.
+pub(super) fn build_line_text_runs_and_decors(
     line: &TermLine,
     cursor_col: Option<usize>,
     sel_range: Option<(usize, usize)>,
@@ -108,8 +130,8 @@ pub fn build_line_text_and_runs(
     row_active_match: Option<(usize, usize)>,
     base_font: &Font,
     t: Theme,
-) -> (String, Vec<TextRun>) {
-    let (text, highlights) = build_line_text_and_highlights(
+) -> (String, Vec<TextRun>, Vec<UnderlineDecor>) {
+    let (text, highlights, decors) = build_line_text_and_highlights_with_decors(
         line,
         cursor_col,
         sel_range,
@@ -118,7 +140,7 @@ pub fn build_line_text_and_runs(
         t,
     );
     if text.is_empty() {
-        return (text, Vec::new());
+        return (text, Vec::new(), decors);
     }
 
     let default_fg = t.fg_hsla();
@@ -171,6 +193,28 @@ pub fn build_line_text_and_runs(
 
     // Silence unused imports when FontWeight/FontStyle are inferred from HighlightStyle
     let _ = (FontWeight::NORMAL, FontStyle::Normal);
+    (text, runs, decors)
+}
+
+/// Builds `(text, Vec<TextRun>)` for GPUI's `TextSystem::shape_line` from a terminal row.
+pub fn build_line_text_and_runs(
+    line: &TermLine,
+    cursor_col: Option<usize>,
+    sel_range: Option<(usize, usize)>,
+    row_matches: &[SearchMatch],
+    row_active_match: Option<(usize, usize)>,
+    base_font: &Font,
+    t: Theme,
+) -> (String, Vec<TextRun>) {
+    let (text, runs, _) = build_line_text_runs_and_decors(
+        line,
+        cursor_col,
+        sel_range,
+        row_matches,
+        row_active_match,
+        base_font,
+        t,
+    );
     (text, runs)
 }
 
@@ -178,7 +222,8 @@ pub fn build_line_text_and_runs(
 pub(super) fn render_terminal_canvas(
     pane_id: PaneId,
     lines: &[TermLine],
-    cursor: Option<(usize, usize)>,
+    cursor: Option<CursorPaintSpec>,
+    hover_link: Option<(usize, usize, usize)>,
     active_sel: Option<TextSelection>,
     viewport_top_abs: i64,
     search_matches: &[SearchMatch],
@@ -198,8 +243,11 @@ pub(super) fn render_terminal_canvas(
     };
 
     for (row_idx, line) in lines.iter().enumerate() {
-        let cursor_col = cursor.and_then(|(cr, cc)| (cr == row_idx).then_some(cc));
+        let cursor_col = cursor
+            .filter(|c| c.row == row_idx && c.kind == CursorPaintKind::Block)
+            .map(|c| c.col);
         let sel_range = active_sel.and_then(|s| s.row_range(row_idx));
+        let row_hover = hover_link.and_then(|(hr, sc, ec)| (hr == row_idx).then_some((sc, ec)));
         let abs_row = viewport_top_abs + row_idx as i64;
         while match_cursor < search_matches.len() && search_matches[match_cursor].abs_row < abs_row
         {
@@ -220,6 +268,7 @@ pub(super) fn render_terminal_canvas(
             sel_range,
             row_matches_slice,
             row_active_match,
+            row_hover,
         );
         jobs.push(RowRenderJob {
             hash,
@@ -266,6 +315,7 @@ pub(super) fn render_terminal_canvas(
                 cache.cell_w = (measured_w > 3.0 && measured_w < 60.0).then_some(measured_w);
             }
 
+            let cell_w = cache.cell_w.unwrap_or(font_size_px * 0.6);
             let origin_x = f32::from(bounds.origin.x);
             let origin_y = f32::from(bounds.origin.y);
             let row_bounds: Vec<(f32, f32)> = (0..jobs.len())
@@ -283,20 +333,23 @@ pub(super) fn render_terminal_canvas(
                 },
             );
 
-            cache.rows.resize_with(jobs.len(), || (0, None));
-            let mut prepared: Vec<Option<Arc<ShapedLine>>> = Vec::with_capacity(jobs.len());
+            let empty_decors: UnderlineDecors = Arc::default();
+            cache
+                .rows
+                .resize_with(jobs.len(), || (0, None, Arc::clone(&empty_decors)));
+            let mut prepared: Vec<PreparedRow> = Vec::with_capacity(jobs.len());
 
             for (idx, job) in jobs.iter().enumerate() {
                 if job.line.spans.is_empty() && job.cursor_col.is_none() {
-                    cache.rows[idx] = (job.hash, None);
-                    prepared.push(None);
+                    cache.rows[idx] = (job.hash, None, Arc::clone(&empty_decors));
+                    prepared.push((None, Arc::clone(&empty_decors)));
                     continue;
                 }
                 if cache.rows[idx].0 == job.hash && cache.rows[idx].1.is_some() {
-                    prepared.push(cache.rows[idx].1.clone());
+                    prepared.push((cache.rows[idx].1.clone(), Arc::clone(&cache.rows[idx].2)));
                     continue;
                 }
-                let (text, runs) = build_line_text_and_runs(
+                let (text, runs, decors_vec) = build_line_text_runs_and_decors(
                     &job.line,
                     job.cursor_col,
                     job.sel_range,
@@ -315,17 +368,23 @@ pub(super) fn render_terminal_canvas(
                         None,
                     )))
                 };
-                cache.rows[idx] = (job.hash, shaped.clone());
-                prepared.push(shaped);
+                let decors = if decors_vec.is_empty() {
+                    Arc::clone(&empty_decors)
+                } else {
+                    Arc::new(decors_vec)
+                };
+                cache.rows[idx] = (job.hash, shaped.clone(), Arc::clone(&decors));
+                prepared.push((shaped, decors));
             }
 
-            prepared
+            (prepared, cell_w)
         },
-        move |bounds: Bounds<Pixels>, prepared, window, cx| {
+        move |bounds: Bounds<Pixels>, (prepared, cell_w), window, cx| {
             let line_h_px = px(line_h);
-            for (row_idx, shaped_opt) in prepared.into_iter().enumerate() {
+            let row_count = prepared.len();
+            for (row_idx, (shaped_opt, decors)) in prepared.into_iter().enumerate() {
+                let origin = point(bounds.origin.x, bounds.origin.y + px(row_idx as f32 * line_h));
                 if let Some(shaped) = shaped_opt {
-                    let origin = point(bounds.origin.x, bounds.origin.y + px(row_idx as f32 * line_h));
                     let _ = shaped.paint_background(
                         origin,
                         line_h_px,
@@ -336,6 +395,31 @@ pub(super) fn render_terminal_canvas(
                     );
                     let _ = shaped.paint(origin, line_h_px, TextAlign::Left, None, window, cx);
                 }
+                if !decors.is_empty() {
+                    decor::paint_underlines(origin, cell_w, line_h, &decors, window);
+                }
+            }
+            if let Some((hover_row, start_col, end_col)) = hover_link
+                && hover_row < row_count
+            {
+                let origin =
+                    point(bounds.origin.x, bounds.origin.y + px(hover_row as f32 * line_h));
+                decor::paint_hover_underline(
+                    origin,
+                    cell_w,
+                    line_h,
+                    start_col,
+                    end_col,
+                    t.accent_hsla(),
+                    window,
+                );
+            }
+            if let Some(spec) = cursor
+                && spec.row < row_count
+            {
+                let origin =
+                    point(bounds.origin.x, bounds.origin.y + px(spec.row as f32 * line_h));
+                decor::paint_cursor(origin, cell_w, line_h, spec, t.cursor_hsla(), window);
             }
         },
     )

@@ -139,6 +139,7 @@ impl EddaApp {
                 zoomed: saved_tab.zoomed,
                 is_working: false,
                 needs_attention: false,
+                progress: None,
                 custom_title: saved_tab.custom_title.clone(),
                 group_id: saved_tab
                     .group_id

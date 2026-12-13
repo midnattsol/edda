@@ -6,6 +6,7 @@ use gpui::{
 };
 
 use crate::app::{EddaApp, PendingClose};
+use crate::i18n::{current_language, strings};
 use crate::theme::Theme;
 use crate::ui::ds::{ButtonTone, action_button, modal_backdrop, modal_shell, space, text};
 
@@ -14,10 +15,11 @@ pub fn render_close_confirm(
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> impl IntoElement {
+    let s = strings(current_language());
     let title = match pending {
-        PendingClose::Pane(_) => "Hay un proceso activo en este panel",
-        PendingClose::Tab(_) => "Hay procesos activos en esta pestaña",
-        PendingClose::Group(_) => "Hay procesos activos en este grupo",
+        PendingClose::Pane(_) => s.close_confirm_pane,
+        PendingClose::Tab(_) => s.close_confirm_tab,
+        PendingClose::Group(_) => s.close_confirm_group,
     };
 
     let dialog = modal_shell("edda-confirm-dialog", px(360.0), t)
@@ -34,7 +36,7 @@ pub fn render_close_confirm(
             div()
                 .text_size(text::md())
                 .text_color(t.muted_hsla())
-                .child("¿Quieres cerrarlo igualmente? (Enter para confirmar, Esc para cancelar)"),
+                .child(s.close_confirm_body),
         )
         .child(
             div()
@@ -43,7 +45,7 @@ pub fn render_close_confirm(
                 .gap(space::md())
                 .pt(space::xs())
                 .child(
-                    action_button("edda-confirm-cancel", "Cancelar", ButtonTone::Neutral, t)
+                    action_button("edda-confirm-cancel", s.btn_cancel, ButtonTone::Neutral, t)
                         .h(px(30.0))
                         .text_size(text::md())
                         .on_mouse_down(
@@ -57,7 +59,7 @@ pub fn render_close_confirm(
                         ),
                 )
                 .child(
-                    action_button("edda-confirm-ok", "Cerrar", ButtonTone::DangerSolid, t)
+                    action_button("edda-confirm-ok", s.btn_close, ButtonTone::DangerSolid, t)
                         .h(px(30.0))
                         .text_size(text::md())
                         .on_mouse_down(

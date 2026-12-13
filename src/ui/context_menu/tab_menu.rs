@@ -6,6 +6,7 @@ use gpui::{
 };
 
 use crate::app::{EddaApp, TAB_GROUP_COLOR_COUNT, TabGroupId, tab_group_color};
+use crate::i18n::strings;
 use crate::theme::Theme;
 use crate::ui::ds::backdrop;
 use crate::ui::format_shortcut;
@@ -26,10 +27,11 @@ pub(super) fn populate_tab_menu(
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> Stateful<Div> {
+            let s = strings(app.language());
             let current_gid = app.tabs.get(tab_idx).and_then(|tb| tb.group_id);
             popup = popup.child(item!(cx, mono_font, t;
                 "ctx-tab-new-group",
-                "Añadir a nuevo grupo",
+                s.ctx_tab_new_group,
                 String::new(),
                 true,
                 false,
@@ -46,9 +48,9 @@ pub(super) fn populate_tab_menu(
                 let gid = g.id;
                 let g_color = tab_group_color(g.color_idx, t);
                 let g_name = SharedString::from(if g.name.is_empty() {
-                    "Mover a grupo".to_owned()
+                    s.ctx_tab_move_group.to_owned()
                 } else {
-                    format!("Mover a: {}", g.name)
+                    format!("{}: {}", s.ctx_tab_move_to, g.name)
                 });
                 popup = popup.child(
                     div()
@@ -81,7 +83,7 @@ pub(super) fn populate_tab_menu(
             if current_gid.is_some() {
                 popup = popup.child(item!(cx, mono_font, t;
                     "ctx-tab-leave-group",
-                    "Sacar del grupo",
+                    s.ctx_tab_leave_group,
                     String::new(),
                     true,
                     false,
@@ -96,7 +98,7 @@ pub(super) fn populate_tab_menu(
                 .child(menu_sep(t))
                 .child(item!(cx, mono_font, t;
                     "ctx-tab-rename",
-                    "Renombrar pestaña",
+                    s.ctx_tab_rename,
                     format_shortcut(&app.config.keybindings.rename_tab),
                     true,
                     false,
@@ -107,7 +109,7 @@ pub(super) fn populate_tab_menu(
                 ))
                 .child(item!(cx, mono_font, t;
                     "ctx-tab-close",
-                    "Cerrar pestaña",
+                    s.ctx_tab_close,
                     String::new(),
                     true,
                     true,
@@ -128,6 +130,7 @@ pub(super) fn populate_tab_group_menu(
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> Stateful<Div> {
+            let s = strings(app.language());
             if let Some(group) = app.tab_group(group_id) {
                 let current_color = group.color_idx % TAB_GROUP_COLOR_COUNT;
                 let collapsed = group.collapsed;
@@ -177,7 +180,7 @@ pub(super) fn populate_tab_group_menu(
                     .child(menu_sep(t))
                     .child(item!(cx, mono_font, t;
                         "ctx-grp-rename",
-                        "Renombrar grupo",
+                        s.ctx_grp_rename,
                         String::new(),
                         true,
                         false,
@@ -188,7 +191,7 @@ pub(super) fn populate_tab_group_menu(
                     ))
                     .child(item!(cx, mono_font, t;
                         "ctx-grp-new-tab",
-                        "Nueva pestaña en grupo",
+                        s.ctx_grp_new_tab,
                         String::new(),
                         true,
                         false,
@@ -200,9 +203,9 @@ pub(super) fn populate_tab_group_menu(
                     .child(item!(cx, mono_font, t;
                         "ctx-grp-toggle",
                         if collapsed {
-                            "Expandir grupo"
+                            s.ctx_grp_expand
                         } else {
-                            "Colapsar grupo"
+                            s.ctx_grp_collapse
                         },
                         String::new(),
                         true,
@@ -215,7 +218,7 @@ pub(super) fn populate_tab_group_menu(
                     .child(menu_sep(t))
                     .child(item!(cx, mono_font, t;
                         "ctx-grp-ungroup",
-                        "Desagrupar",
+                        s.ctx_grp_ungroup,
                         String::new(),
                         true,
                         false,
@@ -226,7 +229,7 @@ pub(super) fn populate_tab_group_menu(
                     ))
                     .child(item!(cx, mono_font, t;
                         "ctx-grp-close",
-                        "Cerrar grupo",
+                        s.ctx_grp_close,
                         String::new(),
                         true,
                         true,

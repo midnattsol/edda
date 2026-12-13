@@ -1,16 +1,40 @@
 //! Low-level `rio-vt` cell/line extraction, color mapping, and terminal sizing helpers.
 
+use rio_vt::ansi::CursorShape;
 use rio_vt::config::colors::{AnsiColor, NamedColor};
 use rio_vt::crosswords::pos::{Column, Line};
 use rio_vt::crosswords::square::{ContentTag, Square};
-use rio_vt::crosswords::style::StyleFlags;
+use rio_vt::crosswords::style::{StyleFlags, UnderlineKind};
 use rio_vt::crosswords::{Crosswords, CrosswordsSize};
 use rio_vt::event::EventListener;
 use unicode_width::UnicodeWidthChar;
 
 use crate::theme::TermColor;
 
-use super::{TermLine, TermSpan};
+use super::{TermCursorShape, TermLine, TermSpan, TermUnderline};
+
+impl From<CursorShape> for TermCursorShape {
+    fn from(shape: CursorShape) -> Self {
+        match shape {
+            CursorShape::Block => Self::Block,
+            CursorShape::Underline => Self::Underline,
+            CursorShape::Beam => Self::Beam,
+            CursorShape::Hidden => Self::Hidden,
+        }
+    }
+}
+
+impl From<UnderlineKind> for TermUnderline {
+    fn from(kind: UnderlineKind) -> Self {
+        match kind {
+            UnderlineKind::Single => Self::Single,
+            UnderlineKind::Double => Self::Double,
+            UnderlineKind::Curly => Self::Curly,
+            UnderlineKind::Dotted => Self::Dotted,
+            UnderlineKind::Dashed => Self::Dashed,
+        }
+    }
+}
 
 pub(super) fn normalize_size(cols: u16, rows: u16, cell_w: u16, cell_h: u16) -> (u16, u16, u16, u16, u16, u16) {
     let cols = cols.clamp(10, 500);
@@ -40,13 +64,12 @@ pub(super) fn make_crosswords_size(
     )
 }
 
-
 pub fn extract_line<T: EventListener>(term: &Crosswords<T>, line_idx: Line, cols: usize) -> TermLine {
     let grid = &term.grid;
     let row = &grid[line_idx];
     let styles = grid.styles();
 
-    // Trim trailing default-bg blank cells up front so empty lines do zero allocations.
+    // Trim trailing default-bg non-underlined blank cells up front so empty lines do zero allocations.
     let mut effective_cols = cols.min(row.len());
     while effective_cols > 0 {
         let sq = row[Column(effective_cols - 1)];
@@ -58,13 +81,14 @@ pub fn extract_line<T: EventListener>(term: &Crosswords<T>, line_idx: Line, cols
             && matches!(sq.c(), ' ' | '\0')
             && sq.extras_id_checked().is_none()
         {
-            let has_bg = styles
+            let has_visible_attr = styles
                 .get(usize::from(sq.style_id()))
                 .is_some_and(|s| {
                     s.flags.contains(StyleFlags::INVERSE)
+                        || s.flags.underline_kind().is_some()
                         || map_color(s.bg) != TermColor::DefaultBg
                 });
-            if !has_bg {
+            if !has_visible_attr {
                 effective_cols -= 1;
                 continue;
             }
@@ -76,7 +100,16 @@ pub fn extract_line<T: EventListener>(term: &Crosswords<T>, line_idx: Line, cols
     }
 
     let mut spans: Vec<TermSpan> = Vec::new();
-    let mut cached_style: Option<(u16, TermColor, Option<TermColor>, bool, bool, bool)> = None;
+    #[allow(clippy::type_complexity)]
+    let mut cached_style: Option<(
+        u16,
+        TermColor,
+        Option<TermColor>,
+        bool,
+        bool,
+        TermUnderline,
+        Option<TermColor>,
+    )> = None;
 
     for col in 0..effective_cols {
         let sq: Square = row[Column(col)];
@@ -84,13 +117,14 @@ pub fn extract_line<T: EventListener>(term: &Crosswords<T>, line_idx: Line, cols
             continue;
         }
 
-        let (fg, bg, bold, italic, underline, ch) = match sq.content_tag() {
+        let (fg, bg, bold, italic, underline, underline_color, ch) = match sq.content_tag() {
             ContentTag::BgPalette => (
                 TermColor::DefaultFg,
                 Some(TermColor::Ansi(sq.bg_palette_index())),
                 false,
                 false,
-                false,
+                TermUnderline::None,
+                None,
                 ' ',
             ),
             ContentTag::BgRgb => {
@@ -100,15 +134,18 @@ pub fn extract_line<T: EventListener>(term: &Crosswords<T>, line_idx: Line, cols
                     Some(TermColor::Rgb(r, g, b)),
                     false,
                     false,
-                    false,
+                    TermUnderline::None,
+                    None,
                     ' ',
                 )
             }
             ContentTag::Codepoint => {
                 let sid = sq.style_id();
-                let (fg, bg, bold, italic, underline) = match cached_style {
-                    Some((prev_sid, fg, bg, bold, italic, underline)) if prev_sid == sid => {
-                        (fg, bg, bold, italic, underline)
+                let (fg, bg, bold, italic, underline, underline_color) = match cached_style {
+                    Some((prev_sid, fg, bg, bold, italic, underline, underline_color))
+                        if prev_sid == sid =>
+                    {
+                        (fg, bg, bold, italic, underline, underline_color)
                     }
                     _ => {
                         let style = styles.get(usize::from(sid)).copied().unwrap_or_default();
@@ -122,13 +159,26 @@ pub fn extract_line<T: EventListener>(term: &Crosswords<T>, line_idx: Line, cols
                         };
                         let bold = style.flags.contains(StyleFlags::BOLD);
                         let italic = style.flags.contains(StyleFlags::ITALIC);
-                        let underline = style.flags.intersects(StyleFlags::ALL_UNDERLINES);
-                        cached_style = Some((sid, fg, bg, bold, italic, underline));
-                        (fg, bg, bold, italic, underline)
+                        let underline = style
+                            .flags
+                            .underline_kind()
+                            .map_or(TermUnderline::None, Into::into);
+                        let underline_color = style.underline_color.map(map_color);
+                        cached_style =
+                            Some((sid, fg, bg, bold, italic, underline, underline_color));
+                        (fg, bg, bold, italic, underline, underline_color)
                     }
                 };
                 let c = sq.c();
-                (fg, bg, bold, italic, underline, if c == '\0' { ' ' } else { c })
+                (
+                    fg,
+                    bg,
+                    bold,
+                    italic,
+                    underline,
+                    underline_color,
+                    if c == '\0' { ' ' } else { c },
+                )
             }
         };
 
@@ -143,6 +193,7 @@ pub fn extract_line<T: EventListener>(term: &Crosswords<T>, line_idx: Line, cols
             && last.bold == bold
             && last.italic == italic
             && last.underline == underline
+            && last.underline_color == underline_color
         {
             last.text.push(ch);
             if let Some(zw) = zerowidth {
@@ -163,12 +214,12 @@ pub fn extract_line<T: EventListener>(term: &Crosswords<T>, line_idx: Line, cols
             bold,
             italic,
             underline,
+            underline_color,
         });
     }
 
     TermLine { spans }
 }
-
 
 fn map_color(color: AnsiColor) -> TermColor {
     match color {

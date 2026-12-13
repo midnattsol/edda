@@ -9,7 +9,7 @@ use rio_vt::event::{EventListener, RioEvent, WindowId};
 use rio_vt::performer::handler::Processor;
 
 use super::extract::{extract_line, make_crosswords_size, normalize_size};
-use super::osc133::{Osc133Scanner, Osc133State};
+use super::osc133::{Osc133State, OscStreamScanner};
 use super::query::{
     extract_last_command_block_from_lines, extract_plain_line, filter_lines_locked,
     recent_plain_text_locked,
@@ -199,15 +199,31 @@ use super::*;
 
     #[test]
     fn osc133_scanner_tracks_command_lifecycle_and_exit_code() {
-        let mut scanner = Osc133Scanner::default();
+        let mut scanner = OscStreamScanner::default();
         let mut st = Osc133State::default();
+        let mut prog = None;
+        let mut osc7 = None;
         let t0 = Instant::now();
 
-        scanner.feed(b"\x1b]133;A\x07prompt\x1b]133;B\x07cmd\x1b]133;C\x07", &mut st, t0);
+        scanner.feed(
+            b"\x1b]133;A\x07prompt\x1b]133;B\x07cmd\x1b]133;C\x07",
+            &mut st,
+            &mut prog,
+            &mut osc7,
+            None,
+            t0,
+        );
         assert!(st.command_running);
         assert_eq!(st.last_exit_code, None);
 
-        scanner.feed(b"output\r\n\x1b]133;D;127\x1b\\", &mut st, t0 + Duration::from_secs(2));
+        scanner.feed(
+            b"output\r\n\x1b]133;D;127\x1b\\",
+            &mut st,
+            &mut prog,
+            &mut osc7,
+            None,
+            t0 + Duration::from_secs(2),
+        );
         assert!(!st.command_running);
         assert_eq!(st.last_exit_code, Some(127));
     }
@@ -218,10 +234,7 @@ use super::*;
             spans: vec![TermSpan {
                 text: text.to_owned(),
                 fg: TermColor::DefaultFg,
-                bg: None,
-                bold: false,
-                italic: false,
-                underline: false,
+                ..Default::default()
             }],
         };
 

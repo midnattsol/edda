@@ -4,7 +4,7 @@ use gpui::{Hsla, Pixels, Point};
 
 use crate::app::{EddaApp, PaneProposal, TabGroupId};
 use crate::pane::PaneId;
-use crate::pty::{PaneLiveStatus, PtySession, TermLine};
+use crate::pty::{PaneLiveStatus, ProgressStatus, PtySession, TermLine, TermSnapshot};
 use crate::theme::{Theme, tab_group_color};
 use crate::ui::text_input::TextInput;
 
@@ -271,8 +271,23 @@ pub struct MissionCard {
     pub proposal: Option<PaneProposal>,
     pub has_diff_baseline: bool,
     pub status: PaneLiveStatus,
+    pub progress: Option<ProgressStatus>,
     pub preview: Vec<TermLine>,
     pub cursor: Option<(usize, usize)>,
+}
+
+fn shorten_path_tail(display: &str) -> String {
+    let parts: Vec<&str> = display.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+    if parts.len() <= 3 {
+        display.to_owned()
+    } else {
+        let prefix = if display.starts_with("~/") || display.starts_with("~\\") {
+            "~/…/"
+        } else {
+            "…/"
+        };
+        format!("{prefix}{}/{}", parts[parts.len() - 2], parts[parts.len() - 1])
+    }
 }
 
 /// Shortens an absolute directory path for compact display inside a Mission Control card.
@@ -285,7 +300,7 @@ pub fn shorten_cwd(path: &std::path::Path) -> String {
     {
         if rest.is_empty() {
             "~".to_owned()
-        } else if rest.starts_with('/') {
+        } else if rest.starts_with('/') || rest.starts_with('\\') {
             format!("~{rest}")
         } else {
             raw.into_owned()
@@ -294,17 +309,32 @@ pub fn shorten_cwd(path: &std::path::Path) -> String {
         raw.into_owned()
     };
 
-    let parts: Vec<&str> = display.split('/').filter(|p| !p.is_empty()).collect();
-    if parts.len() <= 3 {
-        display
-    } else {
-        let prefix = if display.starts_with("~/") {
-            "~/…/"
-        } else {
-            "…/"
-        };
-        format!("{prefix}{}/{}", parts[parts.len() - 2], parts[parts.len() - 1])
+    shorten_path_tail(&display)
+}
+
+/// Shortens a local path or remote `host:path` string (from `PtySession::display_cwd`)
+/// while preserving any remote host prefix.
+pub fn shorten_display_cwd(raw: &str) -> String {
+    if let Some((host, path)) = raw.split_once(':')
+        && !host.is_empty()
+        && !host.contains(['/', '\\'])
+        && !(host.len() == 1 && host.as_bytes()[0].is_ascii_alphabetic())
+    {
+        return format!("{host}:{}", shorten_path_tail(path));
     }
+    shorten_cwd(std::path::Path::new(raw))
+}
+
+pub(super) fn resolve_card_progress(
+    session: Option<&PtySession>,
+    snap: Option<&TermSnapshot>,
+) -> Option<ProgressStatus> {
+    if snap.is_some_and(|s| s.exited) {
+        return None;
+    }
+    session
+        .and_then(PtySession::progress)
+        .or_else(|| snap.and_then(|s| s.progress))
 }
 
 fn card_matches_status(card: &MissionCard, filter: StatusFilter) -> bool {
@@ -326,6 +356,7 @@ pub fn collect_mission_cards_with_counts(
     state: &MissionControlState,
     t: Theme,
 ) -> (Vec<MissionCard>, MissionCounts) {
+    let s = crate::i18n::strings(app.language());
     let q = state.filter.text.trim().to_ascii_lowercase();
     let active_pins = state
         .pinned_panes
@@ -353,7 +384,7 @@ pub fn collect_mission_cards_with_counts(
             .and_then(|gid| app.tab_groups.iter().find(|g| g.id == gid));
         let group_name = group.map(|g| {
             if g.name.is_empty() {
-                "Grupo".to_owned()
+                s.mc_group_default.to_owned()
             } else {
                 g.name.clone()
             }
@@ -373,7 +404,7 @@ pub fn collect_mission_cards_with_counts(
                 .or_else(|| snap.map(|s| s.title.clone()).filter(|s| !s.is_empty()))
                 .unwrap_or_else(|| "shell".to_owned());
             let title = if leaf_count > 1 {
-                format!("{base_title} · panel {}", split_idx + 1)
+                format!("{base_title} · {} {}", s.mc_pane_sg, split_idx + 1)
             } else {
                 base_title
             };
@@ -381,10 +412,11 @@ pub fn collect_mission_cards_with_counts(
             let status = session.map_or(PaneLiveStatus::Idle, |s| {
                 s.live_status(snap, tab.needs_attention)
             });
+            let progress = resolve_card_progress(session, snap);
             let is_tmux = session.is_some_and(|s| s.is_virtual());
             let cwd = session
-                .and_then(PtySession::current_cwd)
-                .map(|p| shorten_cwd(&p));
+                .and_then(PtySession::display_cwd)
+                .map(|raw| shorten_display_cwd(&raw));
             let grant_scope = app.pane_grant_scope(pane_id);
             let owner_name = app.pane_owner_name(pane_id).map(str::to_owned);
             let proposal = app.pending_proposals.get(&pane_id).cloned();
@@ -441,6 +473,7 @@ pub fn collect_mission_cards_with_counts(
                 proposal,
                 has_diff_baseline,
                 status,
+                progress,
                 preview,
                 cursor,
             });

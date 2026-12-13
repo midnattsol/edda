@@ -1,13 +1,18 @@
-//! PTY session, `rio-vt` terminal state machine, OSC 133 tracking, and snapshot extraction.
+//! PTY session, `rio-vt` terminal state machine, OSC 133/7/9;4 tracking, links, and snapshots.
 
 mod extract;
+mod links;
 mod osc133;
+mod osc7;
 mod query;
 mod radar;
 mod session;
+mod shell_integration;
 mod spawn;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_osc;
 
 use std::sync::Arc;
 
@@ -17,7 +22,7 @@ use crate::theme::TermColor;
 
 pub use extract::extract_line as extract_line_for_bench;
 #[cfg(test)]
-pub use query::find_url_at_col;
+pub use links::find_url_at_col;
 pub use session::PtySession;
 
 /// Quiet window after a PTY write burst before publishing a snapshot (coalesces split ANSI frames).
@@ -36,6 +41,13 @@ const SUBSTANTIAL_WORK_MS: u64 = 1_200;
 /// Short TTL for `/proc/.../children` checks inside `activity_state()` to avoid per-keystroke syscalls.
 const CHILD_CHECK_CACHE_MS: u64 = 150;
 
+#[allow(clippy::derivable_impls)]
+impl Default for TermColor {
+    fn default() -> Self {
+        Self::DefaultFg
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaneActivity {
     Idle,
@@ -43,14 +55,66 @@ pub enum PaneActivity {
     NeedsAttention,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TermCursorShape {
+    #[default]
+    Block,
+    Underline,
+    Beam,
+    Hidden,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TermUnderline {
+    #[default]
+    None,
+    Single,
+    Double,
+    Curly,
+    Dotted,
+    Dashed,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Osc7Location {
+    pub host: Option<String>,
+    pub path: String,
+    pub is_remote: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgressStatus {
+    Set(u8),
+    Error(u8),
+    Indeterminate,
+    Pause(u8),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DetectedLink {
+    Url {
+        url: String,
+        start_col: usize,
+        end_col: usize,
+    },
+    FileLine {
+        path: String,
+        line: usize,
+        col: Option<usize>,
+        start_col: usize,
+        end_col: usize,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TermSpan {
     pub text: String,
     pub fg: TermColor,
     pub bg: Option<TermColor>,
     pub bold: bool,
     pub italic: bool,
-    pub underline: bool,
+    pub underline: TermUnderline,
+    pub underline_color: Option<TermColor>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,10 +158,15 @@ pub struct TermSnapshot {
     pub cursor_col: usize,
     pub cursor_row: usize,
     pub cursor_visible: bool,
+    pub cursor_shape: TermCursorShape,
+    pub cursor_blinking: bool,
     pub display_offset: usize,
     pub history_size: usize,
     pub viewport_top_abs: i64,
     pub exited: bool,
+    pub progress: Option<ProgressStatus>,
+    #[allow(dead_code)]
+    pub osc7: Option<Osc7Location>,
     pub lines: Vec<TermLine>,
     pub images: Vec<TermImagePlacement>,
 }

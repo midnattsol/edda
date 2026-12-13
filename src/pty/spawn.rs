@@ -17,9 +17,10 @@ use rio_vt::performer::handler::Processor;
 use crate::tmux::TmuxControlParser;
 
 use super::extract::{make_crosswords_size, normalize_size};
-use super::osc133::{Osc133Scanner, Osc133State};
+use super::osc133::{Osc133State, OscStreamScanner};
 use super::radar::{EddaEventListener, SyncTiming};
 use super::session::PtySession;
+use super::shell_integration::prepare_shell_launch;
 
 impl PtySession {
     #[allow(clippy::too_many_arguments)]
@@ -35,6 +36,35 @@ impl PtySession {
         extra_env: &[(&str, &str)],
         wake_tx: async_channel::Sender<()>,
     ) -> Result<Self, String> {
+        Self::spawn_with_shell_integration(
+            cwd,
+            cols,
+            rows,
+            cell_w,
+            cell_h,
+            scrollback_lines,
+            shell_override,
+            command,
+            extra_env,
+            wake_tx,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with_shell_integration(
+        cwd: &Path,
+        cols: u16,
+        rows: u16,
+        cell_w: u16,
+        cell_h: u16,
+        scrollback_lines: usize,
+        shell_override: Option<&str>,
+        command: Option<(&str, &[String])>,
+        extra_env: &[(&str, &str)],
+        wake_tx: async_channel::Sender<()>,
+        shell_integration: bool,
+    ) -> Result<Self, String> {
         let (cols, rows, cell_w, cell_h, width_px, height_px) =
             normalize_size(cols, rows, cell_w, cell_h);
 
@@ -48,13 +78,19 @@ impl PtySession {
             })
             .map_err(|e| format!("openpty failed: {e}"))?;
 
-        let (program, cmd_args): (String, &[String]) = match command {
-            Some((prog, args)) => (prog.to_owned(), args),
+        let (program, cmd_args, si_env): (String, Vec<String>, Vec<(String, String)>) = match command
+        {
+            Some((prog, args)) => (prog.to_owned(), args.to_vec(), Vec::new()),
             None => {
                 let shell = shell_override
                     .map(str::to_owned)
                     .unwrap_or_else(crate::platform::default_shell);
-                (shell, &[])
+                let plan = prepare_shell_launch(
+                    &shell,
+                    shell_integration,
+                    crate::platform::cache_dir().as_deref(),
+                );
+                (plan.program, plan.args, plan.extra_env)
             }
         };
 
@@ -65,13 +101,16 @@ impl PtySession {
             .to_owned();
 
         let mut cmd = CommandBuilder::new(&program);
-        for arg in cmd_args {
+        for arg in &cmd_args {
             cmd.arg(arg);
         }
         cmd.cwd(cwd);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("TERM_PROGRAM", "edda");
+        for (k, v) in &si_env {
+            cmd.env(k, v);
+        }
         for &(k, v) in extra_env {
             cmd.env(k, v);
         }
@@ -99,6 +138,9 @@ impl PtySession {
         let exited = Arc::new(AtomicBool::new(false));
         let timing = Arc::new(Mutex::new(SyncTiming::default()));
         let osc133 = Arc::new(Mutex::new(Osc133State::default()));
+        let progress = Arc::new(Mutex::new(None));
+        let osc7 = Arc::new(Mutex::new(None));
+        let local_host = crate::platform::local_hostname();
         let tmux_events = Arc::new(Mutex::new(Vec::new()));
         let textures = Arc::new(Mutex::new(HashMap::new()));
         let child = Arc::new(Mutex::new(child));
@@ -127,6 +169,9 @@ impl PtySession {
         let exited_bg = Arc::clone(&exited);
         let timing_bg = Arc::clone(&timing);
         let osc133_bg = Arc::clone(&osc133);
+        let progress_bg = Arc::clone(&progress);
+        let osc7_bg = Arc::clone(&osc7);
+        let local_host_bg = local_host.clone();
         let tmux_bg = Arc::clone(&tmux_events);
         let wake_bg = wake_tx.clone();
 
@@ -134,7 +179,7 @@ impl PtySession {
             .name("edda-pty-reader".to_owned())
             .spawn(move || {
                 let mut parser = Processor::default();
-                let mut osc_scanner = Osc133Scanner::default();
+                let mut osc_scanner = OscStreamScanner::default();
                 let mut tmux_parser = TmuxControlParser::default();
                 let mut passthrough = Vec::with_capacity(4096);
                 let mut parsed_tmux = Vec::new();
@@ -156,8 +201,17 @@ impl PtySession {
 
                             if !passthrough.is_empty() {
                                 let now = Instant::now();
-                                if let Ok(mut st) = osc133_bg.lock() {
-                                    osc_scanner.feed(&passthrough, &mut st, now);
+                                if let (Ok(mut st), Ok(mut prog), Ok(mut o7)) =
+                                    (osc133_bg.lock(), progress_bg.lock(), osc7_bg.lock())
+                                {
+                                    osc_scanner.feed(
+                                        &passthrough,
+                                        &mut st,
+                                        &mut prog,
+                                        &mut o7,
+                                        local_host_bg.as_deref(),
+                                        now,
+                                    );
                                 }
                                 {
                                     let mut guard = term_bg
@@ -193,6 +247,9 @@ impl PtySession {
             exited,
             timing,
             osc133,
+            progress,
+            osc7,
+            local_host,
             tmux_events,
             virtual_parser: None,
             wake_tx,
@@ -228,6 +285,9 @@ impl PtySession {
         let exited = Arc::new(AtomicBool::new(false));
         let timing = Arc::new(Mutex::new(SyncTiming::default()));
         let osc133 = Arc::new(Mutex::new(Osc133State::default()));
+        let progress = Arc::new(Mutex::new(None));
+        let osc7 = Arc::new(Mutex::new(None));
+        let local_host = crate::platform::local_hostname();
         let tmux_events = Arc::new(Mutex::new(Vec::new()));
         let textures = Arc::new(Mutex::new(HashMap::new()));
 
@@ -260,8 +320,11 @@ impl PtySession {
             exited,
             timing,
             osc133,
+            progress,
+            osc7,
+            local_host,
             tmux_events,
-            virtual_parser: Some(Mutex::new((Processor::default(), Osc133Scanner::default()))),
+            virtual_parser: Some(Mutex::new((Processor::default(), OscStreamScanner::default()))),
             wake_tx,
             writer,
             master: None,
@@ -270,5 +333,4 @@ impl PtySession {
             shell_pid: None,
         }
     }
-
 }

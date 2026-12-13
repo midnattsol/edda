@@ -6,11 +6,22 @@ use gpui::{
 };
 
 use crate::app::EddaApp;
+use crate::i18n::{Language, strings};
+use crate::pty::ProgressStatus;
 use crate::theme::Theme;
 use crate::ui::ds::backdrop;
 
 use super::state::{MissionCard, next_grant_scope};
 use super::widgets::status_badge;
+
+pub(super) fn progress_badge_label(progress: ProgressStatus) -> String {
+    match progress {
+        ProgressStatus::Set(pct) => format!("{}%", pct.min(100)),
+        ProgressStatus::Pause(pct) => format!("⏸ {}%", pct.min(100)),
+        ProgressStatus::Error(pct) => format!("! {}%", pct.min(100)),
+        ProgressStatus::Indeterminate => "···".to_owned(),
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_card_header(
@@ -24,9 +35,11 @@ pub(super) fn render_card_header(
     has_groups: bool,
     header_tint: Hsla,
     status_pill: Option<(String, Hsla)>,
+    lang: Language,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> impl IntoElement + use<> {
+    let s = strings(lang);
     let green = t.success_hsla();
     let amber = t.warning_hsla();
     let cyan = t.info_hsla();
@@ -266,11 +279,31 @@ pub(super) fn render_card_header(
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(t.fg_hsla().opacity(0.82))
                 .child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(green))
-                .child("Actual"),
+                .child(s.mc_card_current),
         );
     }
     if let Some((lbl, col)) = status_pill {
         right_header = right_header.child(status_badge(lbl, col));
+    }
+    if let Some(prog) = card.progress {
+        let pcol = match prog {
+            ProgressStatus::Error(_) => t.danger_hsla(),
+            ProgressStatus::Pause(_) => t.warning_hsla(),
+            ProgressStatus::Set(_) | ProgressStatus::Indeterminate => t.accent_hsla(),
+        };
+        right_header = right_header.child(
+            div()
+                .px(px(5.5))
+                .py(px(1.5))
+                .rounded(px(5.0))
+                .bg(pcol.opacity(0.16))
+                .border_1()
+                .border_color(pcol.opacity(0.45))
+                .text_size(px(9.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pcol)
+                .child(SharedString::from(progress_badge_label(prog))),
+        );
     }
     if let Some((grant_label, grant_color)) = active_grant {
         right_header = right_header.child(
