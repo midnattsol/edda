@@ -181,6 +181,87 @@ pub(super) fn render_agents(
             true,
             t,
         ))
+        .child(render_agent_audit_section(app, is_en, t))
+}
+
+fn render_agent_audit_section(app: &EddaApp, is_en: bool, t: Theme) -> Div {
+    let mut section = div()
+        .mt(px(20.0))
+        .pt(px(14.0))
+        .border_t_1()
+        .border_color(t.border_hsla().opacity(0.45))
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            div()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.fg_hsla().opacity(0.50))
+                .child(if is_en {
+                    "RECENT AGENT ACTIVITY"
+                } else {
+                    "ACTIVIDAD RECIENTE DE AGENTES"
+                }),
+        );
+
+    if app.agent_audit_log.is_empty() {
+        return section.child(
+            div()
+                .py(px(8.0))
+                .text_size(text::xs())
+                .text_color(t.fg_hsla().opacity(0.55))
+                .child(if is_en {
+                    "No agent IPC / MCP activity recorded in this session yet."
+                } else {
+                    "Todavía no hay actividad de agentes IPC / MCP en esta sesión."
+                }),
+        );
+    }
+
+    for entry in app.agent_audit_log.iter().take(12) {
+        section = section.child(
+            div()
+                .py(px(4.0))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .text_size(text::xs())
+                .child(
+                    div()
+                        .font_family(app.font_family.clone())
+                        .text_color(t.fg_hsla().opacity(0.48))
+                        .child(SharedString::from(entry.time.clone())),
+                )
+                .child(
+                    div()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(t.accent_hsla().opacity(0.16))
+                        .text_color(t.accent_hsla())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(entry.op),
+                )
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.fg_hsla().opacity(0.88))
+                        .child(SharedString::from(entry.actor.clone())),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_color(t.fg_hsla().opacity(0.68))
+                        .child(SharedString::from(entry.detail.clone())),
+                ),
+        );
+    }
+    section
 }
 
 pub(super) fn render_shortcuts(app: &EddaApp, lang: Language, t: Theme) -> Div {

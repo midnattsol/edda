@@ -32,7 +32,7 @@ pub struct ContextMenuState {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn menu_item(
     id: &'static str,
-    label: &'static str,
+    label: SharedString,
     shortcut: String,
     enabled: bool,
     danger: bool,

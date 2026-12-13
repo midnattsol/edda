@@ -1,5 +1,6 @@
 //! Core Edda application state and module orchestration.
 
+mod agent_tools;
 mod control_handler;
 mod diff;
 mod grants;
@@ -20,7 +21,7 @@ mod workspace_launch;
 mod tests;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -50,6 +51,7 @@ use crate::ui::ssh::SshOverlayState;
 use crate::ui::terminal_view::TerminalRenderCaches;
 use crate::ui::text_input::TextInput;
 
+pub use agent_tools::AgentAuditEntry;
 pub use crate::theme::{TAB_GROUP_COLOR_COUNT, group_color, tab_group_color};
 pub use state::{
     BroadcastMode, ClosedTabRecord, DIFF_MODAL_VISIBLE_ROWS, DiffModalState, DiffRow, HoveredLink,
@@ -83,6 +85,7 @@ pub struct EddaApp {
     pub pane_grants: tieline::GrantTable,
     pub pane_owners: HashMap<PaneId, (u32, String)>,
     pub pending_proposals: HashMap<PaneId, PaneProposal>,
+    pub agent_audit_log: VecDeque<AgentAuditEntry>,
     pub pane_diff_baselines: HashMap<PaneId, Vec<String>>,
     last_published_status: HashMap<PaneId, &'static str>,
     control_server: Option<ControlServer>,
@@ -153,6 +156,7 @@ impl EddaApp {
             pane_grants: tieline::GrantTable::default(),
             pane_owners: HashMap::new(),
             pending_proposals: HashMap::new(),
+            agent_audit_log: VecDeque::new(),
             pane_diff_baselines: HashMap::new(),
             last_published_status: HashMap::new(),
             control_server: None,

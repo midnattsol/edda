@@ -6,7 +6,7 @@ use gpui::{
 };
 
 use crate::app::{EddaApp, TITLEBAR_HEIGHT};
-use crate::config::KeybindingsConfig;
+use crate::config::{KeybindingsConfig, SnippetConfig};
 use crate::i18n::{Language, current_language, strings};
 use crate::pane::SplitAxis;
 use crate::theme::{THEMES, Theme};
@@ -58,6 +58,8 @@ pub enum PaletteAction {
     SplitWslRight(usize),
     ReopenClosedTab,
     DetachPaneToTab,
+    SendToAgent,
+    RunSnippet(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -86,11 +88,25 @@ impl PaletteEntry {
 }
 
 impl PaletteState {
+    #[cfg(test)]
     pub fn new(kb: &KeybindingsConfig) -> Self {
-        Self::new_for_lang(kb, current_language())
+        Self::new_for_lang_with_snippets(kb, current_language(), &[])
     }
 
+    pub fn new_with_snippets(kb: &KeybindingsConfig, snippets: &[SnippetConfig]) -> Self {
+        Self::new_for_lang_with_snippets(kb, current_language(), snippets)
+    }
+
+    #[cfg(test)]
     pub fn new_for_lang(kb: &KeybindingsConfig, lang: Language) -> Self {
+        Self::new_for_lang_with_snippets(kb, lang, &[])
+    }
+
+    pub fn new_for_lang_with_snippets(
+        kb: &KeybindingsConfig,
+        lang: Language,
+        snippets: &[SnippetConfig],
+    ) -> Self {
         let s = strings(lang);
         let mut entries = Vec::with_capacity(27 + THEMES.len());
         entries.extend([
@@ -195,49 +211,23 @@ impl PaletteState {
         ]);
 
         for (idx, theme) in THEMES.iter().enumerate() {
-            entries.push(PaletteEntry::new(
-                format!("{}: {}", s.pal_theme_prefix, theme.label),
-                theme.id,
-                PaletteAction::SetTheme(idx),
-            ));
+            entries.push(PaletteEntry::new(format!("{}: {}", s.pal_theme_prefix, theme.label), theme.id, PaletteAction::SetTheme(idx)));
         }
-
-        entries.push(PaletteEntry::new(
-            "Idioma: Español",
-            Language::Es.code(),
-            PaletteAction::SetLanguage(Language::Es),
-        ));
-        entries.push(PaletteEntry::new(
-            "Language: English",
-            Language::En.code(),
-            PaletteAction::SetLanguage(Language::En),
-        ));
-
+        entries.push(PaletteEntry::new("Idioma: Español", Language::Es.code(), PaletteAction::SetLanguage(Language::Es)));
+        entries.push(PaletteEntry::new("Language: English", Language::En.code(), PaletteAction::SetLanguage(Language::En)));
+        let is_en = lang == Language::En;
         for (idx, distro) in crate::wsl::wsl_distros().iter().enumerate() {
-            let tab_lbl = if lang == Language::En {
-                format!("New tab: WSL ({distro})")
-            } else {
-                format!("Nueva pestaña: WSL ({distro})")
-            };
-            let split_lbl = if lang == Language::En {
-                format!("Split right: WSL ({distro})")
-            } else {
-                format!("Dividir a la derecha: WSL ({distro})")
-            };
-            entries.push(PaletteEntry::new(tab_lbl, "wsl", PaletteAction::OpenWslTab(idx)));
-            entries.push(PaletteEntry::new(split_lbl, "wsl", PaletteAction::SplitWslRight(idx)));
+            entries.push(PaletteEntry::new(if is_en { format!("New tab: WSL ({distro})") } else { format!("Nueva pestaña: WSL ({distro})") }, "wsl", PaletteAction::OpenWslTab(idx)));
+            entries.push(PaletteEntry::new(if is_en { format!("Split right: WSL ({distro})") } else { format!("Dividir a la derecha: WSL ({distro})") }, "wsl", PaletteAction::SplitWslRight(idx)));
         }
-
-        entries.push(PaletteEntry::new(
-            if lang == Language::En { "Reopen closed tab" } else { "Reabrir pestaña cerrada" },
-            if cfg!(target_os = "macos") { "Cmd+Shift+U" } else { "Ctrl+Shift+U" },
-            PaletteAction::ReopenClosedTab,
-        ));
-        entries.push(PaletteEntry::new(
-            if lang == Language::En { "Detach pane to new tab" } else { "Mover panel a pestaña nueva" },
-            "split",
-            PaletteAction::DetachPaneToTab,
-        ));
+        entries.push(PaletteEntry::new(if is_en { "Reopen closed tab" } else { "Reabrir pestaña cerrada" }, if cfg!(target_os = "macos") { "Cmd+Shift+U" } else { "Ctrl+Shift+U" }, PaletteAction::ReopenClosedTab));
+        entries.push(PaletteEntry::new(if is_en { "Detach pane to new tab" } else { "Mover panel a pestaña nueva" }, "split", PaletteAction::DetachPaneToTab));
+        entries.push(PaletteEntry::new(if is_en { "Send context to AI agent pane" } else { "Enviar contexto al panel del agente IA" }, "ai", PaletteAction::SendToAgent));
+        for (idx, snip) in snippets.iter().enumerate() {
+            if !snip.name.trim().is_empty() && !snip.text.is_empty() {
+                entries.push(PaletteEntry::new(format!("Snippet: {}", snip.name), if snip.run { "↵" } else { "paste" }, PaletteAction::RunSnippet(idx)));
+            }
+        }
 
         let filtered = (0..entries.len()).collect();
         Self {
@@ -406,6 +396,8 @@ pub fn execute_action(
                 app.detach_pane_to_tab(pid, window, cx);
             }
         }
+        PaletteAction::SendToAgent => app.send_active_to_first_agent(cx),
+        PaletteAction::RunSnippet(idx) => app.run_snippet(idx, cx),
     }
 }
 

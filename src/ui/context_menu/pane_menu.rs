@@ -16,7 +16,7 @@ use super::{menu_item, menu_sep};
 
 macro_rules! item {
     ($cx:expr, $mono:expr, $t:expr; $id:expr, $label:expr, $sc:expr, $en:expr, $danger:expr, $auto:expr, $act:expr $(,)?) => {
-        menu_item($id, $label, $sc, $en, $danger, $auto, $mono.clone(), $t, $cx, $act)
+        menu_item($id, SharedString::from($label), $sc, $en, $danger, $auto, $mono.clone(), $t, $cx, $act)
     };
 }
 
@@ -85,7 +85,29 @@ pub(super) fn populate_pane_menu(
             Box::new(|this, _, cx| {
                 this.copy_for_llm(cx);
             }),
-        ))
+        ));
+
+    if let Some((target_id, target_label)) = app.detect_agent_panes(pane_id).into_iter().next() {
+        let lbl = if app.language() == crate::i18n::Language::En {
+            format!("Send to {target_label}")
+        } else {
+            format!("Enviar a {target_label}")
+        };
+        let target_label_owned = target_label;
+        popup = popup.child(item!(cx, mono_font, t;
+            "ctx-send-agent",
+            SharedString::from(lbl),
+            String::new(),
+            true,
+            false,
+            false,
+            Box::new(move |this, _, cx| {
+                this.send_context_to_agent_pane(pane_id, target_id, &target_label_owned, cx);
+            }),
+        ));
+    }
+
+    popup = popup
         .child(menu_sep(t))
         // 2. Output / Inspection
         .child(item!(cx, mono_font, t;

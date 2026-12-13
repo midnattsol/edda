@@ -366,6 +366,40 @@ pub(super) fn render_terminal_pane(
                     .text_color(t.danger_hsla())
                     .child(s.pane_process_exited),
             );
+        } else if let Some(code) = app.panes.get(&pane_id).and_then(|p| p.last_exit_code())
+            && code != 0
+        {
+            let lbl = if app.language() == crate::i18n::Language::En {
+                format!("✗ Exit {code} · Copy for AI")
+            } else {
+                format!("✗ Exit {code} · Copiar para IA")
+            };
+            pane = pane.child(
+                div()
+                    .id(("pane-exit-ai", pane_id.0))
+                    .absolute()
+                    .bottom(px(10.0))
+                    .right(px(16.0))
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(6.0))
+                    .bg(t.tab_active_hsla().opacity(0.92))
+                    .border_1()
+                    .border_color(t.danger_hsla().opacity(0.65))
+                    .hover(move |st| st.bg(t.danger_hsla().opacity(0.18)))
+                    .cursor_pointer()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.danger_hsla())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.copy_pane_for_llm(pane_id, cx);
+                        }),
+                    )
+                    .child(SharedString::from(lbl)),
+            );
         }
     }
 

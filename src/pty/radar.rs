@@ -297,6 +297,14 @@ impl super::session::PtySession {
         super::PaneLiveStatus::Idle
     }
 
+    /// Returns the last non-running OSC 133 command exit code, if known.
+    pub fn last_exit_code(&self) -> Option<i32> {
+        self.osc133
+            .lock()
+            .ok()
+            .and_then(|s| (!s.command_running).then_some(s.last_exit_code).flatten())
+    }
+
     /// Resets the "needs attention" latch once the user focuses this pane/tab.
     pub fn acknowledge_attention(&self) {
         if let Ok(mut t) = self.timing.lock() {

@@ -15,7 +15,7 @@ use super::{menu_item, menu_sep};
 
 macro_rules! item {
     ($cx:expr, $mono:expr, $t:expr; $id:expr, $label:expr, $sc:expr, $en:expr, $danger:expr, $auto:expr, $act:expr $(,)?) => {
-        menu_item($id, $label, $sc, $en, $danger, $auto, $mono.clone(), $t, $cx, $act)
+        menu_item($id, SharedString::from($label), $sc, $en, $danger, $auto, $mono.clone(), $t, $cx, $act)
     };
 }
 

@@ -1,0 +1,209 @@
+//! AI-native workflow helpers: agent pane detection, Send-to-Agent routing with Secret Shield,
+//! quick config snippets, and the in-memory Agent Activity Audit Log.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use gpui::Context;
+
+use crate::i18n::Language;
+use crate::llm::format_for_llm;
+use crate::pane::PaneId;
+use crate::pty::PtySession;
+
+use super::EddaApp;
+
+const MAX_AUDIT_ENTRIES: usize = 50;
+
+const KNOWN_AGENTS: &[&str] = &[
+    "claude",
+    "codex",
+    "opencode",
+    "aider",
+    "goose",
+    "gemini",
+    "copilot",
+    "cursor-agent",
+    "amp",
+];
+
+#[derive(Debug, Clone)]
+pub struct AgentAuditEntry {
+    pub time: String,
+    pub actor: String,
+    pub op: &'static str,
+    pub detail: String,
+}
+
+fn format_utc_hms() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+        % 86_400;
+    let h = secs / 3_600;
+    let m = (secs % 3_600) / 60;
+    let s = secs % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+fn looks_like_agent_label(raw: &str) -> Option<&'static str> {
+    let lower = raw.to_ascii_lowercase();
+    KNOWN_AGENTS
+        .iter()
+        .copied()
+        .find(|&agent| lower.contains(agent))
+}
+
+impl EddaApp {
+    /// Records an agent IPC / MCP action in the bounded in-memory audit log (newest first).
+    pub(super) fn record_agent_audit(
+        &mut self,
+        peer_pid: Option<u32>,
+        op: &'static str,
+        detail: String,
+    ) {
+        let actor = peer_pid
+            .and_then(crate::control::resolve_peer_name)
+            .or_else(|| peer_pid.map(|p| format!("pid:{p}")))
+            .unwrap_or_else(|| "agent".to_owned());
+        self.agent_audit_log.push_front(AgentAuditEntry {
+            time: format_utc_hms(),
+            actor,
+            op,
+            detail,
+        });
+        while self.agent_audit_log.len() > MAX_AUDIT_ENTRIES {
+            self.agent_audit_log.pop_back();
+        }
+    }
+
+    /// Detects open panes (excluding `exclude`) that look like an active AI coding agent
+    /// (by `tieline` owner, custom tab title, terminal title, or shared RW grant).
+    pub fn detect_agent_panes(&self, exclude: PaneId) -> Vec<(PaneId, String)> {
+        let mut out = Vec::new();
+        for tab in &self.tabs {
+            let mut leaves = Vec::new();
+            tab.root.for_each_leaf(&mut |id| leaves.push(id));
+            for pid in leaves {
+                if pid == exclude || !self.panes.contains_key(&pid) {
+                    continue;
+                }
+                if let Some((_, owner)) = self.pane_owners.get(&pid) {
+                    out.push((pid, format!("{owner} (#{})", pid.0)));
+                    continue;
+                }
+                if let Some(title) = tab.custom_title.as_deref()
+                    && let Some(agent) = looks_like_agent_label(title)
+                {
+                    out.push((pid, format!("{agent} (#{})", pid.0)));
+                    continue;
+                }
+                if let Some(snap) = self.snapshots.get(&pid)
+                    && let Some(agent) = looks_like_agent_label(&snap.title)
+                {
+                    out.push((pid, format!("{agent} (#{})", pid.0)));
+                }
+            }
+        }
+        out
+    }
+
+    /// Sends the active selection (or last command + output block) of `source_pane` formatted as
+    /// Markdown with Secret Shield redaction straight into `target_pane`.
+    pub fn send_context_to_agent_pane(
+        &mut self,
+        source_pane: PaneId,
+        target_pane: PaneId,
+        target_label: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let raw = if let Some(sel) = self.selected_text()
+            && self.selection.is_some_and(|s| s.pane_id == source_pane)
+        {
+            self.selection = None;
+            sel
+        } else if let Some(session) = self.panes.get(&source_pane) {
+            session.capture_last_command_block()
+        } else {
+            return;
+        };
+
+        if raw.trim().is_empty() {
+            let msg = match self.language {
+                Language::En => "Nothing to send to agent",
+                Language::Es => "Nada que enviar al agente",
+            };
+            self.show_toast(msg.to_owned(), cx);
+            return;
+        }
+
+        let cwd = self.panes.get(&source_pane).and_then(PtySession::current_cwd);
+        let line_count = raw.lines().count();
+        let (md, redacted) = format_for_llm(cwd.as_deref(), &raw);
+
+        if let Some(target_session) = self.panes.get(&target_pane) {
+            target_session.write_paste(&md);
+            self.record_agent_audit(
+                None,
+                "route",
+                format!("#{} → {target_label} ({line_count}L)", source_pane.0),
+            );
+            let msg = match self.language {
+                Language::En if redacted > 0 => {
+                    format!("Sent to {target_label} · {line_count} lines · {redacted} secrets redacted")
+                }
+                Language::En => format!("Sent to {target_label} · {line_count} lines"),
+                Language::Es if redacted > 0 => {
+                    format!("Enviado a {target_label} · {line_count} líneas · {redacted} secretos redactados")
+                }
+                Language::Es => format!("Enviado a {target_label} · {line_count} líneas"),
+            };
+            self.show_toast(msg, cx);
+        }
+    }
+
+    /// Sends active pane context to the first detected AI agent pane (for Command Palette).
+    pub fn send_active_to_first_agent(&mut self, cx: &mut Context<Self>) {
+        let Some(src) = self.active_pane_id() else {
+            return;
+        };
+        let agents = self.detect_agent_panes(src);
+        if let Some((target_id, label)) = agents.first() {
+            self.send_context_to_agent_pane(src, *target_id, label, cx);
+        } else {
+            let msg = match self.language {
+                Language::En => "No AI agent pane detected",
+                Language::Es => "No se detectó ningún panel con agente IA",
+            };
+            self.show_toast(msg.to_owned(), cx);
+        }
+    }
+
+    /// Pastes (and optionally executes) a configured `[[snippets]]` entry in the active pane
+    /// (respecting Broadcast mode).
+    pub fn run_snippet(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let Some(snippet) = self.config.snippets.get(idx).cloned() else {
+            return;
+        };
+        if snippet.text.is_empty() {
+            return;
+        }
+        self.write_paste_to_active_targets(&snippet.text);
+        if snippet.run {
+            self.write_to_active_targets(b"\r");
+        }
+        cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_known_agent_names_case_insensitively() {
+        assert_eq!(looks_like_agent_label("Claude Code"), Some("claude"));
+        assert_eq!(looks_like_agent_label("opencode · edda"), Some("opencode"));
+        assert_eq!(looks_like_agent_label("aider --model sonnet"), Some("aider"));
+        assert_eq!(looks_like_agent_label("zsh"), None);
+    }
+}

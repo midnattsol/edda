@@ -182,6 +182,11 @@ impl EddaApp {
                 } else {
                     (delta.text, 0)
                 };
+                self.record_agent_audit(
+                    peer_pid,
+                    "read",
+                    format!("pane #{} ({lines}L)", target.0),
+                );
                 ControlResponse::ok(json!({
                     "pane_id": target.0,
                     "text": text,
@@ -229,6 +234,11 @@ impl EddaApp {
                     return ControlResponse::err(format!("pane {} not found", target.0));
                 };
                 session.write_input(text.as_bytes());
+                self.record_agent_audit(
+                    peer_pid,
+                    "send",
+                    format!("pane #{} ({}B)", target.0, text.len()),
+                );
                 ControlResponse::ok(json!({ "pane_id": target.0, "bytes": text.len() }))
             }
             ControlRequest::ProposeSend {
@@ -280,6 +290,11 @@ impl EddaApp {
                 }
                 let s = crate::i18n::strings(self.language());
                 let who = agent_name.as_deref().unwrap_or(s.agent_fallback);
+                self.record_agent_audit(
+                    peer_pid,
+                    "propose",
+                    format!("pane #{}: {preview}", target.0),
+                );
                 self.show_toast(format!("⚡ {} ({who}): {preview}", s.proposal_prefix), cx);
                 ControlResponse::ok(json!({
                     "pane_id": target.0,

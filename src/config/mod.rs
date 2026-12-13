@@ -93,6 +93,16 @@ pub struct EddaConfig {
     pub keybindings: KeybindingsConfig,
     #[serde(default)]
     pub workspaces: BTreeMap<String, WorkspaceConfig>,
+    #[serde(default)]
+    pub snippets: Vec<SnippetConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnippetConfig {
+    pub name: String,
+    pub text: String,
+    #[serde(default)]
+    pub run: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -282,6 +292,7 @@ impl Default for EddaConfig {
             control: ControlConfig::default(),
             keybindings: KeybindingsConfig::default(),
             workspaces: BTreeMap::new(),
+            snippets: Vec::new(),
         }
     }
 }
