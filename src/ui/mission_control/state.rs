@@ -278,7 +278,7 @@ pub struct MissionCard {
 /// Shortens an absolute directory path for compact display inside a Mission Control card.
 pub fn shorten_cwd(path: &std::path::Path) -> String {
     let raw = path.to_string_lossy();
-    let home = std::env::var("HOME").ok();
+    let home = crate::platform::home_dir().and_then(|p| p.to_str().map(str::to_owned));
     let display = if let Some(h) = home.as_deref()
         && !h.is_empty()
         && let Some(rest) = raw.strip_prefix(h)

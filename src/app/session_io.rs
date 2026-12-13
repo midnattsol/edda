@@ -18,9 +18,7 @@ impl EddaApp {
         if !self.config.window.restore_session {
             return;
         }
-        let fallback = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/"));
+        let fallback = crate::platform::home_dir().unwrap_or_else(|| PathBuf::from("/"));
 
         let mut tabs = Vec::new();
         let mut active_tab_out = 0usize;

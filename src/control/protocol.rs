@@ -275,20 +275,9 @@ pub struct PendingControlRequest {
     pub reply: mpsc::SyncSender<ControlResponse>,
 }
 
-/// Resolves a human-readable process name for a kernel-verified peer PID (Linux `/proc/<pid>/comm`).
+/// Resolves a human-readable process name for a kernel-verified peer PID.
 pub fn resolve_peer_name(pid: u32) -> Option<String> {
-    #[cfg(target_os = "linux")]
-    {
-        std::fs::read_to_string(format!("/proc/{pid}/comm"))
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = pid;
-        None
-    }
+    crate::platform::process_name(pid)
 }
 
 pub(super) fn tieline_to_control_request(req: &tieline::Request) -> Result<ControlRequest, String> {

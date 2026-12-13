@@ -38,13 +38,26 @@ pub fn load_shell_history() -> Vec<HistoryEntry> {
     }
 
     if raw.is_empty()
-        && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+        && let Some(home) = crate::platform::home_dir()
     {
-        let candidates = [
+        #[allow(unused_mut)]
+        let mut candidates = vec![
             home.join(".zsh_history"),
             home.join(".bash_history"),
             home.join(".local/share/fish/fish_history"),
         ];
+        #[cfg(windows)]
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            candidates.insert(
+                0,
+                PathBuf::from(appdata)
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("PowerShell")
+                    .join("PSReadLine")
+                    .join("ConsoleHost_history.txt"),
+            );
+        }
         for path in &candidates {
             if path.is_file() {
                 parse_history_file(path, &mut raw);

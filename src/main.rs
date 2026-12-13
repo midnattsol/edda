@@ -9,6 +9,7 @@ mod history;
 mod keys;
 mod llm;
 mod pane;
+mod platform;
 mod pty;
 mod selection;
 mod session;
@@ -138,6 +139,9 @@ pub fn open_window_with_args(cx: &mut App, launch: LaunchArgs) {
             titlebar: Some(TitlebarOptions {
                 title: Some("Edda".into()),
                 appears_transparent: true,
+                #[cfg(target_os = "macos")]
+                traffic_light_position: Some(gpui::point(px(12.0), px(12.0))),
+                #[cfg(not(target_os = "macos"))]
                 traffic_light_position: None,
             }),
             app_id: Some("edda".to_owned()),

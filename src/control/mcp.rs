@@ -45,6 +45,7 @@ pub fn run_mcp_stdio(args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::thread;
 
@@ -177,10 +178,13 @@ mod tests {
         let sock_path = server.socket_path().to_path_buf();
         let link_path = dir.join("edda.sock");
 
-        // 1. Verify 0600 permissions + atomic symlink + tieline service discovery.
-        let mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "control socket must be 0600");
-        assert_eq!(std::fs::read_link(&link_path).unwrap(), sock_path);
+        #[cfg(unix)]
+        {
+            // 1. Verify 0600 permissions + atomic symlink + tieline service discovery.
+            let mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "control socket must be 0600");
+            assert_eq!(std::fs::read_link(&link_path).unwrap(), sock_path);
+        }
 
         let discovered = tieline::discover_services_in(&tieline_dir);
         assert_eq!(discovered.len(), 1);

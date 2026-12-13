@@ -111,11 +111,7 @@ impl SshOverlayState {
 
 /// Returns the standard OpenSSH `ControlPath` directory (`~/.cache/edda/ssh`), creating it with `0700`.
 pub fn ssh_control_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
-    let dir = base.join("edda").join("ssh");
+    let dir = crate::platform::cache_dir()?.join("ssh");
     let _ = std::fs::create_dir_all(&dir);
     #[cfg(unix)]
     {
@@ -125,22 +121,25 @@ pub fn ssh_control_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
-/// Builds the `ssh` argument vector with standard `ControlMaster` multiplexing and optional `tmux -CC`.
+/// Builds the `ssh` argument vector with standard `ControlMaster` multiplexing (Unix) and optional `tmux -CC`.
 pub fn build_ssh_command(target: &str, auto_tmux: bool) -> (String, Vec<String>) {
     let mut args = vec![
-        "-o".to_owned(),
-        "ControlMaster=auto".to_owned(),
-        "-o".to_owned(),
-        "ControlPersist=10m".to_owned(),
         "-o".to_owned(),
         "ServerAliveInterval=15".to_owned(),
         "-o".to_owned(),
         "ServerAliveCountMax=3".to_owned(),
     ];
-    if let Some(dir) = ssh_control_dir() {
-        let cp = dir.join("cm-%r@%h:%p");
+    #[cfg(unix)]
+    {
         args.push("-o".to_owned());
-        args.push(format!("ControlPath={}", cp.display()));
+        args.push("ControlMaster=auto".to_owned());
+        args.push("-o".to_owned());
+        args.push("ControlPersist=10m".to_owned());
+        if let Some(dir) = ssh_control_dir() {
+            let cp = dir.join("cm-%r@%h:%p");
+            args.push("-o".to_owned());
+            args.push(format!("ControlPath={}", cp.display()));
+        }
     }
     if auto_tmux {
         args.push("-t".to_owned());
@@ -173,7 +172,7 @@ fn discover_ssh_hosts(recent: &[String]) -> Vec<SshHostEntry> {
         }
     }
 
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+    if let Some(home) = crate::platform::home_dir() {
         if let Ok(content) = std::fs::read_to_string(home.join(".ssh/config")) {
             for entry in parse_ssh_config(&content) {
                 if seen.insert(entry.host.to_ascii_lowercase()) {

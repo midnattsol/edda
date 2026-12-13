@@ -177,7 +177,7 @@ impl EddaApp {
             .working_dir
             .filter(|p| p.is_dir())
             .or_else(|| std::env::current_dir().ok())
-            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .or_else(crate::platform::home_dir)
             .unwrap_or_else(|| PathBuf::from("/"));
         let restored = app.config.window.restore_session
             && !has_explicit_launch
@@ -553,26 +553,7 @@ impl EddaApp {
 }
 
 fn send_desktop_notification(title: &str, body: &str) {
-    #[cfg(target_os = "linux")]
-    {
-        let _ = std::process::Command::new("notify-send")
-            .args(["-a", "Edda", title, body])
-            .spawn();
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let script = format!(
-            "display notification {:?} with title {:?}",
-            body, title
-        );
-        let _ = std::process::Command::new("osascript")
-            .args(["-e", &script])
-            .spawn();
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = (title, body);
-    }
+    crate::platform::send_desktop_notification(title, body);
 }
 
 fn shell_escape_path(path: &str) -> String {

@@ -16,18 +16,40 @@ pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
     let (tabs_row, new_tab_btn, drag_spacer) = render_tab_strip_and_spacer(app, t, cx);
     let (status_pills, actions, sep, win_controls) = render_status_and_actions(app, t, cx);
 
-    div()
+    let mut bar = div()
         .h(px(TITLEBAR_HEIGHT))
         .w_full()
         .flex_shrink_0()
         .bg(t.bar_hsla())
         .flex()
-        .items_center()
+        .items_center();
+
+    // Reserve space for native macOS traffic-light window controls on the left.
+    #[cfg(target_os = "macos")]
+    {
+        bar = bar.child(
+            div()
+                .w(px(76.0))
+                .h_full()
+                .flex_shrink_0()
+                .border_b_1()
+                .border_color(t.border_hsla()),
+        );
+    }
+
+    bar = bar
         .child(tabs_row)
         .child(new_tab_btn)
         .child(drag_spacer)
         .child(status_pills)
-        .child(actions)
-        .child(sep)
-        .child(win_controls)
+        .child(actions);
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        bar = bar.child(sep).child(win_controls);
+    }
+    #[cfg(target_os = "macos")]
+    let _ = (sep, win_controls);
+
+    bar
 }

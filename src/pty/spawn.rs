@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -53,8 +53,7 @@ impl PtySession {
             None => {
                 let shell = shell_override
                     .map(str::to_owned)
-                    .or_else(|| std::env::var("SHELL").ok().filter(|s| !s.is_empty()))
-                    .unwrap_or_else(|| "/bin/sh".to_owned());
+                    .unwrap_or_else(crate::platform::default_shell);
                 (shell, &[])
             }
         };
@@ -184,17 +183,6 @@ impl PtySession {
             })
             .map_err(|e| format!("spawn reader thread failed: {e}"))?;
 
-        #[cfg(target_os = "linux")]
-        let (proc_cwd_path, proc_children_path) = match shell_pid {
-            Some(pid) => (
-                Some(PathBuf::from(format!("/proc/{pid}/cwd"))),
-                Some(PathBuf::from(format!("/proc/{pid}/task/{pid}/children"))),
-            ),
-            None => (None, None),
-        };
-        #[cfg(not(target_os = "linux"))]
-        let _ = shell_pid;
-
         Ok(Self {
             title,
             term,
@@ -212,10 +200,7 @@ impl PtySession {
             master: Some(Mutex::new(pair.master)),
             child: Some(child),
             last_size: (cols, rows, cell_w, cell_h),
-            #[cfg(target_os = "linux")]
-            proc_cwd_path,
-            #[cfg(target_os = "linux")]
-            proc_children_path,
+            shell_pid,
         })
     }
 
@@ -282,10 +267,7 @@ impl PtySession {
             master: None,
             child: None,
             last_size: (cols, rows, cell_w, cell_h),
-            #[cfg(target_os = "linux")]
-            proc_cwd_path: None,
-            #[cfg(target_os = "linux")]
-            proc_children_path: None,
+            shell_pid: None,
         }
     }
 

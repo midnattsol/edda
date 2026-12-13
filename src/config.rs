@@ -151,6 +151,40 @@ impl Default for TerminalConfig {
 
 impl Default for KeybindingsConfig {
     fn default() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self {
+                new_window: "cmd+n".to_owned(),
+                new_tab: "cmd+t".to_owned(),
+                close_pane: "cmd+w".to_owned(),
+                split_right: "cmd+d".to_owned(),
+                split_down: "cmd+shift+d".to_owned(),
+                focus_left: "alt+left".to_owned(),
+                focus_right: "alt+right".to_owned(),
+                focus_up: "alt+up".to_owned(),
+                focus_down: "alt+down".to_owned(),
+                next_tab: "ctrl+tab".to_owned(),
+                prev_tab: "ctrl+shift+tab".to_owned(),
+                copy: "cmd+c".to_owned(),
+                copy_for_llm: "cmd+shift+y".to_owned(),
+                paste: "cmd+v".to_owned(),
+                paste_redacted: "cmd+alt+v".to_owned(),
+                search: "cmd+f".to_owned(),
+                live_filter: "cmd+shift+g".to_owned(),
+                toggle_diff: "cmd+alt+d".to_owned(),
+                history_search: "ctrl+r".to_owned(),
+                command_palette: "cmd+shift+p".to_owned(),
+                toggle_zoom: "cmd+shift+enter".to_owned(),
+                toggle_broadcast: "cmd+shift+b".to_owned(),
+                jump_attention: "cmd+shift+space".to_owned(),
+                mission_control: "cmd+shift+m".to_owned(),
+                ssh_connect: "cmd+shift+s".to_owned(),
+                rename_tab: "f2".to_owned(),
+                reload_config: "cmd+,".to_owned(),
+                cycle_theme: "cmd+shift+l".to_owned(),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
         Self {
             new_window: "ctrl+shift+n".to_owned(),
             new_tab: "ctrl+shift+t".to_owned(),
@@ -199,12 +233,7 @@ impl Default for EddaConfig {
 
 impl EddaConfig {
     pub fn config_path() -> Option<PathBuf> {
-        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
-            && !xdg.is_empty()
-        {
-            return Some(PathBuf::from(xdg).join("edda").join("config.toml"));
-        }
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/edda/config.toml"))
+        crate::platform::config_dir().map(|d| d.join("config.toml"))
     }
 
     pub fn load_or_create() -> Self {

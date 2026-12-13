@@ -2,14 +2,13 @@
 name = "edda"
 version = "0.1.0"
 edition = "2024"
-description = "Fast, native-feeling Rust terminal manager built on alacritty_terminal and GPUI"
+description = "Fast, native-feeling Rust terminal manager built on rio-vt and GPUI"
 license = "MIT OR Apache-2.0"
 
 [dependencies]
 async-channel = "2"
 gpui = { package = "gpui-pre", version = "0.3.15" }
 image = { version = "0.25.10", default-features = false }
-libc = "0.2"
 portable-pty = "0.9"
 regex = "1"
 rio-graphics = { version = "0.5.32", features = ["image"] }
@@ -20,6 +19,9 @@ tieline = { version = "0.2.0", features = ["mcp-bridge"] }
 smallvec = "1.15"
 toml = "0.8"
 unicode-width = "0.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui-platform = { package = "gpui-pre-platform", version = "0.3.15", features = ["wayland"] }

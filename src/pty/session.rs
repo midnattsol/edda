@@ -46,10 +46,7 @@ pub struct PtySession {
     pub(super) master: Option<Mutex<Box<dyn MasterPty + Send>>>,
     pub(super) child: Option<Arc<Mutex<Box<dyn Child + Send + Sync>>>>,
     pub(super) last_size: (u16, u16, u16, u16),
-    #[cfg(target_os = "linux")]
-    pub(super) proc_cwd_path: Option<PathBuf>,
-    #[cfg(target_os = "linux")]
-    pub(super) proc_children_path: Option<PathBuf>,
+    pub(super) shell_pid: Option<u32>,
 }
 
 impl Drop for PtySession {
@@ -577,21 +574,11 @@ impl PtySession {
         if self.is_exited() {
             return false;
         }
-        #[cfg(target_os = "linux")]
-        if let Some(ref path) = self.proc_children_path
-            && let Ok(children) = std::fs::read_to_string(path)
-        {
-            return !children.trim().is_empty();
-        }
-        false
+        self.shell_pid.is_some_and(crate::platform::has_child_process)
     }
 
     pub fn current_cwd(&self) -> Option<PathBuf> {
-        #[cfg(target_os = "linux")]
-        if let Some(ref path) = self.proc_cwd_path {
-            return std::fs::read_link(path).ok();
-        }
-        None
+        self.shell_pid.and_then(crate::platform::process_cwd)
     }
 
 }
