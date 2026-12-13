@@ -54,6 +54,8 @@ pub enum PaletteAction {
     DetachTmux,
     SetTheme(usize),
     SetLanguage(Language),
+    OpenWslTab(usize),
+    SplitWslRight(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -209,6 +211,21 @@ impl PaletteState {
             PaletteAction::SetLanguage(Language::En),
         ));
 
+        for (idx, distro) in crate::wsl::wsl_distros().iter().enumerate() {
+            let tab_lbl = if lang == Language::En {
+                format!("New tab: WSL ({distro})")
+            } else {
+                format!("Nueva pestaña: WSL ({distro})")
+            };
+            let split_lbl = if lang == Language::En {
+                format!("Split right: WSL ({distro})")
+            } else {
+                format!("Dividir a la derecha: WSL ({distro})")
+            };
+            entries.push(PaletteEntry::new(tab_lbl, "wsl", PaletteAction::OpenWslTab(idx)));
+            entries.push(PaletteEntry::new(split_lbl, "wsl", PaletteAction::SplitWslRight(idx)));
+        }
+
         let filtered = (0..entries.len()).collect();
         Self {
             input: TextInput::default(),
@@ -357,6 +374,16 @@ pub fn execute_action(
         }
         PaletteAction::SetLanguage(lang) => {
             app.set_language(lang, cx);
+        }
+        PaletteAction::OpenWslTab(idx) => {
+            if let Some(distro) = crate::wsl::wsl_distros().get(idx) {
+                app.open_wsl_tab(distro, window, cx);
+            }
+        }
+        PaletteAction::SplitWslRight(idx) => {
+            if let Some(distro) = crate::wsl::wsl_distros().get(idx) {
+                app.split_wsl(distro, SplitAxis::Horizontal, window, cx);
+            }
         }
     }
 }

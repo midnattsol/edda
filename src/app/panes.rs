@@ -91,8 +91,15 @@ impl EddaApp {
         self.active_pane_id()
             .and_then(|id| self.panes.get(&id))
             .and_then(PtySession::current_cwd)
-            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .filter(|p| p.is_dir())
+            .or_else(crate::platform::home_dir)
             .unwrap_or_else(|| PathBuf::from("/"))
+    }
+
+    pub(super) fn active_wsl_cwd(&self) -> Option<String> {
+        self.active_pane_id()
+            .and_then(|id| self.panes.get(&id))
+            .and_then(PtySession::wsl_linux_cwd)
     }
 
     pub(super) fn spawn_pane(
@@ -109,34 +116,21 @@ impl EddaApp {
             owned_env.push(("EDDA_PANE_ID", pane_id.0.to_string()));
         }
         let extra_env: Vec<(&str, &str)> = owned_env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        let session_res = if self.config.terminal.shell_integration {
-            PtySession::spawn_with_shell_integration(
-                cwd,
-                100,
-                30,
-                cell_w,
-                cell_h,
-                self.config.terminal.effective_scrollback_lines(),
-                self.config.terminal.shell.as_deref(),
-                command,
-                &extra_env,
-                self.wake_tx.clone(),
-                self.config.terminal.shell_integration,
-            )
-        } else {
-            PtySession::spawn(
-                cwd,
-                100,
-                30,
-                cell_w,
-                cell_h,
-                self.config.terminal.effective_scrollback_lines(),
-                self.config.terminal.shell.as_deref(),
-                command,
-                &extra_env,
-                self.wake_tx.clone(),
-            )
-        };
+        let wsl_cwd = self.active_wsl_cwd();
+        let session_res = PtySession::spawn_with_shell_integration(
+            cwd,
+            100,
+            30,
+            cell_w,
+            cell_h,
+            self.config.terminal.effective_scrollback_lines(),
+            self.config.terminal.shell.as_deref(),
+            command,
+            &extra_env,
+            self.wake_tx.clone(),
+            self.config.terminal.shell_integration,
+            wsl_cwd.as_deref(),
+        );
         match session_res {
             Ok(session) => {
                 let snap = session.snapshot();
@@ -184,6 +178,19 @@ impl EddaApp {
         let cwd = self.active_cwd();
         self.spawn_tab_at(&cwd);
         self.commit_layout_change(window, cx);
+    }
+
+    pub fn open_wsl_tab(&mut self, distro: &str, window: &Window, cx: &mut Context<Self>) {
+        let cwd = self.active_cwd();
+        let args = vec!["-d".to_owned(), distro.to_owned()];
+        self.spawn_tab_with_command(&cwd, Some(("wsl.exe", &args)));
+        self.commit_layout_change(window, cx);
+    }
+
+    pub fn split_wsl(&mut self, distro: &str, axis: SplitAxis, window: &Window, cx: &mut Context<Self>) {
+        let cwd = self.active_cwd();
+        let args = vec!["-d".to_owned(), distro.to_owned()];
+        self.split_active_with_command(axis, &cwd, Some(("wsl.exe", &args)), window, cx);
     }
 
     pub fn focus_tab_and_pane(

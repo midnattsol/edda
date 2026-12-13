@@ -24,34 +24,6 @@ use super::shell_integration::prepare_shell_launch;
 
 impl PtySession {
     #[allow(clippy::too_many_arguments)]
-    pub fn spawn(
-        cwd: &Path,
-        cols: u16,
-        rows: u16,
-        cell_w: u16,
-        cell_h: u16,
-        scrollback_lines: usize,
-        shell_override: Option<&str>,
-        command: Option<(&str, &[String])>,
-        extra_env: &[(&str, &str)],
-        wake_tx: async_channel::Sender<()>,
-    ) -> Result<Self, String> {
-        Self::spawn_with_shell_integration(
-            cwd,
-            cols,
-            rows,
-            cell_w,
-            cell_h,
-            scrollback_lines,
-            shell_override,
-            command,
-            extra_env,
-            wake_tx,
-            false,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub fn spawn_with_shell_integration(
         cwd: &Path,
         cols: u16,
@@ -64,6 +36,7 @@ impl PtySession {
         extra_env: &[(&str, &str)],
         wake_tx: async_channel::Sender<()>,
         shell_integration: bool,
+        wsl_cwd: Option<&str>,
     ) -> Result<Self, String> {
         let (cols, rows, cell_w, cell_h, width_px, height_px) =
             normalize_size(cols, rows, cell_w, cell_h);
@@ -78,27 +51,42 @@ impl PtySession {
             })
             .map_err(|e| format!("openpty failed: {e}"))?;
 
-        let (program, cmd_args, si_env): (String, Vec<String>, Vec<(String, String)>) = match command
-        {
-            Some((prog, args)) => (prog.to_owned(), args.to_vec(), Vec::new()),
-            None => {
-                let shell = shell_override
-                    .map(str::to_owned)
-                    .unwrap_or_else(crate::platform::default_shell);
-                let plan = prepare_shell_launch(
-                    &shell,
-                    shell_integration,
-                    crate::platform::cache_dir().as_deref(),
-                );
-                (plan.program, plan.args, plan.extra_env)
-            }
+        let (program, mut cmd_args, si_env): (String, Vec<String>, Vec<(String, String)>) =
+            match command {
+                Some((prog, args)) => (prog.to_owned(), args.to_vec(), Vec::new()),
+                None => {
+                    let shell = shell_override
+                        .map(str::to_owned)
+                        .unwrap_or_else(crate::platform::default_shell);
+                    let (shell_prog, shell_args) = crate::wsl::parse_shell_spec(&shell);
+                    if shell_args.is_empty() {
+                        let plan = prepare_shell_launch(
+                            &shell_prog,
+                            shell_integration,
+                            crate::platform::cache_dir().as_deref(),
+                        );
+                        (plan.program, plan.args, plan.extra_env)
+                    } else {
+                        (shell_prog, shell_args, Vec::new())
+                    }
+                }
+            };
+
+        crate::wsl::append_wsl_cd_arg(&program, &mut cmd_args, wsl_cwd);
+        let wsl_distro = if crate::wsl::is_wsl_executable(&program) {
+            crate::wsl::extract_wsl_distro(&program, &cmd_args)
+                .or_else(|| crate::wsl::wsl_distros().first().cloned())
+        } else {
+            None
         };
 
-        let title = Path::new(&program)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("shell")
-            .to_owned();
+        let title = wsl_distro.clone().unwrap_or_else(|| {
+            Path::new(&program)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("shell")
+                .to_owned()
+        });
 
         let mut cmd = CommandBuilder::new(&program);
         for arg in &cmd_args {
@@ -262,6 +250,7 @@ impl PtySession {
             child: Some(child),
             last_size: (cols, rows, cell_w, cell_h),
             shell_pid,
+            wsl_distro,
         })
     }
 
@@ -337,6 +326,7 @@ impl PtySession {
             child: None,
             last_size: (cols, rows, cell_w, cell_h),
             shell_pid: None,
+            wsl_distro: None,
         }
     }
 }

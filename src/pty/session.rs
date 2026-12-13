@@ -49,6 +49,7 @@ pub struct PtySession {
     pub(super) child: Option<Arc<Mutex<Box<dyn Child + Send + Sync>>>>,
     pub(super) last_size: (u16, u16, u16, u16),
     pub(super) shell_pid: Option<u32>,
+    pub(super) wsl_distro: Option<String>,
 }
 
 impl Drop for PtySession {
@@ -66,6 +67,19 @@ impl PtySession {
     #[allow(clippy::too_many_arguments)]
     pub fn is_virtual(&self) -> bool {
         self.virtual_parser.is_some()
+    }
+
+    /// Returns the WSL distro name if this pane was launched via `wsl.exe` / `wsl:<distro>`.
+    pub fn wsl_distro(&self) -> Option<&str> {
+        self.wsl_distro.as_deref()
+    }
+
+    /// Returns the live Linux CWD reported via OSC 7 when running inside a WSL pane.
+    pub fn wsl_linux_cwd(&self) -> Option<String> {
+        self.wsl_distro.as_ref()?;
+        self.osc7_location()
+            .map(|loc| loc.path)
+            .filter(|p| p.starts_with('/'))
     }
 
     pub fn writer_handle(&self) -> Arc<Mutex<Box<dyn Write + Send>>> {

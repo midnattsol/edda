@@ -34,6 +34,32 @@ fn notify_label(secs: u64) -> String {
     }
 }
 
+pub(crate) fn shell_profile_options(is_en: bool) -> Vec<(Option<String>, String)> {
+    let mut opts = vec![(
+        None,
+        if is_en { "Auto (Default)" } else { "Auto (Por defecto)" }.to_owned(),
+    )];
+    let distros = crate::wsl::wsl_distros();
+    if cfg!(windows) || !distros.is_empty() {
+        opts.push((Some("wsl.exe".to_owned()), "WSL".to_owned()));
+        for d in distros {
+            opts.push((Some(format!("wsl:{d}")), format!("WSL: {d}")));
+        }
+    }
+    opts
+}
+
+fn current_shell_label(shell: Option<&str>, is_en: bool) -> String {
+    match shell {
+        None => if is_en { "Auto (Default)" } else { "Auto (Por defecto)" }.to_owned(),
+        Some("wsl.exe") | Some("wsl") => "WSL".to_owned(),
+        Some(s) if s.starts_with("wsl:") || s.starts_with("WSL:") => {
+            format!("WSL: {}", &s[4..])
+        }
+        Some(other) => other.to_owned(),
+    }
+}
+
 pub(super) fn render_terminal(
     app: &EddaApp,
     state: &SettingsOverlayState,
@@ -162,10 +188,56 @@ pub(super) fn render_terminal(
         cx,
     );
 
-    div()
-        .flex()
-        .flex_col()
-        .child(row_shell(
+    let mut col = div().flex().flex_col();
+    if cfg!(windows) || !crate::wsl::wsl_distros().is_empty() {
+        let cur_shell = app.config.terminal.shell.as_deref();
+        let shell_open = state.open_dropdown == Some(SettingsDropdown::Shell);
+        let shell_items = if shell_open {
+            shell_profile_options(is_en)
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (spec, lbl))| {
+                    let active = cur_shell == spec.as_deref();
+                    let weight = if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL };
+                    dropdown_option(
+                        ("settings-shell-opt", idx),
+                        active,
+                        plain_label(lbl, weight, t.fg_hsla()),
+                        t,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.apply_settings_shell(spec.clone(), cx);
+                            if let Some(st) = this.settings_overlay.as_mut() {
+                                st.open_dropdown = None;
+                            }
+                            cx.notify();
+                        }),
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let shell_control = dropdown_control(
+            "settings-shell-dropdown",
+            "settings-shell-menu",
+            shell_open,
+            SettingsDropdown::Shell,
+            plain_label(current_shell_label(cur_shell, is_en), FontWeight::MEDIUM, t.fg_hsla()),
+            shell_items,
+            t,
+            cx,
+        );
+        col = col.child(row_shell(
+            if is_en { "Default shell" } else { "Shell por defecto" },
+            None,
+            shell_control,
+            false,
+            t,
+        ));
+    }
+
+    col.child(row_shell(
             if is_en { "Cursor blink" } else { "Parpadeo del cursor" },
             Some(if is_en {
                 "Auto follows shell / Neovim DECSCUSR"

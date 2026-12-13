@@ -18,6 +18,7 @@ mod theme;
 mod tmux;
 mod ui;
 mod workspaces;
+mod wsl;
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};

@@ -130,6 +130,22 @@ impl EddaApp {
                             };
                             self.apply_settings_opacity(STOPS[next] as f32 / 100.0, window, cx);
                         }
+                        SettingsDropdown::Shell => {
+                            let is_en = self.language == Language::En;
+                            let opts = crate::ui::settings::shell_profile_options(is_en);
+                            if !opts.is_empty() {
+                                let cur = opts
+                                    .iter()
+                                    .position(|(spec, _)| spec.as_deref() == self.config.terminal.shell.as_deref())
+                                    .unwrap_or(0);
+                                let next = if forward {
+                                    (cur + 1) % opts.len()
+                                } else {
+                                    (cur + opts.len() - 1) % opts.len()
+                                };
+                                self.apply_settings_shell(opts[next].0.clone(), cx);
+                            }
+                        }
                         SettingsDropdown::CursorBlink => {
                             const OPTS: [CursorBlinkConfig; 3] = [
                                 CursorBlinkConfig::Auto,
@@ -276,6 +292,12 @@ impl EddaApp {
         } else {
             WindowBackgroundAppearance::Opaque
         });
+        self.config.save();
+        cx.notify();
+    }
+
+    pub fn apply_settings_shell(&mut self, shell: Option<String>, cx: &mut Context<Self>) {
+        self.config.terminal.shell = shell;
         self.config.save();
         cx.notify();
     }

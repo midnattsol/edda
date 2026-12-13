@@ -99,8 +99,23 @@ impl EddaApp {
         match link {
             DetectedLink::Url { url, .. } => crate::platform::open_url(&url),
             DetectedLink::FileLine { path, line, col, .. } => {
-                let base_cwd = self.panes.get(&pane_id).and_then(PtySession::current_cwd).unwrap_or_else(|| self.active_cwd());
-                let file_path = resolve_link_path(&path, &base_cwd);
+                let session = self.panes.get(&pane_id);
+                let base_cwd = session
+                    .and_then(PtySession::current_cwd)
+                    .filter(|p| p.is_dir())
+                    .unwrap_or_else(|| self.active_cwd());
+                let file_path = if let Some(distro) = session.and_then(PtySession::wsl_distro) {
+                    let linux_path = if path.starts_with('/') {
+                        path
+                    } else if let Some(wsl_cwd) = session.and_then(PtySession::wsl_linux_cwd) {
+                        format!("{}/{path}", wsl_cwd.trim_end_matches('/'))
+                    } else {
+                        path
+                    };
+                    crate::wsl::wsl_linux_to_windows_unc(distro, &linux_path)
+                } else {
+                    resolve_link_path(&path, &base_cwd)
+                };
                 let (ed, vis) = (std::env::var("EDITOR").ok(), std::env::var("VISUAL").ok());
                 let (prog, args) = crate::platform::build_editor_command(ed.as_deref(), vis.as_deref(), &file_path, line, col);
                 if crate::platform::is_gui_editor(&prog) {

@@ -20,6 +20,7 @@ use crate::ui::ds::{TITLEBAR_HEIGHT, backdrop, radius, space, text, tooltip};
 use agents_shortcuts::{render_agents, render_shortcuts};
 use sections::render_appearance;
 use terminal_section::render_terminal;
+pub(crate) use terminal_section::shell_profile_options;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsTab {
@@ -75,6 +76,7 @@ pub enum SettingsDropdown {
     Theme,
     Language,
     Opacity,
+    Shell,
     CursorBlink,
     Scrollback,
     NotifyLongCommand,
