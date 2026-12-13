@@ -548,7 +548,7 @@ impl EddaApp {
         let session_res = if use_daemon {
             #[cfg(unix)]
             {
-                PtySession::spawn_persistent(&cwd, 100, 30, cell_w, cell_h, self.config.terminal.effective_scrollback_lines(), self.config.terminal.shell.as_deref(), Some((&prog, &args)), &[], self.wake_tx.clone(), false, None)
+                PtySession::spawn_persistent(&cwd, 100, 30, cell_w, cell_h, self.config.terminal.effective_scrollback_lines(), self.config.terminal.shell.as_deref(), Some((&prog, &args)), &[], self.wake_tx.clone(), false, None, self.config.window.daemon_detached_ttl_days)
             }
             #[cfg(not(unix))]
             {

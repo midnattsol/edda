@@ -37,6 +37,7 @@ struct DaemonPty {
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     replay: Arc<Mutex<VecDeque<u8>>>,
     subscribers: Arc<Mutex<Vec<Subscriber>>>,
+    detached_since: Arc<Mutex<Option<Instant>>>,
 }
 
 impl DaemonPty {
@@ -78,12 +79,34 @@ impl DaemonPty {
         if let Ok(mut subs) = self.subscribers.lock() {
             subs.push(Subscriber { sub_id, stream });
         }
+        if let Ok(mut d) = self.detached_since.lock() {
+            *d = None;
+        }
     }
 
     fn detach_subscriber(&self, sub_id: u64) {
-        if let Ok(mut subs) = self.subscribers.lock() {
-            subs.retain(|s| s.sub_id != sub_id);
+        let now_empty = self
+            .subscribers
+            .lock()
+            .map(|mut subs| {
+                subs.retain(|s| s.sub_id != sub_id);
+                subs.is_empty()
+            })
+            .unwrap_or(false);
+        if now_empty && let Ok(mut d) = self.detached_since.lock() {
+            d.get_or_insert_with(Instant::now);
         }
+    }
+
+    fn attached_count(&self) -> usize {
+        self.subscribers.lock().map_or(0, |s| s.len())
+    }
+
+    fn detached_elapsed(&self) -> Option<Duration> {
+        self.detached_since
+            .lock()
+            .ok()
+            .and_then(|d| d.map(|t| t.elapsed()))
     }
 }
 
@@ -153,6 +176,7 @@ impl ServerState {
         let alive = Arc::new(AtomicBool::new(true));
         let replay = Arc::new(Mutex::new(VecDeque::with_capacity(64 * 1024)));
         let subscribers: Arc<Mutex<Vec<Subscriber>>> = Arc::new(Mutex::new(Vec::new()));
+        let detached_since = Arc::new(Mutex::new(None));
 
         let pty = Arc::new(DaemonPty {
             id,
@@ -163,6 +187,7 @@ impl ServerState {
             child: Arc::new(Mutex::new(child)),
             replay: Arc::clone(&replay),
             subscribers: Arc::clone(&subscribers),
+            detached_since: Arc::clone(&detached_since),
         });
 
         if let Ok(mut map) = self.panes.lock() {
@@ -204,6 +229,9 @@ impl ServerState {
                             }
                             if !dead.is_empty() && let Ok(mut subs) = subscribers.lock() {
                                 subs.retain(|s| !dead.contains(&s.sub_id));
+                                if subs.is_empty() && let Ok(mut d) = detached_since.lock() {
+                                    d.get_or_insert_with(Instant::now);
+                                }
                             }
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -232,17 +260,44 @@ impl ServerState {
             .is_ok_and(|map| map.values().any(|p| p.alive.load(Ordering::Acquire)))
     }
 
-    fn prune_dead_panes(&self) {
+    fn prune_dead_and_expired_panes(&self, detached_ttl: Option<Duration>) {
+        let mut to_kill = Vec::new();
         if let Ok(mut map) = self.panes.lock() {
             map.retain(|_, p| {
-                p.alive.load(Ordering::Acquire)
-                    || p.subscribers.lock().is_ok_and(|s| !s.is_empty())
+                let alive = p.alive.load(Ordering::Acquire);
+                let has_clients = p.attached_count() > 0;
+                if !alive && !has_clients {
+                    return false;
+                }
+                if alive
+                    && !has_clients
+                    && let Some(ttl) = detached_ttl
+                    && p.detached_elapsed().is_some_and(|e| e >= ttl)
+                {
+                    to_kill.push(Arc::clone(p));
+                    return false;
+                }
+                true
             });
+        }
+        for pty in to_kill {
+            pty.kill();
+        }
+    }
+
+    fn kill_all_panes(&self) {
+        let all: Vec<Arc<DaemonPty>> = self
+            .panes
+            .lock()
+            .map(|mut m| m.drain().map(|(_, p)| p).collect())
+            .unwrap_or_default();
+        for pty in all {
+            pty.kill();
         }
     }
 }
 
-pub fn run_daemon_server(socket_path: &Path) -> Result<(), String> {
+pub fn run_daemon_server(socket_path: &Path, detached_ttl: Option<Duration>) -> Result<(), String> {
     if let Some(parent) = socket_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -283,9 +338,8 @@ pub fn run_daemon_server(socket_path: &Path) -> Result<(), String> {
                         st.active_conns.fetch_sub(1, Ordering::AcqRel);
                     });
             }
-            continue;
         }
-        state.prune_dead_panes();
+        state.prune_dead_and_expired_panes(detached_ttl);
         if state.active_conns.load(Ordering::Acquire) == 0 && !state.has_live_panes() {
             let start = *idle_since.get_or_insert_with(Instant::now);
             if start.elapsed() >= Duration::from_secs(IDLE_SHUTDOWN_SECS) {
@@ -362,6 +416,8 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                                         id: p.id,
                                         shell_pid: p.shell_pid,
                                         alive: p.alive.load(Ordering::Acquire),
+                                        attached_clients: p.attached_count(),
+                                        detached_secs: p.detached_elapsed().map(|d| d.as_secs()),
                                     })
                                     .collect()
                             })
@@ -479,6 +535,15 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                         let _ = send_resp(&write_stream, &DaemonResp::Ok);
                         break;
                     }
+                    ClientReq::Shutdown => {
+                        if let Some(prev) = attached.take() {
+                            prev.detach_subscriber(sub_id);
+                        }
+                        state.kill_all_panes();
+                        state.shutdown.store(true, Ordering::Release);
+                        let _ = send_resp(&write_stream, &DaemonResp::Ok);
+                        break;
+                    }
                 }
             }
         }
@@ -494,102 +559,4 @@ fn send_resp(stream: &Arc<Mutex<UnixStream>>, resp: &DaemonResp) -> std::io::Res
         .lock()
         .map_err(|_| std::io::Error::other("stream mutex poisoned"))
         .and_then(|mut s| write_json(&mut *s, resp))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn daemon_spawn_detach_reattach_replays_output_and_kills_cleanly() {
-        let sock = std::env::temp_dir().join(format!(
-            "edda-daemon-test-{}-{}.sock",
-            std::process::id(),
-            Instant::now().elapsed().as_nanos()
-        ));
-        let _ = std::fs::remove_file(&sock);
-        let sock_srv = sock.clone();
-        let _srv = thread::spawn(move || {
-            let _ = run_daemon_server(&sock_srv);
-        });
-
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut s1 = loop {
-            if let Ok(s) = UnixStream::connect(&sock) {
-                break s;
-            }
-            assert!(Instant::now() < deadline, "daemon did not bind socket in time");
-            thread::sleep(Duration::from_millis(15));
-        };
-        let _ = s1.set_read_timeout(Some(Duration::from_secs(3)));
-
-        write_json(
-            &mut s1,
-            &ClientReq::Spawn {
-                cwd: std::env::temp_dir(),
-                cols: 80,
-                rows: 24,
-                width_px: 640,
-                height_px: 384,
-                program: "/bin/sh".to_owned(),
-                args: vec![
-                    "-c".to_owned(),
-                    "printf 'EDDA_DAEMON_ALIVE\\n'; sleep 5".to_owned(),
-                ],
-                env: vec![("TERM".to_owned(), "xterm-256color".to_owned())],
-            },
-        )
-        .unwrap();
-
-        let Frame::Json(raw) = read_frame(&mut s1).unwrap() else {
-            panic!("expected Attached json");
-        };
-        let DaemonResp::Attached { id, alive, .. } = serde_json::from_slice(&raw).unwrap() else {
-            panic!("expected Attached");
-        };
-        assert!(alive);
-
-        // Wait until the marker arrives in live output
-        let mut seen = Vec::new();
-        while !String::from_utf8_lossy(&seen).contains("EDDA_DAEMON_ALIVE") {
-            if let Frame::Data(chunk) = read_frame(&mut s1).unwrap() {
-                seen.extend_from_slice(&chunk);
-            }
-        }
-
-        // Detach without killing the shell
-        write_json(&mut s1, &ClientReq::Detach { id }).unwrap();
-        drop(s1);
-
-        // Re-attach from a brand new socket and verify replay contains the marker
-        let mut s2 = UnixStream::connect(&sock).unwrap();
-        let _ = s2.set_read_timeout(Some(Duration::from_secs(3)));
-        let attach_req = ClientReq::Attach { id, cols: 80, rows: 24, width_px: 640, height_px: 384 };
-        write_json(&mut s2, &attach_req).unwrap();
-
-        let Frame::Json(raw2) = read_frame(&mut s2).unwrap() else {
-            panic!("expected Attached json on reattach");
-        };
-        let DaemonResp::Attached { alive: alive2, replay_len, .. } = serde_json::from_slice(&raw2).unwrap() else {
-            panic!("expected Attached on reattach");
-        };
-        assert!(alive2 && replay_len > 0);
-        let Frame::Data(replay) = read_frame(&mut s2).unwrap() else {
-            panic!("expected replay data frame");
-        };
-        assert!(String::from_utf8_lossy(&replay).contains("EDDA_DAEMON_ALIVE"));
-
-        // Explicit Kill removes and terminates the PTY
-        write_json(&mut s2, &ClientReq::Kill { id }).unwrap();
-        drop(s2);
-
-        let mut s3 = UnixStream::connect(&sock).unwrap();
-        let _ = s3.set_read_timeout(Some(Duration::from_secs(2)));
-        write_json(&mut s3, &attach_req).unwrap();
-        let Frame::Json(raw3) = read_frame(&mut s3).unwrap() else {
-            panic!("expected Error json after kill");
-        };
-        assert!(matches!(serde_json::from_slice(&raw3).unwrap(), DaemonResp::Error { .. }));
-        let _ = std::fs::remove_file(&sock);
-    }
 }

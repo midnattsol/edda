@@ -167,6 +167,8 @@ pub struct WindowConfig {
     pub restore_session: bool,
     /// Keeps live PTYs running in a background `edda daemon` so closing/upgrading Edda preserves shells & agents.
     pub persist_sessions: bool,
+    /// Auto-reap detached daemon PTYs untouched for this many days (default: 30; 0 disables expiry).
+    pub daemon_detached_ttl_days: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -228,7 +230,7 @@ impl Default for FontConfig {
 
 impl Default for WindowConfig {
     fn default() -> Self {
-        Self { width: 1180.0, height: 760.0, padding_x: 12.0, padding_y: 8.0, opacity: 1.0, blur: false, confirm_close_running: true, close_on_exit: true, restore_session: true, persist_sessions: true }
+        Self { width: 1180.0, height: 760.0, padding_x: 12.0, padding_y: 8.0, opacity: 1.0, blur: false, confirm_close_running: true, close_on_exit: true, restore_session: true, persist_sessions: true, daemon_detached_ttl_days: 30 }
     }
 }
 

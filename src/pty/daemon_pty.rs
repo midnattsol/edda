@@ -40,6 +40,7 @@ impl PtySession {
         wake_tx: async_channel::Sender<()>,
         shell_integration: bool,
         wsl_cwd: Option<&str>,
+        detached_ttl_days: u64,
     ) -> Result<Self, String> {
         let (cols, rows, cell_w, cell_h, width_px, height_px) =
             normalize_size(cols, rows, cell_w, cell_h);
@@ -81,9 +82,17 @@ impl PtySession {
             env.push((k.to_owned(), v.to_owned()));
         }
 
-        if let Ok(attachment) =
-            spawn_on_daemon(cwd, cols, rows, width_px, height_px, program, cmd_args, env)
-        {
+        if let Ok(attachment) = spawn_on_daemon(
+            cwd,
+            cols,
+            rows,
+            width_px,
+            height_px,
+            program,
+            cmd_args,
+            env,
+            detached_ttl_days,
+        ) {
             return Self::from_daemon_attachment(
                 title,
                 attachment,

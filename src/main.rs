@@ -65,7 +65,7 @@ fn parse_cli_args_from(
             return Err(bench::run_bench_cli());
         }
         if first == "daemon" {
-            return Err(daemon::run_daemon_cli());
+            return Err(daemon::run_daemon_cli(&raw_args[1..]));
         }
         if first == "ssh" {
             let mut auto_tmux = true;
@@ -114,7 +114,7 @@ fn parse_cli_args_from(
                        edda ctl <COMMAND>             Control a running Edda window over local Unix socket\n  \
                        edda mcp                       Run stdio MCP server for AI agents\n  \
                        edda bench                     Run terminal throughput & latency micro-benchmarks\n  \
-                       edda daemon                    Run background persistent PTY session daemon\n  \
+                       edda daemon [ls|stop]          Run or manage persistent PTY session daemon\n  \
                        edda <plugin> [ARGS...]        Run an external plugin from ~/.config/edda/plugins/\n\n\
                      OPTIONS:\n  \
                        -w, --working-dir <DIR>   Start in the given working directory\n      \

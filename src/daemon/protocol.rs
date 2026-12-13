@@ -45,6 +45,7 @@ pub enum ClientReq {
     Kill {
         id: u64,
     },
+    Shutdown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,6 +53,10 @@ pub struct DaemonPaneInfo {
     pub id: u64,
     pub shell_pid: Option<u32>,
     pub alive: bool,
+    #[serde(default)]
+    pub attached_clients: usize,
+    #[serde(default)]
+    pub detached_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use super::daemon_socket_path;
 use super::protocol::{
-    ClientReq, DaemonResp, Frame, PROTOCOL_VERSION, read_frame, write_data, write_json,
-    write_resize,
+    ClientReq, DaemonPaneInfo, DaemonResp, Frame, PROTOCOL_VERSION, read_frame, write_data,
+    write_json, write_resize,
 };
 
 /// Active connection to a single daemon-hosted PTY.
@@ -101,7 +101,7 @@ fn ping_daemon(sock: &Path) -> bool {
 }
 
 /// Ensures `edda daemon` is running and reachable on `daemon.sock`, spawning it detached if needed.
-pub fn ensure_daemon_running() -> Option<PathBuf> {
+pub fn ensure_daemon_running(detached_ttl_days: u64) -> Option<PathBuf> {
     let sock = daemon_socket_path();
     if ping_daemon(&sock) {
         return Some(sock);
@@ -110,6 +110,8 @@ pub fn ensure_daemon_running() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let mut cmd = Command::new(exe);
     cmd.arg("daemon")
+        .arg("--ttl-days")
+        .arg(detached_ttl_days.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -132,6 +134,39 @@ pub fn ensure_daemon_running() -> Option<PathBuf> {
     None
 }
 
+/// Lists all live PTYs hosted on the running `edda daemon`.
+pub fn list_daemon_panes() -> Result<Vec<DaemonPaneInfo>, String> {
+    let sock = daemon_socket_path();
+    let mut stream =
+        UnixStream::connect(&sock).map_err(|_| "daemon is not running".to_owned())?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    write_json(&mut stream, &ClientReq::List).map_err(|e| format!("send list failed: {e}"))?;
+    let Frame::Json(raw) =
+        read_frame(&mut stream).map_err(|e| format!("read list reply failed: {e}"))?
+    else {
+        return Err("unexpected daemon reply".to_owned());
+    };
+    match serde_json::from_slice::<DaemonResp>(&raw) {
+        Ok(DaemonResp::PaneList { panes }) => Ok(panes),
+        Ok(DaemonResp::Error { message }) => Err(message),
+        _ => Err("unexpected daemon reply".to_owned()),
+    }
+}
+
+/// Stops the running `edda daemon` and terminates all hosted PTYs cleanly.
+pub fn stop_daemon() -> Result<(), String> {
+    let sock = daemon_socket_path();
+    let mut stream =
+        UnixStream::connect(&sock).map_err(|_| "daemon is not running".to_owned())?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    write_json(&mut stream, &ClientReq::Shutdown)
+        .map_err(|e| format!("send shutdown failed: {e}"))?;
+    let _ = read_frame(&mut stream);
+    Ok(())
+}
+
 /// Spawns a new persistent PTY on `edda daemon` and returns its live attachment.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_on_daemon(
@@ -143,13 +178,14 @@ pub fn spawn_on_daemon(
     program: String,
     args: Vec<String>,
     env: Vec<(String, String)>,
+    detached_ttl_days: u64,
 ) -> Result<DaemonAttachment, String> {
     let sock = daemon_socket_path();
     let mut stream = match UnixStream::connect(&sock) {
         Ok(s) => s,
         Err(_) => {
-            let ready_sock =
-                ensure_daemon_running().ok_or_else(|| "daemon unavailable".to_owned())?;
+            let ready_sock = ensure_daemon_running(detached_ttl_days)
+                .ok_or_else(|| "daemon unavailable".to_owned())?;
             UnixStream::connect(&ready_sock).map_err(|e| format!("connect daemon failed: {e}"))?
         }
     };
