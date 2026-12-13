@@ -41,6 +41,10 @@ pub enum SavedPaneNode {
         cwd: PathBuf,
         #[serde(default)]
         focused: bool,
+        #[serde(default)]
+        daemon_pane_id: Option<u64>,
+        #[serde(default)]
+        ssh_target: Option<(String, bool)>,
     },
     Split {
         axis: SavedSplitAxis,
@@ -140,10 +144,14 @@ mod tests {
                         first: Box::new(SavedPaneNode::Leaf {
                             cwd: PathBuf::from("/tmp"),
                             focused: false,
+                            daemon_pane_id: Some(7),
+                            ssh_target: Some(("dev@prod".to_owned(), true)),
                         }),
                         second: Box::new(SavedPaneNode::Leaf {
                             cwd: PathBuf::from("/var"),
                             focused: true,
+                            daemon_pane_id: None,
+                            ssh_target: None,
                         }),
                     },
                 },
@@ -154,6 +162,8 @@ mod tests {
                     root: SavedPaneNode::Leaf {
                         cwd: PathBuf::from("/"),
                         focused: true,
+                        daemon_pane_id: Some(9),
+                        ssh_target: None,
                     },
                 },
             ],

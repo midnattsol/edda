@@ -64,6 +64,7 @@ impl EddaApp {
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             let short = target.split_whitespace().next().unwrap_or(target);
             tab.custom_title = Some(format!("ssh:{short}"));
+            self.pane_ssh.insert(tab.focused_pane, crate::ssh_transfer::SshPaneInfo { target: target.to_owned(), auto_tmux });
         }
         self.commit_layout_change(window, cx);
         window.focus(&self.focus, cx);

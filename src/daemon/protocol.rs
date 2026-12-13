@@ -1,0 +1,214 @@
+//! Binary-framed IPC protocol between Edda UI clients and `edda daemon`.
+//!
+//! Wire format: `[payload_len: u32 LE][tag: u8][payload: payload_len bytes]`
+//! - `TAG_JSON (1)`: JSON-encoded control request/response (`ClientReq` / `DaemonResp`).
+//! - `TAG_DATA (2)`: Raw PTY bytes (zero JSON/base64 overhead for 60 FPS VT & Kitty Graphics).
+//! - `TAG_RESIZE (3)`: 8-byte binary resize `[cols, rows, width_px, height_px]` (`u16 LE` each).
+
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+pub const PROTOCOL_VERSION: u32 = 1;
+pub const MAX_FRAME_LEN: usize = 4 * 1024 * 1024;
+
+pub const TAG_JSON: u8 = 1;
+pub const TAG_DATA: u8 = 2;
+pub const TAG_RESIZE: u8 = 3;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ClientReq {
+    Ping,
+    List,
+    Spawn {
+        cwd: PathBuf,
+        cols: u16,
+        rows: u16,
+        width_px: u16,
+        height_px: u16,
+        program: String,
+        args: Vec<String>,
+        env: Vec<(String, String)>,
+    },
+    Attach {
+        id: u64,
+        cols: u16,
+        rows: u16,
+        width_px: u16,
+        height_px: u16,
+    },
+    Detach {
+        id: u64,
+    },
+    Kill {
+        id: u64,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonPaneInfo {
+    pub id: u64,
+    pub shell_pid: Option<u32>,
+    pub alive: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum DaemonResp {
+    Pong {
+        version: u32,
+        pid: u32,
+    },
+    PaneList {
+        panes: Vec<DaemonPaneInfo>,
+    },
+    Attached {
+        id: u64,
+        shell_pid: Option<u32>,
+        alive: bool,
+        replay_len: usize,
+    },
+    Exited {
+        id: u64,
+    },
+    Ok,
+    Error {
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Frame {
+    Json(Vec<u8>),
+    Data(Vec<u8>),
+    Resize {
+        cols: u16,
+        rows: u16,
+        width_px: u16,
+        height_px: u16,
+    },
+}
+
+pub fn write_frame<W: Write>(w: &mut W, tag: u8, payload: &[u8]) -> io::Result<()> {
+    let len = u32::try_from(payload.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "frame too large"))?;
+    let mut hdr = [0u8; 5];
+    hdr[..4].copy_from_slice(&len.to_le_bytes());
+    hdr[4] = tag;
+    if payload.is_empty() {
+        return w.write_all(&hdr);
+    }
+    let mut slices = [io::IoSlice::new(&hdr), io::IoSlice::new(payload)];
+    let mut active = &mut slices[..];
+    while !active.is_empty() {
+        match w.write_vectored(active) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write frame",
+                ));
+            }
+            Ok(n) => {
+                io::IoSlice::advance_slices(&mut active, n);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+pub fn write_json<W: Write, T: Serialize>(w: &mut W, value: &T) -> io::Result<()> {
+    let bytes = serde_json::to_vec(value)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    write_frame(w, TAG_JSON, &bytes)
+}
+
+pub fn write_data<W: Write>(w: &mut W, data: &[u8]) -> io::Result<()> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    write_frame(w, TAG_DATA, data)
+}
+
+pub fn write_resize<W: Write>(
+    w: &mut W,
+    cols: u16,
+    rows: u16,
+    width_px: u16,
+    height_px: u16,
+) -> io::Result<()> {
+    let mut buf = [0u8; 8];
+    buf[0..2].copy_from_slice(&cols.to_le_bytes());
+    buf[2..4].copy_from_slice(&rows.to_le_bytes());
+    buf[4..6].copy_from_slice(&width_px.to_le_bytes());
+    buf[6..8].copy_from_slice(&height_px.to_le_bytes());
+    write_frame(w, TAG_RESIZE, &buf)
+}
+
+pub fn read_frame<R: Read>(r: &mut R) -> io::Result<Frame> {
+    let mut hdr = [0u8; 5];
+    r.read_exact(&mut hdr)?;
+    let len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+    let tag = hdr[4];
+    if len > MAX_FRAME_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("frame length {len} exceeds limit"),
+        ));
+    }
+    let mut buf = vec![0u8; len];
+    if len > 0 {
+        r.read_exact(&mut buf)?;
+    }
+    match tag {
+        TAG_JSON => Ok(Frame::Json(buf)),
+        TAG_DATA => Ok(Frame::Data(buf)),
+        TAG_RESIZE if buf.len() == 8 => Ok(Frame::Resize {
+            cols: u16::from_le_bytes([buf[0], buf[1]]),
+            rows: u16::from_le_bytes([buf[2], buf[3]]),
+            width_px: u16::from_le_bytes([buf[4], buf[5]]),
+            height_px: u16::from_le_bytes([buf[6], buf[7]]),
+        }),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unknown frame tag {tag}"),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_round_trip_json_data_and_resize() {
+        let mut wire = Vec::new();
+        write_json(&mut wire, &ClientReq::Ping).unwrap();
+        write_data(&mut wire, b"\x1b[32mhello\x1b[0m").unwrap();
+        write_resize(&mut wire, 120, 40, 960, 640).unwrap();
+
+        let mut cursor = io::Cursor::new(wire);
+        let Frame::Json(j) = read_frame(&mut cursor).unwrap() else {
+            panic!("expected json");
+        };
+        let req: ClientReq = serde_json::from_slice(&j).unwrap();
+        assert!(matches!(req, ClientReq::Ping));
+
+        assert_eq!(
+            read_frame(&mut cursor).unwrap(),
+            Frame::Data(b"\x1b[32mhello\x1b[0m".to_vec())
+        );
+        assert_eq!(
+            read_frame(&mut cursor).unwrap(),
+            Frame::Resize {
+                cols: 120,
+                rows: 40,
+                width_px: 960,
+                height_px: 640,
+            }
+        );
+    }
+}

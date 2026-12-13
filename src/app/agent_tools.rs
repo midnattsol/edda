@@ -454,6 +454,116 @@ impl EddaApp {
         }
         cx.notify();
     }
+
+    /// Handles external file/folder drops: if the active pane is an SSH session (via Edda SSH or a
+    /// manual `ssh` child process), uploads via `scp` (automatically `-r` when any dropped item is
+    /// a directory) into the remote OSC 7 CWD (or `~`); otherwise pastes shell-escaped local paths.
+    pub fn handle_external_drop(&mut self, paths: &[std::path::PathBuf], cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        let active_id = self.active_pane_id();
+        let ssh_target = active_id.and_then(|id| {
+            self.pane_ssh
+                .get(&id)
+                .and_then(|info| crate::ssh_transfer::parse_ssh_target(&info.target))
+                .or_else(|| {
+                    self.panes
+                        .get(&id)
+                        .and_then(PtySession::shell_pid)
+                        .and_then(crate::ssh_transfer::detect_active_ssh_target)
+                })
+        });
+
+        let Some(target) = ssh_target else {
+            let escaped: Vec<String> = paths
+                .iter()
+                .map(|p| super::render::shell_escape_path(&p.to_string_lossy()))
+                .collect();
+            self.write_paste_to_active_targets(&format!("{} ", escaped.join(" ")));
+            return;
+        };
+
+        let remote_dir = active_id
+            .and_then(|id| self.panes.get(&id))
+            .and_then(PtySession::osc7_location)
+            .filter(|loc| loc.is_remote && loc.path.starts_with('/'))
+            .map_or_else(|| "~".to_owned(), |loc| loc.path);
+        let label = crate::ssh_transfer::summarize_drop_label(paths);
+        let is_en = self.language() == Language::En;
+        let uploading_msg = if is_en {
+            format!("↑ Uploading {label} → {}:{}…", target.destination, remote_dir)
+        } else {
+            format!("↑ Subiendo {label} → {}:{}…", target.destination, remote_dir)
+        };
+        self.show_toast(uploading_msg, cx);
+
+        let local_paths = paths.to_vec();
+        let dest_display = format!("{}:{remote_dir}", target.destination);
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let res = bg
+                .spawn(async move {
+                    crate::ssh_transfer::run_scp_upload(&target, &local_paths, &remote_dir)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let en = app.language() == Language::En;
+                let msg = match res {
+                    Ok(()) if en => format!("✓ Uploaded {label} → {dest_display}"),
+                    Ok(()) => format!("✓ Subido {label} → {dest_display}"),
+                    Err(err) if en => format!("✗ SCP failed: {err}"),
+                    Err(err) => format!("✗ Error SCP: {err}"),
+                };
+                app.show_toast(msg, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Reconnects an exited SSH pane in place, preserving its tab, split position, and title.
+    pub fn reconnect_ssh_pane(
+        &mut self,
+        pane_id: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(info) = self.pane_ssh.get(&pane_id).cloned() else {
+            return;
+        };
+        let (prog, args) = crate::ui::ssh::build_ssh_command(&info.target, info.auto_tmux);
+        let cwd = crate::platform::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/"));
+        let cell_w = self.cell_width_px().round() as u16;
+        let cell_h = self.line_height_px().round() as u16;
+        #[cfg(unix)]
+        let use_daemon = self.config.window.persist_sessions && self.config.window.restore_session;
+        #[cfg(not(unix))]
+        let use_daemon = false;
+        let session_res = if use_daemon {
+            #[cfg(unix)]
+            {
+                PtySession::spawn_persistent(&cwd, 100, 30, cell_w, cell_h, self.config.terminal.effective_scrollback_lines(), self.config.terminal.shell.as_deref(), Some((&prog, &args)), &[], self.wake_tx.clone(), false, None)
+            }
+            #[cfg(not(unix))]
+            {
+                unreachable!()
+            }
+        } else {
+            PtySession::spawn_with_shell_integration(&cwd, 100, 30, cell_w, cell_h, self.config.terminal.effective_scrollback_lines(), self.config.terminal.shell.as_deref(), Some((&prog, &args)), &[], self.wake_tx.clone(), false, None)
+        };
+        if let Ok(session) = session_res {
+            let snap = session.snapshot();
+            self.panes.insert(pane_id, session);
+            self.snapshots.insert(pane_id, std::sync::Arc::new(snap));
+            self.commit_layout_change(window, cx);
+            let msg = if self.language() == Language::En {
+                format!("Reconnecting SSH: {}", info.target)
+            } else {
+                format!("Reconectando SSH: {}", info.target)
+            };
+            self.show_toast(msg, cx);
+        }
+    }
 }
 
 #[cfg(test)]

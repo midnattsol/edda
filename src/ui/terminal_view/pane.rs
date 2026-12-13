@@ -356,21 +356,39 @@ pub(super) fn render_terminal_pane(
         }
 
         if snap.exited {
-            pane = pane.child(
-                div()
-                    .absolute()
-                    .bottom(px(10.0))
-                    .right(px(12.0))
-                    .px(px(10.0))
-                    .py(px(4.0))
-                    .rounded(px(6.0))
-                    .bg(t.tab_active_hsla())
-                    .border_1()
-                    .border_color(t.danger_hsla())
-                    .text_size(px(11.0))
-                    .text_color(t.danger_hsla())
-                    .child(s.pane_process_exited),
-            );
+            let is_ssh = app.pane_ssh.contains_key(&pane_id);
+            let label: SharedString = if is_ssh {
+                if app.language() == crate::i18n::Language::En {
+                    format!("{} · Reconnect ↵", s.pane_process_exited).into()
+                } else {
+                    format!("{} · Reconectar ↵", s.pane_process_exited).into()
+                }
+            } else {
+                s.pane_process_exited.into()
+            };
+            let mut badge = div()
+                .id(("pane-exited", pane_id.0))
+                .absolute()
+                .bottom(px(10.0))
+                .right(px(12.0))
+                .px(px(10.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .bg(t.tab_active_hsla())
+                .border_1()
+                .border_color(if is_ssh { t.accent_hsla() } else { t.danger_hsla() })
+                .text_size(px(11.0))
+                .text_color(if is_ssh { t.accent_hsla() } else { t.danger_hsla() })
+                .child(label);
+            if is_ssh {
+                badge = badge.cursor_pointer().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        this.reconnect_ssh_pane(pane_id, window, cx);
+                    }),
+                );
+            }
+            pane = pane.child(badge);
         }
     }
 

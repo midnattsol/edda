@@ -1,5 +1,7 @@
 //! PTY session, `rio-vt` terminal state machine, OSC 133/7/9;4 tracking, links, and snapshots.
 
+#[cfg(unix)]
+mod daemon_pty;
 mod extract;
 mod input;
 mod links;

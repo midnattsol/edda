@@ -31,6 +31,7 @@ impl EddaApp {
         self.pending_proposals.remove(&pane_id);
         self.pane_grants.revoke(&pane_id.0.to_string());
         self.pane_diff_baselines.remove(&pane_id);
+        self.pane_ssh.remove(&pane_id);
         if self.live_filter.as_ref().is_some_and(|f| f.pane_id == pane_id) {
             self.live_filter = None;
         }
@@ -120,20 +121,22 @@ impl EddaApp {
         }
         let extra_env: Vec<(&str, &str)> = owned_env.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let wsl_cwd = self.active_wsl_cwd();
-        let session_res = PtySession::spawn_with_shell_integration(
-            cwd,
-            100,
-            30,
-            cell_w,
-            cell_h,
-            self.config.terminal.effective_scrollback_lines(),
-            self.config.terminal.shell.as_deref(),
-            command,
-            &extra_env,
-            self.wake_tx.clone(),
-            self.config.terminal.shell_integration,
-            wsl_cwd.as_deref(),
-        );
+        #[cfg(unix)]
+        let use_daemon = self.config.window.persist_sessions && self.config.window.restore_session;
+        #[cfg(not(unix))]
+        let use_daemon = false;
+        let session_res = if use_daemon {
+            #[cfg(unix)]
+            {
+                PtySession::spawn_persistent(cwd, 100, 30, cell_w, cell_h, self.config.terminal.effective_scrollback_lines(), self.config.terminal.shell.as_deref(), command, &extra_env, self.wake_tx.clone(), self.config.terminal.shell_integration, wsl_cwd.as_deref())
+            }
+            #[cfg(not(unix))]
+            {
+                unreachable!()
+            }
+        } else {
+            PtySession::spawn_with_shell_integration(cwd, 100, 30, cell_w, cell_h, self.config.terminal.effective_scrollback_lines(), self.config.terminal.shell.as_deref(), command, &extra_env, self.wake_tx.clone(), self.config.terminal.shell_integration, wsl_cwd.as_deref())
+        };
         match session_res {
             Ok(session) => {
                 let snap = session.snapshot();

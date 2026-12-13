@@ -98,16 +98,8 @@ impl Render for EddaApp {
                     this.clear_hovered_link(cx);
                 }
             }))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, _| {
-                let escaped: Vec<String> = paths
-                    .paths()
-                    .iter()
-                    .map(|p| shell_escape_path(&p.to_string_lossy()))
-                    .collect();
-                if !escaped.is_empty() {
-                    let joined = format!("{} ", escaped.join(" "));
-                    this.write_paste_to_active_targets(&joined);
-                }
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.handle_external_drop(paths.paths(), cx);
             }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 if let Some((pane_id, btn)) = this.tui_mouse_down

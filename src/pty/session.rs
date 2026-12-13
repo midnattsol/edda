@@ -50,6 +50,9 @@ pub struct PtySession {
     pub(super) writer: Arc<Mutex<Box<dyn Write + Send>>>,
     pub(super) master: Option<Mutex<Box<dyn MasterPty + Send>>>,
     pub(super) child: Option<Arc<Mutex<Box<dyn Child + Send + Sync>>>>,
+    #[cfg(unix)]
+    pub(super) daemon_handle:
+        Option<(u64, Arc<Mutex<std::os::unix::net::UnixStream>>, Arc<AtomicBool>)>,
     pub(super) last_size: (u16, u16, u16, u16),
     pub(super) shell_pid: Option<u32>,
     pub(super) wsl_distro: Option<String>,
@@ -57,6 +60,15 @@ pub struct PtySession {
 
 impl Drop for PtySession {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some((id, stream, detach)) = &self.daemon_handle {
+            if detach.load(Ordering::Acquire) {
+                crate::daemon::client::send_daemon_detach(stream, *id);
+            } else {
+                crate::daemon::client::send_daemon_kill(stream, *id);
+            }
+            return;
+        }
         if let Some(child_arc) = &self.child
             && let Ok(mut child) = child_arc.lock()
         {
@@ -70,6 +82,26 @@ impl PtySession {
     #[allow(clippy::too_many_arguments)]
     pub fn is_virtual(&self) -> bool {
         self.virtual_parser.is_some()
+    }
+
+    /// Returns the persistent daemon PTY id if this session is hosted on `edda daemon`.
+    pub fn daemon_pane_id(&self) -> Option<u64> {
+        #[cfg(unix)]
+        {
+            self.daemon_handle.as_ref().map(|(id, _, _)| *id)
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
+    /// Marks this session to detach (keeping its shell/agent alive in `edda daemon`) when dropped.
+    pub fn mark_detach_on_drop(&self) {
+        #[cfg(unix)]
+        if let Some((_, _, detach)) = &self.daemon_handle {
+            detach.store(true, Ordering::Release);
+        }
     }
 
     /// Returns the WSL distro name if this pane was launched via `wsl.exe` / `wsl:<distro>`.
@@ -284,6 +316,10 @@ impl PtySession {
                 pixel_width: width_px,
                 pixel_height: height_px,
             });
+        }
+        #[cfg(unix)]
+        if let Some((_, stream, _)) = &self.daemon_handle {
+            crate::daemon::client::send_daemon_resize(stream, cols, rows, width_px, height_px);
         }
         self.arm_redraw_grace();
         true

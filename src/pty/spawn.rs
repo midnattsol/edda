@@ -259,6 +259,8 @@ impl PtySession {
             writer,
             master: Some(Mutex::new(pair.master)),
             child: Some(child),
+            #[cfg(unix)]
+            daemon_handle: None,
             last_size: (cols, rows, cell_w, cell_h),
             shell_pid,
             wsl_distro,
@@ -344,6 +346,8 @@ impl PtySession {
             writer,
             master: None,
             child: None,
+            #[cfg(unix)]
+            daemon_handle: None,
             last_size: (cols, rows, cell_w, cell_h),
             shell_pid: None,
             wsl_distro: None,

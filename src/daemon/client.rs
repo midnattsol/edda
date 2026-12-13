@@ -1,0 +1,234 @@
+//! Client helpers for connecting to, auto-starting, spawning, and re-attaching PTYs on `edda daemon`.
+
+use std::io::{self, Write};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use super::daemon_socket_path;
+use super::protocol::{
+    ClientReq, DaemonResp, Frame, PROTOCOL_VERSION, read_frame, write_data, write_json,
+    write_resize,
+};
+
+/// Active connection to a single daemon-hosted PTY.
+pub struct DaemonAttachment {
+    pub daemon_pane_id: u64,
+    pub shell_pid: Option<u32>,
+    pub alive: bool,
+    pub replay: Vec<u8>,
+    pub reader: UnixStream,
+    pub writer: Arc<Mutex<UnixStream>>,
+}
+
+/// `Write` adapter that frames PTY stdin writes as `TAG_DATA` packets to `edda daemon`.
+pub struct DaemonPtyWriter {
+    stream: Arc<Mutex<UnixStream>>,
+}
+
+impl DaemonPtyWriter {
+    pub fn new(stream: Arc<Mutex<UnixStream>>) -> Self {
+        Self { stream }
+    }
+}
+
+impl Write for DaemonPtyWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut s = self
+            .stream
+            .lock()
+            .map_err(|_| io::Error::other("daemon writer poisoned"))?;
+        write_data(&mut *s, buf)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Sends a binary resize frame to the attached daemon PTY.
+pub fn send_daemon_resize(
+    stream: &Arc<Mutex<UnixStream>>,
+    cols: u16,
+    rows: u16,
+    width_px: u16,
+    height_px: u16,
+) {
+    if let Ok(mut s) = stream.lock() {
+        let _ = write_resize(&mut *s, cols, rows, width_px, height_px);
+    }
+}
+
+/// Detaches from a daemon PTY (leaving the shell/agent alive in the background).
+pub fn send_daemon_detach(stream: &Arc<Mutex<UnixStream>>, id: u64) {
+    if let Ok(mut s) = stream.lock() {
+        let _ = write_json(&mut *s, &ClientReq::Detach { id });
+    }
+}
+
+/// Kills a daemon PTY (used when the user explicitly closes a pane or tab).
+pub fn send_daemon_kill(stream: &Arc<Mutex<UnixStream>>, id: u64) {
+    if let Ok(mut s) = stream.lock() {
+        let _ = write_json(&mut *s, &ClientReq::Kill { id });
+    }
+}
+
+fn ping_daemon(sock: &Path) -> bool {
+    let Ok(mut stream) = UnixStream::connect(sock) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+    if write_json(&mut stream, &ClientReq::Ping).is_err() {
+        return false;
+    }
+    matches!(
+        read_frame(&mut stream),
+        Ok(Frame::Json(raw))
+            if matches!(
+                serde_json::from_slice::<DaemonResp>(&raw),
+                Ok(DaemonResp::Pong { version, .. }) if version == PROTOCOL_VERSION
+            )
+    )
+}
+
+/// Ensures `edda daemon` is running and reachable on `daemon.sock`, spawning it detached if needed.
+pub fn ensure_daemon_running() -> Option<PathBuf> {
+    let sock = daemon_socket_path();
+    if ping_daemon(&sock) {
+        return Some(sock);
+    }
+
+    let exe = std::env::current_exe().ok()?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("daemon")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // Detach into its own session so closing the Edda GUI window never sends SIGHUP to the daemon.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    cmd.spawn().ok()?;
+
+    let deadline = Instant::now() + Duration::from_millis(900);
+    while Instant::now() < deadline {
+        if ping_daemon(&sock) {
+            return Some(sock);
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    None
+}
+
+/// Spawns a new persistent PTY on `edda daemon` and returns its live attachment.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_on_daemon(
+    cwd: &Path,
+    cols: u16,
+    rows: u16,
+    width_px: u16,
+    height_px: u16,
+    program: String,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+) -> Result<DaemonAttachment, String> {
+    let sock = ensure_daemon_running().ok_or_else(|| "daemon unavailable".to_owned())?;
+    let mut stream =
+        UnixStream::connect(&sock).map_err(|e| format!("connect daemon failed: {e}"))?;
+    write_json(
+        &mut stream,
+        &ClientReq::Spawn {
+            cwd: cwd.to_path_buf(),
+            cols,
+            rows,
+            width_px,
+            height_px,
+            program,
+            args,
+            env,
+        },
+    )
+    .map_err(|e| format!("send spawn failed: {e}"))?;
+    finish_attach(stream)
+}
+
+/// Re-attaches to an existing live PTY on `edda daemon`, returning its replay buffer + live stream.
+pub fn attach_on_daemon(
+    id: u64,
+    cols: u16,
+    rows: u16,
+    width_px: u16,
+    height_px: u16,
+) -> Result<DaemonAttachment, String> {
+    let sock = daemon_socket_path();
+    let mut stream =
+        UnixStream::connect(&sock).map_err(|e| format!("connect daemon failed: {e}"))?;
+    write_json(
+        &mut stream,
+        &ClientReq::Attach {
+            id,
+            cols,
+            rows,
+            width_px,
+            height_px,
+        },
+    )
+    .map_err(|e| format!("send attach failed: {e}"))?;
+    finish_attach(stream)
+}
+
+fn finish_attach(mut stream: UnixStream) -> Result<DaemonAttachment, String> {
+    let Frame::Json(raw) =
+        read_frame(&mut stream).map_err(|e| format!("daemon attach read failed: {e}"))?
+    else {
+        return Err("unexpected non-json attach reply".to_owned());
+    };
+    let resp: DaemonResp =
+        serde_json::from_slice(&raw).map_err(|e| format!("invalid attach reply: {e}"))?;
+    let DaemonResp::Attached {
+        id,
+        shell_pid,
+        alive,
+        replay_len,
+    } = resp
+    else {
+        return Err(match resp {
+            DaemonResp::Error { message } => message,
+            _ => "unexpected daemon response".to_owned(),
+        });
+    };
+
+    let replay = if replay_len > 0 {
+        match read_frame(&mut stream) {
+            Ok(Frame::Data(bytes)) => bytes,
+            Ok(_) => Vec::new(),
+            Err(e) => return Err(format!("daemon replay read failed: {e}")),
+        }
+    } else {
+        Vec::new()
+    };
+
+    let write_clone = stream
+        .try_clone()
+        .map_err(|e| format!("clone daemon socket failed: {e}"))?;
+    Ok(DaemonAttachment {
+        daemon_pane_id: id,
+        shell_pid,
+        alive,
+        replay,
+        reader: stream,
+        writer: Arc::new(Mutex::new(write_clone)),
+    })
+}

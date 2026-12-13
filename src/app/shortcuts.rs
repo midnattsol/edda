@@ -408,7 +408,11 @@ impl EddaApp {
                     cx.notify();
                 }
                 if self.panes.get(&id).is_some_and(PtySession::is_exited) {
-                    self.close_pane(id, window, cx);
+                    if self.pane_ssh.contains_key(&id) && event.keystroke.key == "enter" {
+                        self.reconnect_ssh_pane(id, window, cx);
+                    } else {
+                        self.close_pane(id, window, cx);
+                    }
                 } else {
                     self.write_to_active_targets(&bytes);
                     self.reset_cursor_blink(cx);

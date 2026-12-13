@@ -70,6 +70,11 @@ impl EddaApp {
             tab_groups,
             tabs,
         });
+        if self.config.window.persist_sessions {
+            for session in self.panes.values() {
+                session.mark_detach_on_drop();
+            }
+        }
     }
 
     fn serialize_pane_node(
@@ -80,15 +85,25 @@ impl EddaApp {
     ) -> SavedPaneNode {
         match node {
             PaneNode::Leaf(pid) => {
-                let cwd = self
-                    .panes
-                    .get(pid)
+                let session = self.panes.get(pid);
+                let cwd = session
                     .and_then(PtySession::current_cwd)
                     .filter(|p| p.is_dir())
                     .unwrap_or_else(|| fallback.to_path_buf());
+                let daemon_pane_id = if self.config.window.persist_sessions {
+                    session.and_then(PtySession::daemon_pane_id)
+                } else {
+                    None
+                };
+                let ssh_target = self
+                    .pane_ssh
+                    .get(pid)
+                    .map(|s| (s.target.clone(), s.auto_tmux));
                 SavedPaneNode::Leaf {
                     cwd,
                     focused: *pid == focused_pane,
+                    daemon_pane_id,
+                    ssh_target,
                 }
             }
             PaneNode::Split {
@@ -166,9 +181,26 @@ impl EddaApp {
         focused_out: &mut Option<PaneId>,
     ) -> Option<PaneNode> {
         match saved {
-            SavedPaneNode::Leaf { cwd, focused } => {
+            SavedPaneNode::Leaf {
+                cwd,
+                focused,
+                daemon_pane_id,
+                ssh_target,
+            } => {
                 let dir = if cwd.is_dir() { cwd.as_path() } else { fallback };
-                let pane_id = self.spawn_pane(dir, None)?;
+                let pane_id = daemon_pane_id
+                    .filter(|_| self.config.window.persist_sessions)
+                    .and_then(|id| self.attach_daemon_pane(id))
+                    .or_else(|| self.spawn_pane(dir, None))?;
+                if let Some((target, auto_tmux)) = ssh_target {
+                    self.pane_ssh.insert(
+                        pane_id,
+                        crate::ssh_transfer::SshPaneInfo {
+                            target: target.clone(),
+                            auto_tmux: *auto_tmux,
+                        },
+                    );
+                }
                 if *focused {
                     *focused_out = Some(pane_id);
                 }
@@ -194,6 +226,34 @@ impl EddaApp {
                     (None, None) => None,
                 }
             }
+        }
+    }
+
+    fn attach_daemon_pane(&mut self, daemon_id: u64) -> Option<PaneId> {
+        #[cfg(unix)]
+        {
+            let cell_w = self.cell_width_px().round() as u16;
+            let cell_h = self.line_height_px().round() as u16;
+            let session = PtySession::attach_daemon(
+                daemon_id,
+                100,
+                30,
+                cell_w,
+                cell_h,
+                self.config.terminal.effective_scrollback_lines(),
+                self.wake_tx.clone(),
+            )
+            .ok()?;
+            let pane_id = PaneId(self.alloc_id());
+            let snap = session.snapshot();
+            self.panes.insert(pane_id, session);
+            self.snapshots.insert(pane_id, std::sync::Arc::new(snap));
+            Some(pane_id)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = daemon_id;
+            None
         }
     }
 }
