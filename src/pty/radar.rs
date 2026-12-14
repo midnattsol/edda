@@ -1,7 +1,6 @@
 //! Agent Radar activity heuristics, interactive prompt detection, and `rio-vt` event listener.
 
 use std::collections::HashMap;
-use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -121,7 +120,7 @@ pub(super) type TextureMap = Arc<Mutex<HashMap<u64, (Arc<RenderImage>, bool)>>>;
 /// and executed via `flush_deferred()` immediately after releasing the `term` mutex.
 #[derive(Clone)]
 pub(super) struct EddaEventListener {
-    pub(super) writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    pub(super) writer: super::writer::PtyWriter,
     /// Maps graphic key -> `(image, exposed_to_ui)`. Unexposed replaced images are dropped
     /// immediately on the reader thread instead of accumulating in `retired_textures`.
     pub(super) textures: TextureMap,
@@ -145,13 +144,8 @@ impl EddaEventListener {
             .lock()
             .map(|mut q| if q.is_empty() { Vec::new() } else { std::mem::take(&mut *q) })
             .unwrap_or_default();
-        if !writes.is_empty()
-            && let Ok(mut w) = self.writer.lock()
-        {
-            for text in writes {
-                let _ = w.write_all(text.as_bytes());
-            }
-            let _ = w.flush();
+        for text in writes {
+            let _ = self.writer.input(text.as_bytes().into());
         }
 
         let graphics = self

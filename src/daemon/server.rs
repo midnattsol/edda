@@ -61,27 +61,21 @@ impl DaemonPty {
 
     /// Atomically snapshots the replay buffer and registers `sub_id` while holding `replay.lock()`
     /// so zero live bytes can slip into a gap between the replay snapshot and live fan-out.
-    fn snapshot_and_attach(&self, sub_id: u64, stream: Arc<Mutex<UnixStream>>, attach: bool) -> Vec<u8> {
-        let out = self.replay.lock().map(|ring| {
-            let (a, b) = ring.as_slices();
-            let mut buf = Vec::with_capacity(a.len() + b.len());
-            buf.extend_from_slice(a);
-            buf.extend_from_slice(b);
-            if attach {
-                self.attach_subscriber(sub_id, stream);
-            }
-            buf
-        });
-        out.unwrap_or_default()
-    }
-
-    fn attach_subscriber(&self, sub_id: u64, stream: Arc<Mutex<UnixStream>>) {
-        if let Ok(mut subs) = self.subscribers.lock() {
+    fn snapshot_and_attach(&self, sub_id: u64, stream: Arc<Mutex<UnixStream>>) -> (Vec<u8>, bool) {
+        let ring = self.replay.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (a, b) = ring.as_slices();
+        let mut buf = Vec::with_capacity(a.len() + b.len());
+        buf.extend_from_slice(a);
+        buf.extend_from_slice(b);
+        let mut subs = self.subscribers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let alive = self.alive.load(Ordering::Acquire);
+        if alive {
             subs.push(Subscriber { sub_id, stream });
+            if let Ok(mut d) = self.detached_since.lock() {
+                *d = None;
+            }
         }
-        if let Ok(mut d) = self.detached_since.lock() {
-            *d = None;
-        }
+        (buf, alive)
     }
 
     fn detach_subscriber(&self, sub_id: u64) {
@@ -132,7 +126,7 @@ impl ServerState {
     #[allow(clippy::too_many_arguments)]
     fn spawn_pty(
         &self, cwd: &Path, cols: u16, rows: u16, width_px: u16, height_px: u16,
-        program: &str, args: &[String], env: &[(String, String)],
+        program: &str, args: &[String], env: &[(String, String)], initial: Subscriber,
     ) -> Result<Arc<DaemonPty>, String> {
         let pty_system = native_pty_system();
         let pair = pty_system
@@ -175,7 +169,7 @@ impl ServerState {
         let id = self.next_pane_id.fetch_add(1, Ordering::Relaxed);
         let alive = Arc::new(AtomicBool::new(true));
         let replay = Arc::new(Mutex::new(VecDeque::with_capacity(64 * 1024)));
-        let subscribers: Arc<Mutex<Vec<Subscriber>>> = Arc::new(Mutex::new(Vec::new()));
+        let subscribers = Arc::new(Mutex::new(vec![initial]));
         let detached_since = Arc::new(Mutex::new(None));
 
         let pty = Arc::new(DaemonPty {
@@ -206,6 +200,9 @@ impl ServerState {
                         Ok(0) => break,
                         Ok(n) => {
                             let slice = &buf[..n];
+                            // Select recipients under the same lock as snapshot_and_attach.
+                            // Each chunk goes to a new client via replay or live delivery exactly once.
+                            targets.clear();
                             if let Ok(mut ring) = replay.lock() {
                                 if slice.len() >= REPLAY_CAP_BYTES {
                                     ring.clear();
@@ -218,10 +215,9 @@ impl ServerState {
                                     }
                                     ring.extend(slice);
                                 }
-                            }
-                            targets.clear();
-                            if let Ok(subs) = subscribers.lock() {
-                                targets.extend(subs.iter().map(|s| (s.sub_id, Arc::clone(&s.stream))));
+                                if let Ok(subs) = subscribers.lock() {
+                                    targets.extend(subs.iter().map(|s| (s.sub_id, Arc::clone(&s.stream))));
+                                }
                             }
                             dead.clear();
                             for (sid, stream) in targets.drain(..) {
@@ -441,29 +437,27 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                         if let Some(prev) = attached.take() {
                             prev.detach_subscriber(sub_id);
                         }
-                        match state.spawn_pty(
-                            &cwd, cols, rows, width_px, height_px, &program, &args, &env,
+                        // Register before the reader starts, even for a command that
+                        // exits immediately. Hold the socket until Attached is on the wire.
+                        let Ok(mut s) = write_stream.lock() else { break };
+                        let initial = Subscriber { sub_id, stream: Arc::clone(&write_stream) };
+                        let response = match state.spawn_pty(
+                            &cwd, cols, rows, width_px, height_px, &program, &args, &env, initial,
                         ) {
                             Ok(pty) => {
-                                // Hold write_stream while registering subscriber + sending Attached so
-                                // live PTY output can never race ahead of the Attached handshake frame.
-                                if let Ok(mut s) = write_stream.lock() {
-                                    pty.attach_subscriber(sub_id, Arc::clone(&write_stream));
-                                    let _ = write_json(
-                                        &mut *s,
-                                        &DaemonResp::Attached {
-                                            id: pty.id,
-                                            shell_pid: pty.shell_pid,
-                                            alive: true,
-                                            replay_len: 0,
-                                        },
-                                    );
-                                }
+                                let response = DaemonResp::Attached {
+                                    id: pty.id,
+                                    shell_pid: pty.shell_pid,
+                                    alive: true,
+                                    replay_len: 0,
+                                };
                                 attached = Some(pty);
+                                response
                             }
-                            Err(message) => {
-                                let _ = send_resp(&write_stream, &DaemonResp::Error { message });
-                            }
+                            Err(message) => DaemonResp::Error { message },
+                        };
+                        if write_json(&mut *s, &response).is_err() {
+                            break;
                         }
                     }
                     ClientReq::Attach {
@@ -502,8 +496,8 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                         // Hold write_stream across replay snapshot + subscriber registration so no live
                         // bytes are dropped or reordered between Attached, replay, and live stream.
                         if let Ok(mut s) = write_stream.lock() {
-                            let replay =
-                                pty.snapshot_and_attach(sub_id, Arc::clone(&write_stream), alive);
+                            let (replay, alive) =
+                                pty.snapshot_and_attach(sub_id, Arc::clone(&write_stream));
                             drop(panes);
                             let _ = write_json(
                                 &mut *s,
@@ -519,10 +513,9 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                             }
                             if !alive {
                                 let _ = write_json(&mut *s, &DaemonResp::Exited { id: pty.id });
+                            } else {
+                                attached = Some(Arc::clone(&pty));
                             }
-                        }
-                        if alive {
-                            attached = Some(pty);
                         }
                     }
                     ClientReq::Detach { .. } => {

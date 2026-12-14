@@ -46,7 +46,7 @@ pub struct PtySession {
     pub(super) has_tmux_events: Arc<AtomicBool>,
     pub(super) virtual_parser: Option<Mutex<(Processor, OscStreamScanner)>>,
     pub(super) wake_tx: async_channel::Sender<()>,
-    pub(super) writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    pub(super) writer: super::writer::PtyWriter,
     pub(super) master: Option<Mutex<Box<dyn MasterPty + Send>>>,
     pub(super) child: Option<Arc<Mutex<Box<dyn Child + Send + Sync>>>>,
     #[cfg(unix)]
@@ -60,6 +60,7 @@ pub struct PtySession {
 /// Cloneable handle to a pane's terminal state for off-main-thread scrollback search / live filter.
 #[derive(Clone)]
 pub struct PtyTermHandle {
+    request: std::sync::Weak<()>,
     term: Arc<Mutex<Crosswords<EddaEventListener>>>,
 }
 
@@ -70,11 +71,7 @@ impl PtyTermHandle {
         regex: Option<&regex::Regex>,
         max_lines: usize,
     ) -> (Vec<TermLine>, usize) {
-        let guard = self
-            .term
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        super::query::filter_lines_locked(&guard, query, regex, max_lines)
+        super::query::filter_lines(&self.term, query, regex, max_lines, || self.request.strong_count() == 0)
     }
 
     pub fn search_all(
@@ -83,17 +80,14 @@ impl PtyTermHandle {
         case_sensitive: bool,
         regex: Option<&regex::Regex>,
     ) -> Vec<super::SearchMatch> {
-        let guard = self
-            .term
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        super::query::search_all_locked(&guard, query, case_sensitive, regex)
+        super::query::search_all(&self.term, query, case_sensitive, regex, || self.request.strong_count() == 0)
     }
 }
 
 impl PtySession {
-    pub fn term_handle(&self) -> PtyTermHandle {
+    pub fn term_handle(&self, request: &Arc<()>) -> PtyTermHandle {
         PtyTermHandle {
+            request: Arc::downgrade(request),
             term: Arc::clone(&self.term),
         }
     }
@@ -103,11 +97,14 @@ impl Drop for PtySession {
     fn drop(&mut self) {
         #[cfg(unix)]
         if let Some((id, stream, detach)) = &self.daemon_handle {
-            if detach.load(Ordering::Acquire) {
-                crate::daemon::client::send_daemon_detach(stream, *id);
-            } else {
-                crate::daemon::client::send_daemon_kill(stream, *id);
-            }
+            let (id, stream, detach) = (*id, stream.clone(), detach.load(Ordering::Acquire));
+            self.writer.control(move || {
+                if detach {
+                    crate::daemon::client::send_daemon_detach(&stream, id);
+                } else {
+                    crate::daemon::client::send_daemon_kill(&stream, id);
+                }
+            });
             return;
         }
         if let Some(child_arc) = &self.child
@@ -159,7 +156,7 @@ impl PtySession {
     }
 
     pub fn writer_handle(&self) -> Arc<Mutex<Box<dyn Write + Send>>> {
-        Arc::clone(&self.writer)
+        Arc::new(Mutex::new(Box::new(self.writer.clone())))
     }
 
     /// Drains replaced/evicted `RenderImage` handles that are no longer referenced by any live
@@ -368,7 +365,10 @@ impl PtySession {
         }
         #[cfg(unix)]
         if let Some((_, stream, _)) = &self.daemon_handle {
-            crate::daemon::client::send_daemon_resize(stream, cols, rows, width_px, height_px);
+            let stream = stream.clone();
+            self.writer.control(move || {
+                crate::daemon::client::send_daemon_resize(&stream, cols, rows, width_px, height_px);
+            });
         }
         self.arm_redraw_grace();
         true

@@ -69,6 +69,7 @@ impl EddaApp {
             .and_then(|id| self.snapshots.get(&id))
             .map(|s| (s.cursor_visible, s.cursor_shape, s.cursor_blinking, s.cursor_row, s.cursor_col));
 
+        let mut input_failed = false;
         let mut working_changed = false;
         let active_tab = self.active_tab;
         for (tab_idx, tab) in self.tabs.iter_mut().enumerate() {
@@ -80,6 +81,7 @@ impl EddaApp {
             let panes = &self.panes;
             tab.root.for_each_leaf(&mut |pane_id| {
                 if let Some(session) = panes.get(&pane_id) {
+                    input_failed |= session.take_input_failure();
                     tab_progress = merge_progress(tab_progress, session.progress());
                     if let Some(clip) = session.take_osc52_clipboard() {
                         osc52_payload = Some(clip);
@@ -253,6 +255,10 @@ impl EddaApp {
             }
         }
 
+        if input_failed {
+            let message = crate::i18n::strings(self.language()).pty_input_failed;
+            self.show_toast(message.to_owned(), cx);
+        }
         if let Some(clip) = osc52_payload {
             cx.write_to_clipboard(ClipboardItem::new_string(clip));
         }

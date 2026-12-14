@@ -22,7 +22,7 @@ impl EventListener for DummyListener {
 
 fn spawn_test_virtual() -> PtySession {
     let (tx, _rx) = async_channel::unbounded();
-    PtySession::spawn_virtual("test".to_owned(), 80, 10, 8, 16, 100, Box::new(sink()), tx)
+    PtySession::spawn_virtual("test".to_owned(), 80, 10, 8, 16, 100, Box::new(sink()), tx).unwrap()
 }
 
 #[test]

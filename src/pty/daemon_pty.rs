@@ -1,7 +1,6 @@
 //! Persistent daemon-backed `PtySession` constructors (`spawn_persistent` and `attach_daemon`).
 
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -168,10 +167,10 @@ impl PtySession {
         scrollback_lines: usize,
         wake_tx: async_channel::Sender<()>,
     ) -> Result<Self, String> {
-        let writer: Arc<Mutex<Box<dyn Write + Send>>> =
-            Arc::new(Mutex::new(Box::new(DaemonPtyWriter::new(Arc::clone(
-                &attachment.writer,
-            )))));
+        let writer = super::writer::PtyWriter::start(
+            Box::new(DaemonPtyWriter::new(Arc::clone(&attachment.writer))),
+            wake_tx.clone(),
+        )?;
         let dirty = Arc::new(AtomicBool::new(true));
         let bell = Arc::new(AtomicBool::new(false));
         let osc52_clipboard = Arc::new(Mutex::new(None));
@@ -190,7 +189,7 @@ impl PtySession {
         let replaying = Arc::new(AtomicBool::new(!attachment.replay.is_empty()));
 
         let listener = EddaEventListener {
-            writer: Arc::clone(&writer),
+            writer: writer.clone(),
             textures: Arc::clone(&textures),
             retired_textures: Arc::clone(&retired_textures),
             has_retired_textures: Arc::clone(&has_retired_textures),

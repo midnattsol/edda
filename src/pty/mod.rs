@@ -5,6 +5,8 @@ mod daemon_pty;
 mod extract;
 mod input;
 mod links;
+#[cfg(test)]
+mod load_tests;
 mod osc133;
 mod osc7;
 mod query;
@@ -12,6 +14,7 @@ mod radar;
 mod session;
 mod shell_integration;
 mod spawn;
+mod writer;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

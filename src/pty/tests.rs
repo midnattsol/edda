@@ -11,7 +11,7 @@ use rio_vt::performer::handler::Processor;
 use super::extract::{extract_line, make_crosswords_size, normalize_size};
 use super::osc133::{Osc133State, OscStreamScanner};
 use super::query::{
-    extract_last_command_block_from_lines, extract_plain_line, filter_lines_locked,
+    extract_last_command_block_from_lines, extract_plain_line, filter_lines,
     recent_plain_text_locked,
 };
 use super::radar::{SyncTiming, detect_needs_input};
@@ -141,7 +141,8 @@ use super::*;
         assert_eq!(recent, "info line\nerror two\nError THREE");
 
         // Bounded filter_lines keeps the most recent `max_lines` matches and preserves ANSI styles.
-        let (matched, total_non_empty) = filter_lines_locked(&term, "  ERROR ", None, 2);
+        let term = std::sync::Mutex::new(term);
+        let (matched, total_non_empty) = filter_lines(&term, "  ERROR ", None, 2, || false);
         assert_eq!(total_non_empty, 4);
         assert_eq!(matched.len(), 2);
         assert_eq!(matched[0].plain_text(), "error two");
@@ -153,7 +154,7 @@ use super::*;
             .case_insensitive(true)
             .build()
             .unwrap();
-        let (re_matched, _) = filter_lines_locked(&term, "error (one|three)", Some(&re), 10);
+        let (re_matched, _) = filter_lines(&term, "error (one|three)", Some(&re), 10, || false);
         assert_eq!(re_matched.len(), 2);
         assert_eq!(re_matched[0].plain_text(), "ERROR one");
         assert_eq!(re_matched[1].plain_text(), "Error THREE");
@@ -264,7 +265,7 @@ use super::*;
             100,
             Box::new(std::io::sink()),
             tx,
-        );
+        ).unwrap();
         // Enter alt-screen and transmit a chunked 64x40 RGB24 frame (`edda-arcade` format).
         session.feed_output(b"\x1b[?1049h\x1b[?25l\x1b[>11u\x1b[2J\x1b[H");
         let build_frame = |fill: u8| -> Vec<u8> {
@@ -336,7 +337,7 @@ use super::*;
             100,
             Box::new(std::io::sink()),
             tx,
-        );
+        ).unwrap();
         session.feed_output(b"\x1b[?1049h\x1b[>11u");
 
         // Hold the terminal mutex (simulating reader thread parsing a 256 KB Kitty graphics frame).
@@ -346,4 +347,68 @@ use super::*;
         assert!(flags.contains(crate::keys::KittyKeyboardFlags::REPORT_EVENT_TYPES));
         assert!(flags.contains(crate::keys::KittyKeyboardFlags::REPORT_ALL_KEYS_AS_ESC));
         assert!(session.alt_screen_active());
+    }
+
+    #[test]
+    fn search_keeps_newest_matches_in_display_order() {
+        let (tx, _) = async_channel::bounded(1);
+        let session = PtySession::spawn_virtual(
+            "search".into(),
+            160,
+            10,
+            8,
+            16,
+            5000,
+            Box::new(std::io::sink()),
+            tx,
+        )
+        .unwrap();
+        session.feed_output(format!("{}\r\n", "a".repeat(150)).repeat(5000).as_bytes());
+        let request = Arc::new(());
+        let handle = session.term_handle(&request);
+        let regex = regex::Regex::new("a").unwrap();
+        for re in [None, Some(&regex)] {
+            let hits = handle.search_all("a", false, re);
+            assert_eq!(hits.len(), 20_000);
+            assert_eq!((hits[0].abs_row, hits[0].start_col), (4866, 100));
+            assert_eq!((hits[19999].abs_row, hits[19999].start_col), (4999, 149));
+            assert!(
+                hits.windows(2)
+                    .all(|p| { (p[0].abs_row, p[0].start_col) < (p[1].abs_row, p[1].start_col) })
+            );
+        }
+        // A superseded request must not wait for or read the grid.
+        drop(request);
+        assert!(handle.search_all("a", false, None).is_empty());
+        assert_eq!(handle.filter_lines("a", None, 10).1, 0);
+    }
+
+    #[test]
+    fn scan_resumes_at_absolute_row_after_output_scrolls() {
+        use std::cell::Cell;
+        let (tx, _) = async_channel::bounded(1);
+        let session = PtySession::spawn_virtual(
+            "scroll".into(),
+            40,
+            10,
+            8,
+            16,
+            200,
+            Box::new(std::io::sink()),
+            tx,
+        )
+        .unwrap();
+        session.feed_output("hit\r\n".repeat(210).as_bytes());
+        let batches = Cell::new(0);
+        let hits = super::query::search_all(&session.term, "hit", true, None, || {
+            batches.set(batches.get() + 1);
+            if batches.get() == 2 {
+                session.feed_output("hit\r\n".repeat(10).as_bytes());
+            }
+            false
+        });
+        assert!(batches.get() > 2);
+        assert_eq!(hits.last().unwrap().abs_row, 209);
+        assert!(hits.windows(2).all(|p| p[0].abs_row + 1 == p[1].abs_row));
+        assert_eq!(hits.len(), 199);
     }

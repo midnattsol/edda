@@ -113,10 +113,11 @@ pub struct EddaApp {
     pub context_menu: Option<ContextMenuState>,
     pub search: Option<SearchState>,
     pub live_filter: Option<LiveFilterState>,
-    live_filter_gen: u64,
+    live_filter_request: Option<Arc<()>>,
+    live_filter_pending: bool,
     last_live_filter_at: Option<std::time::Instant>,
     live_filter_trailing_task: Option<gpui::Task<()>>,
-    search_gen: u64,
+    search_request: Option<Arc<()>>,
     history_load_gen: u64,
     ssh_load_gen: u64,
     palette_load_gen: u64,
@@ -206,10 +207,11 @@ impl EddaApp {
             context_menu: None,
             search: None,
             live_filter: None,
-            live_filter_gen: 0,
+            live_filter_request: None,
+            live_filter_pending: false,
             last_live_filter_at: None,
             live_filter_trailing_task: None,
-            search_gen: 0,
+            search_request: None,
             history_load_gen: 0,
             ssh_load_gen: 0,
             palette_load_gen: 0,
@@ -531,11 +533,10 @@ impl EddaApp {
                 }
             }
             BroadcastMode::Tab | BroadcastMode::Group(_) | BroadcastMode::All => {
-                for (&id, session) in &self.panes {
-                    if self.is_pane_broadcast_target(id) {
-                        session.write_paste(text);
-                    }
-                }
+                let targets = self.panes.iter().filter_map(|(&id, session)| {
+                    self.is_pane_broadcast_target(id).then_some(session)
+                });
+                PtySession::paste_to(targets, text);
             }
         }
     }

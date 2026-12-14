@@ -224,3 +224,135 @@ fn detached_termination_respects_reattachment_and_process_identity() {
     write_json(&mut client, &ClientReq::Shutdown).unwrap();
     wait_for_ok(&mut client);
 }
+
+#[test]
+fn large_paste_is_split_into_valid_frames_without_losing_bytes() {
+    use super::client::DaemonPtyWriter;
+    use super::protocol::MAX_FRAME_LEN;
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    let (a, mut b) = UnixStream::pair().unwrap();
+    let mut writer = DaemonPtyWriter::new(Arc::new(Mutex::new(a)));
+    let send = thread::spawn(move || {
+        let mut bytes = vec![b'x'; MAX_FRAME_LEN + 6];
+        bytes[MAX_FRAME_LEN..].copy_from_slice(b"\x1b[201~");
+        writer.write_all(&bytes).unwrap();
+        writer.write_all(b"next").unwrap();
+    });
+    assert_eq!(
+        read_frame(&mut b).unwrap(),
+        Frame::Data(vec![b'x'; MAX_FRAME_LEN])
+    );
+    assert_eq!(
+        read_frame(&mut b).unwrap(),
+        Frame::Data(b"\x1b[201~".to_vec())
+    );
+    assert_eq!(read_frame(&mut b).unwrap(), Frame::Data(b"next".to_vec()));
+    send.join().unwrap();
+}
+
+#[test]
+fn immediate_exit_delivers_handshake_then_output_then_exit() {
+    let sock = start_test_daemon("immediate", None);
+    let mut stream = UnixStream::connect(&sock).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let spawn = ClientReq::Spawn {
+        cwd: std::env::temp_dir(),
+        cols: 80,
+        rows: 24,
+        width_px: 640,
+        height_px: 384,
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), "printf first".into()],
+        env: vec![],
+    };
+    for _ in 0..10 {
+        write_json(&mut stream, &spawn).unwrap();
+        let Frame::Json(raw) = read_frame(&mut stream).unwrap() else {
+            panic!("missing handshake")
+        };
+        let DaemonResp::Attached { id, .. } = serde_json::from_slice(&raw).unwrap() else {
+            panic!("expected Attached");
+        };
+        let mut output = Vec::new();
+        loop {
+            match read_frame(&mut stream).unwrap() {
+                Frame::Data(bytes) => output.extend(bytes),
+                Frame::Json(raw) => {
+                    assert!(matches!(serde_json::from_slice(&raw).unwrap(),
+                        DaemonResp::Exited { id: exited } if exited == id));
+                    break;
+                }
+                Frame::Resize { .. } => panic!("unexpected resize"),
+            }
+        }
+        assert_eq!(output, b"first");
+    }
+    write_json(&mut stream, &ClientReq::Shutdown).unwrap();
+    wait_for_ok(&mut stream);
+}
+
+#[test]
+fn reconnect_during_output_receives_each_byte_once() {
+    let sock = start_test_daemon("live-replay", None);
+    let mut first = UnixStream::connect(&sock).unwrap();
+    let mut second = UnixStream::connect(&sock).unwrap();
+    for stream in [&first, &second] {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+    }
+    write_json(&mut first, &ClientReq::Spawn {
+        cwd: std::env::temp_dir(),
+        cols: 80, rows: 24, width_px: 640, height_px: 384,
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(),
+            "printf start; i=0; while [ $i -lt 10000 ]; do printf '%05d' $i; i=$((i+1)); done; read done; printf end".into()],
+        env: vec![],
+    }).unwrap();
+    let Frame::Json(raw) = read_frame(&mut first).unwrap() else {
+        panic!("missing handshake")
+    };
+    let DaemonResp::Attached { id, .. } = serde_json::from_slice(&raw).unwrap() else {
+        panic!("expected Attached");
+    };
+    assert!(matches!(read_frame(&mut first).unwrap(), Frame::Data(_)));
+    let drain = thread::spawn(
+        move || {
+            while let Ok(Frame::Data(_)) = read_frame(&mut first) {}
+        },
+    );
+    write_json(
+        &mut second,
+        &ClientReq::Attach {
+            id,
+            cols: 80,
+            rows: 24,
+            width_px: 640,
+            height_px: 384,
+        },
+    )
+    .unwrap();
+    let Frame::Json(raw) = read_frame(&mut second).unwrap() else {
+        panic!("missing handshake")
+    };
+    assert!(matches!(
+        serde_json::from_slice(&raw).unwrap(),
+        DaemonResp::Attached { alive: true, .. }
+    ));
+    super::protocol::write_data(&mut second, b"\n").unwrap();
+    let mut output = Vec::new();
+    while let Frame::Data(bytes) = read_frame(&mut second).unwrap() {
+        output.extend(bytes);
+    }
+    drain.join().unwrap();
+    output.retain(|b| !matches!(b, b'\r' | b'\n'));
+    let expected = (0..10000).map(|i| format!("{i:05}")).collect::<String>();
+    assert_eq!(output.len(), expected.len() + 8);
+    assert_eq!(output, format!("start{expected}end").as_bytes());
+    write_json(&mut second, &ClientReq::Shutdown).unwrap();
+    wait_for_ok(&mut second);
+}

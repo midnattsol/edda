@@ -45,7 +45,14 @@ impl Write for DaemonPtyWriter {
             .stream
             .lock()
             .map_err(|_| io::Error::other("daemon writer poisoned"))?;
-        write_data(&mut *s, buf)?;
+        for chunk in buf.chunks(super::protocol::MAX_FRAME_LEN) {
+            if let Err(error) = write_data(&mut *s, chunk) {
+                // A failed frame may be partial. Wake the reader instead of
+                // leaving a session that displays output but can never send input.
+                let _ = s.shutdown(std::net::Shutdown::Both);
+                return Err(error);
+            }
+        }
         Ok(buf.len())
     }
 

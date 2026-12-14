@@ -1,8 +1,7 @@
 //! Snapshot construction, scrollback search, live filtering, command block capture, and URL lookup.
 
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::Ordering;
 
 use rio_graphics::kitty_image_key;
@@ -231,10 +230,10 @@ impl PtySession {
 }
 
 
-fn lowercase_into<'a>(buf: &'a mut str, lower_buf: &'a mut String) -> (&'a str, bool) {
+fn lowercase_into<'a>(buf: &'a mut str, lower_buf: &'a mut String) -> &'a str {
     if buf.is_ascii() {
         buf.make_ascii_lowercase();
-        (buf, true)
+        buf
     } else {
         lower_buf.clear();
         for ch in buf.chars() {
@@ -242,7 +241,7 @@ fn lowercase_into<'a>(buf: &'a mut str, lower_buf: &'a mut String) -> (&'a str, 
                 lower_buf.push(lc);
             }
         }
-        (lower_buf.as_str(), false)
+        lower_buf.as_str()
     }
 }
 
@@ -270,141 +269,154 @@ pub(super) fn plain_line_effective_cols<T: EventListener>(
     effective
 }
 
-pub(super) fn search_all_locked<T: EventListener>(
-    guard: &Crosswords<T>,
+/// Walk newest first, keeping the initial absolute range even when output scrolls.
+/// Only copy a small batch under the terminal lock. Regex and text matching can
+/// take arbitrarily longer and must run after releasing it.
+fn scan_recent<T: EventListener>(
+    term: &Mutex<Crosswords<T>>,
+    cancelled: &impl Fn() -> bool,
+    mut visit: impl FnMut(i64, &mut str) -> bool,
+) {
+    const BATCH: usize = 64;
+    let mut buffers: [String; BATCH] = std::array::from_fn(|_| String::new());
+    let mut range = None;
+    while !cancelled() {
+        let (end, count) = {
+            let grid = term
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let oldest = grid.lines_evicted() as i64;
+            let base = oldest + grid.history_size() as i64;
+            let top = base + grid.screen_lines() as i64;
+            let (start, end) = range.unwrap_or((
+                base - grid.history_size().min(MAX_SYNC_SCAN_HISTORY) as i64,
+                top,
+            ));
+            let end = end.min(top);
+            let floor = start.max(oldest);
+            if end <= floor {
+                break;
+            }
+            let count = BATCH.min((end - floor) as usize);
+            for (i, buf) in buffers[..count].iter_mut().enumerate() {
+                let row = Line((end - 1 - i as i64 - base) as i32);
+                extract_plain_line(&grid, row, grid.columns(), buf);
+            }
+            range = Some((start, end - count as i64));
+            (end, count)
+        };
+        for (i, buf) in buffers[..count].iter_mut().enumerate() {
+            if !buf.is_empty() && !visit(end - 1 - i as i64, buf) {
+                return;
+            }
+        }
+    }
+}
+
+pub(super) fn search_all<T: EventListener>(
+    term: &Mutex<Crosswords<T>>,
     query: &str,
     case_sensitive: bool,
     regex: Option<&regex::Regex>,
+    cancelled: impl Fn() -> bool,
 ) -> Vec<SearchMatch> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return Vec::new();
     }
-    let q = if regex.is_some() {
-        String::new()
-    } else if case_sensitive {
+    let q = if case_sensitive {
         trimmed.to_owned()
     } else {
         trimmed.to_lowercase()
     };
     let q_width = display_width(&q);
-    let cols = guard.columns();
-    let rows = guard.screen_lines();
-    let hist = guard.history_size();
-    let scan_hist = hist.min(MAX_SYNC_SCAN_HISTORY);
-    let base_abs = guard.lines_evicted() as i64 + hist as i64;
     let mut matches = Vec::new();
-    let mut buf = String::with_capacity(cols);
-    let mut lower_buf = String::with_capacity(cols);
-
-    'rows: for line_i32 in -(scan_hist as i32)..(rows as i32) {
-        extract_plain_line(guard, Line(line_i32), cols, &mut buf);
-        if buf.is_empty() {
-            continue;
-        }
-        let abs_row = base_abs + i64::from(line_i32);
+    let mut lower_buf = String::new();
+    scan_recent(term, &cancelled, |abs_row, buf| {
+        let first = matches.len();
         if let Some(re) = regex {
-            for m in re.find_iter(&buf) {
-                if m.start() == m.end() {
-                    continue;
-                }
-                let start_col = display_width(&buf[..m.start()]);
-                let end_col = start_col + display_width(m.as_str());
+            let mut cursor = 0;
+            let mut col = 0;
+            for m in re.find_iter(buf).filter(|m| !m.is_empty()) {
+                let start_col = col + display_width(&buf[cursor..m.start()]);
+                col = start_col + display_width(m.as_str());
+                cursor = m.end();
                 matches.push(SearchMatch {
                     abs_row,
                     start_col,
-                    end_col,
+                    end_col: col,
                 });
-                if matches.len() >= MAX_SEARCH_MATCHES {
-                    break 'rows;
-                }
             }
-            continue;
-        }
-        let (haystack, is_ascii) = if case_sensitive {
-            (buf.as_str(), buf.is_ascii())
         } else {
-            lowercase_into(&mut buf, &mut lower_buf)
-        };
-        let mut search_from = 0usize;
-        let mut cell_col = 0usize;
-        while let Some(rel) = haystack[search_from..].find(&q) {
-            let byte_start = search_from + rel;
-            let byte_end = byte_start + q.len();
-            let start_col = if is_ascii {
-                byte_start
+            let haystack = if case_sensitive {
+                &*buf
             } else {
-                cell_col += display_width(&haystack[search_from..byte_start]);
-                cell_col
+                lowercase_into(buf, &mut lower_buf)
             };
-            let end_col = start_col + q_width;
-            matches.push(SearchMatch {
-                abs_row,
-                start_col,
-                end_col,
-            });
-            if matches.len() >= MAX_SEARCH_MATCHES {
-                break 'rows;
+            let mut cursor = 0;
+            let mut col = 0;
+            for (offset, _) in haystack.match_indices(&q) {
+                let start_col = col + display_width(&haystack[cursor..offset]);
+                col = start_col + q_width;
+                cursor = offset + q.len();
+                matches.push(SearchMatch {
+                    abs_row,
+                    start_col,
+                    end_col: col,
+                });
             }
-            cell_col = end_col;
-            search_from = byte_end;
         }
-    }
+        // Keep the rightmost hits if the last row crosses the result limit.
+        matches[first..].reverse();
+        matches.len() < MAX_SEARCH_MATCHES
+    });
+    matches.truncate(MAX_SEARCH_MATCHES);
+    matches.reverse();
     matches
 }
 
-pub(super) fn filter_lines_locked<T: EventListener>(
-    term: &Crosswords<T>,
+pub(super) fn filter_lines<T: EventListener>(
+    term: &Mutex<Crosswords<T>>,
     query: &str,
     regex: Option<&regex::Regex>,
     max_lines: usize,
+    cancelled: impl Fn() -> bool,
 ) -> (Vec<TermLine>, usize) {
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
         return (Vec::new(), 0);
     }
-    let q = if regex.is_none() {
-        trimmed.to_lowercase()
-    } else {
-        String::new()
-    };
-    let q_ascii = q.is_ascii();
-    let cap = max_lines.max(1);
-    let cols = term.columns();
-    let rows = term.screen_lines();
-    let hist = term.history_size().min(MAX_SYNC_SCAN_HISTORY);
-    let mut buf = String::with_capacity(cols);
-    let mut lower_buf = String::with_capacity(cols);
-    let mut matched_indices: VecDeque<i32> = VecDeque::with_capacity(cap);
-    let mut total_non_empty = 0usize;
-
-    for line_i32 in -(hist as i32)..(rows as i32) {
-        extract_plain_line(term, Line(line_i32), cols, &mut buf);
-        if buf.is_empty() {
-            continue;
+    let mut lines = Vec::new();
+    let mut lower_buf = String::new();
+    let mut total = 0;
+    scan_recent(term, &cancelled, |abs_row, buf| {
+        total += 1;
+        if lines.len() >= max_lines {
+            return true;
         }
-        total_non_empty += 1;
-        let is_match = if let Some(re) = regex {
-            re.is_match(&buf)
-        } else if q_ascii && buf.is_ascii() && buf.len() < q.len() {
-            false
-        } else {
-            let (hay, _) = lowercase_into(&mut buf, &mut lower_buf);
-            hay.contains(&q)
+        let matched = match regex {
+            Some(re) => re.is_match(buf),
+            None => lowercase_into(buf, &mut lower_buf).contains(&q),
         };
-        if is_match {
-            if matched_indices.len() == cap {
-                matched_indices.pop_front();
+        if matched {
+            // Recover styles only for retained hits, adjusting for concurrent scroll.
+            let grid = term
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let oldest = grid.lines_evicted() as i64;
+            let base = oldest + grid.history_size() as i64;
+            if (oldest..base + grid.screen_lines() as i64).contains(&abs_row) {
+                lines.push(extract_line(
+                    &grid,
+                    Line((abs_row - base) as i32),
+                    grid.columns(),
+                ));
             }
-            matched_indices.push_back(line_i32);
         }
-    }
-
-    let lines = matched_indices
-        .into_iter()
-        .map(|idx| extract_line(term, Line(idx), cols))
-        .collect();
-    (lines, total_non_empty)
+        true
+    });
+    lines.reverse();
+    (lines, total)
 }
 
 pub(super) fn recent_plain_text_locked<T: EventListener>(term: &Crosswords<T>, max_lines: usize) -> String {

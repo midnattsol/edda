@@ -2,6 +2,7 @@
 //! scrollback navigation, and screen clearing on `PtySession`.
 
 use std::io::{Cursor, Write};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use rio_vt::crosswords::Mode;
@@ -59,23 +60,34 @@ impl PtySession {
     /// Writes pasted text to the PTY, wrapping in Bracketed Paste (`\x1b[200~...\x1b[201~`)
     /// whenever the running shell/TUI has enabled DEC Mode 2004.
     pub fn write_paste(&self, text: &str) {
-        if text.is_empty() || self.exited.load(Ordering::Acquire) {
+        Self::paste_to(std::iter::once(self), text);
+    }
+
+    /// Share the encoded paste between targets with the same terminal mode.
+    pub fn paste_to<'a>(targets: impl IntoIterator<Item = &'a Self>, text: &str) {
+        if text.is_empty() {
             return;
         }
-        let bracketed = self.mode_snapshot().contains(Mode::BRACKETED_PASTE);
-        if bracketed {
-            let safe: std::borrow::Cow<'_, str> = if text.contains("\x1b[201~") {
-                std::borrow::Cow::Owned(text.replace("\x1b[201~", ""))
+        let mut plain = None;
+        let mut bracketed = None;
+        for session in targets {
+            if session.is_exited() {
+                continue;
+            }
+            let bytes = if session.mode_snapshot().contains(Mode::BRACKETED_PASTE) {
+                bracketed.get_or_insert_with(|| {
+                    let mut buf = Vec::with_capacity(text.len() + 12);
+                    buf.extend_from_slice(b"\x1b[200~");
+                    for part in text.split("\x1b[201~") {
+                        buf.extend_from_slice(part.as_bytes());
+                    }
+                    buf.extend_from_slice(b"\x1b[201~");
+                    Arc::from(buf)
+                })
             } else {
-                std::borrow::Cow::Borrowed(text)
+                plain.get_or_insert_with(|| Arc::from(text.as_bytes()))
             };
-            let mut buf = Vec::with_capacity(safe.len() + 12);
-            buf.extend_from_slice(b"\x1b[200~");
-            buf.extend_from_slice(safe.as_bytes());
-            buf.extend_from_slice(b"\x1b[201~");
-            self.write_input(&buf);
-        } else {
-            self.write_input(text.as_bytes());
+            session.enqueue_input(Arc::clone(bytes));
         }
     }
 
@@ -144,10 +156,12 @@ impl PtySession {
         if bytes.is_empty() || self.exited.load(Ordering::Acquire) {
             return;
         }
-        // Write to the PTY first so Ctrl+C / keystrokes are never delayed by reader-thread term lock contention.
-        if let Ok(mut w) = self.writer.lock() {
-            let _ = w.write_all(bytes);
-            let _ = w.flush();
+        self.enqueue_input(bytes.into());
+    }
+
+    fn enqueue_input(&self, bytes: Arc<[u8]>) {
+        if self.writer.input(bytes).is_err() {
+            return;
         }
         if let Ok(mut guard) = self.term.try_lock()
             && guard.display_offset() > 0
@@ -156,6 +170,10 @@ impl PtySession {
             self.dirty.store(true, Ordering::Release);
             let _ = self.wake_tx.try_send(());
         }
+    }
+
+    pub fn take_input_failure(&self) -> bool {
+        self.writer.take_failure()
     }
 
     pub fn scroll_lines(&self, delta: i32) -> TermSnapshot {

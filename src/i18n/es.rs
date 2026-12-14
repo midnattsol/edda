@@ -70,6 +70,7 @@ pub const ES: UiStrings = UiStrings {
     ctx_tab_move_group: "Mover a grupo",
     ctx_tab_move_to: "Mover a",
     ctx_tab_leave_group: "Sacar del grupo",
+    pty_input_failed: "No se pudo enviar toda la entrada a la terminal",
     ctx_tab_rename: "Renombrar pestaña",
     ctx_tab_close: "Cerrar pestaña",
     ctx_grp_rename: "Renombrar grupo",

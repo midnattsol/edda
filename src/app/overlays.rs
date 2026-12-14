@@ -1,5 +1,7 @@
 //! Overlay openers and keyboard handlers (search, live filter, palette, history, SSH, rename).
 
+use std::sync::Arc;
+
 use gpui::{Context, KeyDownEvent, Pixels, Point, Window};
 
 use crate::config::matches_shortcut;
@@ -16,7 +18,8 @@ use super::{EddaApp, LIVE_FILTER_MAX_LINES};
 impl EddaApp {
     pub(crate) fn clear_live_filter(&mut self) {
         self.live_filter = None;
-        self.live_filter_gen = self.live_filter_gen.wrapping_add(1);
+        self.live_filter_request = None;
+        self.live_filter_pending = false;
         self.live_filter_trailing_task = None;
     }
 
@@ -36,7 +39,7 @@ impl EddaApp {
         self.palette_load_gen = self.palette_load_gen.wrapping_add(1);
         self.history_load_gen = self.history_load_gen.wrapping_add(1);
         self.mc_telemetry_gen = self.mc_telemetry_gen.wrapping_add(1);
-        self.search_gen = self.search_gen.wrapping_add(1);
+        self.search_request = None;
         self.ensure_cursor_blink_task(cx);
     }
 
@@ -193,8 +196,14 @@ impl EddaApp {
     }
 
     pub(super) fn run_live_filter_async(&mut self, reset_scroll: bool, cx: &mut Context<Self>) {
-        self.live_filter_gen = self.live_filter_gen.wrapping_add(1);
-        let req_gen = self.live_filter_gen;
+        // A busy terminal can publish faster than one scan. Finish that scan
+        // and schedule one refresh, while new queries supersede it immediately.
+        if !reset_scroll && self.live_filter_request.is_some() {
+            self.live_filter_pending = true;
+            return;
+        }
+        self.live_filter_request = None;
+        self.live_filter_pending = false;
         let Some(state) = self.live_filter.as_mut() else {
             return;
         };
@@ -211,10 +220,13 @@ impl EddaApp {
         }
         let pane_id = state.pane_id;
         let compiled_re = state.compiled_regex.clone();
-        let Some(handle) = self.panes.get(&pane_id).map(|s| s.term_handle()) else {
+        let Some(session) = self.panes.get(&pane_id) else {
             cx.notify();
             return;
         };
+        let request = self.live_filter_request.insert(Arc::new(()));
+        let handle = session.term_handle(request);
+        let token = Arc::downgrade(request);
         self.last_live_filter_at = Some(std::time::Instant::now());
         if reset_scroll {
             cx.notify();
@@ -227,9 +239,10 @@ impl EddaApp {
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if app.live_filter_gen != req_gen {
+                if token.strong_count() == 0 {
                     return;
                 }
+                app.live_filter_request = None;
                 if let Some(st) = app.live_filter.as_mut()
                     && st.pane_id == pane_id
                 {
@@ -244,6 +257,9 @@ impl EddaApp {
                         st.scroll_offset = st.scroll_offset.min(max_offset);
                     }
                     cx.notify();
+                }
+                if app.live_filter_pending {
+                    app.run_live_filter_async(false, cx);
                 }
             });
         })
@@ -304,7 +320,7 @@ impl EddaApp {
         self.commit_rename(cx);
         if self.search.is_some() {
             self.search = None;
-            self.search_gen = self.search_gen.wrapping_add(1);
+            self.search_request = None;
         } else {
             self.close_overlays(cx);
             self.search = Some(SearchState::default());
@@ -351,8 +367,7 @@ impl EddaApp {
         let Some(pane_id) = self.active_pane_id() else {
             return;
         };
-        self.search_gen = self.search_gen.wrapping_add(1);
-        let req_gen = self.search_gen;
+        self.search_request = None;
         let Some(state) = self.search.as_mut() else {
             return;
         };
@@ -365,10 +380,13 @@ impl EddaApp {
         }
         let query = state.input.text.clone();
         let case_sensitive = state.case_sensitive;
-        let Some(handle) = self.panes.get(&pane_id).map(|s| s.term_handle()) else {
+        let Some(session) = self.panes.get(&pane_id) else {
             cx.notify();
             return;
         };
+        let request = self.search_request.insert(Arc::new(()));
+        let handle = session.term_handle(request);
+        let token = Arc::downgrade(request);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let matches = cx
@@ -376,9 +394,10 @@ impl EddaApp {
                 .spawn(async move { handle.search_all(&query, case_sensitive, re.as_ref()) })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if app.search_gen != req_gen || app.active_pane_id() != Some(pane_id) {
+                if token.strong_count() == 0 || app.active_pane_id() != Some(pane_id) {
                     return;
                 }
+                app.search_request = None;
                 let mut new_snap = None;
                 if let Some(st) = app.search.as_mut() {
                     st.matches = matches;
@@ -467,7 +486,7 @@ impl EddaApp {
         match ks.key.as_str() {
             "escape" => {
                 self.search = None;
-                self.search_gen = self.search_gen.wrapping_add(1);
+                self.search_request = None;
                 cx.notify();
                 return true;
             }

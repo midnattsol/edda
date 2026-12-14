@@ -153,7 +153,7 @@ impl EddaApp {
                         }
                     }
                     TmuxEvent::LayoutChange { window_id, layout } => {
-                        self.apply_tmux_window_layout(gw_id, window_id, None, &layout, false);
+                        self.apply_tmux_window_layout(gw_id, window_id, None, &layout, false, cx);
                     }
                     TmuxEvent::Response { ok, lines, .. } => {
                         let cmd = if let Some(gw) = self.tmux_gateways.get_mut(&gw_id) {
@@ -192,6 +192,7 @@ impl EddaApp {
                                                 Some(name),
                                                 &layout,
                                                 is_active,
+                                                cx,
                                             );
                                         }
                                     }
@@ -240,6 +241,7 @@ impl EddaApp {
         title: Option<String>,
         layout: &str,
         select_if_new: bool,
+        cx: &mut Context<Self>,
     ) {
         let Some(tree) = parse_tmux_layout(layout) else {
             return;
@@ -267,7 +269,7 @@ impl EddaApp {
             if !exists {
                 let edda_pid = PaneId(self.alloc_id());
                 let writer = Box::new(TmuxPaneWriter::new(*tmux_pid, std::sync::Arc::clone(&gw_writer)));
-                let session = PtySession::spawn_virtual(
+                let session = match PtySession::spawn_virtual(
                     title.clone().unwrap_or_else(|| format!("tmux %{tmux_pid}")),
                     *w,
                     *h,
@@ -276,7 +278,13 @@ impl EddaApp {
                     scrollback,
                     writer,
                     self.wake_tx.clone(),
-                );
+                ) {
+                    Ok(session) => session,
+                    Err(error) => {
+                        self.show_toast(error, cx);
+                        return;
+                    }
+                };
                 let snap = session.snapshot();
                 self.panes.insert(edda_pid, session);
                 self.snapshots.insert(edda_pid, std::sync::Arc::new(snap));

@@ -114,11 +114,12 @@ impl PtySession {
             .master
             .try_clone_reader()
             .map_err(|e| format!("clone pty reader failed: {e}"))?;
-        let writer = Arc::new(Mutex::new(
+        let writer = super::writer::PtyWriter::start(
             pair.master
                 .take_writer()
                 .map_err(|e| format!("take pty writer failed: {e}"))?,
-        ));
+            wake_tx.clone(),
+        )?;
 
         let dirty = Arc::new(AtomicBool::new(true));
         let bell = Arc::new(AtomicBool::new(false));
@@ -137,7 +138,7 @@ impl PtySession {
         let child = Arc::new(Mutex::new(child));
 
         let listener = EddaEventListener {
-            writer: Arc::clone(&writer),
+            writer: writer.clone(),
             textures: Arc::clone(&textures),
             retired_textures: Arc::clone(&retired_textures),
             has_retired_textures: Arc::clone(&has_retired_textures),
@@ -297,11 +298,11 @@ impl PtySession {
         scrollback_lines: usize,
         writer: Box<dyn Write + Send>,
         wake_tx: async_channel::Sender<()>,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let (cols, rows, cell_w, cell_h, width_px, height_px) =
             normalize_size(cols, rows, cell_w, cell_h);
 
-        let writer: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(writer));
+        let writer = super::writer::PtyWriter::start(writer, wake_tx.clone())?;
         let dirty = Arc::new(AtomicBool::new(true));
         let bell = Arc::new(AtomicBool::new(false));
         let osc52_clipboard = Arc::new(Mutex::new(None));
@@ -318,7 +319,7 @@ impl PtySession {
         let has_retired_textures = Arc::new(AtomicBool::new(false));
 
         let listener = EddaEventListener {
-            writer: Arc::clone(&writer),
+            writer: writer.clone(),
             textures: Arc::clone(&textures),
             retired_textures: Arc::clone(&retired_textures),
             has_retired_textures: Arc::clone(&has_retired_textures),
@@ -344,7 +345,7 @@ impl PtySession {
         let cached_mode = Arc::new(AtomicU32::new(cw.mode().bits()));
         let term = Arc::new(Mutex::new(cw));
 
-        Self {
+        Ok(Self {
             title,
             term,
             listener: listener_session,
@@ -373,6 +374,6 @@ impl PtySession {
             last_size: (cols, rows, cell_w, cell_h),
             shell_pid: None,
             wsl_distro: None,
-        }
+        })
     }
 }
