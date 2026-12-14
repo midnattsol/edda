@@ -205,7 +205,7 @@ impl Render for EddaApp {
                     this.finish_tui_mouse_up(event);
                 }),
             )
-            .child(crate::ui::titlebar::render(self, t, cx))
+            .child(crate::ui::titlebar::render(self, viewport.width.into(), t, cx))
             .child(
                 div()
                     .flex_1()
@@ -305,7 +305,7 @@ impl Render for EddaApp {
         }
 
         if let Some((pending, procs)) = &self.pending_close {
-            root = root.child(render_close_confirm(self, *pending, procs, t, cx));
+            root = root.child(render_close_confirm(self, pending, procs, t, cx));
         }
 
         if let Some(sb) = self.scrollbar_drag {

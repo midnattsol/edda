@@ -377,23 +377,38 @@ impl EddaApp {
     }
 
     pub(super) fn set_pending_close(&mut self, target: super::PendingClose) {
-        let procs = self.active_process_names_for_pending(target);
+        // Deferred popovers paint above ordinary overlays, including this dialog.
+        self.context_menu = None;
+        if let Some(settings) = &mut self.settings_overlay {
+            settings.open_dropdown = None;
+        }
+        if let Some(mc) = &mut self.mission_control {
+            mc.card_menu = None;
+        }
+        let procs = self.active_process_names_for_pending(&target);
         self.pending_close = Some((target, procs));
     }
 
     /// Returns deduplicated human-readable names of active processes (preferring detected AI
     /// agent names like `agy`/`claude` over generic runtimes like `node`) for a pending close.
-    pub fn active_process_names_for_pending(&self, pending: super::PendingClose) -> Vec<String> {
+    pub fn active_process_names_for_pending(&self, pending: &super::PendingClose) -> Vec<String> {
         let mut pane_ids = Vec::new();
         match pending {
-            super::PendingClose::Pane(id) => pane_ids.push(id),
+            super::PendingClose::Window => pane_ids.extend(
+                self.panes
+                    .iter()
+                    .filter(|(_, session)| self.will_terminate_running_child(session))
+                    .map(|(&id, _)| id),
+            ),
+            super::PendingClose::Detached(_) => return Vec::new(),
+            super::PendingClose::Pane(id) => pane_ids.push(*id),
             super::PendingClose::Tab(idx) => {
-                if let Some(tab) = self.tabs.get(idx) {
+                if let Some(tab) = self.tabs.get(*idx) {
                     tab.root.for_each_leaf(&mut |id| pane_ids.push(id));
                 }
             }
             super::PendingClose::Group(gid) => {
-                for tab in self.tabs.iter().filter(|tb| tb.group_id == Some(gid)) {
+                for tab in self.tabs.iter().filter(|tb| tb.group_id == Some(*gid)) {
                     tab.root.for_each_leaf(&mut |id| pane_ids.push(id));
                 }
             }

@@ -127,8 +127,10 @@ pub struct PaneProposal {
     pub agent_name: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum PendingClose {
+    Window,
+    Detached(Vec<(u64, Option<u32>)>),
     Pane(PaneId),
     Tab(usize),
     Group(TabGroupId),

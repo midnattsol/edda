@@ -590,11 +590,51 @@ impl EddaApp {
         self.finalize_after_tab_removal(removed_active, window, cx);
     }
 
+    pub(super) fn will_terminate_running_child(&self, session: &PtySession) -> bool {
+        !(self.config.window.persist_sessions && session.daemon_pane_id().is_some())
+            && session.has_running_child()
+    }
+
+    /// Both the native close request and the custom titlebar use this gate.
+    pub(crate) fn prepare_window_close(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.pending_close.is_some() {
+            return false;
+        }
+        if self.config.window.confirm_close_running
+            && self
+                .panes
+                .values()
+                .any(|session| self.will_terminate_running_child(session))
+        {
+            window.focus(&self.focus, cx);
+            self.set_pending_close(PendingClose::Window);
+            cx.notify();
+            return false;
+        }
+        self.save_before_close(window);
+        true
+    }
+
+    fn save_before_close(&self, window: &Window) {
+        let size = window.viewport_size();
+        crate::config::EddaConfig::save_window_size(size.width.into(), size.height.into());
+        self.save_workspace_session();
+    }
+
     pub(crate) fn confirm_pending_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((pending, _)) = self.pending_close.take() else {
             return;
         };
         match pending {
+            PendingClose::Window => {
+                self.save_before_close(window);
+                window.remove_window();
+            }
+            PendingClose::Detached(targets) => self.terminate_detached(targets, cx),
             PendingClose::Pane(id) => self.force_close_pane(id, window, cx),
             PendingClose::Tab(idx) => self.force_close_tab(idx, window, cx),
             PendingClose::Group(gid) => self.force_close_tab_group(gid, window, cx),

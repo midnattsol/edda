@@ -20,6 +20,7 @@ use gpui::{
 
 use crate::app::EddaApp;
 use crate::theme::Theme;
+use crate::ui::ds;
 use crate::ui::ds::TITLEBAR_HEIGHT;
 use crate::ui::scroll_delta_steps;
 
@@ -113,7 +114,7 @@ pub fn render_mission_control(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(13.5))
+                    .text_size(ds::text::xl())
                     .text_color(t.muted_hsla())
                     .child(if is_en {
                         "No detached sessions in background daemon."
@@ -122,80 +123,57 @@ pub fn render_mission_control(
                     }),
             );
         } else {
-            let mut action_bar = div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .pb(px(6.0))
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(t.muted_hsla())
-                        .child(SharedString::from(if is_en {
-                            format!(
-                                "{} detached session(s) alive in background",
-                                app.detached_sessions.len()
-                            )
-                        } else {
-                            format!(
-                                "{} sesión(es) vivas en segundo plano",
-                                app.detached_sessions.len()
-                            )
-                        })),
-                );
-            let mut bulk_btns = div().flex().items_center().gap(px(8.0));
-            bulk_btns = bulk_btns
-                .child(
-                    div()
-                        .id("mc-detached-reattach-all")
-                        .px(px(10.0))
-                        .py(px(4.0))
-                        .rounded(px(6.0))
-                        .bg(t.accent_hsla().opacity(0.18))
-                        .border_1()
-                        .border_color(t.accent_hsla().opacity(0.6))
-                        .hover(move |st| st.bg(t.accent_hsla().opacity(0.30)))
-                        .cursor_pointer()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.accent_hsla())
+            let filtered_detached =
+                state::filter_detached_sessions(&app.detached_sessions, &state.filter.text);
+            let count = filtered_detached.len();
+            if count > 0 {
+                use crate::ui::ds::{ButtonTone, compact_button, space};
+                let restore = if is_en { "Reattach" } else { "Recuperar" };
+                let terminate = if is_en { "Terminate" } else { "Terminar" };
+                let actions = div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(space::md())
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_color(t.muted_hsla())
+                            .text_size(ds::text::base())
+                            .child(format!("{count} / {}", app.detached_sessions.len())),
+                    )
+                    .child(
+                        compact_button(
+                            "mc-detached-reattach-all",
+                            format!("{restore} ({count})"),
+                            ButtonTone::Accent,
+                            t,
+                        )
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
                                 cx.stop_propagation();
-                                this.reattach_all_detached_sessions(window, cx);
+                                this.reattach_filtered_sessions(window, cx);
                             }),
+                        ),
+                    )
+                    .child(
+                        compact_button(
+                            "mc-detached-kill-all",
+                            format!("{terminate} ({count})…"),
+                            ButtonTone::Danger,
+                            t,
                         )
-                        .child(if is_en { "Reattach all" } else { "Recuperar todas" }),
-                )
-                .child(
-                    div()
-                        .id("mc-detached-kill-all")
-                        .px(px(10.0))
-                        .py(px(4.0))
-                        .rounded(px(6.0))
-                        .bg(t.danger_hsla().opacity(0.14))
-                        .border_1()
-                        .border_color(t.danger_hsla().opacity(0.5))
-                        .hover(move |st| st.bg(t.danger_hsla().opacity(0.25)))
-                        .cursor_pointer()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.danger_hsla())
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.kill_all_detached_sessions(cx);
+                                this.request_terminate_detached(None, cx);
                             }),
-                        )
-                        .child(if is_en { "Kill all" } else { "Cerrar todas" }),
-                );
-            action_bar = action_bar.child(bulk_btns);
-            grid = grid.child(action_bar);
-
-            let filtered_detached =
-                state::filter_detached_sessions(&app.detached_sessions, &state.filter.text);
+                        ),
+                    );
+                grid = grid.child(actions);
+            }
             if filtered_detached.is_empty() {
                 grid = grid.child(
                     div()
@@ -203,168 +181,184 @@ pub fn render_mission_control(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(13.5))
+                        .text_size(ds::text::xl())
                         .text_color(t.muted_hsla())
                         .child(s.mc_empty_filters),
                 );
             } else {
-            let det_selected = state
-                .selected
-                .min(filtered_detached.len().saturating_sub(1));
-            let mut list_col = div()
-                .id("mc-detached-list")
-                .flex_1()
-                .min_h(px(0.0))
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .w_full();
-            for (det_idx, det) in filtered_detached.iter().enumerate() {
-                let daemon_id = det.daemon_pane_id;
-                let is_det_selected = det_idx == det_selected;
-                let proc_lbl = det
-                    .process_name
-                    .as_deref()
-                    .unwrap_or("shell")
-                    .to_owned();
-                let cwd_lbl = det
-                    .cwd
-                    .as_deref()
-                    .map(state::shorten_display_cwd)
-                    .unwrap_or_else(|| "~".to_owned());
-                let age_lbl = state::format_detached_age(det.detached_secs, is_en);
-                let mem_lbl = if det.memory_bytes > 0 {
-                    format!(" · {}", crate::platform::format_memory_bytes(det.memory_bytes))
-                } else {
-                    String::new()
-                };
-                let meta = format!("id:{daemon_id} · {age_lbl}{mem_lbl}");
-                list_col = list_col.child(
-                    div()
-                        .id(("mc-detached-row", daemon_id))
-                        .w_full()
-                        .flex_shrink_0()
-                        .px(px(14.0))
-                        .py(px(10.0))
-                        .rounded(px(10.0))
-                        .bg(if is_det_selected {
-                            t.accent_hsla().opacity(0.08)
-                        } else {
-                            t.tab_active_hsla()
-                        })
-                        .border_1()
-                        .border_color(if is_det_selected {
-                            t.accent_hsla()
-                        } else {
-                            t.border_hsla()
-                        })
-                        .hover(move |st| st.border_color(t.accent_hsla().opacity(0.7)))
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
-                                cx.stop_propagation();
-                                if event.click_count >= 2 {
-                                    this.reattach_detached_session(daemon_id, window, cx);
-                                } else if let Some(mc) = this.mission_control.as_mut() {
-                                    mc.selected = det_idx;
-                                    cx.notify();
-                                }
-                            }),
+                let det_selected = state
+                    .selected
+                    .min(filtered_detached.len().saturating_sub(1));
+                let mut list_col = div()
+                    .id("mc-detached-list")
+                    .track_scroll(&state.detached_scroll)
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(ds::space::md())
+                    .w_full();
+                for (det_idx, det) in filtered_detached.iter().enumerate() {
+                    let daemon_id = det.daemon_pane_id;
+                    let is_det_selected = det_idx == det_selected;
+                    let proc_lbl = det.process_name.as_deref().unwrap_or("shell").to_owned();
+                    let cwd_lbl = det
+                        .cwd
+                        .as_deref()
+                        .map(state::shorten_display_cwd)
+                        .unwrap_or_else(|| "~".to_owned());
+                    let age_lbl = state::format_detached_age(det.detached_secs, is_en);
+                    let mem_lbl = if det.memory_bytes > 0 {
+                        format!(
+                            " · {}",
+                            crate::platform::format_memory_bytes(det.memory_bytes)
                         )
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .min_w(px(0.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .child(
-                                            div()
-                                                .text_size(px(13.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(t.fg_hsla())
-                                                .child(SharedString::from(proc_lbl)),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(11.5))
-                                                .text_color(t.muted_hsla())
-                                                .child(SharedString::from(cwd_lbl)),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .text_color(t.muted_hsla().opacity(0.8))
-                                        .child(SharedString::from(meta)),
+                    } else {
+                        String::new()
+                    };
+                    let meta = format!("id:{daemon_id} · {age_lbl}{mem_lbl}");
+                    list_col = list_col.child(
+                        div()
+                            .id(("mc-detached-row", daemon_id))
+                            .w_full()
+                            .flex_shrink_0()
+                            .px(ds::space::lg())
+                            .py(ds::space::md())
+                            .rounded(ds::radius::lg())
+                            .bg(if is_det_selected {
+                                t.accent_hsla().opacity(0.08)
+                            } else {
+                                t.tab_active_hsla()
+                            })
+                            .border_1()
+                            .border_color(if is_det_selected {
+                                t.accent_hsla()
+                            } else {
+                                t.border_hsla()
+                            })
+                            .hover(move |st| st.border_color(t.accent_hsla().opacity(0.7)))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(
+                                    move |this, event: &gpui::MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        if event.click_count >= 2 {
+                                            this.reattach_detached_session(daemon_id, window, cx);
+                                        } else if let Some(mc) = this.mission_control.as_mut() {
+                                            mc.selected = det_idx;
+                                            cx.notify();
+                                        }
+                                    },
                                 ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .id(("mc-detached-reattach", daemon_id))
-                                        .px(px(10.0))
-                                        .py(px(4.0))
-                                        .rounded(px(6.0))
-                                        .bg(t.accent_hsla().opacity(0.18))
-                                        .border_1()
-                                        .border_color(t.accent_hsla().opacity(0.6))
-                                        .hover(move |st| st.bg(t.accent_hsla().opacity(0.32)))
-                                        .cursor_pointer()
-                                        .text_size(px(11.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(t.accent_hsla())
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, window, cx| {
-                                                cx.stop_propagation();
-                                                this.reattach_detached_session(
-                                                    daemon_id, window, cx,
-                                                );
+                            )
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap(ds::space::lg())
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(ds::space::xxs())
+                                    .min_w(px(0.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(ds::space::md())
+                                            .child(
+                                                div()
+                                                    .text_size(ds::text::lg())
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(t.fg_hsla())
+                                                    .child(SharedString::from(proc_lbl)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(ds::text::sm())
+                                                    .text_color(t.muted_hsla())
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .child(SharedString::from(cwd_lbl)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(ds::text::xs())
+                                            .text_color(t.muted_hsla())
+                                            .child(SharedString::from(meta)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(ds::space::sm())
+                                    .child(
+                                        div()
+                                            .id(("mc-detached-reattach", daemon_id))
+                                            .px(ds::space::md())
+                                            .py(ds::space::xs())
+                                            .rounded(ds::radius::md())
+                                            .bg(t.accent_hsla().opacity(0.18))
+                                            .border_1()
+                                            .border_color(t.accent_hsla().opacity(0.6))
+                                            .hover(move |st| st.bg(t.accent_hsla().opacity(0.32)))
+                                            .cursor_pointer()
+                                            .text_size(ds::text::sm())
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.accent_hsla())
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.reattach_detached_session(
+                                                        daemon_id, window, cx,
+                                                    );
+                                                }),
+                                            )
+                                            .child(if is_en {
+                                                "Reattach ↵"
+                                            } else {
+                                                "Recuperar ↵"
                                             }),
-                                        )
-                                        .child(if is_en { "Reattach ↵" } else { "Recuperar ↵" }),
-                                )
-                                .child(
-                                    div()
-                                        .id(("mc-detached-kill", daemon_id))
-                                        .px(px(8.0))
-                                        .py(px(4.0))
-                                        .rounded(px(6.0))
-                                        .bg(t.danger_hsla().opacity(0.12))
-                                        .border_1()
-                                        .border_color(t.danger_hsla().opacity(0.45))
-                                        .hover(move |st| st.bg(t.danger_hsla().opacity(0.24)))
-                                        .cursor_pointer()
-                                        .text_size(px(11.5))
-                                        .text_color(t.danger_hsla())
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.kill_detached_session(daemon_id, cx);
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("mc-detached-kill", daemon_id))
+                                            .px(ds::space::md())
+                                            .py(ds::space::xs())
+                                            .rounded(ds::radius::md())
+                                            .bg(t.danger_hsla().opacity(0.12))
+                                            .border_1()
+                                            .border_color(t.danger_hsla().opacity(0.45))
+                                            .hover(move |st| st.bg(t.danger_hsla().opacity(0.24)))
+                                            .cursor_pointer()
+                                            .text_size(ds::text::sm())
+                                            .text_color(t.danger_hsla())
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.request_terminate_detached(
+                                                        Some(daemon_id),
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                            .child(if is_en {
+                                                "Terminate…"
+                                            } else {
+                                                "Terminar…"
                                             }),
-                                        )
-                                        .child(if is_en { "Kill" } else { "Cerrar" }),
-                                ),
-                        ),
-                );
-            }
-            grid = grid.child(list_col);
+                                    ),
+                            ),
+                    );
+                }
+                grid = grid.child(list_col);
             }
         }
     } else if cards.is_empty() {

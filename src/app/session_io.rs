@@ -384,19 +384,15 @@ impl EddaApp {
         }
     }
 
-    /// Reattaches all live detached daemon PTYs as tabs.
-    pub fn reattach_all_detached_sessions(
+    /// Reattaches only the sessions in the current search results.
+    pub fn reattach_filtered_sessions(
         &mut self,
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
-        let ids: Vec<u64> = self
-            .detached_sessions
-            .iter()
-            .map(|d| d.daemon_pane_id)
-            .collect();
+        let targets = self.filtered_detached_targets();
         let mut attached_any = false;
-        for id in ids {
+        for (id, _) in targets {
             if let Some(pane_id) = self.attach_daemon_pane(id) {
                 let tab_id = self.alloc_id();
                 self.tabs.push(Tab {
@@ -415,7 +411,6 @@ impl EddaApp {
                 attached_any = true;
             }
         }
-        self.detached_sessions.clear();
         if attached_any {
             self.mission_control = None;
             self.commit_layout_change(window, cx);
@@ -424,60 +419,70 @@ impl EddaApp {
         self.refresh_detached_sessions(cx);
     }
 
-    /// Terminates a single detached daemon PTY in the background.
-    pub fn kill_detached_session(&mut self, daemon_pane_id: u64, cx: &mut gpui::Context<Self>) {
-        self.detached_refresh_gen = self.detached_refresh_gen.wrapping_add(1);
-        self.detached_sessions
-            .retain(|d| d.daemon_pane_id != daemon_pane_id);
-        if let Some(mc) = self.mission_control.as_mut()
-            && mc.status_filter == crate::ui::mission_control::StatusFilter::Detached
-        {
-            let filtered_len = crate::ui::mission_control::filter_detached_sessions(
-                &self.detached_sessions,
-                &mc.filter.text,
-            )
-            .len();
-            mc.selected = mc.selected.min(filtered_len.saturating_sub(1));
+    fn filtered_detached_targets(&self) -> Vec<(u64, Option<u32>)> {
+        let Some(mc) = self.mission_control.as_ref() else {
+            return Vec::new();
+        };
+        crate::ui::mission_control::filter_detached_sessions(
+            &self.detached_sessions,
+            &mc.filter.text,
+        )
+        .into_iter()
+        .map(|d| (d.daemon_pane_id, d.shell_pid))
+        .collect()
+    }
+
+    pub fn request_terminate_detached(
+        &mut self,
+        single: Option<u64>,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let mut targets = self.filtered_detached_targets();
+        if let Some(id) = single {
+            targets.retain(|(pane_id, _)| *pane_id == id);
         }
+        if !targets.is_empty() {
+            self.set_pending_close(super::PendingClose::Detached(targets));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn terminate_detached(
+        &mut self,
+        targets: Vec<(u64, Option<u32>)>,
+        cx: &mut gpui::Context<Self>,
+    ) {
         cx.notify();
+        #[cfg(not(unix))]
+        let _ = targets;
         #[cfg(unix)]
         cx.spawn(async move |this, cx| {
-            let _ = cx
+            let failed = cx
                 .background_executor()
-                .spawn(async move { crate::daemon::client::kill_daemon_pane(daemon_pane_id) })
+                .spawn(async move {
+                    targets
+                        .into_iter()
+                        .filter_map(|(id, pid)| {
+                            crate::daemon::client::kill_detached_pane(id, pid)
+                                .err()
+                                .map(|_| format!("#{id}"))
+                        })
+                        .collect::<Vec<_>>()
+                })
                 .await;
             let _ = this.update(cx, |app, cx| {
+                if !failed.is_empty() {
+                    let msg = if app.language() == crate::i18n::Language::En {
+                        "Could not terminate"
+                    } else {
+                        "No se pudieron terminar"
+                    };
+                    app.show_toast(format!("{msg} {}", failed.join(", ")), cx);
+                }
                 app.refresh_detached_sessions(cx);
             });
         })
         .detach();
-    }
-
-    /// Terminates all detached daemon PTYs in the background.
-    pub fn kill_all_detached_sessions(&mut self, cx: &mut gpui::Context<Self>) {
-        self.detached_refresh_gen = self.detached_refresh_gen.wrapping_add(1);
-        let ids: Vec<u64> = self
-            .detached_sessions
-            .drain(..)
-            .map(|d| d.daemon_pane_id)
-            .collect();
-        cx.notify();
-        #[cfg(unix)]
-        if !ids.is_empty() {
-            cx.spawn(async move |this, cx| {
-                cx.background_executor()
-                    .spawn(async move {
-                        for id in ids {
-                            let _ = crate::daemon::client::kill_daemon_pane(id);
-                        }
-                    })
-                    .await;
-                let _ = this.update(cx, |app, cx| {
-                    app.refresh_detached_sessions(cx);
-                });
-            })
-            .detach();
-        }
     }
 
     /// Opens Mission Control focused directly on the Detached sessions view (while also populating

@@ -244,6 +244,7 @@ impl EddaApp {
                         && let Some(mc) = self.mission_control.as_mut()
                     {
                         mc.selected = mc.selected.min(det_len - 1).saturating_sub(1);
+                        mc.detached_scroll.scroll_to_item(mc.selected);
                         cx.notify();
                     }
                     return true;
@@ -253,6 +254,7 @@ impl EddaApp {
                         && let Some(mc) = self.mission_control.as_mut()
                     {
                         mc.selected = mc.selected.min(det_len - 1).saturating_sub(1);
+                        mc.detached_scroll.scroll_to_item(mc.selected);
                         cx.notify();
                     }
                     return true;
@@ -266,6 +268,7 @@ impl EddaApp {
                         } else {
                             mc.selected = (mc.selected + 1).min(det_len - 1);
                         }
+                        mc.detached_scroll.scroll_to_item(mc.selected);
                         cx.notify();
                     }
                     return true;
@@ -275,6 +278,7 @@ impl EddaApp {
                         && let Some(mc) = self.mission_control.as_mut()
                     {
                         mc.selected = (mc.selected + 1).min(det_len - 1);
+                        mc.detached_scroll.scroll_to_item(mc.selected);
                         cx.notify();
                     }
                     return true;
@@ -297,7 +301,7 @@ impl EddaApp {
                             .as_ref()
                             .map_or(0, |mc| mc.selected.min(det_len - 1));
                         let daemon_id = det_ids[sel];
-                        self.kill_detached_session(daemon_id, cx);
+                        self.request_terminate_detached(Some(daemon_id), cx);
                     }
                     return true;
                 }

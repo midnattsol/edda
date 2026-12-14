@@ -43,7 +43,7 @@ impl EddaApp {
                     self.pending_close = None;
                     cx.notify();
                 }
-                "enter" => {
+                "enter" if !event.is_held => {
                     self.confirm_pending_close(window, cx);
                 }
                 _ => {}

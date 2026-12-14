@@ -13,10 +13,10 @@ use crate::ui::ds::TITLEBAR_HEIGHT;
 use actions::render_status_and_actions;
 use tab_strip::render_tab_strip_and_spacer;
 
-pub fn render(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> Div {
+pub fn render(app: &EddaApp, width: f32, t: Theme, cx: &mut Context<EddaApp>) -> Div {
     let op = app.window_opacity();
     let (tabs_row, new_tab_btn, drag_spacer) = render_tab_strip_and_spacer(app, t, cx);
-    let (status_pills, actions, sep, win_controls) = render_status_and_actions(app, t, cx);
+    let (status_pills, actions, sep, win_controls) = render_status_and_actions(app, width, t, cx);
 
     let mut bar = div()
         .h(px(TITLEBAR_HEIGHT))

@@ -9,6 +9,7 @@ use gpui::{
 use crate::app::{EddaApp, RenameTarget, TabGroupId, tab_group_color};
 use crate::theme::Theme;
 use crate::ui::context_menu::ContextMenuTarget;
+use crate::ui::ds;
 
 struct TabDrag(usize);
 
@@ -20,19 +21,18 @@ struct TabDragPreview {
 impl Render for TabDragPreview {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .px(px(12.0))
-            .py(px(5.0))
-            .rounded(px(6.0))
+            .px(ds::space::lg())
+            .py(ds::space::xs())
+            .rounded(ds::radius::md())
             .bg(self.theme.tab_active_hsla())
             .border_1()
             .border_color(self.theme.accent_hsla())
-            .text_size(px(12.0))
+            .text_size(ds::text::base())
             .font_weight(FontWeight::MEDIUM)
             .text_color(self.theme.fg_hsla())
             .child(self.label.clone())
     }
 }
-
 
 pub(super) fn render_tab_strip_and_spacer(
     app: &EddaApp,
@@ -99,7 +99,7 @@ pub(super) fn render_tab_strip_and_spacer(
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap(px(5.0))
+                .gap(ds::space::xs())
                 .cursor_pointer()
                 .bg(pill_bg)
                 .hover(move |s| {
@@ -109,7 +109,7 @@ pub(super) fn render_tab_strip_and_spacer(
                         s.bg(g_color.opacity(0.88))
                     }
                 })
-                .text_size(px(11.5))
+                .text_size(ds::text::sm())
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(pill_fg)
                 .on_mouse_down(
@@ -140,9 +140,12 @@ pub(super) fn render_tab_strip_and_spacer(
                 );
 
             if is_compact_swatch {
-                pill = pill.w(px(14.0)).h(px(14.0)).rounded(px(4.0));
+                pill = pill.w(px(14.0)).h(px(14.0)).rounded(ds::radius::sm());
             } else {
-                pill = pill.h(px(20.0)).px(px(8.0)).rounded(px(5.0));
+                pill = pill
+                    .h(px(20.0))
+                    .px(ds::space::md())
+                    .rounded(ds::radius::md());
             }
 
             if is_renaming_group {
@@ -175,14 +178,14 @@ pub(super) fn render_tab_strip_and_spacer(
                 } else {
                     pill = pill.child(
                         div()
-                            .px(px(4.5))
+                            .px(ds::space::xs())
                             .h(px(14.0))
-                            .rounded(px(4.0))
+                            .rounded(ds::radius::sm())
                             .bg(t.bar_hsla().opacity(0.22))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(10.0))
+                            .text_size(ds::text::xxs())
                             .font_weight(FontWeight::BOLD)
                             .text_color(t.bar_hsla())
                             .child(SharedString::from(count.to_string())),
@@ -194,14 +197,12 @@ pub(super) fn render_tab_strip_and_spacer(
                 .id(("edda-tab-group", gid))
                 .relative()
                 .h_full()
-                .pl(px(8.0))
-                .pr(px(6.0))
+                .pl(ds::space::md())
+                .pr(ds::space::sm())
                 .flex()
                 .items_center()
                 .bg(t.bar_hsla().opacity(op))
-                .drag_over::<TabDrag>(move |style, _, _, _| {
-                    style.bg(g_color.opacity(0.18))
-                })
+                .drag_over::<TabDrag>(move |style, _, _, _| style.bg(g_color.opacity(0.18)))
                 .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
                     this.assign_tab_to_group(drag.0, Some(gid), cx);
                 }))
@@ -246,7 +247,11 @@ pub(super) fn render_tab_strip_and_spacer(
             .custom_title
             .as_deref()
             .or(tab.active_process.as_deref())
-            .or_else(|| app.snapshots.get(&tab.focused_pane).map(|s| s.title.as_str()))
+            .or_else(|| {
+                app.snapshots
+                    .get(&tab.focused_pane)
+                    .map(|s| s.title.as_str())
+            })
             .unwrap_or("shell");
         let label: SharedString = if pane_count > 1 {
             SharedString::from(format!("{base_title} · {pane_count}"))
@@ -260,13 +265,13 @@ pub(super) fn render_tab_strip_and_spacer(
             .h_full()
             .min_w(px(124.0))
             .max_w(px(220.0))
-            .px(px(12.0))
+            .px(ds::space::lg())
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(ds::space::md())
             .cursor_pointer()
-            .text_size(px(12.5))
+            .text_size(ds::text::md())
             .on_drag(TabDrag(idx), move |_, _, _, cx| {
                 let lbl = drag_label.clone();
                 cx.new(move |_| TabDragPreview {
@@ -305,10 +310,9 @@ pub(super) fn render_tab_strip_and_spacer(
 
         let group_bar_color = group_info.map(|g| tab_group_color(g.color_idx, t));
         let next_in_same_group = tab.group_id.is_some()
-            && app
-                .tabs
-                .get(idx + 1)
-                .is_some_and(|next| next.group_id == tab.group_id && !app.is_tab_collapsed(idx + 1));
+            && app.tabs.get(idx + 1).is_some_and(|next| {
+                next.group_id == tab.group_id && !app.is_tab_collapsed(idx + 1)
+            });
 
         let mut has_left_border = false;
         let mut has_right_border = false;
@@ -365,12 +369,12 @@ pub(super) fn render_tab_strip_and_spacer(
                 .whitespace_nowrap()
                 .text_ellipsis()
                 .text_center()
-                .px(px(if is_renaming { 4.0 } else { 0.0 }))
-                .rounded(px(4.0))
+                .px(if is_renaming { ds::space::xs() } else { px(0.) })
+                .rounded(ds::radius::sm())
                 .bg(if is_renaming {
                     t.tab_active_hsla()
                 } else {
-                    crate::ui::ds::backdrop::transparent()
+                    ds::backdrop::transparent()
                 });
             if let Some(input) = renaming_tab_input {
                 el.child(input.render(t))
@@ -453,16 +457,12 @@ pub(super) fn render_tab_strip_and_spacer(
                     .id(("edda-tab-close", tab.id))
                     .w(px(18.0))
                     .h(px(18.0))
-                    .rounded(px(4.0))
+                    .rounded(ds::radius::sm())
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(13.0))
-                    .text_color(if active {
-                        t.muted_hsla()
-                    } else {
-                        t.muted_hsla().opacity(0.4)
-                    })
+                    .text_size(ds::text::lg())
+                    .text_color(t.muted_hsla())
                     .hover(move |s| s.bg(t.tab_hover_hsla()).text_color(t.danger_hsla()))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -483,7 +483,7 @@ pub(super) fn render_tab_strip_and_spacer(
     let mut new_tab_btn = div()
         .id("edda-new-tab-drop")
         .h_full()
-        .px(px(6.0))
+        .px(ds::space::sm())
         .border_b_1()
         .border_color(t.border_hsla())
         .flex()
@@ -497,14 +497,22 @@ pub(super) fn render_tab_strip_and_spacer(
         .child(
             div()
                 .id("edda-new-tab")
+                .tooltip(ds::tooltip(
+                    format!(
+                        "{} · {}",
+                        crate::i18n::strings(app.language()).ctx_new_tab,
+                        crate::ui::format_shortcut(&app.config.keybindings.new_tab)
+                    ),
+                    t,
+                ))
                 .w(px(26.0))
                 .h(px(26.0))
-                .rounded(px(6.0))
+                .rounded(ds::radius::md())
                 .flex()
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .text_size(px(16.0))
+                .text_size(ds::text::heading())
                 .text_color(t.fg_hsla().opacity(0.75))
                 .hover(move |s| s.bg(t.tab_hover_hsla()).text_color(t.fg_hsla()))
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -538,7 +546,6 @@ pub(super) fn render_tab_strip_and_spacer(
     if op < 1.0 {
         drag_space = drag_space.bg(t.bar_hsla().opacity(op));
     }
-
 
     (tab_strip, new_tab_btn, drag_space)
 }

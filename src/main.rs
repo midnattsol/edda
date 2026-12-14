@@ -242,10 +242,7 @@ pub fn open_window_with_args(cx: &mut App, launch: LaunchArgs) {
             let app = cx.new(|cx| EddaApp::new(config, launch, cx));
             let app_for_close = app.clone();
             window.on_window_should_close(cx, move |window, cx| {
-                let sz = window.viewport_size();
-                EddaConfig::save_window_size(f32::from(sz.width), f32::from(sz.height));
-                app_for_close.read(cx).save_workspace_session();
-                true
+                app_for_close.update(cx, |this, cx| this.prepare_window_close(window, cx))
             });
             let focus = app.read(cx).focus_handle();
             window.focus(&focus, cx);
