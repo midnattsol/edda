@@ -49,6 +49,13 @@ pub fn render_mission_control(
     app.mission_control
         .as_mut()?
         .set_viewport(size.width.into(), size.height.into(), total);
+    let state = app.mission_control.as_mut()?;
+    state.preview_panes.clear();
+    if state.status_filter != StatusFilter::Detached {
+        let visible = state.visible_range(total);
+        state.preview_panes.extend(cards[visible].iter().map(|card| card.pane_id));
+    }
+    app.refresh_mission_previews();
     let state = app.mission_control.as_ref()?;
     let mono_font = app.font_family.clone();
     let lang = app.language();

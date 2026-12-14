@@ -29,5 +29,9 @@ pub(super) fn runtime_dir() -> PathBuf {
 }
 
 pub fn default_socket_path() -> PathBuf {
-    runtime_dir().join("edda.sock")
+    // A shell belongs to the window that created it, even after another opens.
+    std::env::var_os("EDDA_SOCKET")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| runtime_dir().join("edda.sock"))
 }

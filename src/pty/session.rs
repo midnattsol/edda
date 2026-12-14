@@ -65,6 +65,17 @@ pub struct PtyTermHandle {
 }
 
 impl PtyTermHandle {
+    pub fn update_filter(
+        &self,
+        cache: &mut super::FilterCache,
+        query: &str,
+        regex: Option<&regex::Regex>,
+        max_lines: usize,
+    ) -> (Vec<TermLine>, usize) {
+        cache.update(&self.term, query, regex, max_lines, || self.request.strong_count() == 0)
+    }
+
+    #[cfg(test)]
     pub fn filter_lines(
         &self,
         query: &str,
@@ -109,9 +120,9 @@ impl Drop for PtySession {
         }
         if let Some(child_arc) = &self.child
             && let Ok(mut child) = child_arc.lock()
+            && matches!(child.try_wait(), Ok(None))
         {
             let _ = child.kill();
-            let _ = child.try_wait();
         }
     }
 }
@@ -139,6 +150,13 @@ impl PtySession {
         #[cfg(unix)]
         if let Some((_, _, detach)) = &self.daemon_handle {
             detach.store(true, Ordering::Release);
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn claim_reattached_session(&self) {
+        if let Some((_, _, detach)) = &self.daemon_handle {
+            detach.store(false, Ordering::Release);
         }
     }
 
@@ -289,6 +307,10 @@ impl PtySession {
     pub fn recent_plain_text(&self, max_lines: usize) -> String {
         let guard = self.lock_term();
         recent_plain_text_locked(&guard, max_lines)
+    }
+
+    pub fn recent_text_with_cursor(&self, lines: usize) -> (String, u64) {
+        super::query::recent_text_with_cursor(&self.lock_term(), lines)
     }
 
     /// Captures the last command + its output (up to 200 lines) cleanly for LLM pasting and Diff.

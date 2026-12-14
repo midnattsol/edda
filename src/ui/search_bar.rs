@@ -54,6 +54,7 @@ pub struct LiveFilterState {
     pub use_regex: bool,
     pub compiled_regex: Option<regex::Regex>,
     pub regex_error: bool,
+    pub(crate) cache: crate::pty::FilterCache,
     pub matched_lines: Vec<TermLine>,
     pub total_lines: usize,
     /// Lines scrolled up from the bottom of `matched_lines` (`0` = pinned to latest matches).
@@ -68,6 +69,7 @@ impl LiveFilterState {
             use_regex: false,
             compiled_regex: None,
             regex_error: false,
+            cache: Default::default(),
             matched_lines: Vec::new(),
             total_lines: 0,
             scroll_offset: 0,

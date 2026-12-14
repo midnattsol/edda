@@ -356,3 +356,134 @@ fn reconnect_during_output_receives_each_byte_once() {
     write_json(&mut second, &ClientReq::Shutdown).unwrap();
     wait_for_ok(&mut second);
 }
+
+fn spawn_shell(sock: &std::path::Path, command: &str) -> (UnixStream, u64, u32) {
+    let mut stream = UnixStream::connect(sock).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    write_json(&mut stream, &ClientReq::Spawn {
+        cwd: std::env::temp_dir(),
+        cols: 80, rows: 24, width_px: 640, height_px: 384,
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), command.into()],
+        env: vec![],
+    }).unwrap();
+    let Frame::Json(raw) = read_frame(&mut stream).unwrap() else {
+        panic!("missing handshake");
+    };
+    let DaemonResp::Attached { id, shell_pid: Some(pid), .. } = serde_json::from_slice(&raw).unwrap() else {
+        panic!("expected attached shell");
+    };
+    (stream, id, pid)
+}
+
+fn shutdown_daemon(sock: &std::path::Path) {
+    let mut stream = UnixStream::connect(sock).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    write_json(&mut stream, &ClientReq::Shutdown).unwrap();
+    wait_for_ok(&mut stream);
+}
+
+#[test]
+fn kill_bypasses_blocked_pty_input() {
+    let sock = start_test_daemon("blocked-input", None);
+    let (mut stream, id, _) = spawn_shell(&sock, "stty raw -echo; printf R; exec sleep 10");
+    assert_eq!(read_frame(&mut stream).unwrap(), Frame::Data(vec![b'R']));
+    super::protocol::write_data(&mut stream, &[b'x'; 65536]).unwrap();
+    write_json(&mut stream, &ClientReq::Kill { id }).unwrap();
+    wait_for_ok(&mut stream);
+    shutdown_daemon(&sock);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn normal_exit_reaps_child_while_daemon_is_running() {
+    let sock = start_test_daemon("reap", None);
+    let (mut stream, id, pid) = spawn_shell(&sock, "exit 0");
+    let Frame::Json(raw) = read_frame(&mut stream).unwrap() else {
+        panic!("missing exit");
+    };
+    assert!(matches!(serde_json::from_slice(&raw).unwrap(),
+        DaemonResp::Exited { id: exited } if exited == id));
+    let proc = PathBuf::from(format!("/proc/{pid}"));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while proc.exists() {
+        assert!(Instant::now() < deadline, "child {pid} was not reaped");
+        thread::sleep(Duration::from_millis(10));
+    }
+    shutdown_daemon(&sock);
+}
+
+#[test]
+fn stalled_subscriber_loses_input_and_gets_eof() {
+    let sock = start_test_daemon("slow-output", None);
+    let (mut slow, id, _) = spawn_shell(&sock, "dd if=/dev/zero bs=65536 count=64 2>/dev/null; read line");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut monitor = UnixStream::connect(&sock).unwrap();
+        monitor.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        write_json(&mut monitor, &ClientReq::List).unwrap();
+        let Frame::Json(raw) = read_frame(&mut monitor).unwrap() else {
+            panic!("expected pane list");
+        };
+        let DaemonResp::PaneList { panes } = serde_json::from_slice(&raw).unwrap() else {
+            panic!("expected pane list");
+        };
+        if panes.iter().any(|p| p.id == id && p.alive && p.attached_clients == 0) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "slow subscriber still attached");
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(super::protocol::write_data(&mut slow, b"blind input\n").is_err());
+    std::io::copy(&mut slow, &mut std::io::sink()).unwrap();
+    shutdown_daemon(&sock);
+}
+
+#[test]
+fn new_daemon_cannot_reuse_a_saved_pane_id() {
+    let first = start_test_daemon("old", None);
+    let (_client, saved_id, _) = spawn_shell(&first, "exec sleep 10");
+    shutdown_daemon(&first);
+    let next = start_test_daemon("new", None);
+    let (_client, new_id, _) = spawn_shell(&next, "exec sleep 10");
+    assert_ne!(saved_id, new_id);
+    let mut stream = UnixStream::connect(&next).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    write_json(&mut stream, &ClientReq::Attach {
+        id: saved_id, cols: 80, rows: 24, width_px: 640, height_px: 384,
+    }).unwrap();
+    let Frame::Json(raw) = read_frame(&mut stream).unwrap() else { panic!("missing reply") };
+    assert!(matches!(serde_json::from_slice(&raw).unwrap(), DaemonResp::Error { .. }));
+    shutdown_daemon(&next);
+}
+
+#[test]
+fn healthy_client_receives_output_before_slow_clients_time_out() {
+    let sock = start_test_daemon("fanout", None);
+    let (slow, id, _) = spawn_shell(&sock, "read start; dd if=/dev/zero bs=65536 count=24 2>/dev/null; printf END; read done");
+    let mut stalled = vec![slow];
+    let attach = || {
+        let mut client = UnixStream::connect(&sock).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write_json(&mut client, &ClientReq::Attach {
+            id, cols: 80, rows: 24, width_px: 640, height_px: 384,
+        }).unwrap();
+        assert!(matches!(read_frame(&mut client).unwrap(), Frame::Json(_)));
+        client
+    };
+    stalled.extend([attach(), attach()]);
+    let mut healthy = attach();
+    let start = Instant::now();
+    super::protocol::write_data(&mut healthy, b"\n").unwrap();
+    let mut out = Vec::new();
+    while !out.ends_with(b"END") {
+        let Frame::Data(bytes) = read_frame(&mut healthy).unwrap() else {
+            panic!("healthy client lost its stream");
+        };
+        out.extend(bytes);
+    }
+    assert_eq!(out.iter().filter(|&&b| b == 0).count(), 24 * 65536);
+    assert!(start.elapsed() < Duration::from_secs(1));
+    drop(stalled);
+    shutdown_daemon(&sock);
+}

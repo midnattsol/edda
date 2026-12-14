@@ -31,34 +31,41 @@ pub fn detect_needs_input(lines: &[TermLine]) -> Option<&'static str> {
             continue;
         }
         checked += 1;
-        if lower.contains("password:")
-            || lower.contains("passphrase")
-            || lower.contains("enter pin")
-            || lower.contains("otp:")
-            || lower.contains("[sudo]")
-        {
-            return Some("Esperando contraseña");
-        }
-        if lower.contains("[y/n]")
-            || lower.contains("(y/n)")
-            || lower.contains("[yes/no]")
-            || lower.contains("(yes/no)")
-            || lower.contains("y/n?")
-            || lower.contains("allow once")
-            || lower.contains("allow always")
-            || lower.contains("approve")
-            || lower.contains("do you want to")
-            || lower.contains("proceed?")
-            || lower.contains("continue?")
-            || lower.contains("press enter")
-            || lower.contains("waiting for input")
-            || lower.contains("waiting for approval")
-        {
-            return Some("Esperando confirmación");
+        if let Some(hint) = prompt_hint(lower) {
+            return Some(hint);
         }
         if checked >= 4 {
             break;
         }
+    }
+    None
+}
+
+fn prompt_hint(lower: &str) -> Option<&'static str> {
+    if lower.contains("password:")
+        || lower.contains("passphrase")
+        || lower.contains("enter pin")
+        || lower.contains("otp:")
+        || lower.contains("[sudo]")
+    {
+        return Some("Esperando contraseña");
+    }
+    if lower.contains("[y/n]")
+        || lower.contains("(y/n)")
+        || lower.contains("[yes/no]")
+        || lower.contains("(yes/no)")
+        || lower.contains("y/n?")
+        || lower.contains("allow once")
+        || lower.contains("allow always")
+        || lower.contains("approve")
+        || lower.contains("do you want to")
+        || lower.contains("proceed?")
+        || lower.contains("continue?")
+        || lower.contains("press enter")
+        || lower.contains("waiting for input")
+        || lower.contains("waiting for approval")
+    {
+        return Some("Esperando confirmación");
     }
     None
 }
@@ -350,7 +357,11 @@ impl super::session::PtySession {
                 || self.has_running_child_cached()
                 || self.alt_screen_active()
                 || self.is_virtual())
-            && let Some(hint) = detect_needs_input(&snap.lines)
+            && let Some(hint) = match self.dirty_screen_tail(16) {
+                Some(lines) => lines.iter().filter(|s| !s.trim().is_empty()).take(4)
+                    .find_map(|line| prompt_hint(&line.to_ascii_lowercase())),
+                None => detect_needs_input(&snap.lines),
+            }
         {
             return super::PaneLiveStatus::NeedsInput { hint };
         }

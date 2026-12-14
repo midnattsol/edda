@@ -14,6 +14,10 @@ allow_read = "shared"   # "none" | "shared" | "all"
 allow_send = "shared"   # "none" | "shared" | "all"
 ```
 
+Inside Edda, `ctl` and `mcp` use the window socket in `EDDA_SOCKET`. An explicit `--socket` takes precedence. Outside Edda, the default is the most recently opened control socket. If a persistent shell still points to a closed window, use `--socket` to select the intended window.
+
+When the OS identifies the local `edda ctl` executable and its parent, auto-shared panes belong to the invoking process. Run subsequent `ctl` commands from the same shell or script. Persistent MCP clients retain their own process identity.
+
 With `"shared"` (default), only panes explicitly shared from Mission Control (`Ctrl+M`) or the pane context menu (or spawned via `ctl`/`mcp` without `--private`) are accessible.
 
 ## Built-in AI Workflow Features

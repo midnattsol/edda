@@ -10,11 +10,11 @@ enum Request {
 }
 
 #[derive(Clone)]
-pub(super) struct PtyWriter {
+pub(crate) struct PtyWriter {
     tx: mpsc::Sender<Request>,
     pending: Arc<AtomicUsize>,
     failed: Arc<AtomicBool>,
-    wake: async_channel::Sender<()>,
+    wake: Option<async_channel::Sender<()>>,
 }
 
 // Account for tiny key events too. Reserve room for keys while the worker wakes
@@ -27,8 +27,20 @@ fn queue_cost(bytes: &[u8]) -> usize {
 
 impl PtyWriter {
     pub fn start(
-        mut sink: Box<dyn Write + Send>,
+        sink: Box<dyn Write + Send>,
         wake: async_channel::Sender<()>,
+    ) -> Result<Self, String> {
+        Self::start_worker(sink, Some(wake))
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn for_daemon(sink: Box<dyn Write + Send>) -> Result<Self, String> {
+        Self::start_worker(sink, None)
+    }
+
+    fn start_worker(
+        mut sink: Box<dyn Write + Send>,
+        wake: Option<async_channel::Sender<()>>,
     ) -> Result<Self, String> {
         let (tx, rx) = mpsc::channel();
         let writer = Self {
@@ -51,7 +63,9 @@ impl PtyWriter {
                             let result = sink.write_all(&bytes).and_then(|_| sink.flush());
                             if result.is_err() {
                                 failed.store(true, Ordering::Release);
-                                let _ = notify.try_send(());
+                                if let Some(notify) = &notify {
+                                    let _ = notify.try_send(());
+                                }
                                 break;
                             }
                         }
@@ -78,7 +92,9 @@ impl PtyWriter {
             self.pending.fetch_sub(cost, Ordering::Relaxed);
         }
         self.failed.store(true, Ordering::Release);
-        let _ = self.wake.try_send(());
+        if let Some(wake) = &self.wake {
+            let _ = wake.try_send(());
+        }
         Err(io::Error::other("PTY input queue full or disconnected"))
     }
 
@@ -134,7 +150,7 @@ mod tests {
             tx,
             pending: Arc::new(AtomicUsize::new(QUEUE_BYTES - 256)),
             failed: Arc::default(),
-            wake,
+            wake: Some(wake),
         };
         assert!(writer.input(vec![1; 257].into()).is_err());
         assert!(events.try_recv().is_ok());

@@ -82,11 +82,18 @@ fn history_scans() {
         assert!(handle.search_all("missing", false, None).is_empty());
         let search = start.elapsed();
         let start = Instant::now();
-        assert_eq!(handle.filter_lines("missing", None, 400).1, total);
+        let mut cache = super::FilterCache::default();
+        assert_eq!(handle.update_filter(&mut cache, "missing", None, 400).1, total);
         eprintln!(
             "{total} lines: search {search:?}, filter {:?}",
             start.elapsed()
         );
+        let start = Instant::now();
+        for _ in 0..100 {
+            session.feed_output(b"\r");
+            assert_eq!(handle.update_filter(&mut cache, "missing", None, 400).1, total);
+        }
+        eprintln!("incremental filter per update: {:?}", start.elapsed() / 100);
         // Probe contention independently of the elapsed time for a complete scan.
         let mut waits = Vec::new();
         std::thread::scope(|scope| {

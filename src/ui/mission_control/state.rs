@@ -127,6 +127,7 @@ pub struct MissionCardMenu {
 
 #[derive(Default)]
 pub struct MissionControlState {
+    pub preview_panes: Vec<PaneId>,
     pub filter: TextInput,
     pub filter_focused: bool,
     pub reply_input: TextInput,
@@ -580,27 +581,31 @@ pub fn collect_mission_cards_with_counts(
                 let cwd_match = cwd
                     .as_deref()
                     .is_some_and(|c| c.to_ascii_lowercase().contains(&q));
-                let preview_match = snap.is_some_and(|s| {
-                    let last_non_empty = s
-                        .lines
-                        .iter()
-                        .rposition(|l| l.spans.iter().any(|sp| !sp.text.trim().is_empty()));
-                    let cursor_row = s
-                        .cursor_visible
-                        .then_some(s.cursor_row)
-                        .filter(|&r| r < s.lines.len());
-                    let end_idx = match (last_non_empty, cursor_row) {
-                        (Some(a), Some(b)) => a.max(b),
-                        (Some(a), None) => a,
-                        (None, Some(b)) => b,
-                        (None, None) => return false,
-                    };
-                    let end = end_idx + 1;
-                    let start = end.saturating_sub(max_lines);
-                    s.lines[start..end]
-                        .iter()
-                        .any(|l| l.plain_text().to_ascii_lowercase().contains(&q))
-                });
+                let preview_match = if let Some(lines) = session.and_then(|s| s.dirty_screen_tail(max_lines)) {
+                    lines.iter().any(|line| line.to_ascii_lowercase().contains(&q))
+                } else {
+                    snap.is_some_and(|s| {
+                        let last_non_empty = s
+                            .lines
+                            .iter()
+                            .rposition(|l| l.spans.iter().any(|sp| !sp.text.trim().is_empty()));
+                        let cursor_row = s
+                            .cursor_visible
+                            .then_some(s.cursor_row)
+                            .filter(|&r| r < s.lines.len());
+                        let end_idx = match (last_non_empty, cursor_row) {
+                            (Some(a), Some(b)) => a.max(b),
+                            (Some(a), None) => a,
+                            (None, Some(b)) => b,
+                            (None, None) => return false,
+                        };
+                        let end = end_idx + 1;
+                        let start = end.saturating_sub(max_lines);
+                        s.lines[start..end]
+                            .iter()
+                            .any(|l| l.plain_text().to_ascii_lowercase().contains(&q))
+                    })
+                };
                 if !title_match && !proc_match && !group_match && !cwd_match && !preview_match {
                     continue;
                 }

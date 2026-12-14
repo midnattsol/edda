@@ -164,13 +164,8 @@ impl EddaApp {
                 let Some(session) = self.panes.get(&target) else {
                     return ControlResponse::err(format!("pane {} not found", target.0));
                 };
-                let raw = session.recent_plain_text(lines);
+                let (raw, base_cursor) = session.recent_text_with_cursor(lines);
                 let raw_lines: Vec<String> = raw.lines().map(str::to_owned).collect();
-                let total_hist = self
-                    .snapshots
-                    .get(&target)
-                    .map_or(0, |s| s.history_size as u64);
-                let base_cursor = total_hist.saturating_sub(raw_lines.len() as u64);
                 let delta = tieline::slice_delta_lines(
                     &raw_lines,
                     base_cursor,
@@ -233,7 +228,9 @@ impl EddaApp {
                 let Some(session) = self.panes.get(&target) else {
                     return ControlResponse::err(format!("pane {} not found", target.0));
                 };
-                session.write_input(text.as_bytes());
+                if let Err(error) = session.try_write_input(text.as_bytes()) {
+                    return ControlResponse::err(format!("pane {}: {error}", target.0));
+                }
                 self.record_agent_audit(
                     peer_pid,
                     "send",

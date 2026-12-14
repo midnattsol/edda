@@ -1,7 +1,8 @@
 //! Persistent PTY daemon server (`edda daemon`) — owns live OS PTYs across Edda restarts.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{Read, Write};
+use std::io::Read;
+use std::net::Shutdown;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -13,6 +14,8 @@ use std::time::{Duration, Instant};
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
+use crate::pty::PtyWriter;
+
 use super::protocol::{
     ClientReq, DaemonPaneInfo, DaemonResp, Frame, PROTOCOL_VERSION, read_frame, write_data,
     write_json,
@@ -23,9 +26,67 @@ const REPLAY_CAP_BYTES: usize = 256 * 1024;
 /// Auto-exit daemon after this long with zero live panes and zero connected clients.
 const IDLE_SHUTDOWN_SECS: u64 = 60;
 
+enum Outgoing {
+    Response(DaemonResp),
+    Data(Arc<[u8]>),
+}
+
+impl Outgoing {
+    fn write_to(&self, stream: &mut UnixStream) -> std::io::Result<()> {
+        match self {
+            Self::Response(response) => write_json(stream, response),
+            Self::Data(bytes) => write_data(stream, bytes),
+        }
+    }
+}
+
+// One FIFO per attached connection, including replay, live data and exit.
+// The PTY reader never waits for a socket. Short-lived list/ping clients
+// don't need a worker.
+struct Outbox {
+    socket: UnixStream,
+    queue: Option<std::sync::mpsc::SyncSender<Outgoing>>,
+}
+
+impl Outbox {
+    fn start(&mut self) -> std::io::Result<()> {
+        if self.queue.is_some() {
+            return Ok(());
+        }
+        let mut socket = self.socket.try_clone()?;
+        // At most 512 live chunks of 32 KiB, shared across subscribers.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Outgoing>(512);
+        thread::Builder::new()
+            .name("edda-daemon-output".into())
+            .spawn(move || {
+                for frame in rx {
+                    if frame.write_to(&mut socket).is_err() {
+                        let _ = socket.shutdown(Shutdown::Both);
+                        break;
+                    }
+                }
+            })?;
+        self.queue = Some(tx);
+        Ok(())
+    }
+
+    fn send(&mut self, frame: Outgoing) -> std::io::Result<()> {
+        if let Some(queue) = &self.queue {
+            if queue.try_send(frame).is_err() {
+                // A missing VT frame would leave the terminal out of sync.
+                let _ = self.socket.shutdown(Shutdown::Both);
+                return Err(std::io::Error::other("subscriber stalled"));
+            }
+            Ok(())
+        } else {
+            frame.write_to(&mut self.socket)
+        }
+    }
+}
+
 struct Subscriber {
     sub_id: u64,
-    stream: Arc<Mutex<UnixStream>>,
+    stream: Arc<Mutex<Outbox>>,
 }
 
 struct DaemonPty {
@@ -33,8 +94,8 @@ struct DaemonPty {
     shell_pid: Option<u32>,
     alive: Arc<AtomicBool>,
     master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
-    child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
+    writer: PtyWriter,
+    child: Mutex<Box<dyn Child + Send + Sync>>,
     replay: Arc<Mutex<VecDeque<u8>>>,
     subscribers: Arc<Mutex<Vec<Subscriber>>>,
     detached_since: Arc<Mutex<Option<Instant>>>,
@@ -43,9 +104,11 @@ struct DaemonPty {
 impl DaemonPty {
     fn kill(&self) {
         self.alive.store(false, Ordering::Release);
-        if let Ok(mut child) = self.child.lock() {
-            let _ = child.kill();
-            let _ = child.try_wait();
+        if let Ok(mut child) = self.child.lock()
+            && matches!(child.try_wait(), Ok(None))
+            && child.kill().is_ok()
+        {
+            let _ = child.wait();
         }
         let drained: Vec<Subscriber> = self
             .subscribers
@@ -54,14 +117,14 @@ impl DaemonPty {
             .unwrap_or_default();
         for sub in drained {
             if let Ok(mut s) = sub.stream.lock() {
-                let _ = write_json(&mut *s, &DaemonResp::Exited { id: self.id });
+                let _ = s.send(Outgoing::Response(DaemonResp::Exited { id: self.id }));
             }
         }
     }
 
     /// Atomically snapshots the replay buffer and registers `sub_id` while holding `replay.lock()`
     /// so zero live bytes can slip into a gap between the replay snapshot and live fan-out.
-    fn snapshot_and_attach(&self, sub_id: u64, stream: Arc<Mutex<UnixStream>>) -> (Vec<u8>, bool) {
+    fn snapshot_and_attach(&self, sub_id: u64, stream: Arc<Mutex<Outbox>>) -> (Vec<u8>, bool) {
         let ring = self.replay.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (a, b) = ring.as_slices();
         let mut buf = Vec::with_capacity(a.len() + b.len());
@@ -116,7 +179,12 @@ impl ServerState {
     fn new() -> Self {
         Self {
             panes: Mutex::new(HashMap::new()),
-            next_pane_id: AtomicU64::new(1),
+            // Session files outlive daemon processes. Give each daemon its own
+            // ID range while keeping IDs representable as exact JSON numbers.
+            next_pane_id: AtomicU64::new({
+                use std::hash::{BuildHasher, RandomState};
+                (RandomState::new().hash_one(std::process::id()) & ((1 << 51) - 1)) | (1 << 51)
+            }),
             next_sub_id: AtomicU64::new(1),
             active_conns: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
@@ -149,22 +217,21 @@ impl ServerState {
             cmd.env(k, v);
         }
 
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|e| format!("clone reader failed: {e}"))?;
+        // A blocked PTY must never prevent the socket loop from reading Kill or Detach.
+        let writer = PtyWriter::for_daemon(
+            pair.master.take_writer().map_err(|e| format!("take writer failed: {e}"))?,
+        )?;
+
         let child = pair
             .slave
             .spawn_command(cmd)
             .map_err(|e| format!("spawn {program} failed: {e}"))?;
         let shell_pid = child.process_id();
         drop(pair.slave);
-
-        let mut reader = pair
-            .master
-            .try_clone_reader()
-            .map_err(|e| format!("clone reader failed: {e}"))?;
-        let writer = Arc::new(Mutex::new(
-            pair.master
-                .take_writer()
-                .map_err(|e| format!("take writer failed: {e}"))?,
-        ));
 
         let id = self.next_pane_id.fetch_add(1, Ordering::Relaxed);
         let alive = Arc::new(AtomicBool::new(true));
@@ -178,22 +245,18 @@ impl ServerState {
             alive: Arc::clone(&alive),
             master: Arc::new(Mutex::new(pair.master)),
             writer,
-            child: Arc::new(Mutex::new(child)),
+            child: Mutex::new(child),
             replay: Arc::clone(&replay),
             subscribers: Arc::clone(&subscribers),
             detached_since: Arc::clone(&detached_since),
         });
-
-        if let Ok(mut map) = self.panes.lock() {
-            map.insert(id, Arc::clone(&pty));
-        }
 
         // Background PTY reader: stores in ring buffer + fans out to live subscribers.
         thread::Builder::new()
             .name(format!("edda-daemon-pty-{id}"))
             .spawn(move || {
                 let mut buf = [0u8; 32 * 1024];
-                let mut targets: Vec<(u64, Arc<Mutex<UnixStream>>)> = Vec::new();
+                let mut targets: Vec<(u64, Arc<Mutex<Outbox>>)> = Vec::new();
                 let mut dead: Vec<u64> = Vec::new();
                 loop {
                     match reader.read(&mut buf) {
@@ -219,9 +282,15 @@ impl ServerState {
                                     targets.extend(subs.iter().map(|s| (s.sub_id, Arc::clone(&s.stream))));
                                 }
                             }
+                            if targets.is_empty() {
+                                continue;
+                            }
+                            let chunk: Arc<[u8]> = slice.into();
                             dead.clear();
                             for (sid, stream) in targets.drain(..) {
-                                if !stream.lock().is_ok_and(|mut s| write_data(&mut *s, slice).is_ok()) {
+                                if !stream.lock().is_ok_and(|mut s| {
+                                    s.send(Outgoing::Data(Arc::clone(&chunk))).is_ok()
+                                }) {
                                     dead.push(sid);
                                 }
                             }
@@ -243,12 +312,21 @@ impl ServerState {
                     .unwrap_or_default();
                 for sub in drained {
                     if let Ok(mut s) = sub.stream.lock() {
-                        let _ = write_json(&mut *s, &DaemonResp::Exited { id });
+                        let _ = s.send(Outgoing::Response(DaemonResp::Exited { id }));
                     }
                 }
             })
-            .map_err(|e| format!("spawn daemon pty reader failed: {e}"))?;
+            .map_err(|e| {
+                // The caller holds the initial subscriber's stream lock.
+                if let Ok(mut child) = pty.child.lock() && child.kill().is_ok() {
+                    let _ = child.wait();
+                }
+                format!("spawn daemon pty reader failed: {e}")
+            })?;
 
+        if let Ok(mut map) = self.panes.lock() {
+            map.insert(id, Arc::clone(&pty));
+        }
         Ok(pty)
     }
 
@@ -264,8 +342,13 @@ impl ServerState {
             map.retain(|_, p| {
                 let alive = p.alive.load(Ordering::Acquire);
                 let has_clients = p.attached_count() > 0;
+                // Child exit and PTY EOF are independent. Reap even if a descendant
+                // still holds the slave, and keep draining output until EOF.
+                let running = p.child.lock().is_ok_and(|mut child| {
+                    matches!(child.try_wait(), Ok(None))
+                });
                 if !alive && !has_clients {
-                    return false;
+                    return running;
                 }
                 if alive
                     && !has_clients
@@ -358,7 +441,7 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
     let Ok(write_clone) = read_stream.try_clone() else {
         return;
     };
-    let write_stream = Arc::new(Mutex::new(write_clone));
+    let write_stream = Arc::new(Mutex::new(Outbox { socket: write_clone, queue: None }));
     let sub_id = state.next_sub_id.fetch_add(1, Ordering::Relaxed);
     let mut attached: Option<Arc<DaemonPty>> = None;
 
@@ -366,10 +449,11 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
         match frame {
             Frame::Data(bytes) => {
                 if let Some(pty) = &attached
-                    && let Ok(mut w) = pty.writer.lock()
+                    && pty.writer.input(bytes.into()).is_err()
                 {
-                    let _ = w.write_all(&bytes);
-                    let _ = w.flush();
+                    // Do not silently drop input or block the client handler on a full queue.
+                    let _ = read_stream.shutdown(Shutdown::Both);
+                    break;
                 }
             }
             Frame::Resize {
@@ -438,8 +522,9 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                             prev.detach_subscriber(sub_id);
                         }
                         // Register before the reader starts, even for a command that
-                        // exits immediately. Hold the socket until Attached is on the wire.
+                        // exits immediately. Hold the socket until Attached is queued.
                         let Ok(mut s) = write_stream.lock() else { break };
+                        if s.start().is_err() { break; }
                         let initial = Subscriber { sub_id, stream: Arc::clone(&write_stream) };
                         let response = match state.spawn_pty(
                             &cwd, cols, rows, width_px, height_px, &program, &args, &env, initial,
@@ -456,7 +541,7 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                             }
                             Err(message) => DaemonResp::Error { message },
                         };
-                        if write_json(&mut *s, &response).is_err() {
+                        if s.send(Outgoing::Response(response)).is_err() {
                             break;
                         }
                     }
@@ -496,25 +581,26 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                         // Hold write_stream across replay snapshot + subscriber registration so no live
                         // bytes are dropped or reordered between Attached, replay, and live stream.
                         if let Ok(mut s) = write_stream.lock() {
+                            if s.start().is_err() { break; }
                             let (replay, alive) =
                                 pty.snapshot_and_attach(sub_id, Arc::clone(&write_stream));
                             drop(panes);
-                            let _ = write_json(
-                                &mut *s,
-                                &DaemonResp::Attached {
-                                    id: pty.id,
-                                    shell_pid: pty.shell_pid,
-                                    alive,
-                                    replay_len: replay.len(),
-                                },
-                            );
-                            if !replay.is_empty() {
-                                let _ = write_data(&mut *s, &replay);
+                            if alive {
+                                attached = Some(Arc::clone(&pty));
+                            }
+                            let response = DaemonResp::Attached {
+                                id: pty.id,
+                                shell_pid: pty.shell_pid,
+                                alive,
+                                replay_len: replay.len(),
+                            };
+                            if s.send(Outgoing::Response(response)).is_err()
+                                || (!replay.is_empty() && s.send(Outgoing::Data(replay.into())).is_err())
+                            {
+                                break;
                             }
                             if !alive {
-                                let _ = write_json(&mut *s, &DaemonResp::Exited { id: pty.id });
-                            } else {
-                                attached = Some(Arc::clone(&pty));
+                                let _ = s.send(Outgoing::Response(DaemonResp::Exited { id: pty.id }));
                             }
                         }
                     }
@@ -577,9 +663,9 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
     }
 }
 
-fn send_resp(stream: &Arc<Mutex<UnixStream>>, resp: &DaemonResp) -> std::io::Result<()> {
+fn send_resp(stream: &Arc<Mutex<Outbox>>, resp: &DaemonResp) -> std::io::Result<()> {
     stream
         .lock()
         .map_err(|_| std::io::Error::other("stream mutex poisoned"))
-        .and_then(|mut s| write_json(&mut *s, resp))
+        .and_then(|mut s| s.send(Outgoing::Response(resp.clone())))
 }

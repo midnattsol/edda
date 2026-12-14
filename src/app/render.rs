@@ -43,6 +43,18 @@ impl Render for EddaApp {
         let body = if self.settings_overlay.is_some() || self.mission_control.is_some() {
             div().flex_1().into_any_element()
         } else if let Some(tab) = self.tabs.get(self.active_tab) {
+            // Returning from Mission Control can expose a dirty pane whose
+            // original wake was consumed while its card was offscreen.
+            let mut wake_if_dirty = |id| {
+                if self.panes.get(&id).is_some_and(|s| s.is_dirty()) {
+                    let _ = self.wake_tx.try_send(());
+                }
+            };
+            if tab.zoomed {
+                wake_if_dirty(tab.focused_pane);
+            } else {
+                tab.root.for_each_leaf(&mut wake_if_dirty);
+            }
             if tab.zoomed {
                 let single = PaneNode::Leaf(tab.focused_pane);
                 crate::ui::terminal_view::render_pane_node(

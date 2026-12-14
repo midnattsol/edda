@@ -136,6 +136,7 @@ impl PtySession {
         let retired_textures = Arc::new(Mutex::new(Vec::new()));
         let has_retired_textures = Arc::new(AtomicBool::new(false));
         let child = Arc::new(Mutex::new(child));
+        let reader_child = Arc::clone(&child);
 
         let listener = EddaEventListener {
             writer: writer.clone(),
@@ -250,6 +251,11 @@ impl PtySession {
                 exited_bg.store(true, Ordering::Release);
                 dirty_bg.store(true, Ordering::Release);
                 let _ = wake_bg.try_send(());
+                // EOF can precede exit. Release the lock between probes so closing
+                // a pane can still terminate a child that closed its terminal.
+                while reader_child.lock().is_ok_and(|mut c| matches!(c.try_wait(), Ok(None))) {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
             })
             .map_err(|e| format!("spawn reader thread failed: {e}"))?;
 

@@ -239,6 +239,11 @@ impl EddaApp {
     fn attach_daemon_pane(&mut self, daemon_id: u64) -> Option<PaneId> {
         #[cfg(unix)]
         {
+            // Older daemons allocated IDs starting at one. Never attach a
+            // fallback shell created earlier in this same restore.
+            if self.panes.values().any(|pane| pane.daemon_pane_id() == Some(daemon_id)) {
+                return None;
+            }
             let cell_w = self.cell_width_px().round() as u16;
             let cell_h = self.line_height_px().round() as u16;
             let session = PtySession::attach_daemon(
@@ -345,78 +350,97 @@ impl EddaApp {
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
-        if let Some(pane_id) = self.attach_daemon_pane(daemon_pane_id) {
-            let tab_id = self.alloc_id();
-            self.tabs.push(Tab {
-                id: tab_id,
-                root: PaneNode::Leaf(pane_id),
-                focused_pane: pane_id,
-                custom_title: None,
-                active_process: None,
-                group_id: None,
-                zoomed: false,
-                needs_attention: false,
-                progress: None,
-                is_working: false,
-            });
-            self.active_tab = self.tabs.len() - 1;
-            self.mission_control = None;
-            self.detached_sessions
-                .retain(|d| d.daemon_pane_id != daemon_pane_id);
-            self.commit_layout_change(window, cx);
-            window.focus(&self.focus, cx);
-            self.refresh_detached_sessions(cx);
-        } else {
-            self.detached_sessions
-                .retain(|d| d.daemon_pane_id != daemon_pane_id);
-            if let Some(mc) = self.mission_control.as_mut()
-                && mc.status_filter == crate::ui::mission_control::StatusFilter::Detached
-            {
-                let filtered_len = crate::ui::mission_control::filter_detached_sessions(
-                    &self.detached_sessions,
-                    &mc.filter.text,
-                )
-                .len();
-                mc.selected = mc.selected.min(filtered_len.saturating_sub(1));
-            }
-            self.refresh_detached_sessions(cx);
-            cx.notify();
+        if let Some(target) = self.detached_sessions.iter()
+            .find(|d| d.daemon_pane_id == daemon_pane_id)
+            .map(|d| (daemon_pane_id, d.shell_pid))
+        {
+            self.reattach_sessions(vec![target], window, cx);
         }
     }
 
-    /// Reattaches only the sessions in the current search results.
     pub fn reattach_filtered_sessions(
         &mut self,
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
-        let targets = self.filtered_detached_targets();
-        let mut attached_any = false;
-        for (id, _) in targets {
-            if let Some(pane_id) = self.attach_daemon_pane(id) {
-                let tab_id = self.alloc_id();
-                self.tabs.push(Tab {
-                    id: tab_id,
-                    root: PaneNode::Leaf(pane_id),
-                    focused_pane: pane_id,
-                    custom_title: None,
-                    active_process: None,
-                    group_id: None,
-                    zoomed: false,
-                    needs_attention: false,
-                    progress: None,
-                    is_working: false,
+        self.reattach_sessions(self.filtered_detached_targets(), window, cx);
+    }
+
+    fn reattach_sessions(
+        &mut self,
+        targets: Vec<(u64, Option<u32>)>,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        #[cfg(not(unix))]
+        let _ = (targets, window, cx);
+        #[cfg(unix)]
+        {
+            let cell_w = self.cell_width_px().round() as u16;
+            let cell_h = self.line_height_px().round() as u16;
+            let history = self.config.terminal.effective_scrollback_lines();
+            let wake = self.wake_tx.clone();
+            let targets: Vec<_> = targets.into_iter()
+                .filter(|(id, _)| !self.panes.values().any(|pane| pane.daemon_pane_id() == Some(*id)))
+                .filter(|(id, _)| self.reattaching.insert(*id))
+                .collect();
+            if targets.is_empty() { return; }
+            cx.spawn_in(window, async move |this, cx| {
+                // Bound concurrent socket handshakes and preserve the selected order.
+                for batch in targets.chunks(4) {
+                    let jobs: Vec<_> = batch.iter().map(|&(id, expected)| {
+                        let wake = wake.clone();
+                        cx.background_executor().spawn(async move {
+                            let session = PtySession::attach_daemon(
+                                id, 100, 30, cell_w, cell_h, history, wake,
+                            ).ok()?;
+                            // Dropping an unclaimed result (closed window, cancellation,
+                            // stale listing) must leave the background process alive.
+                            session.mark_detach_on_drop();
+                            if session.shell_pid() != expected { return None; }
+                            let snap = session.snapshot();
+                            Some((session, snap))
+                        })
+                    }).collect();
+                    for (&(id, _), job) in batch.iter().zip(jobs) {
+                        let result = job.await;
+                        if this.update_in(cx, |app, window, cx| {
+                            app.reattaching.remove(&id);
+                            app.detached_sessions.retain(|d| d.daemon_pane_id != id);
+                            let Some((session, snap)) = result else { return };
+                            if !app.config.window.persist_sessions || session.is_exited() {
+                                return;
+                            }
+                            session.claim_reattached_session();
+                            let pane_id = PaneId(app.alloc_id());
+                            app.panes.insert(pane_id, session);
+                            app.snapshots.insert(pane_id, std::sync::Arc::new(snap));
+                            let tab_id = app.alloc_id();
+                            app.tabs.push(Tab {
+                                id: tab_id,
+                                root: PaneNode::Leaf(pane_id),
+                                focused_pane: pane_id,
+                                custom_title: None,
+                                active_process: None,
+                                group_id: None,
+                                zoomed: false,
+                                needs_attention: false,
+                                progress: None,
+                                is_working: false,
+                            });
+                            app.active_tab = app.tabs.len() - 1;
+                            app.mission_control = None;
+                            app.commit_layout_change(window, cx);
+                            window.focus(&app.focus, cx);
+                        }).is_err() { return; }
+                    }
+                }
+                let _ = this.update(cx, |app, cx| {
+                    app.refresh_detached_sessions(cx);
+                    cx.notify();
                 });
-                self.active_tab = self.tabs.len() - 1;
-                attached_any = true;
-            }
+            }).detach();
         }
-        if attached_any {
-            self.mission_control = None;
-            self.commit_layout_change(window, cx);
-            window.focus(&self.focus, cx);
-        }
-        self.refresh_detached_sessions(cx);
     }
 
     fn filtered_detached_targets(&self) -> Vec<(u64, Option<u32>)> {
@@ -490,15 +514,6 @@ impl EddaApp {
     pub fn open_mission_control_detached(&mut self, cx: &mut gpui::Context<Self>) {
         self.commit_rename(cx);
         self.close_overlays(cx);
-        for (&pane_id, session) in &self.panes {
-            if let Some(snap) = session.take_ready_snapshot() {
-                self.snapshots.insert(pane_id, std::sync::Arc::new(snap));
-            } else {
-                self.snapshots
-                    .entry(pane_id)
-                    .or_insert_with(|| std::sync::Arc::new(session.snapshot()));
-            }
-        }
         let mc = crate::ui::mission_control::MissionControlState {
             status_filter: crate::ui::mission_control::StatusFilter::Detached,
             ..Default::default()

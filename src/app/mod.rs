@@ -129,6 +129,8 @@ pub struct EddaApp {
     pub diff_modal: Option<DiffModalState>,
     pub mission_control: Option<MissionControlState>,
     pub detached_sessions: Vec<DetachedSessionInfo>,
+    #[cfg(unix)]
+    reattaching: std::collections::HashSet<u64>,
     pub settings_overlay: Option<SettingsOverlayState>,
     pub ssh_overlay: Option<SshOverlayState>,
     pub pane_ssh: HashMap<PaneId, crate::ssh_transfer::SshPaneInfo>,
@@ -223,6 +225,8 @@ impl EddaApp {
             diff_modal: None,
             mission_control: None,
             detached_sessions: Vec::new(),
+            #[cfg(unix)]
+            reattaching: Default::default(),
             settings_overlay: None,
             ssh_overlay: None,
             pane_ssh: HashMap::new(),

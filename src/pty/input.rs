@@ -87,7 +87,7 @@ impl PtySession {
             } else {
                 plain.get_or_insert_with(|| Arc::from(text.as_bytes()))
             };
-            session.enqueue_input(Arc::clone(bytes));
+            let _ = session.enqueue_input(Arc::clone(bytes));
         }
     }
 
@@ -153,16 +153,21 @@ impl PtySession {
     }
 
     pub fn write_input(&self, bytes: &[u8]) {
-        if bytes.is_empty() || self.exited.load(Ordering::Acquire) {
-            return;
-        }
-        self.enqueue_input(bytes.into());
+        let _ = self.try_write_input(bytes);
     }
 
-    fn enqueue_input(&self, bytes: Arc<[u8]>) {
-        if self.writer.input(bytes).is_err() {
-            return;
+    pub fn try_write_input(&self, bytes: &[u8]) -> std::io::Result<()> {
+        if self.exited.load(Ordering::Acquire) {
+            return Err(std::io::Error::other("PTY has exited"));
         }
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.enqueue_input(bytes.into())
+    }
+
+    fn enqueue_input(&self, bytes: Arc<[u8]>) -> std::io::Result<()> {
+        self.writer.input(bytes)?;
         if let Ok(mut guard) = self.term.try_lock()
             && guard.display_offset() > 0
         {
@@ -170,6 +175,7 @@ impl PtySession {
             self.dirty.store(true, Ordering::Release);
             let _ = self.wake_tx.try_send(());
         }
+        Ok(())
     }
 
     pub fn take_input_failure(&self) -> bool {

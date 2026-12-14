@@ -43,7 +43,7 @@ impl EddaApp {
         }
     }
 
-    /// Writes pasted text using Bracketed Paste when enabled, respecting Broadcast mode.
+    /// Publish only the visible terminal panes or Mission Control cards.
     pub(super) fn publish_ready_snapshots(&mut self, cx: &mut Context<Self>) -> (bool, bool, bool) {
         let mut published = false;
         let mut still_pending = false;
@@ -278,9 +278,9 @@ impl EddaApp {
             .filter(|f| !f.input.text.trim().is_empty())
             .map(|f| f.pane_id);
         let mut filter_pane_updated = false;
-        if self.mission_control.is_some() {
-            // Mission Control renders live previews of every pane across all tabs.
-            for (&id, session) in &self.panes {
+        if let Some(mc) = &self.mission_control {
+            for &id in &mc.preview_panes {
+                let Some(session) = self.panes.get(&id) else { continue };
                 if let Some(snap) = session.take_ready_snapshot() {
                     self.snapshots.insert(id, std::sync::Arc::new(snap));
                     published = true;
@@ -294,11 +294,18 @@ impl EddaApp {
             let mut publish_one = |id: PaneId| {
                 if let Some(session) = panes.get(&id) {
                     if let Some(snap) = session.take_ready_snapshot() {
-                        snapshots.insert(id, std::sync::Arc::new(snap));
+                        // The live filter replaces the terminal canvas. Repaint only
+                        // when its results or visible metadata actually change.
                         if filter_pane_id == Some(id) {
                             filter_pane_updated = true;
+                            published |= snapshots.get(&id).is_none_or(|old| {
+                                old.title != snap.title || old.exited != snap.exited
+                                    || old.lines.len() != snap.lines.len()
+                            });
+                        } else {
+                            published = true;
                         }
-                        published = true;
+                        snapshots.insert(id, std::sync::Arc::new(snap));
                     } else if session.is_dirty() {
                         still_pending = true;
                     }
@@ -350,7 +357,7 @@ impl EddaApp {
             }
         }
 
-        if published && let Some(srv) = &self.control_server {
+        if (published || filter_pane_updated) && let Some(srv) = &self.control_server {
             srv.notify_state_changed();
             self.publish_pane_status_events();
         }

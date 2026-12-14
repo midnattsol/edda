@@ -22,6 +22,28 @@ const MAX_SYNC_SCAN_HISTORY: usize = 100_000;
 const MAX_SEARCH_MATCHES: usize = 20_000;
 
 impl PtySession {
+    /// Read just the requested tail for hidden cards, without extracting a
+    /// styled snapshot or waiting on the parser.
+    pub(crate) fn dirty_screen_tail(&self, limit: usize) -> Option<Vec<String>> {
+        if !self.is_dirty() {
+            return None;
+        }
+        let grid = self.term.try_lock().ok()?;
+        let mut lines = Vec::new();
+        let mut buf = String::new();
+        for row in (0..grid.screen_lines()).rev() {
+            extract_plain_line(&grid, Line(row as i32), grid.columns(), &mut buf);
+            if buf.is_empty() && lines.is_empty() {
+                continue;
+            }
+            lines.push(std::mem::take(&mut buf));
+            if lines.len() == limit {
+                break;
+            }
+        }
+        Some(lines)
+    }
+
     pub fn visible_plain_text(&self) -> String {
         let mut lines = {
             let guard = self.lock_term();
@@ -275,11 +297,11 @@ pub(super) fn plain_line_effective_cols<T: EventListener>(
 fn scan_recent<T: EventListener>(
     term: &Mutex<Crosswords<T>>,
     cancelled: &impl Fn() -> bool,
+    mut range: Option<(i64, i64)>,
     mut visit: impl FnMut(i64, &mut str) -> bool,
 ) {
     const BATCH: usize = 64;
     let mut buffers: [String; BATCH] = std::array::from_fn(|_| String::new());
-    let mut range = None;
     while !cancelled() {
         let (end, count) = {
             let grid = term
@@ -332,7 +354,7 @@ pub(super) fn search_all<T: EventListener>(
     let q_width = display_width(&q);
     let mut matches = Vec::new();
     let mut lower_buf = String::new();
-    scan_recent(term, &cancelled, |abs_row, buf| {
+    scan_recent(term, &cancelled, None, |abs_row, buf| {
         let first = matches.len();
         if let Some(re) = regex {
             let mut cursor = 0;
@@ -375,6 +397,18 @@ pub(super) fn search_all<T: EventListener>(
     matches
 }
 
+/// Absolute row numbers only. The mutable screen is rescanned on each update.
+/// Each filter edit starts a new cache, even when the previous scan is in flight.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct FilterCache {
+    geometry: (usize, usize, bool),
+    start: i64,
+    screen: i64,
+    nonempty: std::collections::VecDeque<i64>,
+    hits: std::collections::VecDeque<i64>,
+}
+
+#[cfg(test)]
 pub(super) fn filter_lines<T: EventListener>(
     term: &Mutex<Crosswords<T>>,
     query: &str,
@@ -382,44 +416,99 @@ pub(super) fn filter_lines<T: EventListener>(
     max_lines: usize,
     cancelled: impl Fn() -> bool,
 ) -> (Vec<TermLine>, usize) {
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
-        return (Vec::new(), 0);
-    }
-    let mut lines = Vec::new();
-    let mut lower_buf = String::new();
-    let mut total = 0;
-    scan_recent(term, &cancelled, |abs_row, buf| {
-        total += 1;
-        if lines.len() >= max_lines {
-            return true;
+    FilterCache::default().update(term, query, regex, max_lines, cancelled)
+}
+
+impl FilterCache {
+    pub(super) fn update<T: EventListener>(
+        &mut self,
+        term: &Mutex<Crosswords<T>>,
+        query: &str,
+        regex: Option<&regex::Regex>,
+        max_lines: usize,
+        cancelled: impl Fn() -> bool,
+    ) -> (Vec<TermLine>, usize) {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() || cancelled() {
+            return (Vec::new(), 0);
         }
-        let matched = match regex {
-            Some(re) => re.is_match(buf),
-            None => lowercase_into(buf, &mut lower_buf).contains(&q),
+        let (start, screen, geometry) = {
+            let grid = term.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let base = grid.lines_evicted() as i64 + grid.history_size() as i64;
+            (
+                base - grid.history_size().min(MAX_SYNC_SCAN_HISTORY) as i64,
+                base,
+                (grid.columns(), grid.screen_lines(), grid.mode().contains(Mode::ALT_SCREEN)),
+            )
         };
-        if matched {
-            // Recover styles only for retained hits, adjusting for concurrent scroll.
-            let grid = term
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let oldest = grid.lines_evicted() as i64;
-            let base = oldest + grid.history_size() as i64;
-            if (oldest..base + grid.screen_lines() as i64).contains(&abs_row) {
-                lines.push(extract_line(
-                    &grid,
-                    Line((abs_row - base) as i32),
-                    grid.columns(),
-                ));
+        if self.geometry != geometry || start < self.start || screen < self.screen {
+            *self = Self::default();
+        }
+        let from = self.screen.max(start);
+        for rows in [&mut self.nonempty, &mut self.hits] {
+            while rows.front().is_some_and(|&row| row < start) {
+                rows.pop_front();
             }
         }
-        true
-    });
-    lines.reverse();
-    (lines, total)
+        let mut new_rows = Vec::new();
+        let mut new_hits = Vec::new();
+        let mut lower_buf = String::new();
+        let mut visible_count = 0;
+        let mut visible_hits = Vec::new();
+        let range = (from, screen + geometry.1 as i64);
+        scan_recent(term, &cancelled, Some(range), |abs, buf| {
+            let history = abs < screen;
+            if history {
+                new_rows.push(abs);
+            } else {
+                visible_count += 1;
+            }
+            // Keep a full history budget even when the screen temporarily
+            // contains many matches. Those can disappear on the next redraw.
+            let hits = if history { &mut new_hits } else { &mut visible_hits };
+            if hits.len() < max_lines && match regex {
+                Some(re) => re.is_match(buf),
+                None => lowercase_into(buf, &mut lower_buf).contains(&q),
+            } {
+                hits.push(abs);
+            }
+            true
+        });
+        if cancelled() {
+            return (Vec::new(), 0);
+        }
+        self.geometry = geometry;
+        self.screen = screen;
+        self.start = start;
+        self.nonempty.extend(new_rows.into_iter().rev());
+        self.hits.extend(new_hits.into_iter().rev());
+        self.hits.drain(..self.hits.len().saturating_sub(max_lines));
+
+        let mut lines = Vec::new();
+        for abs in visible_hits.into_iter().chain(self.hits.iter().rev().copied()).take(max_lines) {
+            let grid = term.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let oldest = grid.lines_evicted() as i64;
+            let base = oldest + grid.history_size() as i64;
+            if (oldest..base + grid.screen_lines() as i64).contains(&abs) {
+                lines.push(extract_line(&grid, Line((abs - base) as i32), grid.columns()));
+            }
+        }
+        lines.reverse();
+        (lines, self.nonempty.len() + visible_count)
+    }
 }
 
 pub(super) fn recent_plain_text_locked<T: EventListener>(term: &Crosswords<T>, max_lines: usize) -> String {
+    recent_text_with_cursor(term, max_lines).0
+}
+
+/// Capture text and its absolute first row under the same lock, independent
+/// of the UI viewport, publication cadence and scrollback eviction.
+pub(super) fn recent_text_with_cursor<T: EventListener>(
+    term: &Crosswords<T>,
+    max_lines: usize,
+) -> (String, u64) {
+    let base = term.lines_evicted() + term.history_size() as u64;
     let cap = max_lines.clamp(1, 500);
     let cols = term.columns();
     let rows = term.screen_lines();
@@ -435,7 +524,7 @@ pub(super) fn recent_plain_text_locked<T: EventListener>(term: &Crosswords<T>, m
         }
     }
     let Some(end_line) = end_idx else {
-        return String::new();
+        return (String::new(), base);
     };
 
     let start_line = (end_line - (cap as i32) + 1).max(first_line);
@@ -449,7 +538,7 @@ pub(super) fn recent_plain_text_locked<T: EventListener>(term: &Crosswords<T>, m
         extract_plain_line(term, Line(line_i32), cols, &mut buf);
         out.push_str(&buf);
     }
-    out
+    (out, base.saturating_add_signed(i64::from(start_line)))
 }
 
 pub(super) fn extract_plain_line<T: EventListener>(

@@ -15,6 +15,8 @@ mod session;
 mod shell_integration;
 mod spawn;
 mod writer;
+#[cfg(unix)]
+pub(crate) use writer::PtyWriter;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -31,6 +33,7 @@ pub use extract::extract_line as extract_line_for_bench;
 pub use links::find_url_at_col;
 #[cfg(target_os = "linux")]
 pub use query::linux_foreground_child;
+pub(crate) use query::FilterCache;
 pub use session::PtySession;
 
 /// Quiet window after a PTY write burst before publishing a snapshot (coalesces split ANSI frames).

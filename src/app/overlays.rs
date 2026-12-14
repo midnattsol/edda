@@ -102,22 +102,26 @@ impl EddaApp {
         window.focus(&self.focus, cx);
     }
 
+    // A hidden pane can already be dirty when it scrolls into view. Its reader
+    // will not send another wake until we consume that first snapshot.
+    pub(crate) fn refresh_mission_previews(&mut self) {
+        let Some(mc) = &self.mission_control else { return };
+        for &id in &mc.preview_panes {
+            let Some(session) = self.panes.get(&id) else { continue };
+            if let Some(snap) = session.take_ready_snapshot() {
+                self.snapshots.insert(id, Arc::new(snap));
+            } else if session.is_dirty() {
+                let _ = self.wake_tx.try_send(());
+            }
+        }
+    }
+
     pub fn toggle_mission_control(&mut self, cx: &mut Context<Self>) {
         self.commit_rename(cx);
         if self.mission_control.is_some() {
             self.mission_control = None;
         } else {
             self.close_overlays(cx);
-            // Refresh snapshots for all panes immediately so every card starts up to date.
-            for (&pane_id, session) in &self.panes {
-                if let Some(snap) = session.take_ready_snapshot() {
-                    self.snapshots.insert(pane_id, std::sync::Arc::new(snap));
-                } else {
-                    self.snapshots
-                        .entry(pane_id)
-                        .or_insert_with(|| std::sync::Arc::new(session.snapshot()));
-                }
-            }
             // Open Mission Control immediately and capture OS process telemetry asynchronously
             // so `sysinfo` never stalls the GPUI main thread.
             self.mission_control = Some(MissionControlState::default());
@@ -220,6 +224,10 @@ impl EddaApp {
         }
         let pane_id = state.pane_id;
         let compiled_re = state.compiled_regex.clone();
+        let mut cache = std::mem::take(&mut state.cache);
+        if reset_scroll {
+            cache = Default::default();
+        }
         let Some(session) = self.panes.get(&pane_id) else {
             cx.notify();
             return;
@@ -232,10 +240,13 @@ impl EddaApp {
             cx.notify();
         }
         cx.spawn(async move |this, cx| {
-            let (lines, total) = cx
+            let (cache, lines, total) = cx
                 .background_executor()
                 .spawn(async move {
-                    handle.filter_lines(&q, compiled_re.as_ref(), LIVE_FILTER_MAX_LINES)
+                    let (lines, total) = handle.update_filter(
+                        &mut cache, &q, compiled_re.as_ref(), LIVE_FILTER_MAX_LINES,
+                    );
+                    (cache, lines, total)
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
@@ -246,6 +257,8 @@ impl EddaApp {
                 if let Some(st) = app.live_filter.as_mut()
                     && st.pane_id == pane_id
                 {
+                    let changed = reset_scroll || st.total_lines != total || st.matched_lines != lines;
+                    st.cache = cache;
                     st.matched_lines = lines;
                     st.total_lines = total;
                     if !reset_scroll {
@@ -256,7 +269,9 @@ impl EddaApp {
                         let max_offset = st.matched_lines.len().saturating_sub(viewport_rows);
                         st.scroll_offset = st.scroll_offset.min(max_offset);
                     }
-                    cx.notify();
+                    if changed {
+                        cx.notify();
+                    }
                 }
                 if app.live_filter_pending {
                     app.run_live_filter_async(false, cx);

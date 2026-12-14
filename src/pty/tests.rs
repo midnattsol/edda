@@ -412,3 +412,73 @@ use super::*;
         assert!(hits.windows(2).all(|p| p[0].abs_row + 1 == p[1].abs_row));
         assert_eq!(hits.len(), 199);
     }
+
+fn small_terminal() -> PtySession {
+    let (wake, _) = async_channel::bounded(1);
+    PtySession::spawn_virtual(
+        "history".into(), 40, 4, 8, 16, 8, Box::new(std::io::sink()), wake,
+    ).unwrap()
+}
+
+#[test]
+fn incremental_read_uses_live_absolute_rows_after_eviction() {
+    let session = small_terminal();
+    session.feed_output("old\r\n".repeat(40).as_bytes());
+    let (text, base) = session.recent_text_with_cursor(3);
+    let cursor = base + text.lines().count() as u64;
+    assert_eq!(cursor, 40);
+    session.feed_output(b"next\r\nlast\r\n");
+    let (text, base) = session.recent_text_with_cursor(3);
+    let lines: Vec<_> = text.lines().map(str::to_owned).collect();
+    let delta = tieline::slice_delta_lines(&lines, base, Some(cursor), 0);
+    assert_eq!(delta.text, "next\nlast");
+    assert_eq!(delta.next_cursor, cursor + 2);
+}
+
+#[test]
+fn incremental_filter_matches_fresh_scan_on_edits_scroll_and_resize() {
+    let mut session = small_terminal();
+    let request = std::sync::Arc::new(());
+    let handle = session.term_handle(&request);
+    let mut cache = FilterCache::default();
+    let mut check = || {
+        let cached = handle.update_filter(&mut cache, "hit", None, 3);
+        assert_eq!(cached, handle.filter_lines("hit", None, 3));
+    };
+    for n in 0..30 {
+        session.feed_output(format!("\x1b[32mhit {n}\x1b[0m\r\n\r\n").as_bytes());
+        check();
+    }
+    for data in ["hit", "\r\x1b[2Kmiss", "\r\nhit\r\nhit", "\x1b[2J", "\x1b[3J"] {
+        session.feed_output(data.as_bytes());
+        check();
+    }
+    session.resize(25, 6, 8, 16);
+    check();
+}
+
+#[test]
+fn hidden_pane_detects_new_prompt_without_publishing_a_frame() {
+    let session = small_terminal();
+    let stale = session.snapshot();
+    session.feed_output(b"Proceed? [y/n]");
+    assert!(matches!(session.live_status(Some(&stale), false), PaneLiveStatus::NeedsInput { .. }));
+    assert!(session.is_dirty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn retained_local_pane_reaps_shell_and_rejects_input() {
+    let (wake, _) = async_channel::bounded(1);
+    let session = PtySession::spawn_with_shell_integration(
+        &std::env::temp_dir(), 80, 24, 8, 16, 100, None,
+        Some(("/bin/sh", &["-c".into(), "exit 0".into()])), &[], wake, false, None,
+    ).unwrap();
+    let pid = session.shell_pid.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !session.is_exited() || std::path::Path::new(&format!("/proc/{pid}")).exists() {
+        assert!(Instant::now() < deadline, "local child not reaped");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(session.try_write_input(b"lost").is_err());
+}

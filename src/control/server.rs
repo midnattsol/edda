@@ -19,6 +19,32 @@ pub struct ControlServer {
     wait_signal: Arc<(Mutex<u64>, Condvar)>,
 }
 
+// ctl is short lived. Bind its grants to the invoking process, while MCP and
+// other persistent clients keep their own identity. Never trust a PID in JSON.
+fn grant_owner(pid: u32) -> u32 {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+
+    let mut system = System::new();
+    let peer = Pid::from_u32(pid);
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[peer]),
+        true,
+        ProcessRefreshKind::nothing()
+            .with_cmd(UpdateKind::Always)
+            .with_exe(UpdateKind::Always),
+    );
+    if let Some(process) = system.process(peer)
+        && process.cmd().get(1).is_some_and(|arg| arg == "ctl")
+        && let Some(exe) = process.exe()
+        && std::env::current_exe().is_ok_and(|own| own == exe)
+        && let Some(parent) = process.parent()
+        && parent.as_u32() > 1
+    {
+        return parent.as_u32();
+    }
+    pid
+}
+
 impl ControlServer {
     /// Starts the unified `tieline/1` server at `$XDG_RUNTIME_DIR/tieline/edda-<pid>.sock`
     /// with an atomic `$XDG_RUNTIME_DIR/edda.sock` symlink and `EventBus` pub-sub.
@@ -56,7 +82,7 @@ impl ControlServer {
                 Ok(request) => {
                     let ctrl_resp = dispatch_to_ui_with_streaming(
                         request,
-                        peer.pid,
+                        peer.pid.map(grant_owner),
                         &tx,
                         &wait_signal_bg,
                         Some(events),
