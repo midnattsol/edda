@@ -1,6 +1,5 @@
 //! `PtySession` lifecycle: spawning real/virtual PTYs, reader thread, I/O, resize, and activity.
 
-use std::collections::HashMap;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -18,10 +17,9 @@ use crate::tmux::TmuxEvent;
 use super::extract::{make_crosswords_size, normalize_size};
 use super::osc133::{Osc133State, OscStreamScanner};
 use super::query::{
-    extract_last_command_block_from_lines, extract_plain_line, filter_lines_locked,
-    recent_plain_text_locked,
+    extract_last_command_block_from_lines, extract_plain_line, recent_plain_text_locked,
 };
-use super::radar::{EddaEventListener, SyncTiming};
+use super::radar::{EddaEventListener, SyncTiming, TextureMap};
 use super::{
     BURST_SETTLE_MS, MAX_COALESCE_MS, Osc7Location, ProgressStatus, REDRAW_GRACE_MS, TermLine,
     TermSnapshot,
@@ -30,8 +28,9 @@ use super::{
 pub struct PtySession {
     pub(super) title: String,
     pub(super) term: Arc<Mutex<Crosswords<EddaEventListener>>>,
+    pub(super) listener: EddaEventListener,
     pub(super) cached_mode: Arc<AtomicU32>,
-    pub(super) textures: Arc<Mutex<HashMap<u64, Arc<RenderImage>>>>,
+    pub(super) textures: TextureMap,
     pub(super) retired_textures: Arc<Mutex<Vec<Arc<RenderImage>>>>,
     pub(super) has_retired_textures: Arc<AtomicBool>,
     pub(super) dirty: Arc<AtomicBool>,
@@ -56,6 +55,48 @@ pub struct PtySession {
     pub(super) last_size: (u16, u16, u16, u16),
     pub(super) shell_pid: Option<u32>,
     pub(super) wsl_distro: Option<String>,
+}
+
+/// Cloneable handle to a pane's terminal state for off-main-thread scrollback search / live filter.
+#[derive(Clone)]
+pub struct PtyTermHandle {
+    term: Arc<Mutex<Crosswords<EddaEventListener>>>,
+}
+
+impl PtyTermHandle {
+    pub fn filter_lines(
+        &self,
+        query: &str,
+        regex: Option<&regex::Regex>,
+        max_lines: usize,
+    ) -> (Vec<TermLine>, usize) {
+        let guard = self
+            .term
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        super::query::filter_lines_locked(&guard, query, regex, max_lines)
+    }
+
+    pub fn search_all(
+        &self,
+        query: &str,
+        case_sensitive: bool,
+        regex: Option<&regex::Regex>,
+    ) -> Vec<super::SearchMatch> {
+        let guard = self
+            .term
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        super::query::search_all_locked(&guard, query, case_sensitive, regex)
+    }
+}
+
+impl PtySession {
+    pub fn term_handle(&self) -> PtyTermHandle {
+        PtyTermHandle {
+            term: Arc::clone(&self.term),
+        }
+    }
 }
 
 impl Drop for PtySession {
@@ -146,6 +187,20 @@ impl PtySession {
         ready
     }
 
+    /// Drains all live and retired `RenderImage` handles when a pane is closed so GPUI can free
+    /// their GPU sprite-atlas entries via `window.drop_image(...)` and avoid VRAM leaks.
+    pub fn drain_all_textures(&self) -> Vec<Arc<RenderImage>> {
+        let mut all = Vec::new();
+        if let Ok(mut live) = self.textures.lock() {
+            all.extend(live.drain().filter_map(|(_, (img, exposed))| exposed.then_some(img)));
+        }
+        if let Ok(mut retired) = self.retired_textures.lock() {
+            all.extend(retired.drain(..));
+        }
+        self.has_retired_textures.store(false, Ordering::Release);
+        all
+    }
+
     pub fn has_pending_tmux_events(&self) -> bool {
         self.has_tmux_events.load(Ordering::Acquire)
     }
@@ -166,6 +221,7 @@ impl PtySession {
             return;
         }
         let now = Instant::now();
+        let mut osc_fed = false;
         if let Some(vp) = &self.virtual_parser
             && let Ok(mut vp_guard) = vp.lock()
         {
@@ -176,6 +232,7 @@ impl PtySession {
             {
                 let host = self.local_host.as_deref();
                 osc_scanner.feed(bytes, &mut st, &mut prog, &mut o7, host, now);
+                osc_fed = true;
             }
             {
                 let mut guard = self.lock_term();
@@ -183,12 +240,15 @@ impl PtySession {
                 self.cached_mode.store(guard.mode().bits(), Ordering::Release);
                 guard.send_graphics_updates();
             }
+            self.listener.flush_deferred();
         }
-        if let Ok(mut t) = self.timing.lock() {
-            t.record_output(now, bytes.len());
+        let new_burst = self
+            .timing
+            .lock()
+            .is_ok_and(|mut t| t.record_output(now, bytes.len()));
+        if !self.dirty.swap(true, Ordering::AcqRel) || new_burst || osc_fed {
+            let _ = self.wake_tx.try_send(());
         }
-        self.dirty.store(true, Ordering::Release);
-        let _ = self.wake_tx.try_send(());
     }
 
     pub(super) fn lock_term(&self) -> MutexGuard<'_, Crosswords<EddaEventListener>> {
@@ -226,18 +286,6 @@ impl PtySession {
         self.timing
             .lock()
             .map_or(0, |t| t.last_work_duration_secs())
-    }
-
-    /// Live-filters scrollback + visible rows case-insensitively (literal or compiled regex)
-    /// without mutating the PTY, preserving ANSI styles on matching lines.
-    pub fn filter_lines(
-        &self,
-        query: &str,
-        regex: Option<&regex::Regex>,
-        max_lines: usize,
-    ) -> (Vec<TermLine>, usize) {
-        let guard = self.lock_term();
-        filter_lines_locked(&guard, query, regex, max_lines)
     }
 
     /// Returns up to `max_lines` of recent scrollback + visible terminal text (trimmed).
@@ -327,31 +375,30 @@ impl PtySession {
     }
 
     /// Centralized frame gate: honors DEC Mode 2026 (`synchronized_output`) and burst/redraw coalescing.
+    /// Uses a single non-blocking `try_lock()` on `self.term` so UI frames never block on active
+    /// VT parsing and never bypass DEC 2026 under lock contention.
     pub fn take_ready_snapshot(&self) -> Option<TermSnapshot> {
         if !self.dirty.load(Ordering::Acquire) {
             return None;
         }
 
         let exited = self.exited.load(Ordering::Acquire);
-        if !exited {
-            if let Ok(guard) = self.term.try_lock()
-                && guard.synchronized_output()
-                && !guard.sync_update_expired(Instant::now())
-            {
-                return None;
-            }
-
-            if let Ok(mut t) = self.timing.lock() {
-                let now = Instant::now();
-                if let Some(until) = t.hold_until {
-                    let settled = t.last_write_at.is_some_and(|w| {
-                        now.saturating_duration_since(w) >= Duration::from_millis(BURST_SETTLE_MS)
-                    });
-                    if now < until && !settled {
-                        return None;
-                    }
-                    t.hold_until = None;
-                } else if t.bytes_since_publish >= 512
+        let now = Instant::now();
+        if !exited
+            && let Ok(t) = self.timing.lock()
+        {
+            if let Some(until) = t.hold_until {
+                let settled = t.last_write_at.is_some_and(|w| {
+                    now.saturating_duration_since(w) >= Duration::from_millis(BURST_SETTLE_MS)
+                });
+                if now < until && !settled {
+                    return None;
+                }
+            } else {
+                let recently_published = t.last_publish_at.is_some_and(|p| {
+                    now.saturating_duration_since(p) < Duration::from_millis(MAX_COALESCE_MS)
+                });
+                if (t.bytes_since_publish >= 512 || recently_published)
                     && let (Some(first), Some(last)) = (t.first_dirty_at, t.last_write_at)
                 {
                     let quiet = now.saturating_duration_since(last)
@@ -362,14 +409,35 @@ impl PtySession {
                         return None;
                     }
                 }
-                t.first_dirty_at = None;
-                t.last_write_at = None;
-                t.bytes_since_publish = 0;
             }
         }
 
-        self.dirty.store(false, Ordering::Release);
-        Some(self.snapshot())
+        let snap = {
+            let guard = if exited {
+                self.lock_term()
+            } else {
+                self.term.try_lock().ok()?
+            };
+            if !exited
+                && guard.synchronized_output()
+                && !guard.sync_update_expired(now)
+            {
+                return None;
+            }
+            // Clear `dirty` while holding `guard` so any output/graphics arriving after `guard`
+            // drops sees `dirty == false` and sends a fresh wakeup on `wake_tx`.
+            self.dirty.store(false, Ordering::Release);
+            self.snapshot_locked(&guard)
+        };
+
+        if let Ok(mut t) = self.timing.lock() {
+            t.hold_until = None;
+            t.first_dirty_at = None;
+            t.last_write_at = None;
+            t.bytes_since_publish = 0;
+            t.last_publish_at = Some(now);
+        }
+        Some(self.finish_snapshot(snap))
     }
 
     pub fn is_exited(&self) -> bool {

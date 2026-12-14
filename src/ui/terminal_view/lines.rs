@@ -2,10 +2,7 @@
 
 use std::ops::Range;
 
-use gpui::{
-    Div, FontStyle, FontWeight, HighlightStyle, ParentElement, Styled, StyledText, UnderlineStyle,
-    div, px,
-};
+use gpui::{FontStyle, FontWeight, HighlightStyle, UnderlineStyle, px};
 use unicode_width::UnicodeWidthChar;
 
 use crate::pty::{SearchMatch, TermLine, TermUnderline};
@@ -81,6 +78,11 @@ pub(super) fn build_line_text_and_highlights_with_decors(
     let needs_per_char = cursor_col.is_some() || sel_range.is_some() || has_row_match;
     let mut row_match_idx = 0usize;
     let default_fg = t.fg_hsla();
+    let bg_hsla = t.bg_hsla();
+    let cursor_hsla = t.cursor_hsla();
+    let bar_hsla = t.bar_hsla();
+    let accent_hsla = t.accent_hsla();
+    let selection_bg_hsla = t.selection_bg_hsla();
 
     for span in &line.spans {
         let (fg, bg) = t.resolve_span_colors(span.fg, span.bg);
@@ -142,20 +144,20 @@ pub(super) fn build_line_text_and_highlights_with_decors(
 
                 let style = if is_cursor {
                     HighlightStyle {
-                        color: Some(t.bg_hsla()),
-                        background_color: Some(t.cursor_hsla()),
+                        color: Some(bg_hsla),
+                        background_color: Some(cursor_hsla),
                         ..base_style
                     }
                 } else if is_active_match {
                     HighlightStyle {
-                        color: Some(t.bar_hsla()),
-                        background_color: Some(t.accent_hsla()),
+                        color: Some(bar_hsla),
+                        background_color: Some(accent_hsla),
                         ..base_style
                     }
                 } else if is_any_match || is_selected {
                     HighlightStyle {
                         color: Some(default_fg),
-                        background_color: Some(t.selection_bg_hsla()),
+                        background_color: Some(selection_bg_hsla),
                         ..base_style
                     }
                 } else {
@@ -214,6 +216,7 @@ pub(super) fn build_line_text_and_highlights_with_decors(
     (text, highlights, decors)
 }
 
+#[cfg(test)]
 pub(super) fn build_line_text_and_highlights(
     line: &TermLine,
     cursor_col: Option<usize>,
@@ -231,50 +234,6 @@ pub(super) fn build_line_text_and_highlights(
         t,
     );
     (text, highlights)
-}
-
-pub(super) fn render_term_line(
-    line: &TermLine,
-    cursor_col: Option<usize>,
-    sel_range: Option<(usize, usize)>,
-    row_matches: &[SearchMatch],
-    row_active_match: Option<(usize, usize)>,
-    line_h: f32,
-    t: Theme,
-) -> Div {
-    if line.spans.is_empty() && cursor_col.is_none() {
-        return div().h(px(line_h)).w_full().flex_shrink_0();
-    }
-
-    let (text, highlights) = build_line_text_and_highlights(
-        line,
-        cursor_col,
-        sel_range,
-        row_matches,
-        row_active_match,
-        t,
-    );
-
-    if text.is_empty() {
-        return div().h(px(line_h)).w_full().flex_shrink_0();
-    }
-
-    let styled = if highlights.is_empty() {
-        StyledText::new(text)
-    } else {
-        StyledText::new(text).with_highlights(highlights)
-    };
-
-    div()
-        .h(px(line_h))
-        .w_full()
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .whitespace_nowrap()
-        .overflow_hidden()
-        .text_color(t.fg_hsla())
-        .child(styled)
 }
 
 /// Finds all case-insensitive occurrences of `query_lower` (or `regex` when provided) in `line`

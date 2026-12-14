@@ -42,8 +42,10 @@ All shortcuts below can be customized under `[keybindings]` in `config.toml`.
 | Shortcut | Action |
 |---|---|
 | `Ctrl+Shift+Up` / `Ctrl+Shift+Down` (`Cmd+Shift+Up/Down` on macOS) | Jump to previous / next `OSC 133` prompt |
-| `Ctrl+Shift+PageUp` / `Ctrl+Shift+PageDown` | Move active tab left / right |
+| `Ctrl+Shift+PageUp` / `Ctrl+Shift+PageDown` (`Cmd+Shift+PageUp/PageDown` on macOS) | Move active tab left / right |
 | `Ctrl+PageUp` / `Ctrl+PageDown` | Previous / next tab |
+| `Ctrl+Shift+U` (`Cmd+Shift+U` on macOS) | Reopen last closed tab |
+| `Alt+Shift+Arrows` | Resize active split |
 | `Alt+1`–`Alt+9` (`Cmd+1`–`Cmd+9` on macOS) | Jump directly to tab 1–9 |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` (`Cmd+=/-/0` on macOS) | Increase / decrease / reset font size |
 | `Shift+PageUp` / `Shift+PageDown` / Wheel | Scroll terminal history |
@@ -72,13 +74,14 @@ Open Mission Control with `Ctrl+Shift+M` (`Cmd+Shift+M` on macOS) to monitor and
 | Shortcut / Control | Action |
 |---|---|
 | `Arrows` / `Tab` / `Shift+Tab` | Navigate cards |
-| `Enter` / Double-click | Open selected pane full-screen |
+| `Enter` / Double-click | Open selected pane full-screen (or **Reattach** selected session in `Detached` view) |
+| `Backspace` / `Delete` | Kill selected detached session in `Detached` (`Alt+7`) view |
 | `1`–`9` | Jump directly to card 1–9 |
 | `Click` / `i` | Enter **Live Interactive** mode inside the card (`Esc` exits, `Shift+Esc` sends literal `Esc`) |
 | `Ctrl+R` | Quick inline reply to the selected pane |
 | `Ctrl+B` | **Broadcast** one command to all currently visible cards |
 | `/` or `Ctrl+F` | Focus text search filter |
-| `Alt+0`–`Alt+6` | Quick status filter (`0` All, `1` Working, `2` Needs Input, `3` Failed, `4` Done, `5` MCP Shared, `6` Proposals) |
+| `Alt+0`–`Alt+7` | Quick status filter (`0` All, `1` Working, `2` Needs Input, `3` Failed, `4` Done, `5` MCP Shared, `6` Proposals, `7` Detached daemon sessions) |
 | `Space` / `F` | Pin/unpin card / toggle Focus Mode (pinned cards only) |
 | `Ctrl+S` | Toggle sort order (Tab Order vs. Urgency) |
 | `Ctrl+G` | Toggle grid density (`3×2` Normal vs. `4×3` Compact) |
@@ -97,3 +100,5 @@ Open Mission Control with `Ctrl+Shift+M` (`Cmd+Shift+M` on macOS) to monitor and
 - Reads hosts from `~/.ssh/config`, unhashed `~/.ssh/known_hosts`, and recent targets.
 - Automatically configures OpenSSH `ControlMaster=auto` sockets under `~/.cache/edda/ssh` (`%LOCALAPPDATA%\edda\cache\ssh` on Windows) so additional tabs and `scp`/`rsync` reuse the authenticated connection.
 - When **Auto `tmux -CC`** is enabled (`Alt+T` in the SSH overlay), Edda attaches in control mode if `tmux` is installed remotely and syncs remote tmux windows and splits as native Edda tabs in a `tmux` group.
+- **Smart SCP Drag-and-Drop:** Dropping local files or folders onto an active SSH pane automatically uploads them via `scp` (reusing the `ControlMaster` socket) into the remote pane's inferred CWD.
+- **1-Click SSH Reconnect:** When an SSH pane disconnects or exits, a clickable **`Reconnect ↵`** badge appears in the bottom-right corner to reconnect in place.

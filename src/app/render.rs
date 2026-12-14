@@ -16,7 +16,10 @@ use super::{EddaApp, TITLEBAR_DRAG_SLOP};
 
 impl Render for EddaApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Free replaced/evicted Kitty/Sixel textures from GPUI's GPU sprite atlas (prevents VRAM growth at 60 FPS).
+        // Free replaced/evicted and closed-pane Kitty/Sixel textures from GPUI's GPU sprite atlas.
+        for img in self.pending_dropped_images.drain(..) {
+            let _ = window.drop_image(img);
+        }
         for session in self.panes.values() {
             for img in session.drain_retired_textures() {
                 let _ = window.drop_image(img);
@@ -35,7 +38,7 @@ impl Render for EddaApp {
         let t = self.theme();
         let op = self.window_opacity();
 
-        let body = if self.settings_overlay.is_some() {
+        let body = if self.settings_overlay.is_some() || self.mission_control.is_some() {
             div().flex_1().into_any_element()
         } else if let Some(tab) = self.tabs.get(self.active_tab) {
             if tab.zoomed {

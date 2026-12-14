@@ -4,8 +4,8 @@
 
 Press `Ctrl+,` (`Cmd+,` on macOS) or choose **Settings** from the Command Palette (`Ctrl+Shift+P`) to configure Edda interactively. Every change applies live and is saved atomically to `config.toml`.
 
-- **Appearance**: Theme (`Catppuccin Mocha`, `Graphite`, `Kanagawa Wave`, `Tokyo Night`, `Nord`, `Rosé Pine`, `Vesper`), UI language (`es` / `en`), font size, line height, and window opacity (`70%`–`100%`).
-- **Terminal**: Default shell (including auto-detected WSL distros on Windows), cursor blink (`Auto` / `On` / `Off`), scrollback lines (`1000`–`25000` or `Unlimited`), automatic shell integration, session restore, close confirmation, and long-command notifications.
+- **Appearance**: Theme (`Catppuccin Mocha`, `Graphite`, `Kanagawa Wave`, `Tokyo Night`, `Nord`, `Rosé Pine`, `Vesper`), UI language (`es` / `en`), font family, font ligatures, font size, line height, window opacity (`70%`–`100%`), and background blur.
+- **Terminal**: Default shell (including auto-detected WSL distros on Windows), cursor blink (`Auto` / `On` / `Off`), scrollback lines (`1000`–`25000` or `Unlimited`), automatic shell integration, session restore on launch, persistent PTY sessions (daemon), close confirmation, close pane on shell exit, and long-command notifications.
 - **AI & Agents**: Local `tieline/1` IPC / MCP server toggle, spawn permission, and read/write access scopes (`Off` / `Shared` / `All`).
 - **Shortcuts**: Quick reference of active keybindings.
 
@@ -26,12 +26,13 @@ Edda creates its configuration automatically on first launch and supports live r
 theme = "catppuccin-mocha"
 
 # UI language: "es" (default) or "en"
-language = "en"
+language = "es"
 
 [font]
 family = "MesloLGS NF"
 size = 14.0          # clamped 8.0..=40.0
 line_height = 1.18   # clamped 0.9..=2.0
+ligatures = true     # enable/disable font ligatures
 
 [window]
 width = 1180.0
@@ -39,8 +40,12 @@ height = 760.0
 padding_x = 12.0
 padding_y = 8.0
 opacity = 1.0        # 0.2..=1.0 (< 1.0 enables transparent window background)
+blur = false         # enable background blur when opacity < 1.0
 confirm_close_running = true
-restore_session = true
+close_on_exit = true
+restore_session = false         # false = start fresh (reattach on demand); true = auto-restore layout
+persist_sessions = true         # keep PTYs alive in background daemon when closing window (Unix)
+daemon_detached_ttl_days = 30   # auto-reap detached daemon sessions after N days (0 = never)
 
 [terminal]
 scrollback_lines = 5000         # 0 = Unlimited (1M lazy cap), or clamped 100..=100000
@@ -153,3 +158,10 @@ name = "Debug prompt"
 text = "Explain this error and propose the minimal fix:"
 run = false
 ```
+
+---
+
+## Persistent Session Daemon & External Plugins
+
+- **Session Daemon (Linux/macOS):** With `persist_sessions = true` (default) and `restore_session = false` (default), closing Edda detaches running shells/agents into `edda daemon` while reopening starts with a clean tab. Live detached sessions appear as a subtle titlebar pill (`⟲ N detached`) and in Mission Control (`Alt+7`) to **Reattach** or **Kill** individually or in bulk. You can also manage them from the CLI via `edda daemon ls` and `edda daemon stop`.
+- **External Plugins:** Place any executable (or symlink) in `~/.config/edda/plugins/` (e.g. `edda-arcade`, `edda-tetris`). Edda automatically exposes it as `edda <name>` from CLI and as **`Plugin: <name>`** in the Command Palette (`Ctrl+Shift+P`). See [plugins/edda-arcade/README.md](../plugins/edda-arcade/README.md).

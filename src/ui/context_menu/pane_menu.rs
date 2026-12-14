@@ -29,7 +29,7 @@ pub(super) fn populate_pane_menu(
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> Stateful<Div> {
-    let has_sel = app.selected_text().is_some();
+    let has_sel = app.selection.is_some_and(|s| s.is_non_empty());
     let is_broadcast = app.broadcast != BroadcastMode::Off;
     let active_tab = app.tabs.get(app.active_tab);
     let is_zoomed = active_tab.is_some_and(|tb| tb.zoomed);

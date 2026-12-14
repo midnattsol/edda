@@ -15,6 +15,17 @@ use super::{EddaApp, Tab, TabGroup};
 impl EddaApp {
     /// Captures the current workspace (tabs, tab groups, split layouts, and live CWDs) to disk.
     pub fn save_workspace_session(&self) {
+        // Flush any pending debounced config write before window teardown drops `config_save_task`.
+        if self.config_dirty {
+            self.config.save();
+        }
+        // Always detach live daemon-backed PTYs on window close when `persist_sessions` is enabled,
+        // even if `restore_session` is `false` (fresh startup + on-demand reattach from Mission Control).
+        if self.config.window.persist_sessions {
+            for session in self.panes.values() {
+                session.mark_detach_on_drop();
+            }
+        }
         if !self.config.window.restore_session {
             return;
         }
@@ -70,11 +81,6 @@ impl EddaApp {
             tab_groups,
             tabs,
         });
-        if self.config.window.persist_sessions {
-            for session in self.panes.values() {
-                session.mark_detach_on_drop();
-            }
-        }
     }
 
     fn serialize_pane_node(
@@ -88,7 +94,6 @@ impl EddaApp {
                 let session = self.panes.get(pid);
                 let cwd = session
                     .and_then(PtySession::current_cwd)
-                    .filter(|p| p.is_dir())
                     .unwrap_or_else(|| fallback.to_path_buf());
                 let daemon_pane_id = if self.config.window.persist_sessions {
                     session.and_then(PtySession::daemon_pane_id)
@@ -257,5 +262,268 @@ impl EddaApp {
             let _ = daemon_id;
             None
         }
+    }
+
+    /// Asynchronously discovers live detached PTYs hosted on `edda daemon` (0 UI-thread blocking).
+    pub fn refresh_detached_sessions(&mut self, cx: &mut gpui::Context<Self>) {
+        self.detached_refresh_gen = self.detached_refresh_gen.wrapping_add(1);
+        let req_gen = self.detached_refresh_gen;
+        #[cfg(unix)]
+        {
+            if !self.config.window.persist_sessions {
+                if !self.detached_sessions.is_empty() {
+                    self.detached_sessions.clear();
+                    cx.notify();
+                }
+                return;
+            }
+            cx.spawn(async move |this, cx| {
+                let detached = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let Ok(panes) = crate::daemon::client::list_daemon_panes() else {
+                            return Vec::new();
+                        };
+                        let raw: Vec<_> = panes
+                            .into_iter()
+                            .filter(|p| p.alive && p.attached_clients == 0)
+                            .collect();
+                        if raw.is_empty() {
+                            return Vec::new();
+                        }
+                        let tree = crate::platform::ProcessTreeSnapshot::capture();
+                        let mut out = Vec::with_capacity(raw.len());
+                        for p in raw {
+                            let cwd = p
+                                .shell_pid
+                                .and_then(crate::platform::process_cwd)
+                                .map(|path| path.to_string_lossy().into_owned());
+                            let memory_bytes =
+                                p.shell_pid.map_or(0, |pid| tree.subtree_memory_bytes(pid));
+                            let process_name = p.shell_pid.and_then(|pid| {
+                                let child_names = tree.direct_child_names(pid);
+                                if let Some(first) = child_names.into_iter().next() {
+                                    Some(first.to_owned())
+                                } else {
+                                    crate::platform::process_name(pid)
+                                }
+                            });
+                            out.push(super::DetachedSessionInfo {
+                                daemon_pane_id: p.id,
+                                shell_pid: p.shell_pid,
+                                cwd,
+                                process_name,
+                                detached_secs: p.detached_secs.unwrap_or(0),
+                                memory_bytes,
+                            });
+                        }
+                        // Most recently detached first, tie-breaking deterministically by daemon_pane_id.
+                        crate::ui::mission_control::sort_detached_sessions(&mut out);
+                        out
+                    })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    if app.detached_refresh_gen != req_gen || !app.config.window.persist_sessions {
+                        return;
+                    }
+                    app.detached_sessions = detached;
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (cx, req_gen);
+        }
+    }
+
+    /// Reattaches a single detached daemon PTY as a new tab and focuses it.
+    pub fn reattach_detached_session(
+        &mut self,
+        daemon_pane_id: u64,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if let Some(pane_id) = self.attach_daemon_pane(daemon_pane_id) {
+            let tab_id = self.alloc_id();
+            self.tabs.push(Tab {
+                id: tab_id,
+                root: PaneNode::Leaf(pane_id),
+                focused_pane: pane_id,
+                custom_title: None,
+                active_process: None,
+                group_id: None,
+                zoomed: false,
+                needs_attention: false,
+                progress: None,
+                is_working: false,
+            });
+            self.active_tab = self.tabs.len() - 1;
+            self.mission_control = None;
+            self.detached_sessions
+                .retain(|d| d.daemon_pane_id != daemon_pane_id);
+            self.commit_layout_change(window, cx);
+            window.focus(&self.focus, cx);
+            self.refresh_detached_sessions(cx);
+        } else {
+            self.detached_sessions
+                .retain(|d| d.daemon_pane_id != daemon_pane_id);
+            if let Some(mc) = self.mission_control.as_mut()
+                && mc.status_filter == crate::ui::mission_control::StatusFilter::Detached
+            {
+                let filtered_len = crate::ui::mission_control::filter_detached_sessions(
+                    &self.detached_sessions,
+                    &mc.filter.text,
+                )
+                .len();
+                mc.selected = mc.selected.min(filtered_len.saturating_sub(1));
+            }
+            self.refresh_detached_sessions(cx);
+            cx.notify();
+        }
+    }
+
+    /// Reattaches all live detached daemon PTYs as tabs.
+    pub fn reattach_all_detached_sessions(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let ids: Vec<u64> = self
+            .detached_sessions
+            .iter()
+            .map(|d| d.daemon_pane_id)
+            .collect();
+        let mut attached_any = false;
+        for id in ids {
+            if let Some(pane_id) = self.attach_daemon_pane(id) {
+                let tab_id = self.alloc_id();
+                self.tabs.push(Tab {
+                    id: tab_id,
+                    root: PaneNode::Leaf(pane_id),
+                    focused_pane: pane_id,
+                    custom_title: None,
+                    active_process: None,
+                    group_id: None,
+                    zoomed: false,
+                    needs_attention: false,
+                    progress: None,
+                    is_working: false,
+                });
+                self.active_tab = self.tabs.len() - 1;
+                attached_any = true;
+            }
+        }
+        self.detached_sessions.clear();
+        if attached_any {
+            self.mission_control = None;
+            self.commit_layout_change(window, cx);
+            window.focus(&self.focus, cx);
+        }
+        self.refresh_detached_sessions(cx);
+    }
+
+    /// Terminates a single detached daemon PTY in the background.
+    pub fn kill_detached_session(&mut self, daemon_pane_id: u64, cx: &mut gpui::Context<Self>) {
+        self.detached_refresh_gen = self.detached_refresh_gen.wrapping_add(1);
+        self.detached_sessions
+            .retain(|d| d.daemon_pane_id != daemon_pane_id);
+        if let Some(mc) = self.mission_control.as_mut()
+            && mc.status_filter == crate::ui::mission_control::StatusFilter::Detached
+        {
+            let filtered_len = crate::ui::mission_control::filter_detached_sessions(
+                &self.detached_sessions,
+                &mc.filter.text,
+            )
+            .len();
+            mc.selected = mc.selected.min(filtered_len.saturating_sub(1));
+        }
+        cx.notify();
+        #[cfg(unix)]
+        cx.spawn(async move |this, cx| {
+            let _ = cx
+                .background_executor()
+                .spawn(async move { crate::daemon::client::kill_daemon_pane(daemon_pane_id) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.refresh_detached_sessions(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Terminates all detached daemon PTYs in the background.
+    pub fn kill_all_detached_sessions(&mut self, cx: &mut gpui::Context<Self>) {
+        self.detached_refresh_gen = self.detached_refresh_gen.wrapping_add(1);
+        let ids: Vec<u64> = self
+            .detached_sessions
+            .drain(..)
+            .map(|d| d.daemon_pane_id)
+            .collect();
+        cx.notify();
+        #[cfg(unix)]
+        if !ids.is_empty() {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .spawn(async move {
+                        for id in ids {
+                            let _ = crate::daemon::client::kill_daemon_pane(id);
+                        }
+                    })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    app.refresh_detached_sessions(cx);
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// Opens Mission Control focused directly on the Detached sessions view (while also populating
+    /// live pane snapshots & async telemetry so switching to `All` is instant).
+    pub fn open_mission_control_detached(&mut self, cx: &mut gpui::Context<Self>) {
+        self.commit_rename(cx);
+        self.close_overlays(cx);
+        for (&pane_id, session) in &self.panes {
+            if let Some(snap) = session.take_ready_snapshot() {
+                self.snapshots.insert(pane_id, std::sync::Arc::new(snap));
+            } else {
+                self.snapshots
+                    .entry(pane_id)
+                    .or_insert_with(|| std::sync::Arc::new(session.snapshot()));
+            }
+        }
+        let mc = crate::ui::mission_control::MissionControlState {
+            status_filter: crate::ui::mission_control::StatusFilter::Detached,
+            ..Default::default()
+        };
+        self.mission_control = Some(mc);
+        self.mc_telemetry_gen = self.mc_telemetry_gen.wrapping_add(1);
+        let telemetry_gen = self.mc_telemetry_gen;
+        self.refresh_detached_sessions(cx);
+        cx.spawn(async move |this, cx| {
+            let tree = cx
+                .background_executor()
+                .spawn(async move { crate::platform::ProcessTreeSnapshot::capture() })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.mission_control.is_none() || app.mc_telemetry_gen != telemetry_gen {
+                    return;
+                }
+                let mut telemetry = std::collections::HashMap::with_capacity(app.panes.len());
+                for (&pid, session) in &app.panes {
+                    let mem = session.shell_pid().map_or(0, |p| tree.subtree_memory_bytes(p));
+                    let badge = app.detect_pane_process(pid, None, &tree);
+                    telemetry.insert(pid, (badge, mem));
+                }
+                if let Some(mc) = app.mission_control.as_mut() {
+                    mc.pane_telemetry = telemetry;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
     }
 }

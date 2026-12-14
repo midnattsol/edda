@@ -63,6 +63,7 @@ pub(super) fn resolve_cursor_paint_spec(
 
 pub(super) fn paint_underlines(
     row_origin: Point<Pixels>,
+    max_x: f32,
     cell_w: f32,
     line_h: f32,
     decors: &[UnderlineDecor],
@@ -75,40 +76,48 @@ pub(super) fn paint_underlines(
             continue;
         }
         let x_start = origin_x + decor.start_col as f32 * cell_w;
-        let x_end = origin_x + decor.end_col as f32 * cell_w;
+        if x_start >= max_x {
+            continue;
+        }
+        let x_end = (origin_x + decor.end_col as f32 * cell_w).min(max_x);
+        let width = (x_end - x_start).max(0.0);
+        if width <= 0.0 {
+            continue;
+        }
         match decor.kind {
             TermUnderline::Dotted => {
-                let mut x = x_start;
-                while x < x_end {
-                    let w = (x_end - x).min(2.0);
-                    window.paint_quad(fill(
-                        Bounds::new(point(px(x), y_single), size(px(w), px(1.5))),
-                        decor.color,
-                    ));
-                    x += 4.0;
-                }
+                // Single dashed-border quad instead of emitting 1 quad per dot.
+                let bounds = Bounds::new(point(px(x_start), y_single), size(px(width), px(1.0)));
+                window.paint_quad(
+                    outline(bounds, decor.color, BorderStyle::Dashed).border_widths(Edges {
+                        top: px(0.0),
+                        right: px(0.0),
+                        bottom: px(1.0),
+                        left: px(0.0),
+                    }),
+                );
             }
             TermUnderline::Dashed => {
-                let mut x = x_start;
-                while x < x_end {
-                    let w = (x_end - x).min(4.0);
-                    window.paint_quad(fill(
-                        Bounds::new(point(px(x), y_single), size(px(w), px(1.5))),
-                        decor.color,
-                    ));
-                    x += 7.0;
-                }
+                let bounds = Bounds::new(point(px(x_start), y_single), size(px(width), px(1.5)));
+                window.paint_quad(
+                    outline(bounds, decor.color, BorderStyle::Dashed).border_widths(Edges {
+                        top: px(0.0),
+                        right: px(0.0),
+                        bottom: px(1.5),
+                        left: px(0.0),
+                    }),
+                );
             }
             TermUnderline::Double => {
-                let width = px(x_end - x_start);
+                let width_px = px(width);
                 let y1 = row_origin.y + px((line_h - 3.5).max(0.0));
                 let y2 = row_origin.y + px((line_h - 1.5).max(0.0));
                 window.paint_quad(fill(
-                    Bounds::new(point(px(x_start), y1), size(width, px(1.0))),
+                    Bounds::new(point(px(x_start), y1), size(width_px, px(1.0))),
                     decor.color,
                 ));
                 window.paint_quad(fill(
-                    Bounds::new(point(px(x_start), y2), size(width, px(1.0))),
+                    Bounds::new(point(px(x_start), y2), size(width_px, px(1.0))),
                     decor.color,
                 ));
             }
@@ -141,6 +150,7 @@ pub(super) fn paint_hover_underline(
 pub(super) fn paint_cursor(
     row_origin: Point<Pixels>,
     cell_w: f32,
+    width_cells: usize,
     line_h: f32,
     spec: CursorPaintSpec,
     color: Hsla,
@@ -148,8 +158,14 @@ pub(super) fn paint_cursor(
 ) {
     let x = row_origin.x + px(spec.col as f32 * cell_w);
     let y = row_origin.y;
+    let w = cell_w * width_cells.max(1) as f32;
     match spec.kind {
-        CursorPaintKind::Block => {}
+        CursorPaintKind::Block => {
+            window.paint_quad(fill(
+                Bounds::new(point(x, y), size(px(w), px(line_h))),
+                color,
+            ));
+        }
         CursorPaintKind::Beam => {
             window.paint_quad(fill(
                 Bounds::new(point(x, y), size(px(2.0), px(line_h))),
@@ -159,12 +175,12 @@ pub(super) fn paint_cursor(
         CursorPaintKind::Underline => {
             let uy = y + px((line_h - 2.0).max(0.0));
             window.paint_quad(fill(
-                Bounds::new(point(x, uy), size(px(cell_w), px(2.0))),
+                Bounds::new(point(x, uy), size(px(w), px(2.0))),
                 color,
             ));
         }
         CursorPaintKind::HollowBlock => {
-            let bounds = Bounds::new(point(x, y), size(px(cell_w), px(line_h)));
+            let bounds = Bounds::new(point(x, y), size(px(w), px(line_h)));
             window.paint_quad(
                 outline(bounds, color, BorderStyle::Solid).border_widths(Edges::all(px(1.5))),
             );

@@ -146,7 +146,11 @@ impl PtySession {
             replaying: Arc::new(AtomicBool::new(false)),
             osc52_clipboard: Arc::clone(&osc52_clipboard),
             wake_tx: wake_tx.clone(),
+            pending_pty_writes: Arc::new(Mutex::new(Vec::new())),
+            pending_graphics: Arc::new(Mutex::new(Vec::new())),
         };
+        let listener_bg = listener.clone();
+        let listener_session = listener.clone();
 
         let cw_size = make_crosswords_size(cols, rows, width_px, height_px, cell_w, cell_h);
         let cw = Crosswords::new(
@@ -186,46 +190,56 @@ impl PtySession {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            passthrough.clear();
-                            parsed_tmux.clear();
-                            tmux_parser.feed(&buf[..n], &mut passthrough, &mut parsed_tmux);
+                            let bytes_slice: &[u8] = if tmux_parser.is_passthrough_fast(&buf[..n]) {
+                                &buf[..n]
+                            } else {
+                                passthrough.clear();
+                                parsed_tmux.clear();
+                                tmux_parser.feed(&buf[..n], &mut passthrough, &mut parsed_tmux);
 
-                            if !parsed_tmux.is_empty() {
-                                if let Ok(mut q) = tmux_bg.lock() {
-                                    q.append(&mut parsed_tmux);
+                                if !parsed_tmux.is_empty() {
+                                    if let Ok(mut q) = tmux_bg.lock() {
+                                        q.append(&mut parsed_tmux);
+                                    }
+                                    has_tmux_bg.store(true, Ordering::Release);
+                                    let _ = wake_bg.try_send(());
                                 }
-                                has_tmux_bg.store(true, Ordering::Release);
-                                let _ = wake_bg.try_send(());
-                            }
+                                &passthrough
+                            };
 
-                            if !passthrough.is_empty() {
+                            if !bytes_slice.is_empty() {
                                 let now = Instant::now();
-                                if osc_scanner.needs_feed(&passthrough)
+                                let osc_fed = if osc_scanner.needs_feed(bytes_slice)
                                     && let (Ok(mut st), Ok(mut prog), Ok(mut o7)) =
                                         (osc133_bg.lock(), progress_bg.lock(), osc7_bg.lock())
                                 {
                                     osc_scanner.feed(
-                                        &passthrough,
+                                        bytes_slice,
                                         &mut st,
                                         &mut prog,
                                         &mut o7,
                                         local_host_bg.as_deref(),
                                         now,
                                     );
-                                }
+                                    true
+                                } else {
+                                    false
+                                };
                                 {
                                     let mut guard = term_bg
                                         .lock()
                                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    parser.advance(&mut *guard, &passthrough);
+                                    parser.advance(&mut *guard, bytes_slice);
                                     cached_mode_bg.store(guard.mode().bits(), Ordering::Release);
                                     guard.send_graphics_updates();
                                 }
-                                if let Ok(mut t) = timing_bg.lock() {
-                                    t.record_output(now, passthrough.len());
+                                listener_bg.flush_deferred();
+                                let new_burst = timing_bg
+                                    .lock()
+                                    .is_ok_and(|mut t| t.record_output(now, bytes_slice.len()));
+                                if !dirty_bg.swap(true, Ordering::AcqRel) || new_burst || osc_fed {
+                                    let _ = wake_bg.try_send(());
                                 }
-                                dirty_bg.store(true, Ordering::Release);
-                                let _ = wake_bg.try_send(());
                             }
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -241,6 +255,7 @@ impl PtySession {
         Ok(Self {
             title,
             term,
+            listener: listener_session,
             cached_mode,
             textures,
             retired_textures,
@@ -312,7 +327,10 @@ impl PtySession {
             replaying: Arc::new(AtomicBool::new(false)),
             osc52_clipboard: Arc::clone(&osc52_clipboard),
             wake_tx: wake_tx.clone(),
+            pending_pty_writes: Arc::new(Mutex::new(Vec::new())),
+            pending_graphics: Arc::new(Mutex::new(Vec::new())),
         };
+        let listener_session = listener.clone();
 
         let cw_size = make_crosswords_size(cols, rows, width_px, height_px, cell_w, cell_h);
         let cw = Crosswords::new(
@@ -329,6 +347,7 @@ impl PtySession {
         Self {
             title,
             term,
+            listener: listener_session,
             cached_mode,
             textures,
             retired_textures,

@@ -25,10 +25,16 @@ pub(super) fn render_status_and_actions(
         .then(|| app.active_pane_id())
         .flatten()
         .and_then(|pid| {
-            let p = app.panes.get(&pid)?;
-            let code = p.last_exit_code()?;
-            (code != 0 && !p.is_exited()).then_some((pid, code))
+            let snap = app.snapshots.get(&pid)?;
+            let code = snap.last_exit_code?;
+            (code != 0 && !snap.exited).then_some((pid, code))
         });
+
+    let detached_count = if app.settings_overlay.is_none() {
+        app.detached_sessions.len()
+    } else {
+        0
+    };
 
     let mut status_pills = div()
         .flex_shrink_0()
@@ -38,11 +44,43 @@ pub(super) fn render_status_and_actions(
         .flex()
         .items_center()
         .gap(px(6.0))
-        .pr(px(if is_broadcast || is_zoomed || failed_exit.is_some() {
-            8.0
+        .pr(px(
+            if is_broadcast || is_zoomed || failed_exit.is_some() || detached_count > 0 {
+                8.0
+            } else {
+                0.0
+            },
+        ));
+
+    if detached_count > 0 {
+        let lbl = if app.language() == crate::i18n::Language::En {
+            format!("⟲ {detached_count} detached")
         } else {
-            0.0
-        }));
+            format!("⟲ {detached_count} en 2º plano")
+        };
+        status_pills = status_pills.child(
+            div()
+                .id("edda-detached-pill")
+                .h(px(22.0))
+                .px(px(8.0))
+                .rounded(px(999.0))
+                .bg(t.accent_hsla().opacity(0.14))
+                .border_1()
+                .border_color(t.accent_hsla().opacity(0.55))
+                .hover(move |st| st.bg(t.accent_hsla().opacity(0.24)))
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.accent_hsla())
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_mission_control_detached(cx);
+                    window.focus(&this.focus, cx);
+                }))
+                .child(SharedString::from(lbl)),
+        );
+    }
 
     if let Some((pid, code)) = failed_exit {
         let lbl = if app.language() == crate::i18n::Language::En {

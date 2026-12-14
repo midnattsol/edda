@@ -10,7 +10,9 @@ Edda pairs native window chrome, Chrome-style tab groups, and unlimited split pa
 
 - **GPU-Accelerated Canvas**: Cached per-row text shaping, `O(1)` unchanged-pane fast path, and `100+ MB/s` ANSI parsing (`edda bench`).
 - **Modern Terminal & Neovim Polish**: `DECSCUSR` cursors, curly/dotted/dashed `SGR 58` underlines, `Ctrl+Click` URLs & `file:line(:col)` in `$EDITOR`, Kitty Graphics / Sixel / iTerm2 images, Kitty Keyboard Protocol (`CSI u`), `OSC 7`, `OSC 9;4` progress bars, and `OSC 52` clipboard.
-- **Mission Control (`Ctrl+Shift+M`)**: Live grid across all tabs and panes with Agent Radar status detection, inline reply, live interactive passthrough, broadcast input, and 1-click agent approval proposals.
+- **Mission Control (`Ctrl+Shift+M`)**: Live grid across all tabs and panes with Agent Radar status detection, inline reply, live interactive passthrough, broadcast input, 1-click agent approval proposals, and a **Detached (`Alt+7`)** view for reattaching background daemon sessions on demand.
+- **Persistent Session Daemon**: Closing Edda detaches live PTYs into a lightweight background daemon (`persist_sessions = true`, 30-day TTL) while reopening starts fresh (`restore_session = false`) with a subtle titlebar pill (`⟲ N detached`) to reattach only what you need (or manage via `edda daemon ls` / `edda daemon stop`).
+- **Zero-Bloat External Plugins**: Drop executables into `~/.config/edda/plugins/` to launch from CLI (`edda <plugin>`) or Command Palette — including [edda-arcade](plugins/edda-arcade/README.md) (60 FPS Starfighter, Tetris, and `libretro` cores via Kitty Graphics + Kitty KeyUp).
 - **Interactive Settings (`Ctrl+,`)**: Full-screen settings UI backed directly by `config.toml` (7 WCAG AA themes, `en`/`es` UI, font, opacity, unlimited scrollback, and WSL shell profiles).
 - **Cross-Platform & WSL-Ready**: Native installers for Linux, macOS, and Windows — including automatic WSL distro discovery, `--cd` CWD inheritance, and `Ctrl+Click` UNC path translation.
 - **Agent-Native IPC & MCP**: Control panes from scripts or LLMs via `edda ctl` and `edda mcp` (`tieline/1`) with per-pane capability grants and **Secret Shield** redaction.
@@ -50,6 +52,8 @@ See [docs/platforms.md](docs/platforms.md) for Linux system dependencies and uni
 edda                          # Launch Edda
 edda --workspace api          # Launch a named workspace from config.toml
 edda ssh user@host            # Connect via SSH (ControlMaster + optional tmux -CC)
+edda daemon ls                # List live detached sessions in background daemon
+edda daemon stop              # Stop background session daemon cleanly
 edda ctl list                 # Inspect open panes via tieline/1
 edda mcp                      # Run stdio MCP server for AI agents
 edda bench                    # Run built-in terminal performance benchmarks

@@ -328,6 +328,7 @@ impl EddaApp {
                         self.pane_owners.insert(pane_id, (pid, name));
                     }
                     self.pane_grants.set(pane_id.0.to_string(), grant);
+                    self.has_pane_grants = true;
                 }
                 let group = group
                     .map(|name| name.trim().to_owned())
@@ -443,6 +444,7 @@ impl EddaApp {
                         self.pane_owners.insert(new_pane, (pid, name));
                     }
                     self.pane_grants.set(new_pane.0.to_string(), grant);
+                    self.has_pane_grants = true;
                 }
                 let split_ok = self
                     .tabs

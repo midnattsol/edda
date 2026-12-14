@@ -33,10 +33,23 @@ enum OscScanState {
 }
 
 impl OscStreamScanner {
-    /// Fast check so callers can skip locking `osc133`/`progress`/`osc7` on plain-text chunks.
+    /// Fast check so callers can skip locking `osc133`/`progress`/`osc7` on plain-text or
+    /// pure-CSI (SGR color) chunks that contain no OSC introducer (`\x1b]`).
     #[inline]
     pub(super) fn needs_feed(&self, bytes: &[u8]) -> bool {
-        self.state != OscScanState::Ground || bytes.contains(&0x1b)
+        if self.state != OscScanState::Ground {
+            return true;
+        }
+        let mut idx = 0;
+        while let Some(rel) = bytes[idx..].iter().position(|&b| b == 0x1b) {
+            let esc = idx + rel;
+            match bytes.get(esc + 1) {
+                Some(&b']') | None => return true,
+                Some(&0x1b) => idx = esc + 1,
+                _ => idx = esc + 2,
+            }
+        }
+        false
     }
 
     pub(super) fn feed(
@@ -163,5 +176,53 @@ impl OscStreamScanner {
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn needs_feed_skips_csi_sgr_and_catches_osc_and_split_esc_boundaries() {
+        let mut scanner = OscStreamScanner::default();
+        let mut osc133 = Osc133State::default();
+        let mut progress = None;
+        let mut osc7 = None;
+        let now = Instant::now();
+
+        // Plain text and pure CSI/SGR chunks (including double ESC before `[`) are skipped.
+        assert!(!scanner.needs_feed(b"plain output\r\n"));
+        assert!(!scanner.needs_feed(b"\x1b[38;2;120;200;80mgreen\x1b[0m\x1b[2J\x1b\x1b[1m"));
+
+        // Direct OSC introducer `\x1b]` is caught (even after `\x1b`).
+        assert!(scanner.needs_feed(b"ok\x1b]133;C\x07"));
+        assert!(scanner.needs_feed(b"\x1b\x1b]7;file://host/tmp\x1b\\"));
+
+        // Split `\x1b` at end of chunk must return true and hold state across boundary.
+        let chunk1 = b"prompt \x1b";
+        assert!(scanner.needs_feed(chunk1));
+        scanner.feed(chunk1, &mut osc133, &mut progress, &mut osc7, None, now);
+
+        // Next chunk starts with `]` (completing `\x1b]`), plus partial OSC 133;D payload.
+        let chunk2 = b"]133;D;";
+        assert!(scanner.needs_feed(chunk2));
+        scanner.feed(chunk2, &mut osc133, &mut progress, &mut osc7, None, now);
+
+        // Mid-OSC payload still needs feed until BEL/ST terminates it.
+        let chunk3 = b"42\x07";
+        assert!(scanner.needs_feed(chunk3));
+        scanner.feed(chunk3, &mut osc133, &mut progress, &mut osc7, None, now);
+        assert_eq!(osc133.last_exit_code, Some(42));
+
+        // Back in Ground state: pure CSI chunk is skipped again.
+        assert!(!scanner.needs_feed(b"\x1b[32mdone\x1b[0m"));
+
+        // False-positive split trailing `\x1b` followed by CSI returns cleanly to Ground.
+        assert!(scanner.needs_feed(b"x\x1b"));
+        scanner.feed(b"x\x1b", &mut osc133, &mut progress, &mut osc7, None, now);
+        assert!(scanner.needs_feed(b"[0m"));
+        scanner.feed(b"[0m", &mut osc133, &mut progress, &mut osc7, None, now);
+        assert!(!scanner.needs_feed(b"\x1b[0m"));
     }
 }

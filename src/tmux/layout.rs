@@ -198,11 +198,7 @@ mod tests {
                 },
                 TmuxEvent::Output {
                     tmux_pane_id: 0,
-                    data: b"hello\r\n".to_vec(),
-                },
-                TmuxEvent::Output {
-                    tmux_pane_id: 0,
-                    data: b"world\n".to_vec(),
+                    data: b"hello\r\nworld\n".to_vec(),
                 },
                 TmuxEvent::WindowRenamed {
                     window_id: 0,

@@ -8,7 +8,7 @@ use gpui::{App, ClipboardItem, Context, Pixels, Point, SharedString, Window, fon
 use crate::pane::{PaneId, PaneNode, SplitAxis, SplitId};
 use crate::pty::{PaneActivity, ProgressStatus, PtySession};
 
-use super::{EddaApp, LIVE_FILTER_MAX_LINES, TITLEBAR_HEIGHT, TmuxPendingCmd};
+use super::{EddaApp, TITLEBAR_HEIGHT, TmuxPendingCmd};
 
 pub(super) const PT_TO_PX: f32 = 96.0 / 72.0;
 
@@ -138,9 +138,12 @@ impl EddaApp {
             }
         }
 
-        // Foreground process title update: immediate on working transitions, otherwise <= 1/1.5s
-        // on output activity (0 idle CPU cost).
-        if (published || working_changed) && self.tabs.iter().any(|tb| tb.custom_title.is_none()) {
+        // Foreground process title update: offloaded to background executor so OS process scans
+        // (`sysinfo` / `/proc`) never stall the GPUI main thread.
+        if (published || working_changed)
+            && !self.proc_scan_in_flight
+            && self.tabs.iter().any(|tb| tb.custom_title.is_none())
+        {
             static LAST_SCAN: std::sync::Mutex<Option<std::time::Instant>> =
                 std::sync::Mutex::new(None);
             let now = std::time::Instant::now();
@@ -153,40 +156,99 @@ impl EddaApp {
                 due
             });
             if should_scan {
-                #[cfg(target_os = "linux")]
-                let updates: Vec<Option<String>> = self
+                let targets: Vec<(usize, PaneId, Option<u32>)> = self
                     .tabs
                     .iter()
-                    .map(|tab| {
-                        tab.custom_title.is_none().then(|| {
-                            let pid = self.panes.get(&tab.focused_pane)?.shell_pid()?;
-                            let (comm, cmdline) = crate::pty::linux_foreground_child(pid)?;
-                            Some(
-                                crate::app::agent_tools::looks_like_agent_label(&cmdline)
-                                    .map(str::to_owned)
-                                    .unwrap_or(comm),
-                            )
-                        }).flatten()
+                    .enumerate()
+                    .filter(|(_, tab)| tab.custom_title.is_none())
+                    .map(|(idx, tab)| {
+                        let pid = self
+                            .panes
+                            .get(&tab.focused_pane)
+                            .and_then(|s| s.shell_pid());
+                        (idx, tab.focused_pane, pid)
                     })
                     .collect();
-                #[cfg(not(target_os = "linux"))]
-                let updates: Vec<Option<String>> = {
-                    let tree = crate::platform::ProcessTreeSnapshot::capture();
-                    self.tabs
-                        .iter()
-                        .map(|tab| {
-                            tab.custom_title.is_none().then(|| {
-                                self.detect_pane_process(tab.focused_pane, None, &tree)
-                                    .map(|(name, _)| name)
-                            }).flatten()
-                        })
-                        .collect()
-                };
-                for (tab, next) in self.tabs.iter_mut().zip(updates) {
-                    if tab.active_process != next {
-                        tab.active_process = next;
-                        published = true;
-                    }
+                if !targets.is_empty() {
+                    self.proc_scan_in_flight = true;
+                    cx.spawn(async move |this, cx| {
+                        let results = cx
+                            .background_executor()
+                            .spawn(async move {
+                                #[cfg(target_os = "linux")]
+                                {
+                                    targets
+                                        .into_iter()
+                                        .map(|(idx, pane_id, pid_opt)| {
+                                            let next = pid_opt.and_then(|pid| {
+                                                let (comm, cmdline) =
+                                                    crate::pty::linux_foreground_child(pid)?;
+                                                Some(
+                                                    crate::app::agent_tools::looks_like_agent_label(
+                                                        &cmdline,
+                                                    )
+                                                    .map(str::to_owned)
+                                                    .unwrap_or(comm),
+                                                )
+                                            });
+                                            (idx, pane_id, next)
+                                        })
+                                        .collect::<Vec<_>>()
+                                }
+                                #[cfg(not(target_os = "linux"))]
+                                {
+                                    let _ = targets;
+                                    crate::platform::ProcessTreeSnapshot::capture()
+                                }
+                            })
+                            .await;
+                        let _ = this.update(cx, |app, cx| {
+                            app.proc_scan_in_flight = false;
+                            let mut changed = false;
+                            #[cfg(target_os = "linux")]
+                            for (idx, pane_id, next) in results {
+                                if let Some(tab) = app.tabs.get_mut(idx)
+                                    && tab.custom_title.is_none()
+                                    && tab.focused_pane == pane_id
+                                    && tab.active_process != next
+                                {
+                                    tab.active_process = next;
+                                    changed = true;
+                                }
+                            }
+                            #[cfg(not(target_os = "linux"))]
+                            {
+                                let tree = results;
+                                let updates: Vec<Option<String>> = app
+                                    .tabs
+                                    .iter()
+                                    .map(|tab| {
+                                        tab.custom_title
+                                            .is_none()
+                                            .then(|| {
+                                                app.detect_pane_process(
+                                                    tab.focused_pane,
+                                                    None,
+                                                    &tree,
+                                                )
+                                                .map(|(name, _)| name)
+                                            })
+                                            .flatten()
+                                    })
+                                    .collect();
+                                for (tab, next) in app.tabs.iter_mut().zip(updates) {
+                                    if tab.active_process != next {
+                                        tab.active_process = next;
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            if changed {
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
                 }
             }
         }
@@ -244,23 +306,33 @@ impl EddaApp {
         }
 
         if filter_pane_updated
-            && let Some(filter) = self.live_filter.as_mut()
+            && let Some(filter) = self.live_filter.as_ref()
             && !filter.regex_error
-            && let Some(session) = self.panes.get(&filter.pane_id)
+            && !filter.input.text.trim().is_empty()
         {
-            let (lines, total) = session.filter_lines(
-                &filter.input.text,
-                filter.compiled_regex.as_ref(),
-                LIVE_FILTER_MAX_LINES,
-            );
-            filter.matched_lines = lines;
-            filter.total_lines = total;
-            let viewport_rows = self
-                .snapshots
-                .get(&filter.pane_id)
-                .map_or(40, |s| s.lines.len().max(1));
-            let max_offset = filter.matched_lines.len().saturating_sub(viewport_rows);
-            filter.scroll_offset = filter.scroll_offset.min(max_offset);
+            let now = std::time::Instant::now();
+            let elapsed_ms = self
+                .last_live_filter_at
+                .map_or(u128::MAX, |prev| now.duration_since(prev).as_millis());
+            if elapsed_ms >= 80 {
+                self.live_filter_trailing_task = None;
+                self.run_live_filter_async(false, cx);
+            } else if self.live_filter_trailing_task.is_none() {
+                let remaining = std::time::Duration::from_millis((80 - elapsed_ms) as u64);
+                self.live_filter_trailing_task = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(remaining).await;
+                    let _ = this.update(cx, |app, cx| {
+                        app.live_filter_trailing_task = None;
+                        if app
+                            .live_filter
+                            .as_ref()
+                            .is_some_and(|f| !f.regex_error && !f.input.text.trim().is_empty())
+                        {
+                            app.run_live_filter_async(false, cx);
+                        }
+                    });
+                }));
+            }
         }
 
         if published {
@@ -280,7 +352,10 @@ impl EddaApp {
     }
 
     pub(super) fn publish_pane_status_events(&mut self) {
-        if self.control_server.is_none() {
+        let Some(srv) = &self.control_server else {
+            return;
+        };
+        if srv.subscriber_count() == 0 {
             return;
         }
         let mut updates: Vec<(PaneId, &'static str, String)> = Vec::new();

@@ -319,6 +319,14 @@ impl Theme {
         if fg == TermColor::DefaultFg && bg.is_none() {
             return (self.fg_hsla(), None);
         }
+        // Fast path: precomputed ANSI/256 LUT on default background (avoids repeated WCAG contrast
+        // iterations and RGB->HSLA float math for ~95% of styled terminal spans).
+        if let TermColor::Ansi(idx) = fg
+            && bg.is_none()
+            && let Some(lut) = ansi_default_bg_lut(self.id)
+        {
+            return (lut[usize::from(idx)], None);
+        }
         let fg_rgb = self.resolve_rgb(fg);
         let bg_rgb = bg.map(|c| self.resolve_rgb(c));
         let (against_rgb, min_ratio) = match bg_rgb {
@@ -328,6 +336,30 @@ impl Theme {
         let safe_fg_rgb = ensure_contrast_rgb(fg_rgb, against_rgb, min_ratio);
         (rgb(safe_fg_rgb).into(), bg_rgb.map(|c| rgb(c).into()))
     }
+}
+
+type ThemeAnsiLut = Vec<(&'static str, Box<[Hsla; 256]>)>;
+
+fn ansi_default_bg_lut(theme_id: &str) -> Option<&'static [Hsla; 256]> {
+    static LUTS: OnceLock<ThemeAnsiLut> = OnceLock::new();
+    let table = LUTS.get_or_init(|| {
+        THEMES
+            .iter()
+            .map(|t| {
+                let mut arr = Box::new([Hsla::default(); 256]);
+                for (i, slot) in arr.iter_mut().enumerate() {
+                    let fg_rgb = t.resolve_rgb(TermColor::Ansi(i as u8));
+                    let safe = ensure_contrast_rgb(fg_rgb, t.bg, MIN_CONTRAST_RATIO_DEFAULT_BG);
+                    *slot = rgb(safe).into();
+                }
+                (t.id, arr)
+            })
+            .collect()
+    });
+    table
+        .iter()
+        .find(|(id, _)| *id == theme_id)
+        .map(|(_, arr)| arr.as_ref())
 }
 
 const MIN_CONTRAST_RATIO_EXPLICIT_BG: f32 = 4.5;
@@ -492,5 +524,28 @@ mod tests {
             ratio >= MIN_CONTRAST_RATIO_EXPLICIT_BG,
             "expected >= 4.5 on mid-luminance bg, got {ratio} (fg=#{safe_fg:06x})"
         );
+    }
+
+    #[test]
+    fn ansi_default_bg_lut_matches_uncached_resolution_for_all_themes() {
+        assert_eq!(THEMES.len(), 7);
+        for theme in THEMES {
+            let lut = ansi_default_bg_lut(theme.id).expect("LUT must exist for every theme");
+            for idx in 0..=u8::MAX {
+                let fg_rgb = theme.resolve_rgb(TermColor::Ansi(idx));
+                let safe = ensure_contrast_rgb(fg_rgb, theme.bg, MIN_CONTRAST_RATIO_DEFAULT_BG);
+                let expected: Hsla = rgb(safe).into();
+                assert_eq!(
+                    lut[usize::from(idx)],
+                    expected,
+                    "LUT mismatch for theme={} ansi={idx}",
+                    theme.id
+                );
+                let (resolved_fg, resolved_bg) =
+                    theme.resolve_span_colors(TermColor::Ansi(idx), None);
+                assert_eq!(resolved_fg, expected);
+                assert!(resolved_bg.is_none());
+            }
+        }
     }
 }

@@ -216,70 +216,161 @@ impl EddaApp {
             .as_ref()
             .is_some_and(|mc| mc.filter_focused);
 
+        let is_detached_view = self
+            .mission_control
+            .as_ref()
+            .is_some_and(|mc| mc.status_filter == StatusFilter::Detached);
+        if is_detached_view
+            && !event.keystroke.modifiers.alt
+            && !event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.platform
+        {
+            let filter_q = self
+                .mission_control
+                .as_ref()
+                .map(|mc| mc.filter.text.as_str())
+                .unwrap_or("");
+            let det_ids: Vec<u64> = crate::ui::mission_control::filter_detached_sessions(
+                &self.detached_sessions,
+                filter_q,
+            )
+            .into_iter()
+            .map(|d| d.daemon_pane_id)
+            .collect();
+            let det_len = det_ids.len();
+            match key {
+                "up" => {
+                    if det_len > 0
+                        && let Some(mc) = self.mission_control.as_mut()
+                    {
+                        mc.selected = mc.selected.min(det_len - 1).saturating_sub(1);
+                        cx.notify();
+                    }
+                    return true;
+                }
+                "left" if !filter_focused => {
+                    if det_len > 0
+                        && let Some(mc) = self.mission_control.as_mut()
+                    {
+                        mc.selected = mc.selected.min(det_len - 1).saturating_sub(1);
+                        cx.notify();
+                    }
+                    return true;
+                }
+                "down" | "tab" => {
+                    if det_len > 0
+                        && let Some(mc) = self.mission_control.as_mut()
+                    {
+                        if key == "tab" && event.keystroke.modifiers.shift {
+                            mc.selected = mc.selected.min(det_len - 1).saturating_sub(1);
+                        } else {
+                            mc.selected = (mc.selected + 1).min(det_len - 1);
+                        }
+                        cx.notify();
+                    }
+                    return true;
+                }
+                "right" if !filter_focused => {
+                    if det_len > 0
+                        && let Some(mc) = self.mission_control.as_mut()
+                    {
+                        mc.selected = (mc.selected + 1).min(det_len - 1);
+                        cx.notify();
+                    }
+                    return true;
+                }
+                "enter" => {
+                    if det_len > 0 {
+                        let sel = self
+                            .mission_control
+                            .as_ref()
+                            .map_or(0, |mc| mc.selected.min(det_len - 1));
+                        let daemon_id = det_ids[sel];
+                        self.reattach_detached_session(daemon_id, window, cx);
+                    }
+                    return true;
+                }
+                "backspace" | "delete" if !filter_focused => {
+                    if det_len > 0 {
+                        let sel = self
+                            .mission_control
+                            .as_ref()
+                            .map_or(0, |mc| mc.selected.min(det_len - 1));
+                        let daemon_id = det_ids[sel];
+                        self.kill_detached_session(daemon_id, cx);
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
         let density = self
             .mission_control
             .as_ref()
             .map_or(Default::default(), |mc| mc.density);
         let cols = adaptive_grid_cols(total, density) as isize;
-        match key {
-            "left" if !filter_focused => {
-                if let Some(mc) = self.mission_control.as_mut()
-                    && mc.move_selection(-1, total)
-                {
-                    cx.notify();
+        if !is_detached_view {
+            match key {
+                "left" if !filter_focused => {
+                    if let Some(mc) = self.mission_control.as_mut()
+                        && mc.move_selection(-1, total)
+                    {
+                        cx.notify();
+                    }
+                    return true;
                 }
-                return true;
-            }
-            "right" if !filter_focused => {
-                if let Some(mc) = self.mission_control.as_mut()
-                    && mc.move_selection(1, total)
-                {
-                    cx.notify();
+                "right" if !filter_focused => {
+                    if let Some(mc) = self.mission_control.as_mut()
+                        && mc.move_selection(1, total)
+                    {
+                        cx.notify();
+                    }
+                    return true;
                 }
-                return true;
-            }
-            "tab" => {
-                let delta = if event.keystroke.modifiers.shift { -1 } else { 1 };
-                if let Some(mc) = self.mission_control.as_mut()
-                    && mc.move_selection(delta, total)
-                {
-                    cx.notify();
+                "tab" => {
+                    let delta = if event.keystroke.modifiers.shift { -1 } else { 1 };
+                    if let Some(mc) = self.mission_control.as_mut()
+                        && mc.move_selection(delta, total)
+                    {
+                        cx.notify();
+                    }
+                    return true;
                 }
-                return true;
-            }
-            "up" => {
-                if let Some(mc) = self.mission_control.as_mut()
-                    && mc.move_selection(-cols, total)
-                {
-                    cx.notify();
+                "up" => {
+                    if let Some(mc) = self.mission_control.as_mut()
+                        && mc.move_selection(-cols, total)
+                    {
+                        cx.notify();
+                    }
+                    return true;
                 }
-                return true;
-            }
-            "down" => {
-                if let Some(mc) = self.mission_control.as_mut()
-                    && mc.move_selection(cols, total)
-                {
-                    cx.notify();
+                "down" => {
+                    if let Some(mc) = self.mission_control.as_mut()
+                        && mc.move_selection(cols, total)
+                    {
+                        cx.notify();
+                    }
+                    return true;
                 }
-                return true;
-            }
-            "enter" => {
-                let sel = self
-                    .mission_control
-                    .as_ref()
-                    .map_or(0, |mc| mc.selected);
-                if let Some(card) = cards.get(sel) {
-                    let tab_idx = card.tab_idx;
-                    let pane_id = card.pane_id;
-                    self.mission_control = None;
-                    self.focus_tab_and_pane(tab_idx, pane_id, window, cx);
+                "enter" => {
+                    let sel = self
+                        .mission_control
+                        .as_ref()
+                        .map_or(0, |mc| mc.selected);
+                    if let Some(card) = cards.get(sel) {
+                        let tab_idx = card.tab_idx;
+                        let pane_id = card.pane_id;
+                        self.mission_control = None;
+                        self.focus_tab_and_pane(tab_idx, pane_id, window, cx);
+                    }
+                    return true;
                 }
-                return true;
+                _ => {}
             }
-            _ => {}
         }
 
-        // Alt+0..6 quick status filters inside Mission Control (skipped while typing in filter
+        // Alt+0..7 quick status filters inside Mission Control (skipped while typing in filter
         // so macOS Option+1..4 can type '|', '@', '#', '~').
         if !filter_focused
             && event.keystroke.modifiers.alt
@@ -294,17 +385,23 @@ impl EddaApp {
                 "4" => Some(StatusFilter::Done),
                 "5" => Some(StatusFilter::Shared),
                 "6" => Some(StatusFilter::Proposals),
+                "7" => Some(StatusFilter::Detached),
                 _ => None,
             };
             if let Some(sf) = target {
+                let mut need_detached_refresh = false;
                 if let Some(mc) = self.mission_control.as_mut() {
                     if sf == StatusFilter::All {
                         mc.status_filter = StatusFilter::All;
                     } else {
                         mc.status_filter.toggle(sf);
                     }
+                    need_detached_refresh = mc.status_filter == StatusFilter::Detached;
                     mc.reset_view();
                     cx.notify();
+                }
+                if need_detached_refresh {
+                    self.refresh_detached_sessions(cx);
                 }
                 return true;
             }
@@ -332,7 +429,7 @@ impl EddaApp {
                 }
                 return true;
             }
-            if key == "i" {
+            if !is_detached_view && key == "i" {
                 let sel = self.mission_control.as_ref().map_or(0, |mc| mc.selected);
                 if let Some(card) = cards.get(sel)
                     && let Some(mc) = self.mission_control.as_mut()
@@ -342,7 +439,7 @@ impl EddaApp {
                 }
                 return true;
             }
-            if key == "space" {
+            if !is_detached_view && key == "space" {
                 let sel = self.mission_control.as_ref().map_or(0, |mc| mc.selected);
                 if let Some(card) = cards.get(sel)
                     && let Some(mc) = self.mission_control.as_mut()
@@ -352,7 +449,7 @@ impl EddaApp {
                 }
                 return true;
             }
-            if key == "f" {
+            if !is_detached_view && key == "f" {
                 let sel = self.mission_control.as_ref().map_or(0, |mc| mc.selected);
                 let fallback = cards.get(sel).map(|c| c.pane_id);
                 if let Some(mc) = self.mission_control.as_mut() {
@@ -361,7 +458,8 @@ impl EddaApp {
                 }
                 return true;
             }
-            if key.len() == 1
+            if !is_detached_view
+                && key.len() == 1
                 && let Some(d) = key.chars().next().and_then(|c| c.to_digit(10))
                 && d >= 1
                 && let Some(card) = cards.get((d - 1) as usize)
@@ -387,7 +485,8 @@ impl EddaApp {
                     return true;
                 }
                 "r" => {
-                    if let Some(card) = cards.get(sel)
+                    if !is_detached_view
+                        && let Some(card) = cards.get(sel)
                         && let Some(mc) = self.mission_control.as_mut()
                     {
                         mc.broadcast_mode = false;
@@ -398,7 +497,8 @@ impl EddaApp {
                     return true;
                 }
                 "b" => {
-                    if total > 0
+                    if !is_detached_view
+                        && total > 0
                         && let Some(mc) = self.mission_control.as_mut()
                     {
                         mc.broadcast_mode = true;
@@ -435,32 +535,42 @@ impl EddaApp {
                     return true;
                 }
                 "w" => {
-                    if let Some(card) = cards.get(sel) {
+                    if !is_detached_view
+                        && let Some(card) = cards.get(sel)
+                    {
                         self.close_pane(card.pane_id, window, cx);
                     }
                     return true;
                 }
                 "l" => {
-                    if let Some(card) = cards.get(sel) {
+                    if !is_detached_view
+                        && let Some(card) = cards.get(sel)
+                    {
                         self.copy_pane_for_llm(card.pane_id, cx);
                     }
                     return true;
                 }
                 "d" => {
-                    if let Some(card) = cards.get(sel) {
+                    if !is_detached_view
+                        && let Some(card) = cards.get(sel)
+                    {
                         self.toggle_pane_diff_baseline(card.pane_id, cx);
                     }
                     return true;
                 }
                 "m" => {
-                    if let Some(card) = cards.get(sel) {
+                    if !is_detached_view
+                        && let Some(card) = cards.get(sel)
+                    {
                         let next = next_grant_scope(card.grant_scope);
                         self.set_pane_grant(card.pane_id, next, None, cx);
                     }
                     return true;
                 }
                 "y" => {
-                    if let Some(card) = cards.get(sel) {
+                    if !is_detached_view
+                        && let Some(card) = cards.get(sel)
+                    {
                         if card.proposal.is_some() {
                             self.approve_pane_proposal(card.pane_id, cx);
                         } else if let Some(session) = self.panes.get(&card.pane_id) {
@@ -472,7 +582,8 @@ impl EddaApp {
                     return true;
                 }
                 "x" => {
-                    if let Some(card) = cards.get(sel)
+                    if !is_detached_view
+                        && let Some(card) = cards.get(sel)
                         && card.proposal.is_some()
                     {
                         self.reject_pane_proposal(card.pane_id, cx);
@@ -480,7 +591,8 @@ impl EddaApp {
                     return true;
                 }
                 "k" => {
-                    if let Some(card) = cards.get(sel)
+                    if !is_detached_view
+                        && let Some(card) = cards.get(sel)
                         && let Some(session) = self.panes.get(&card.pane_id)
                     {
                         session.write_input(b"\x03");

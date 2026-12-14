@@ -41,6 +41,9 @@ impl EddaApp {
     }
 
     pub fn pane_grant_scope(&self, pane_id: PaneId) -> tieline::CapabilityScope {
+        if !self.has_pane_grants && self.pane_owners.is_empty() {
+            return tieline::CapabilityScope::None;
+        }
         let owner_pid = self.pane_owners.get(&pane_id).map(|(pid, _)| *pid);
         self.pane_grants.scope_for_full(
             &pane_id.0.to_string(),
@@ -124,6 +127,7 @@ impl EddaApp {
                     None => tieline::Grant::permanent(scope),
                 };
                 self.pane_grants.set(key, grant);
+                self.has_pane_grants = true;
                 let msg = match ttl_secs {
                     Some(secs) => format!("{} ({} min)", s.grant_shared_ro, secs / 60),
                     None => s.grant_shared_ro.to_owned(),
@@ -136,6 +140,7 @@ impl EddaApp {
                     None => tieline::Grant::permanent(scope),
                 };
                 self.pane_grants.set(key, grant);
+                self.has_pane_grants = true;
                 self.show_toast(s.grant_shared_rw.to_owned(), cx);
             }
         }

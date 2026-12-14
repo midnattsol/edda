@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 use rio_graphics::{ColorType, GraphicData, atlas_image_key, kitty_image_key};
+use rio_vt::ansi::graphics::UpdateQueues;
 use rio_vt::event::{EventListener, RioEvent, WindowId};
 use smallvec::smallvec;
 
@@ -16,14 +17,21 @@ use super::{SUBSTANTIAL_WORK_MS, TermLine, WORKING_WINDOW_MS};
 
 pub fn detect_needs_input(lines: &[TermLine]) -> Option<&'static str> {
     let mut checked = 0usize;
+    let mut scratch = String::new();
     for line in lines.iter().rev() {
-        let plain = line.plain_text();
-        let trimmed = plain.trim();
-        if trimmed.is_empty() {
+        if !line.spans.iter().any(|s| !s.text.trim().is_empty()) {
+            continue;
+        }
+        scratch.clear();
+        for span in &line.spans {
+            scratch.push_str(&span.text);
+        }
+        scratch.make_ascii_lowercase();
+        let lower = scratch.trim();
+        if lower.is_empty() {
             continue;
         }
         checked += 1;
-        let lower = trimmed.to_ascii_lowercase();
         if lower.contains("password:")
             || lower.contains("passphrase")
             || lower.contains("enter pin")
@@ -60,6 +68,7 @@ pub fn detect_needs_input(lines: &[TermLine]) -> Option<&'static str> {
 pub(super) struct SyncTiming {
     pub(super) first_dirty_at: Option<Instant>,
     pub(super) last_write_at: Option<Instant>,
+    pub(super) last_publish_at: Option<Instant>,
     pub(super) hold_until: Option<Instant>,
     pub(super) bytes_since_publish: usize,
     pub(super) work_started_at: Option<Instant>,
@@ -70,7 +79,9 @@ pub(super) struct SyncTiming {
 }
 
 impl SyncTiming {
-    pub(super) fn record_output(&mut self, now: Instant, bytes: usize) {
+    /// Records incoming PTY bytes and returns `true` when this output starts a new activity burst
+    /// (used to ensure background tabs always wake the UI on new bursts without causing a wakeup storm).
+    pub(super) fn record_output(&mut self, now: Instant, bytes: usize) -> bool {
         self.first_dirty_at.get_or_insert(now);
         self.last_write_at = Some(now);
         self.bytes_since_publish = self.bytes_since_publish.saturating_add(bytes);
@@ -87,6 +98,7 @@ impl SyncTiming {
             self.substantial_work = true;
         }
         self.last_activity_at = Some(now);
+        restart_burst
     }
 
     pub(super) fn last_work_duration_secs(&self) -> u64 {
@@ -102,11 +114,17 @@ impl SyncTiming {
     }
 }
 
+pub(super) type TextureMap = Arc<Mutex<HashMap<u64, (Arc<RenderImage>, bool)>>>;
+
 /// Bridges `rio-vt` protocol events (`PtyWrite`, `UpdateGraphics`, `Bell`, `ClipboardStore`) to Edda.
+/// Heavy graphics pixel conversion and blocking `PtyWrite` I/O are staged during `parser.advance()`
+/// and executed via `flush_deferred()` immediately after releasing the `term` mutex.
 #[derive(Clone)]
 pub(super) struct EddaEventListener {
     pub(super) writer: Arc<Mutex<Box<dyn Write + Send>>>,
-    pub(super) textures: Arc<Mutex<HashMap<u64, Arc<RenderImage>>>>,
+    /// Maps graphic key -> `(image, exposed_to_ui)`. Unexposed replaced images are dropped
+    /// immediately on the reader thread instead of accumulating in `retired_textures`.
+    pub(super) textures: TextureMap,
     pub(super) retired_textures: Arc<Mutex<Vec<Arc<RenderImage>>>>,
     pub(super) has_retired_textures: Arc<AtomicBool>,
     pub(super) dirty: Arc<AtomicBool>,
@@ -114,6 +132,79 @@ pub(super) struct EddaEventListener {
     pub(super) replaying: Arc<AtomicBool>,
     pub(super) osc52_clipboard: Arc<Mutex<Option<String>>>,
     pub(super) wake_tx: async_channel::Sender<()>,
+    pub(super) pending_pty_writes: Arc<Mutex<Vec<String>>>,
+    pub(super) pending_graphics: Arc<Mutex<Vec<UpdateQueues>>>,
+}
+
+impl EddaEventListener {
+    /// Executes staged `PtyWrite` responses and `UpdateGraphics` pixel conversions outside the
+    /// `term` mutex so UI snapshots/resizes are never blocked by RGBA->BGRA swizzling or PTY writes.
+    pub(super) fn flush_deferred(&self) {
+        let writes = self
+            .pending_pty_writes
+            .lock()
+            .map(|mut q| if q.is_empty() { Vec::new() } else { std::mem::take(&mut *q) })
+            .unwrap_or_default();
+        if !writes.is_empty()
+            && let Ok(mut w) = self.writer.lock()
+        {
+            for text in writes {
+                let _ = w.write_all(text.as_bytes());
+            }
+            let _ = w.flush();
+        }
+
+        let graphics = self
+            .pending_graphics
+            .lock()
+            .map(|mut q| if q.is_empty() { Vec::new() } else { std::mem::take(&mut *q) })
+            .unwrap_or_default();
+        if graphics.is_empty() {
+            return;
+        }
+        let mut any_applied = false;
+        for queues in graphics {
+            let mut updates =
+                Vec::with_capacity(queues.pending_images.len() + queues.pending.len());
+            for (image_id, data) in &queues.pending_images {
+                if let Some(img) = graphic_to_render_image(data) {
+                    updates.push((kitty_image_key(*image_id), img));
+                }
+            }
+            for data in &queues.pending {
+                if let Some(img) = graphic_to_render_image(data) {
+                    updates.push((atlas_image_key(data.id.0), img));
+                }
+            }
+            let mut retired = Vec::new();
+            if let Ok(mut map) = self.textures.lock() {
+                for key in &queues.remove_queue {
+                    if let Some((old, exposed)) = map.remove(key)
+                        && exposed
+                    {
+                        retired.push(old);
+                    }
+                }
+                for (key, img) in updates {
+                    if let Some((old, exposed)) = map.insert(key, (img, false))
+                        && exposed
+                    {
+                        retired.push(old);
+                    }
+                }
+            }
+            if !retired.is_empty() {
+                if let Ok(mut slot) = self.retired_textures.lock() {
+                    slot.extend(retired);
+                }
+                self.has_retired_textures.store(true, Ordering::Release);
+            }
+            any_applied = true;
+        }
+        if any_applied && !self.dirty.swap(true, Ordering::AcqRel) {
+            let _ = self.wake_tx.try_send(());
+        }
+    }
 }
 
 impl EventListener for EddaEventListener {
@@ -123,9 +214,8 @@ impl EventListener for EddaEventListener {
                 if self.replaying.load(Ordering::Acquire) {
                     return;
                 }
-                if let Ok(mut w) = self.writer.lock() {
-                    let _ = w.write_all(text.as_bytes());
-                    let _ = w.flush();
+                if let Ok(mut q) = self.pending_pty_writes.lock() {
+                    q.push(text);
                 }
             }
             RioEvent::Bell(_) => {
@@ -148,40 +238,9 @@ impl EventListener for EddaEventListener {
                 }
             }
             RioEvent::UpdateGraphics { queues, .. } => {
-                // Convert pixel buffers before locking `textures` so we don't block UI snapshots.
-                let mut updates =
-                    Vec::with_capacity(queues.pending_images.len() + queues.pending.len());
-                for (image_id, data) in &queues.pending_images {
-                    if let Some(img) = graphic_to_render_image(data) {
-                        updates.push((kitty_image_key(*image_id), img));
-                    }
+                if let Ok(mut q) = self.pending_graphics.lock() {
+                    q.push(queues);
                 }
-                for data in &queues.pending {
-                    if let Some(img) = graphic_to_render_image(data) {
-                        updates.push((atlas_image_key(data.id.0), img));
-                    }
-                }
-                let mut retired = Vec::new();
-                if let Ok(mut map) = self.textures.lock() {
-                    for key in &queues.remove_queue {
-                        if let Some(old) = map.remove(key) {
-                            retired.push(old);
-                        }
-                    }
-                    for (key, img) in updates {
-                        if let Some(old) = map.insert(key, img) {
-                            retired.push(old);
-                        }
-                    }
-                }
-                if !retired.is_empty() {
-                    if let Ok(mut slot) = self.retired_textures.lock() {
-                        slot.extend(retired);
-                    }
-                    self.has_retired_textures.store(true, Ordering::Release);
-                }
-                self.dirty.store(true, Ordering::Release);
-                let _ = self.wake_tx.try_send(());
             }
             _ => {}
         }

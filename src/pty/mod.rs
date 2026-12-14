@@ -177,6 +177,7 @@ pub struct TermSnapshot {
     pub viewport_top_abs: i64,
     pub exited: bool,
     pub progress: Option<ProgressStatus>,
+    pub last_exit_code: Option<i32>,
     #[allow(dead_code)]
     pub osc7: Option<Osc7Location>,
     pub lines: Vec<TermLine>,

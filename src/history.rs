@@ -20,9 +20,27 @@ pub struct HistoryEntry {
     pub timestamp: Option<u64>,
 }
 
+#[cfg(test)]
+impl HistoryEntry {
+    pub(crate) fn from_command(command: impl Into<String>, timestamp: Option<u64>) -> Self {
+        let command = command.into();
+        let lower = if command.is_ascii() {
+            command.to_ascii_lowercase()
+        } else {
+            command.chars().map(fold_char_lower).collect()
+        };
+        Self {
+            command,
+            lower,
+            timestamp,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct HistoryMatch {
     pub entry_idx: usize,
+    #[allow(dead_code)]
     pub score: i32,
     /// Sorted, deduplicated character indices in `HistoryEntry::command` that matched.
     pub matched_chars: Vec<usize>,
@@ -293,7 +311,7 @@ pub fn filter_history(entries: &[HistoryEntry], query: &str) -> Vec<HistoryMatch
 
     let mut h_chars: Vec<char> = Vec::new();
     let mut pos_scratch: Vec<usize> = Vec::new();
-    let mut matches = Vec::new();
+    let mut scored: Vec<(i32, usize)> = Vec::new();
 
     for (entry_idx, entry) in entries.iter().enumerate() {
         pos_scratch.clear();
@@ -309,20 +327,45 @@ pub fn filter_history(entries: &[HistoryEntry], query: &str) -> Vec<HistoryMatch
         };
 
         if let Some(score) = score {
-            if token_strs.len() > 1 {
-                pos_scratch.sort_unstable();
-                pos_scratch.dedup();
-            }
-            matches.push(HistoryMatch {
-                entry_idx,
-                score,
-                matched_chars: pos_scratch.clone(),
-            });
+            scored.push((score, entry_idx));
         }
     }
 
     // Higher score first; tie-break by recency (lower entry_idx is newer).
-    matches.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.entry_idx.cmp(&b.entry_idx)));
+    scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    // Only compute highlight character positions for the top 100 entries (UI shows 12 at a time),
+    // eliminating up to 20,000 Vec<usize> heap allocations per keystroke.
+    const HIGHLIGHT_TOP_N: usize = 100;
+    let mut matches = Vec::with_capacity(scored.len());
+    for (rank, (score, entry_idx)) in scored.into_iter().enumerate() {
+        let matched_chars = if rank < HIGHLIGHT_TOP_N {
+            let entry = &entries[entry_idx];
+            pos_scratch.clear();
+            if query_is_ascii && entry.lower.is_ascii() {
+                let _ = match_all_tokens_ascii(&token_strs, &entry.lower, &mut pos_scratch);
+            } else {
+                let tc = token_chars.get_or_insert_with(|| {
+                    token_strs.iter().map(|t| t.chars().collect()).collect()
+                });
+                h_chars.clear();
+                h_chars.extend(entry.lower.chars());
+                let _ = match_all_tokens_chars(tc, &h_chars, &mut pos_scratch);
+            }
+            if token_strs.len() > 1 {
+                pos_scratch.sort_unstable();
+                pos_scratch.dedup();
+            }
+            pos_scratch.clone()
+        } else {
+            Vec::new()
+        };
+        matches.push(HistoryMatch {
+            entry_idx,
+            score,
+            matched_chars,
+        });
+    }
     matches
 }
 

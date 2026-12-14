@@ -9,8 +9,8 @@ use gpui::{
 };
 
 use crate::app::EddaApp;
-use crate::history::{HistoryEntry, HistoryMatch, filter_history, load_shell_history};
-use crate::i18n::strings;
+use crate::history::{HistoryEntry, HistoryMatch, filter_history};
+use crate::i18n::{Language, strings};
 use crate::theme::Theme;
 use crate::ui::ds::{backdrop, modal_backdrop, modal_shell, radius, shadow, space, text};
 use crate::ui::scroll_delta_steps;
@@ -24,18 +24,25 @@ pub struct HistoryOverlayState {
     pub selected: usize,
     pub entries: Vec<HistoryEntry>,
     pub matches: Vec<HistoryMatch>,
+    pub loading: bool,
 }
 
 impl HistoryOverlayState {
-    pub fn open() -> Self {
-        let entries = load_shell_history();
-        let matches = filter_history(&entries, "");
+    pub fn loading() -> Self {
         Self {
             input: TextInput::default(),
             selected: 0,
-            entries,
-            matches,
+            entries: Vec::new(),
+            matches: Vec::new(),
+            loading: true,
         }
+    }
+
+    pub fn set_entries(&mut self, entries: Vec<HistoryEntry>) {
+        self.loading = false;
+        self.entries = entries;
+        self.matches = filter_history(&self.entries, &self.input.text);
+        self.selected = 0;
     }
 
     pub fn refilter(&mut self) {
@@ -245,6 +252,16 @@ pub fn render(
     }
 
     if matched_count == 0 {
+        let empty_msg = if state.loading {
+            match app.language() {
+                Language::En => "Loading shell history…",
+                Language::Es => "Cargando historial…",
+            }
+        } else if total_entries == 0 {
+            s.hist_none_found
+        } else {
+            s.hist_no_matches
+        };
         list = list.child(
             div()
                 .h(px(40.0))
@@ -253,11 +270,7 @@ pub fn render(
                 .items_center()
                 .text_size(px(12.5))
                 .text_color(t.muted_hsla())
-                .child(if total_entries == 0 {
-                    s.hist_none_found
-                } else {
-                    s.hist_no_matches
-                }),
+                .child(empty_msg),
         );
     }
 
@@ -349,4 +362,27 @@ pub fn render(
             }),
         )
         .child(modal)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loading_state_starts_loading_and_set_entries_clears_loading_and_populates_matches() {
+        let mut st = HistoryOverlayState::loading();
+        assert!(st.loading);
+        assert!(st.entries.is_empty());
+        assert!(st.matches.is_empty());
+
+        let entries = vec![
+            HistoryEntry::from_command("cargo test --workspace", Some(1_700_000_000)),
+            HistoryEntry::from_command("git status", None),
+        ];
+        st.set_entries(entries);
+        assert!(!st.loading);
+        assert_eq!(st.entries.len(), 2);
+        assert_eq!(st.matches.len(), 2);
+        assert_eq!(st.selected_command(), Some("cargo test --workspace"));
+    }
 }

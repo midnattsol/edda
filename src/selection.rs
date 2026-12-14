@@ -153,6 +153,7 @@ mod tests {
             viewport_top_abs: 0,
             exited: false,
             progress: None,
+            last_exit_code: None,
             osc7: None,
             lines: rows
                 .iter()

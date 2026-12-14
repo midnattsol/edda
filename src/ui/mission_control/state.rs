@@ -22,6 +22,7 @@ pub enum StatusFilter {
     Done,
     Shared,
     Proposals,
+    Detached,
 }
 
 impl StatusFilter {
@@ -147,12 +148,6 @@ pub struct MissionControlState {
 }
 
 impl MissionControlState {
-    pub fn with_telemetry(app: &EddaApp) -> Self {
-        Self {
-            pane_telemetry: app.capture_pane_telemetry(),
-            ..Self::default()
-        }
-    }
     pub fn is_pinned(&self, pane_id: PaneId) -> bool {
         self.pinned_panes.contains(&pane_id)
     }
@@ -355,6 +350,64 @@ fn card_matches_status(card: &MissionCard, filter: StatusFilter) -> bool {
         StatusFilter::Done => matches!(card.status, PaneLiveStatus::Done),
         StatusFilter::Shared => card.grant_scope != tieline::CapabilityScope::None,
         StatusFilter::Proposals => card.proposal.is_some(),
+        StatusFilter::Detached => false,
+    }
+}
+
+pub(super) fn format_detached_age(secs: u64, en: bool) -> String {
+    if secs < 60 {
+        if en { format!("{secs}s ago") } else { format!("hace {secs}s") }
+    } else if secs < 3600 {
+        let m = secs / 60;
+        if en { format!("{m}m ago") } else { format!("hace {m}m") }
+    } else if secs < 86_400 {
+        let h = secs / 3600;
+        if en { format!("{h}h ago") } else { format!("hace {h}h") }
+    } else {
+        let d = secs / 86_400;
+        if en { format!("{d}d ago") } else { format!("hace {d}d") }
+    }
+}
+
+/// Sorts detached daemon sessions deterministically: most recently detached first,
+/// breaking ties by `daemon_pane_id`.
+pub fn sort_detached_sessions(sessions: &mut [crate::app::DetachedSessionInfo]) {
+    sessions.sort_by_key(|d| (d.detached_secs, d.daemon_pane_id));
+}
+
+/// Filters detached daemon sessions against the Mission Control search query (shared by render and input).
+pub fn filter_detached_sessions<'a>(
+    sessions: &'a [crate::app::DetachedSessionInfo],
+    query: &str,
+) -> Vec<&'a crate::app::DetachedSessionInfo> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return sessions.iter().collect();
+    }
+    sessions
+        .iter()
+        .filter(|det| {
+            det.process_name
+                .as_deref()
+                .is_some_and(|p| p.to_ascii_lowercase().contains(&q))
+                || det
+                    .cwd
+                    .as_deref()
+                    .is_some_and(|c| c.to_ascii_lowercase().contains(&q))
+        })
+        .collect()
+}
+
+fn preview_max_lines(app: &EddaApp, state: &MissionControlState) -> usize {
+    let active_pins = state
+        .pinned_panes
+        .iter()
+        .filter(|pid| app.panes.contains_key(pid))
+        .count();
+    if state.focus_mode && (1..=3).contains(&active_pins) {
+        PREVIEW_LINES_FOCUS
+    } else {
+        state.density.preview_lines()
     }
 }
 
@@ -373,11 +426,7 @@ pub fn collect_mission_cards_with_counts(
         .filter(|pid| app.panes.contains_key(pid))
         .count();
     let effective_focus = state.focus_mode && active_pins > 0;
-    let max_lines = if effective_focus && active_pins <= 3 {
-        PREVIEW_LINES_FOCUS
-    } else {
-        state.density.preview_lines()
-    };
+    let max_lines = preview_max_lines(app, state);
     let mut base_cards = Vec::new();
     let mut counts = MissionCounts::default();
 
@@ -430,12 +479,7 @@ pub fn collect_mission_cards_with_counts(
             let owner_name = app.pane_owner_name(pane_id).map(str::to_owned);
             let proposal = app.pending_proposals.get(&pane_id).cloned();
             let has_diff_baseline = app.pane_diff_baselines.contains_key(&pane_id);
-            let (preview, cursor) = extract_preview_lines_with_cursor(
-                snap.map(|s| s.lines.as_slice()).unwrap_or(&[]),
-                snap.filter(|s| s.cursor_visible)
-                    .map(|s| (s.cursor_row, s.cursor_col)),
-                max_lines,
-            );
+            let (preview, cursor) = (Vec::new(), None);
 
             let (process_badge, memory_bytes) = state
                 .pane_telemetry
@@ -454,9 +498,27 @@ pub fn collect_mission_cards_with_counts(
                 let cwd_match = cwd
                     .as_deref()
                     .is_some_and(|c| c.to_ascii_lowercase().contains(&q));
-                let preview_match = preview
-                    .iter()
-                    .any(|l| l.plain_text().to_ascii_lowercase().contains(&q));
+                let preview_match = snap.is_some_and(|s| {
+                    let last_non_empty = s
+                        .lines
+                        .iter()
+                        .rposition(|l| l.spans.iter().any(|sp| !sp.text.trim().is_empty()));
+                    let cursor_row = s
+                        .cursor_visible
+                        .then_some(s.cursor_row)
+                        .filter(|&r| r < s.lines.len());
+                    let end_idx = match (last_non_empty, cursor_row) {
+                        (Some(a), Some(b)) => a.max(b),
+                        (Some(a), None) => a,
+                        (None, Some(b)) => b,
+                        (None, None) => return false,
+                    };
+                    let end = end_idx + 1;
+                    let start = end.saturating_sub(max_lines);
+                    s.lines[start..end]
+                        .iter()
+                        .any(|l| l.plain_text().to_ascii_lowercase().contains(&q))
+                });
                 if !title_match && !proc_match && !group_match && !cwd_match && !preview_match {
                     continue;
                 }
@@ -519,14 +581,36 @@ pub fn collect_mission_cards_with_counts(
     (cards, counts)
 }
 
+/// Lazily populates preview lines & relative cursor only for the currently visible Mission Control cards.
+pub(super) fn populate_card_previews(
+    cards: &mut [MissionCard],
+    app: &EddaApp,
+    state: &MissionControlState,
+) {
+    let max_lines = preview_max_lines(app, state);
+    for card in cards {
+        let snap = app.snapshots.get(&card.pane_id).map(|s| s.as_ref());
+        let (preview, cursor) = extract_preview_lines_with_cursor(
+            snap.map(|s| s.lines.as_slice()).unwrap_or(&[]),
+            snap.filter(|s| s.cursor_visible)
+                .map(|s| (s.cursor_row, s.cursor_col)),
+            max_lines,
+        );
+        card.preview = preview;
+        card.cursor = cursor;
+    }
+}
+
 pub(super) fn extract_preview_lines_with_cursor(
     lines: &[TermLine],
     cursor: Option<(usize, usize)>,
     max_lines: usize,
 ) -> (Vec<TermLine>, Option<(usize, usize)>) {
-    let last_non_empty = lines
-        .iter()
-        .rposition(|l| !l.spans.is_empty() && !l.plain_text().trim().is_empty());
+    let last_non_empty = lines.iter().rposition(|l| {
+        l.spans
+            .iter()
+            .any(|s| !s.text.trim().is_empty())
+    });
     let cursor_row = cursor.map(|(r, _)| r).filter(|&r| r < lines.len());
     let end_idx = match (last_non_empty, cursor_row) {
         (Some(a), Some(b)) => a.max(b),

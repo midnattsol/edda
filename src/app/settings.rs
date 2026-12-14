@@ -70,11 +70,48 @@ impl EddaApp {
         clamp_window_opacity(self.config.window.opacity)
     }
 
+    pub(crate) fn flush_pending_config_save(&mut self) {
+        self.config_save_task = None;
+        self.config_save_gen = self.config_save_gen.wrapping_add(1);
+        if self.config_dirty {
+            self.config.save();
+            self.config_dirty = false;
+        }
+    }
+
+    pub(crate) fn discard_pending_config_save(&mut self) {
+        self.config_save_task = None;
+        self.config_save_gen = self.config_save_gen.wrapping_add(1);
+        self.config_dirty = false;
+    }
+
+    pub(crate) fn save_config_debounced(&mut self, cx: &mut Context<Self>) {
+        self.config_dirty = true;
+        self.config_save_gen = self.config_save_gen.wrapping_add(1);
+        let req_gen = self.config_save_gen;
+        let cfg = self.config.clone();
+        self.config_save_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(200))
+                .await;
+            cx.background_executor()
+                .spawn(async move {
+                    cfg.save();
+                })
+                .await;
+            let _ = this.update(cx, |app, _| {
+                if app.config_save_gen == req_gen {
+                    app.config_dirty = false;
+                }
+            });
+        }));
+    }
+
     pub(crate) fn set_language(&mut self, lang: Language, cx: &mut Context<Self>) {
         if self.language != lang {
             self.language = lang;
             self.config.language = lang;
-            self.config.save();
+            self.save_config_debounced(cx);
             cx.notify();
         }
     }
@@ -99,6 +136,9 @@ impl EddaApp {
             self.settings_overlay = None;
         } else {
             self.close_overlays(cx);
+            if self.available_fonts.is_empty() {
+                self.available_fonts = collect_monospace_fonts(&self.config.font.family, cx);
+            }
             self.settings_overlay = Some(SettingsOverlayState::default());
         }
         cx.notify();
@@ -271,19 +311,19 @@ impl EddaApp {
         self.update_cell_width(cx);
         self.bump_layout_version();
         self.sync_pane_sizes(window);
-        self.config.save();
+        self.save_config_debounced(cx);
         cx.notify();
     }
 
     pub fn apply_settings_ligatures(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.config.font.ligatures = enabled;
-        self.config.save();
+        self.save_config_debounced(cx);
         cx.notify();
     }
 
     pub fn apply_settings_close_on_exit(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.config.window.close_on_exit = enabled;
-        self.config.save();
+        self.save_config_debounced(cx);
         cx.notify();
     }
 
@@ -295,7 +335,7 @@ impl EddaApp {
     ) {
         self.adjust_font_size(delta_pt, window, cx);
         self.config.font.size = self.font_size;
-        self.config.save();
+        self.save_config_debounced(cx);
     }
 
     pub fn apply_settings_line_height_delta(
@@ -310,7 +350,7 @@ impl EddaApp {
             self.config.font.line_height.clamp(MIN_LINE_HEIGHT, MAX_LINE_HEIGHT);
         self.bump_layout_version();
         self.sync_pane_sizes(window);
-        self.config.save();
+        self.save_config_debounced(cx);
         cx.notify();
     }
 
@@ -334,7 +374,7 @@ impl EddaApp {
     ) {
         self.config.window.opacity = clamp_window_opacity(opacity);
         window.set_background_appearance(self.window_background_appearance());
-        self.config.save();
+        self.save_config_debounced(cx);
         cx.notify();
     }
 
@@ -346,20 +386,20 @@ impl EddaApp {
     ) {
         self.config.window.blur = enabled;
         window.set_background_appearance(self.window_background_appearance());
-        self.config.save();
+        self.save_config_debounced(cx);
         cx.notify();
     }
 
     pub fn apply_settings_shell(&mut self, shell: Option<String>, cx: &mut Context<Self>) {
         self.config.terminal.shell = shell;
-        self.config.save();
+        self.save_config_debounced(cx);
         cx.notify();
     }
 
     pub fn apply_settings_cursor_blink(&mut self, mode: CursorBlinkConfig, cx: &mut Context<Self>) {
         self.config.terminal.cursor_blink = mode;
         self.reset_cursor_blink(cx);
-        self.config.save();
+        self.save_config_debounced(cx);
         cx.notify();
     }
 
@@ -369,37 +409,38 @@ impl EddaApp {
         for session in self.panes.values() {
             session.set_scrollback_lines(effective);
         }
-        self.config.save();
+        self.save_config_debounced(cx);
         cx.notify();
     }
 
     pub fn apply_settings_shell_integration(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.config.terminal.shell_integration = enabled;
-        self.config.save();
+        self.save_config_debounced(cx);
         cx.notify();
     }
 
     pub fn apply_settings_restore_session(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.config.window.restore_session = enabled;
-        self.config.save();
+        self.save_config_debounced(cx);
         cx.notify();
     }
 
     pub fn apply_settings_persist_sessions(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.config.window.persist_sessions = enabled;
-        self.config.save();
+        self.save_config_debounced(cx);
+        self.refresh_detached_sessions(cx);
         cx.notify();
     }
 
     pub fn apply_settings_confirm_close(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.config.window.confirm_close_running = enabled;
-        self.config.save();
+        self.save_config_debounced(cx);
         cx.notify();
     }
 
     pub fn apply_settings_notify_secs(&mut self, secs: u64, cx: &mut Context<Self>) {
         self.config.terminal.notify_long_command_secs = secs;
-        self.config.save();
+        self.save_config_debounced(cx);
         cx.notify();
     }
 
@@ -410,25 +451,25 @@ impl EddaApp {
         } else if !enabled {
             self.control_server = None;
         }
-        self.config.save();
+        self.save_config_debounced(cx);
         cx.notify();
     }
 
     pub fn apply_settings_allow_read(&mut self, scope: ControlScope, cx: &mut Context<Self>) {
         self.config.control.allow_read = scope;
-        self.config.save();
+        self.save_config_debounced(cx);
         cx.notify();
     }
 
     pub fn apply_settings_allow_send(&mut self, scope: ControlScope, cx: &mut Context<Self>) {
         self.config.control.allow_send = scope;
-        self.config.save();
+        self.save_config_debounced(cx);
         cx.notify();
     }
 
     pub fn apply_settings_allow_spawn(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.config.control.allow_spawn = enabled;
-        self.config.save();
+        self.save_config_debounced(cx);
         cx.notify();
     }
 
@@ -436,6 +477,7 @@ impl EddaApp {
         let Some(path) = EddaConfig::config_path() else {
             return;
         };
+        self.flush_pending_config_save();
         if !path.exists() {
             self.config.save();
         }

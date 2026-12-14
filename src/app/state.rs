@@ -168,22 +168,45 @@ pub(super) struct TmuxGatewayState {
     pub(super) saw_initial_guard: bool,
 }
 
+/// Metadata for a live detached PTY hosted on `edda daemon` that can be reattached on demand.
+#[derive(Debug, Clone)]
+pub struct DetachedSessionInfo {
+    pub daemon_pane_id: u64,
+    #[allow(dead_code)]
+    pub shell_pid: Option<u32>,
+    pub cwd: Option<String>,
+    pub process_name: Option<String>,
+    pub detached_secs: u64,
+    pub memory_bytes: u64,
+}
+
 /// Exact painted layout metrics captured from GPUI's prepaint pass for a terminal pane,
 /// ensuring pixel-accurate mouse-to-cell hit testing even under fractional HiDPI scaling.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct PanePaintedLayout {
     pub origin_x: f32,
+    pub origin_y: f32,
     pub cell_w: Option<f32>,
-    /// `(top_y, bottom_y)` in window logical pixels for each rendered row.
-    pub row_bounds: Vec<(f32, f32)>,
+    pub line_h: f32,
+    pub row_count: usize,
 }
 
 impl PanePaintedLayout {
+    pub fn contains_y(&self, y: f32) -> bool {
+        self.row_count > 0
+            && self.line_h > 0.0
+            && y >= self.origin_y
+            && y < self.origin_y + self.row_count as f32 * self.line_h
+    }
+
     pub fn row_at_y(&self, y: f32) -> Option<usize> {
-        if self.row_bounds.is_empty() {
+        if self.row_count == 0 || self.line_h <= 0.0 {
             return None;
         }
-        let idx = self.row_bounds.partition_point(|&(_, bottom)| bottom <= y);
-        Some(idx.min(self.row_bounds.len() - 1))
+        if y <= self.origin_y {
+            return Some(0);
+        }
+        let idx = ((y - self.origin_y) / self.line_h).floor() as usize;
+        Some(idx.min(self.row_count - 1))
     }
 }

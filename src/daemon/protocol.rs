@@ -153,6 +153,39 @@ pub fn write_resize<W: Write>(
     write_frame(w, TAG_RESIZE, &buf)
 }
 
+pub enum FrameTag {
+    Json,
+    Data,
+    Resize,
+}
+
+/// Reads the next framed message into a caller-owned reusable buffer (avoiding per-frame heap allocs).
+pub fn read_frame_into<R: Read>(r: &mut R, buf: &mut Vec<u8>) -> io::Result<FrameTag> {
+    let mut hdr = [0u8; 5];
+    r.read_exact(&mut hdr)?;
+    let len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+    let tag = hdr[4];
+    if len > MAX_FRAME_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("frame length {len} exceeds limit"),
+        ));
+    }
+    buf.resize(len, 0);
+    if len > 0 {
+        r.read_exact(buf)?;
+    }
+    match tag {
+        TAG_JSON => Ok(FrameTag::Json),
+        TAG_DATA => Ok(FrameTag::Data),
+        TAG_RESIZE if buf.len() == 8 => Ok(FrameTag::Resize),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unknown frame tag {tag}"),
+        )),
+    }
+}
+
 pub fn read_frame<R: Read>(r: &mut R) -> io::Result<Frame> {
     let mut hdr = [0u8; 5];
     r.read_exact(&mut hdr)?;

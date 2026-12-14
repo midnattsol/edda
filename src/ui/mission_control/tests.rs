@@ -162,6 +162,7 @@ use super::state::*;
             viewport_top_abs: 0,
             exited,
             progress,
+            last_exit_code: None,
             osc7: None,
             lines: Vec::new(),
             images: Vec::new(),
@@ -288,4 +289,74 @@ use super::state::*;
         assert_eq!(es.mc_new_btn, "+ Nuevo");
         assert_eq!(en.mc_card_current, "Current");
         assert_eq!(es.mc_card_current, "Actual");
+    }
+
+    fn detached_info(
+        daemon_pane_id: u64,
+        process_name: Option<&str>,
+        cwd: Option<&str>,
+        detached_secs: u64,
+    ) -> crate::app::DetachedSessionInfo {
+        crate::app::DetachedSessionInfo {
+            daemon_pane_id,
+            shell_pid: None,
+            cwd: cwd.map(str::to_owned),
+            process_name: process_name.map(str::to_owned),
+            detached_secs,
+            memory_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn detached_filter_age_toggle_and_deterministic_sort() {
+        // StatusFilter::Detached toggling
+        let mut f = StatusFilter::All;
+        f.toggle(StatusFilter::Detached);
+        assert_eq!(f, StatusFilter::Detached);
+        f.toggle(StatusFilter::Detached);
+        assert_eq!(f, StatusFilter::All);
+        f.toggle(StatusFilter::Failed);
+        f.toggle(StatusFilter::Detached);
+        assert_eq!(f, StatusFilter::Detached);
+
+        // format_detached_age (EN & ES across all buckets)
+        assert_eq!(format_detached_age(0, true), "0s ago");
+        assert_eq!(format_detached_age(45, false), "hace 45s");
+        assert_eq!(format_detached_age(180, true), "3m ago");
+        assert_eq!(format_detached_age(180, false), "hace 3m");
+        assert_eq!(format_detached_age(7200, true), "2h ago");
+        assert_eq!(format_detached_age(7200, false), "hace 2h");
+        assert_eq!(format_detached_age(259_200, true), "3d ago");
+        assert_eq!(format_detached_age(259_200, false), "hace 3d");
+
+        // Deterministic sorting of equal-detached_secs DetachedSessionInfo records
+        let mut sessions = vec![
+            detached_info(30, Some("zsh"), Some("/home/user/edda"), 10),
+            detached_info(99, Some("claude"), Some("/var/log"), 5),
+            detached_info(7, Some("nvim"), Some("/tmp/proj"), 10),
+            detached_info(12, None, None, 5),
+        ];
+        sort_detached_sessions(&mut sessions);
+        let ordered_ids: Vec<u64> = sessions.iter().map(|d| d.daemon_pane_id).collect();
+        assert_eq!(ordered_ids, vec![12, 99, 7, 30]);
+
+        // Reversed input produces the exact same deterministic order
+        let mut reversed = sessions.clone();
+        reversed.reverse();
+        sort_detached_sessions(&mut reversed);
+        assert_eq!(
+            reversed.iter().map(|d| d.daemon_pane_id).collect::<Vec<_>>(),
+            vec![12, 99, 7, 30]
+        );
+
+        // filter_detached_sessions: empty/whitespace, process_name, cwd, case-insensitivity, miss
+        assert_eq!(filter_detached_sessions(&sessions, "").len(), 4);
+        assert_eq!(filter_detached_sessions(&sessions, "   ").len(), 4);
+        let by_proc = filter_detached_sessions(&sessions, "CLAUDE");
+        assert_eq!(by_proc.len(), 1);
+        assert_eq!(by_proc[0].daemon_pane_id, 99);
+        let by_cwd = filter_detached_sessions(&sessions, "EDDA");
+        assert_eq!(by_cwd.len(), 1);
+        assert_eq!(by_cwd[0].daemon_pane_id, 30);
+        assert!(filter_detached_sessions(&sessions, "nonexistent").is_empty());
     }

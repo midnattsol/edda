@@ -154,6 +154,19 @@ pub fn list_daemon_panes() -> Result<Vec<DaemonPaneInfo>, String> {
     }
 }
 
+/// Kills a single PTY hosted on `edda daemon` by its daemon pane ID.
+pub fn kill_daemon_pane(id: u64) -> Result<(), String> {
+    let sock = daemon_socket_path();
+    let mut stream =
+        UnixStream::connect(&sock).map_err(|_| "daemon is not running".to_owned())?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    write_json(&mut stream, &ClientReq::Kill { id })
+        .map_err(|e| format!("send kill failed: {e}"))?;
+    let _ = read_frame(&mut stream);
+    Ok(())
+}
+
 /// Stops the running `edda daemon` and terminates all hosted PTYs cleanly.
 pub fn stop_daemon() -> Result<(), String> {
     let sock = daemon_socket_path();

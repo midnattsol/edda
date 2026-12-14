@@ -250,26 +250,41 @@ pub fn build_editor_command(
     (program, args)
 }
 
-/// Atomically writes `content` to `path` via a sibling `.tmp` file + rename, handling Windows'
-/// existing-destination rename semantics safely.
+/// Atomically writes `content` to `path` via a unique sibling `.tmp.<pid>.<seq>` file + rename,
+/// handling Windows' existing-destination rename semantics safely and cleaning up on error.
 pub fn atomic_write(path: &Path, content: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         std::fs::create_dir_all(parent).map_err(|e| format!("create dir: {e}"))?;
     }
-    let tmp = path.with_extension(
-        path.extension()
-            .and_then(|e| e.to_str())
-            .map_or_else(|| "tmp".to_owned(), |e| format!("{e}.tmp")),
-    );
-    std::fs::write(&tmp, content).map_err(|e| format!("write tmp: {e}"))?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_name = match path.file_name().and_then(|n| n.to_str()) {
+        Some(name) => format!("{name}.tmp.{pid}.{seq}"),
+        None => format!("edda.tmp.{pid}.{seq}"),
+    };
+    let tmp = path.with_file_name(tmp_name);
+    if let Err(err) = std::fs::write(&tmp, content) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("write tmp: {err}"));
+    }
     if let Err(err) = std::fs::rename(&tmp, path) {
         #[cfg(windows)]
         {
             if path.exists() {
                 let _ = std::fs::remove_file(path);
-                return std::fs::rename(&tmp, path).map_err(|e| format!("rename file: {e}"));
+                if let Err(retry_err) = std::fs::rename(&tmp, path) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(format!("rename file: {retry_err}"));
+                }
+                return Ok(());
             }
         }
+        let _ = std::fs::remove_file(&tmp);
         return Err(format!("rename file: {err}"));
     }
     Ok(())
@@ -336,17 +351,51 @@ fn escape_applescript(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-/// Resolves a human-readable process name for a PID (Linux, macOS, Windows via `sysinfo`).
+/// Resolves a human-readable process name for a PID with a short-TTL cache (5s) and O(1) Linux
+/// `/proc/{pid}/comm` fast path so repeated IPC `resolve_peer_name` lookups avoid `sysinfo` churn.
 pub fn process_name(pid: u32) -> Option<String> {
-    let mut sys = sysinfo::System::new();
-    let target = sysinfo::Pid::from_u32(pid);
-    sys.refresh_processes_specifics(
-        sysinfo::ProcessesToUpdate::Some(&[target]),
-        true,
-        sysinfo::ProcessRefreshKind::nothing(),
-    );
-    let name = sys.process(target)?.name().to_string_lossy().trim().to_owned();
-    (!name.is_empty()).then_some(name)
+    type PeerCache = std::collections::HashMap<u32, (std::time::Instant, Option<String>)>;
+    static CACHE: std::sync::Mutex<Option<PeerCache>> = std::sync::Mutex::new(None);
+    let now = std::time::Instant::now();
+    if let Ok(guard) = CACHE.lock()
+        && let Some(map) = guard.as_ref()
+        && let Some((at, cached)) = map.get(&pid)
+        && now.duration_since(*at).as_secs() < 5
+    {
+        return cached.clone();
+    }
+
+    #[cfg(target_os = "linux")]
+    let resolved = std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    #[cfg(not(target_os = "linux"))]
+    let resolved = {
+        let mut sys = sysinfo::System::new();
+        let target = sysinfo::Pid::from_u32(pid);
+        sys.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::Some(&[target]),
+            true,
+            sysinfo::ProcessRefreshKind::nothing(),
+        );
+        sys.process(target)
+            .map(|p| p.name().to_string_lossy().trim().to_owned())
+            .filter(|name| !name.is_empty())
+    };
+
+    if let Ok(mut guard) = CACHE.lock() {
+        let map = guard.get_or_insert_with(std::collections::HashMap::new);
+        if map.len() >= 128 {
+            map.retain(|_, (at, _)| now.duration_since(*at).as_secs() < 5);
+            if map.len() >= 128 {
+                map.clear();
+            }
+        }
+        map.insert(pid, (now, resolved.clone()));
+    }
+    resolved
 }
 
 /// Returns the live current working directory of process `pid` (Linux fast path, macOS/Windows via `sysinfo`).
@@ -401,7 +450,13 @@ pub struct ProcessTreeSnapshot {
 
 impl ProcessTreeSnapshot {
     pub fn capture() -> Self {
-        let mut sys = sysinfo::System::new();
+        // Reuse a persistent `sysinfo::System` so `UpdateKind::OnlyIfNotSet` avoids re-reading
+        // `/proc/<pid>/cmdline` (and macOS/Windows equivalents) for already-known processes.
+        static SYS: std::sync::Mutex<Option<sysinfo::System>> = std::sync::Mutex::new(None);
+        let mut guard = SYS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sys = guard.get_or_insert_with(sysinfo::System::new);
         sys.refresh_processes_specifics(
             sysinfo::ProcessesToUpdate::All,
             true,
@@ -409,10 +464,15 @@ impl ProcessTreeSnapshot {
                 .with_cmd(sysinfo::UpdateKind::OnlyIfNotSet)
                 .with_memory(),
         );
-        let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
-        let mut names: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
-        let mut commands: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
-        let mut memory_bytes: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+        let proc_count = sys.processes().len();
+        let mut children: std::collections::HashMap<u32, Vec<u32>> =
+            std::collections::HashMap::with_capacity(proc_count / 4);
+        let mut names: std::collections::HashMap<u32, String> =
+            std::collections::HashMap::with_capacity(proc_count);
+        let mut commands: std::collections::HashMap<u32, String> =
+            std::collections::HashMap::with_capacity(proc_count);
+        let mut memory_bytes: std::collections::HashMap<u32, u64> =
+            std::collections::HashMap::with_capacity(proc_count);
         for (&pid, proc_) in sys.processes() {
             let pid_u32 = pid.as_u32();
             if let Some(parent) = proc_.parent() {
@@ -593,5 +653,56 @@ mod tests {
         assert!(!is_gui_editor("nvim"));
         assert!(!is_gui_editor("hx"));
         assert!(!is_gui_editor("nano"));
+    }
+
+    #[test]
+    fn concurrent_atomic_write_leaves_valid_content_and_no_temp_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "edda_atomic_write_stress_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        let target = dir.join("config.toml");
+
+        let threads = 8usize;
+        let iters = 30usize;
+        let mut expected = std::collections::HashSet::new();
+        for t in 0..threads {
+            for i in 0..iters {
+                expected.insert(format!("thread={t};iter={i};payload={}", "a".repeat(256)));
+            }
+        }
+
+        std::thread::scope(|s| {
+            for t in 0..threads {
+                let target = &target;
+                s.spawn(move || {
+                    for i in 0..iters {
+                        let body = format!("thread={t};iter={i};payload={}", "a".repeat(256));
+                        atomic_write(target, body.as_bytes()).expect("atomic_write succeeds");
+                    }
+                });
+            }
+        });
+
+        let final_content = std::fs::read_to_string(&target).expect("read final file");
+        assert!(
+            expected.contains(&final_content),
+            "final content must match a complete write, got len={}",
+            final_content.len()
+        );
+
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

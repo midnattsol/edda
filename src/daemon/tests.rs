@@ -2,17 +2,33 @@
 
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use super::protocol::{ClientReq, DaemonResp, Frame, read_frame, write_json};
 use super::server::run_daemon_server;
 
+static TEST_DAEMON_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn wait_for_ok(stream: &mut UnixStream) {
+    loop {
+        match read_frame(stream).expect("expected DaemonResp::Ok frame") {
+            Frame::Json(raw) => match serde_json::from_slice::<DaemonResp>(&raw).unwrap() {
+                DaemonResp::Ok => return,
+                DaemonResp::Exited { .. } => continue,
+                other => panic!("unexpected response while waiting for Ok: {other:?}"),
+            },
+            Frame::Data(_) | Frame::Resize { .. } => {}
+        }
+    }
+}
+
 fn start_test_daemon(tag: &str, ttl: Option<Duration>) -> PathBuf {
+    let seq = TEST_DAEMON_SEQ.fetch_add(1, Ordering::Relaxed);
     let sock = std::env::temp_dir().join(format!(
-        "edda-daemon-{tag}-{}-{}.sock",
+        "edda-daemon-{tag}-{}-{seq}.sock",
         std::process::id(),
-        Instant::now().elapsed().as_nanos()
     ));
     let _ = std::fs::remove_file(&sock);
     let sock_srv = sock.clone();
@@ -66,6 +82,7 @@ fn daemon_spawn_detach_reattach_replays_output_and_kills_cleanly() {
     }
 
     write_json(&mut s1, &ClientReq::Detach { id }).unwrap();
+    wait_for_ok(&mut s1);
     drop(s1);
 
     let mut s2 = UnixStream::connect(&sock).unwrap();
@@ -88,6 +105,7 @@ fn daemon_spawn_detach_reattach_replays_output_and_kills_cleanly() {
     assert!(String::from_utf8_lossy(&replay).contains("EDDA_DAEMON_ALIVE"));
 
     write_json(&mut s2, &ClientReq::Kill { id }).unwrap();
+    wait_for_ok(&mut s2);
     drop(s2);
 
     let mut s3 = UnixStream::connect(&sock).unwrap();
@@ -133,6 +151,7 @@ fn daemon_reaps_detached_pane_after_ttl_expires() {
 
     // Detach -> TTL clock starts ticking
     write_json(&mut s1, &ClientReq::Detach { id }).unwrap();
+    wait_for_ok(&mut s1);
     drop(s1);
 
     // Wait for TTL (120ms) + poll tick (up to 1s) to reap the detached pane

@@ -18,6 +18,7 @@ use gpui::{
     AnyElement, Bounds, Font, FontFeatures, FontStyle, FontWeight, IntoElement, Pixels, ShapedLine,
     SharedString, Styled, TextAlign, TextRun, UnderlineStyle, canvas, font, point, px,
 };
+use unicode_width::UnicodeWidthChar;
 
 use crate::app::PanePaintedLayout;
 use crate::pane::PaneId;
@@ -30,34 +31,54 @@ use super::decor::{
 };
 use super::lines::build_line_text_and_highlights_with_decors;
 
-type UnderlineDecors = Arc<Vec<UnderlineDecor>>;
-type CachedRowEntry = (u64, Option<Arc<ShapedLine>>, UnderlineDecors);
-type PreparedRow = (Option<Arc<ShapedLine>>, UnderlineDecors);
+type UnderlineDecors = Rc<Vec<UnderlineDecor>>;
+type PreparedRow = (Option<Rc<ShapedLine>>, UnderlineDecors);
 
 /// Cached shaped rows for a single terminal pane.
-#[derive(Default)]
 pub struct PaneLineCache {
     font_size_bits: u32,
     theme_id: &'static str,
     font_family: SharedString,
     ligatures: bool,
+    base_font: Font,
     cell_w: Option<f32>,
     last_snap_gen: u64,
     last_overlay_hash: u64,
-    rows: Vec<CachedRowEntry>,
+    /// Prepared rows for the last rendered frame (shared via `Rc` for O(1) fast-path hits).
+    last_prepared: Rc<Vec<PreparedRow>>,
+    /// Content-addressed pool of recently shaped rows so scrolling hits in O(1) instead of 0%.
+    row_pool: HashMap<u64, PreparedRow>,
+    /// Previous frame's row pool for two-generation bounded eviction.
+    prev_pool: HashMap<u64, PreparedRow>,
+}
+
+impl Default for PaneLineCache {
+    fn default() -> Self {
+        Self {
+            font_size_bits: 0,
+            theme_id: "",
+            font_family: SharedString::default(),
+            ligatures: false,
+            base_font: font("monospace"),
+            cell_w: None,
+            last_snap_gen: 0,
+            last_overlay_hash: 0,
+            last_prepared: Rc::new(Vec::new()),
+            row_pool: HashMap::new(),
+            prev_pool: HashMap::new(),
+        }
+    }
 }
 
 /// Shared per-pane line shaping caches owned by `EddaApp`.
 pub type TerminalRenderCaches = Rc<RefCell<HashMap<PaneId, PaneLineCache>>>;
 
 fn hash_overlays(
-    block_cursor: Option<(usize, usize)>,
     active_sel: Option<TextSelection>,
     visible_matches: &[SearchMatch],
     active_match: Option<SearchMatch>,
 ) -> u64 {
     let mut h = DefaultHasher::new();
-    block_cursor.hash(&mut h);
     active_sel.map(|s| (s.anchor, s.head, s.rectangular)).hash(&mut h);
     active_match
         .map(|m| (m.abs_row, m.start_col, m.end_col))
@@ -67,6 +88,36 @@ fn hash_overlays(
         (m.abs_row, m.start_col, m.end_col).hash(&mut h);
     }
     h.finish()
+}
+
+/// Extracts the grapheme (base char + trailing zero-width combining marks/variation selectors)
+/// and display width at `target_col` on `line` for block-cursor overlay painting.
+fn cell_char_at(line: &TermLine, target_col: usize) -> Option<(String, usize, bool, bool)> {
+    let mut col = 0usize;
+    let mut found: Option<(String, usize, bool, bool)> = None;
+    for span in &line.spans {
+        for ch in span.text.chars() {
+            let w = ch.width().unwrap_or(1);
+            if w == 0 {
+                if let Some((ref mut grapheme, _, _, _)) = found {
+                    grapheme.push(ch);
+                }
+                continue;
+            }
+            if found.is_some() {
+                return found;
+            }
+            if col == target_col {
+                let mut g = String::with_capacity(4);
+                g.push(ch);
+                found = Some((g, w, span.bold, span.italic));
+            } else if col > target_col {
+                return None;
+            }
+            col += w;
+        }
+    }
+    found
 }
 
 fn hash_row(
@@ -228,6 +279,156 @@ pub fn build_line_text_and_runs(
     (text, runs)
 }
 
+/// High-performance GPU canvas renderer for Live Filter mode, reusing `PaneLineCache`'s
+/// content-addressed `row_pool` so Live Filter avoids per-row `Div`/`StyledText` Taffy trees.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_live_filter_canvas(
+    pane_id: PaneId,
+    lines: Vec<TermLine>,
+    query_lower: String,
+    compiled_regex: Option<regex::Regex>,
+    font_family: SharedString,
+    font_size_px: f32,
+    ligatures: bool,
+    line_h: f32,
+    t: Theme,
+    render_caches: TerminalRenderCaches,
+) -> AnyElement {
+    use super::lines::find_line_query_matches;
+
+    canvas(
+        move |_bounds: Bounds<Pixels>, window, _| {
+            let font_size_bits = font_size_px.to_bits();
+            let mut caches = render_caches.borrow_mut();
+            let cache = caches.entry(pane_id).or_default();
+
+            if cache.font_size_bits != font_size_bits
+                || cache.theme_id != t.id
+                || cache.font_family != font_family
+                || cache.ligatures != ligatures
+            {
+                cache.font_size_bits = font_size_bits;
+                cache.theme_id = t.id;
+                cache.font_family = font_family.clone();
+                cache.ligatures = ligatures;
+                let mut f = font(font_family.clone());
+                if !ligatures {
+                    f.features = FontFeatures::disable_ligatures();
+                }
+                cache.base_font = f;
+                cache.cell_w = None;
+                cache.last_snap_gen = 0;
+                cache.last_prepared = Rc::new(Vec::new());
+                cache.row_pool.clear();
+                cache.prev_pool.clear();
+            }
+
+            if cache.cell_w.is_none() {
+                let sample = SharedString::from("0123456789");
+                let run = TextRun {
+                    len: sample.len(),
+                    font: cache.base_font.clone(),
+                    color: gpui::black(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped = window
+                    .text_system()
+                    .shape_line(sample, px(font_size_px), &[run], None);
+                let measured_w = f32::from(shaped.width) / 10.0;
+                cache.cell_w = (measured_w > 3.0 && measured_w < 60.0).then_some(measured_w);
+            }
+
+            let cell_w = cache.cell_w.unwrap_or(font_size_px * 0.6);
+            let max_pool = (lines.len() * 2).max(128);
+            if cache.row_pool.len() > max_pool {
+                cache.prev_pool = std::mem::take(&mut cache.row_pool);
+            }
+            let empty_decors: UnderlineDecors = Rc::default();
+            let mut prepared: Vec<PreparedRow> = Vec::with_capacity(lines.len());
+            let mut row_matches: Vec<SearchMatch> = Vec::new();
+
+            for line in &lines {
+                if line.spans.is_empty() {
+                    prepared.push((None, Rc::clone(&empty_decors)));
+                    continue;
+                }
+                find_line_query_matches(line, &query_lower, compiled_regex.as_ref(), &mut row_matches);
+                let hash = hash_row(line, None, None, &row_matches, None);
+                if let Some(hit) = cache.row_pool.get(&hash) {
+                    prepared.push((hit.0.clone(), Rc::clone(&hit.1)));
+                    continue;
+                }
+                if let Some(hit) = cache.prev_pool.get(&hash) {
+                    let entry = (hit.0.clone(), Rc::clone(&hit.1));
+                    cache
+                        .row_pool
+                        .insert(hash, (entry.0.clone(), Rc::clone(&entry.1)));
+                    prepared.push(entry);
+                    continue;
+                }
+                let (text, runs, decors_vec) = build_line_text_runs_and_decors(
+                    line,
+                    None,
+                    None,
+                    &row_matches,
+                    None,
+                    &cache.base_font,
+                    t,
+                );
+                let shaped = if text.is_empty() {
+                    None
+                } else {
+                    Some(Rc::new(window.text_system().shape_line(
+                        SharedString::from(text),
+                        px(font_size_px),
+                        &runs,
+                        None,
+                    )))
+                };
+                let decors = if decors_vec.is_empty() {
+                    Rc::clone(&empty_decors)
+                } else {
+                    Rc::new(decors_vec)
+                };
+                cache
+                    .row_pool
+                    .insert(hash, (shaped.clone(), Rc::clone(&decors)));
+                prepared.push((shaped, decors));
+            }
+
+            (prepared, cell_w)
+        },
+        move |bounds: Bounds<Pixels>, (prepared, cell_w), window, cx| {
+            let line_h_px = px(line_h);
+            let max_x = f32::from(bounds.right());
+            for (row_idx, (shaped_opt, decors)) in prepared.iter().enumerate() {
+                let origin = point(bounds.origin.x, bounds.origin.y + px(row_idx as f32 * line_h));
+                if let Some(shaped) = shaped_opt {
+                    let _ = shaped.paint_background(
+                        origin,
+                        line_h_px,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                    let _ = shaped.paint(origin, line_h_px, TextAlign::Left, None, window, cx);
+                }
+                if !decors.is_empty() {
+                    decor::paint_underlines(origin, max_x, cell_w, line_h, decors, window);
+                }
+            }
+        },
+    )
+    .flex_1()
+    .w_full()
+    .min_h(px(0.0))
+    .overflow_hidden()
+    .into_any_element()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_terminal_canvas(
     pane_id: PaneId,
@@ -254,23 +455,12 @@ pub(super) fn render_terminal_canvas(
         let end = search_matches.partition_point(|m| m.abs_row < viewport_end_abs);
         search_matches[start..end].to_vec()
     };
-    let block_cursor = cursor
-        .filter(|c| c.kind == CursorPaintKind::Block)
-        .map(|c| (c.row, c.col));
-    let overlay_hash = hash_overlays(
-        block_cursor,
-        active_sel,
-        &visible_matches,
-        active_match,
-    );
+    let overlay_hash = hash_overlays(active_sel, &visible_matches, active_match);
+    let snap_for_paint = Arc::clone(&snap);
 
     canvas(
         move |bounds: Bounds<Pixels>, window, _| {
             let font_size_bits = font_size_px.to_bits();
-            let mut base_font = font(font_family.clone());
-            if !ligatures {
-                base_font.features = FontFeatures::disable_ligatures();
-            }
             let mut caches = render_caches.borrow_mut();
             let cache = caches.entry(pane_id).or_default();
 
@@ -283,16 +473,23 @@ pub(super) fn render_terminal_canvas(
                 cache.theme_id = t.id;
                 cache.font_family = font_family.clone();
                 cache.ligatures = ligatures;
+                let mut f = font(font_family.clone());
+                if !ligatures {
+                    f.features = FontFeatures::disable_ligatures();
+                }
+                cache.base_font = f;
                 cache.cell_w = None;
                 cache.last_snap_gen = 0;
-                cache.rows.clear();
+                cache.last_prepared = Rc::new(Vec::new());
+                cache.row_pool.clear();
+                cache.prev_pool.clear();
             }
 
             if cache.cell_w.is_none() {
                 let sample = SharedString::from("0123456789");
                 let run = TextRun {
                     len: sample.len(),
-                    font: base_font.clone(),
+                    font: cache.base_font.clone(),
                     color: gpui::black(),
                     background_color: None,
                     underline: None,
@@ -309,45 +506,39 @@ pub(super) fn render_terminal_canvas(
             let origin_x = f32::from(bounds.origin.x);
             let origin_y = f32::from(bounds.origin.y);
             let row_count = snap.lines.len();
-            let row_bounds: Vec<(f32, f32)> = (0..row_count)
-                .map(|r| {
-                    let top = origin_y + r as f32 * line_h;
-                    (top, top + line_h)
-                })
-                .collect();
             painted_layouts.borrow_mut().insert(
                 pane_id,
                 PanePaintedLayout {
                     origin_x,
+                    origin_y,
                     cell_w: cache.cell_w,
-                    row_bounds,
+                    line_h,
+                    row_count,
                 },
             );
 
             // O(1) fast path: monotonic snapshot generation (ABA-safe) + identical overlays.
+            // Block cursor blink is painted as an overlay in `paint()`, so it hits this fast path.
             let snap_gen = snap.generation;
             if snap_gen != 0
                 && cache.last_snap_gen == snap_gen
                 && cache.last_overlay_hash == overlay_hash
-                && cache.rows.len() == row_count
+                && cache.last_prepared.len() == row_count
             {
-                let prepared: Vec<PreparedRow> = cache
-                    .rows
-                    .iter()
-                    .map(|(_, shaped, decors)| (shaped.clone(), Arc::clone(decors)))
-                    .collect();
-                return (prepared, cell_w);
+                return (Rc::clone(&cache.last_prepared), cell_w, cache.base_font.clone());
             }
 
-            let empty_decors: UnderlineDecors = Arc::default();
-            cache
-                .rows
-                .resize_with(row_count, || (0, None, Arc::clone(&empty_decors)));
+            // Content-addressed two-generation pool: scrolled rows hit in O(1).
+            let max_pool = (row_count * 2).max(128);
+            if cache.row_pool.len() > max_pool {
+                cache.prev_pool = std::mem::take(&mut cache.row_pool);
+            }
+
+            let empty_decors: UnderlineDecors = Rc::default();
             let mut prepared: Vec<PreparedRow> = Vec::with_capacity(row_count);
             let mut match_cursor = 0usize;
 
             for (row_idx, line) in snap.lines.iter().enumerate() {
-                let cursor_col = block_cursor.and_then(|(r, c)| (r == row_idx).then_some(c));
                 let sel_range = active_sel.and_then(|s| s.row_range(row_idx));
                 let abs_row = viewport_top_abs + row_idx as i64;
                 while match_cursor < visible_matches.len()
@@ -365,39 +556,38 @@ pub(super) fn render_terminal_canvas(
                 let row_active_match = active_match
                     .filter(|m| m.abs_row == abs_row)
                     .map(|m| (m.start_col, m.end_col));
-                let hash = hash_row(
-                    line,
-                    cursor_col,
-                    sel_range,
-                    row_matches_slice,
-                    row_active_match,
-                );
 
-                if line.spans.is_empty() && cursor_col.is_none() {
-                    cache.rows[row_idx] = (hash, None, Arc::clone(&empty_decors));
-                    prepared.push((None, Arc::clone(&empty_decors)));
+                if line.spans.is_empty() {
+                    prepared.push((None, Rc::clone(&empty_decors)));
                     continue;
                 }
-                if cache.rows[row_idx].0 == hash && cache.rows[row_idx].1.is_some() {
-                    prepared.push((
-                        cache.rows[row_idx].1.clone(),
-                        Arc::clone(&cache.rows[row_idx].2),
-                    ));
+
+                let hash = hash_row(line, None, sel_range, row_matches_slice, row_active_match);
+
+                if let Some(hit) = cache.row_pool.get(&hash) {
+                    prepared.push((hit.0.clone(), Rc::clone(&hit.1)));
                     continue;
                 }
+                if let Some(hit) = cache.prev_pool.get(&hash) {
+                    let entry = (hit.0.clone(), Rc::clone(&hit.1));
+                    cache.row_pool.insert(hash, (entry.0.clone(), Rc::clone(&entry.1)));
+                    prepared.push(entry);
+                    continue;
+                }
+
                 let (text, runs, decors_vec) = build_line_text_runs_and_decors(
                     line,
-                    cursor_col,
+                    None,
                     sel_range,
                     row_matches_slice,
                     row_active_match,
-                    &base_font,
+                    &cache.base_font,
                     t,
                 );
                 let shaped = if text.is_empty() {
                     None
                 } else {
-                    Some(Arc::new(window.text_system().shape_line(
+                    Some(Rc::new(window.text_system().shape_line(
                         SharedString::from(text),
                         px(font_size_px),
                         &runs,
@@ -405,22 +595,27 @@ pub(super) fn render_terminal_canvas(
                     )))
                 };
                 let decors = if decors_vec.is_empty() {
-                    Arc::clone(&empty_decors)
+                    Rc::clone(&empty_decors)
                 } else {
-                    Arc::new(decors_vec)
+                    Rc::new(decors_vec)
                 };
-                cache.rows[row_idx] = (hash, shaped.clone(), Arc::clone(&decors));
+                cache
+                    .row_pool
+                    .insert(hash, (shaped.clone(), Rc::clone(&decors)));
                 prepared.push((shaped, decors));
             }
 
+            let prepared_rc = Rc::new(prepared);
+            cache.last_prepared = Rc::clone(&prepared_rc);
             cache.last_snap_gen = snap_gen;
             cache.last_overlay_hash = overlay_hash;
-            (prepared, cell_w)
+            (prepared_rc, cell_w, cache.base_font.clone())
         },
-        move |bounds: Bounds<Pixels>, (prepared, cell_w), window, cx| {
+        move |bounds: Bounds<Pixels>, (prepared, cell_w, base_font), window, cx| {
             let line_h_px = px(line_h);
+            let max_x = f32::from(bounds.right());
             let row_count = prepared.len();
-            for (row_idx, (shaped_opt, decors)) in prepared.into_iter().enumerate() {
+            for (row_idx, (shaped_opt, decors)) in prepared.iter().enumerate() {
                 let origin = point(bounds.origin.x, bounds.origin.y + px(row_idx as f32 * line_h));
                 if let Some(shaped) = shaped_opt {
                     let _ = shaped.paint_background(
@@ -434,7 +629,7 @@ pub(super) fn render_terminal_canvas(
                     let _ = shaped.paint(origin, line_h_px, TextAlign::Left, None, window, cx);
                 }
                 if !decors.is_empty() {
-                    decor::paint_underlines(origin, cell_w, line_h, &decors, window);
+                    decor::paint_underlines(origin, max_x, cell_w, line_h, decors, window);
                 }
             }
             if let Some((hover_row, start_col, end_col)) = hover_link
@@ -457,7 +652,72 @@ pub(super) fn render_terminal_canvas(
             {
                 let origin =
                     point(bounds.origin.x, bounds.origin.y + px(spec.row as f32 * line_h));
-                decor::paint_cursor(origin, cell_w, line_h, spec, t.cursor_hsla(), window);
+                let cell_info = snap_for_paint
+                    .lines
+                    .get(spec.row)
+                    .and_then(|line| cell_char_at(line, spec.col));
+                let width_cells = cell_info.as_ref().map_or(1, |(_, w, _, _)| (*w).max(1));
+                if spec.kind == CursorPaintKind::Block {
+                    decor::paint_cursor(
+                        origin,
+                        cell_w,
+                        width_cells,
+                        line_h,
+                        spec,
+                        t.cursor_hsla(),
+                        window,
+                    );
+                    if let Some((grapheme, _, bold, italic)) = cell_info
+                        && grapheme != " "
+                    {
+                        let mut glyph_font = base_font;
+                        if bold {
+                            glyph_font.weight = FontWeight::BOLD;
+                        }
+                        if italic {
+                            glyph_font.style = FontStyle::Italic;
+                        }
+                        let run = TextRun {
+                            len: grapheme.len(),
+                            font: glyph_font,
+                            color: t.bg_hsla(),
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        let shaped = window.text_system().shape_line(
+                            SharedString::from(grapheme),
+                            px(font_size_px),
+                            &[run],
+                            None,
+                        );
+                        let glyph_origin =
+                            point(origin.x + px(spec.col as f32 * cell_w), origin.y);
+                        let _ = shaped.paint(
+                            glyph_origin,
+                            line_h_px,
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                    }
+                } else {
+                    let cursor_cells = if spec.kind == CursorPaintKind::Beam {
+                        1
+                    } else {
+                        width_cells
+                    };
+                    decor::paint_cursor(
+                        origin,
+                        cell_w,
+                        cursor_cells,
+                        line_h,
+                        spec,
+                        t.cursor_hsla(),
+                        window,
+                    );
+                }
             }
         },
     )
@@ -466,4 +726,78 @@ pub(super) fn render_terminal_canvas(
     .min_h(px(0.0))
     .overflow_hidden()
     .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pty::TermSpan;
+    use crate::theme::TermColor;
+
+    fn make_line(parts: &[(&str, bool, bool)]) -> TermLine {
+        TermLine {
+            spans: parts
+                .iter()
+                .map(|&(text, bold, italic)| TermSpan {
+                    text: text.to_owned(),
+                    fg: TermColor::DefaultFg,
+                    bold,
+                    italic,
+                    ..Default::default()
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn cell_char_at_handles_ascii_wide_cjk_trailing_and_combining_marks() {
+        // ASCII across spans
+        let ascii = make_line(&[("ab", false, false), ("c", true, true)]);
+        assert_eq!(cell_char_at(&ascii, 0), Some(("a".to_owned(), 1, false, false)));
+        assert_eq!(cell_char_at(&ascii, 2), Some(("c".to_owned(), 1, true, true)));
+        assert_eq!(cell_char_at(&ascii, 3), None);
+
+        // Wide CJK ('中' occupies cols 0..2, trailing cell at col 1 yields None, 'x' is at col 2)
+        let cjk = make_line(&[("中x", false, false)]);
+        assert_eq!(cell_char_at(&cjk, 0), Some(("中".to_owned(), 2, false, false)));
+        assert_eq!(cell_char_at(&cjk, 1), None);
+        assert_eq!(cell_char_at(&cjk, 2), Some(("x".to_owned(), 1, false, false)));
+
+        // Combining mark stays attached to base cell and does not shift following cell
+        let combining = make_line(&[("e\u{0301}y", true, false)]);
+        assert_eq!(
+            cell_char_at(&combining, 0),
+            Some(("e\u{0301}".to_owned(), 1, true, false))
+        );
+        assert_eq!(
+            cell_char_at(&combining, 1),
+            Some(("y".to_owned(), 1, true, false))
+        );
+    }
+
+    #[test]
+    fn hash_row_is_sensitive_to_selection_matches_and_active_match() {
+        let line = make_line(&[("cargo test", false, false)]);
+        let base = hash_row(&line, None, None, &[], None);
+
+        let with_sel = hash_row(&line, None, Some((0, 5)), &[], None);
+        let with_other_sel = hash_row(&line, None, Some((0, 6)), &[], None);
+        assert_ne!(base, with_sel);
+        assert_ne!(with_sel, with_other_sel);
+
+        let m = SearchMatch {
+            abs_row: 10,
+            start_col: 6,
+            end_col: 10,
+        };
+        let with_match = hash_row(&line, None, None, &[m], None);
+        assert_ne!(base, with_match);
+        assert_ne!(with_sel, with_match);
+
+        let with_active = hash_row(&line, None, None, &[m], Some((6, 10)));
+        assert_ne!(with_match, with_active);
+
+        let with_cursor = hash_row(&line, Some(2), None, &[], None);
+        assert_ne!(base, with_cursor);
+    }
 }

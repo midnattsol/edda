@@ -14,7 +14,7 @@ use rio_vt::event::WindowId;
 use rio_vt::performer::handler::Processor;
 
 use crate::daemon::client::{DaemonAttachment, DaemonPtyWriter, attach_on_daemon, spawn_on_daemon};
-use crate::daemon::protocol::{DaemonResp, Frame, read_frame};
+use crate::daemon::protocol::DaemonResp;
 use crate::tmux::TmuxControlParser;
 
 use super::extract::{make_crosswords_size, normalize_size};
@@ -199,7 +199,11 @@ impl PtySession {
             replaying: Arc::clone(&replaying),
             osc52_clipboard: Arc::clone(&osc52_clipboard),
             wake_tx: wake_tx.clone(),
+            pending_pty_writes: Arc::new(Mutex::new(Vec::new())),
+            pending_graphics: Arc::new(Mutex::new(Vec::new())),
         };
+        let listener_bg = listener.clone();
+        let listener_session = listener.clone();
 
         let cw_size = make_crosswords_size(cols, rows, width_px, height_px, cell_w, cell_h);
         let mut cw = Crosswords::new(
@@ -229,6 +233,7 @@ impl PtySession {
             }
             parser.advance(&mut cw, &attachment.replay);
             cw.send_graphics_updates();
+            listener_session.flush_deferred();
             replaying.store(false, Ordering::Release);
         }
         let cached_mode = Arc::new(AtomicU32::new(cw.mode().bits()));
@@ -255,58 +260,69 @@ impl PtySession {
                     let mut tmux_parser = TmuxControlParser::default();
                     let mut passthrough = Vec::with_capacity(4096);
                     let mut parsed_tmux = Vec::new();
+                    let mut frame_buf = Vec::with_capacity(32 * 1024);
                     loop {
-                        match read_frame(&mut reader) {
-                            Ok(Frame::Data(chunk)) => {
-                                passthrough.clear();
-                                parsed_tmux.clear();
-                                tmux_parser.feed(&chunk, &mut passthrough, &mut parsed_tmux);
-                                if !parsed_tmux.is_empty() {
-                                    if let Ok(mut q) = tmux_bg.lock() {
-                                        q.append(&mut parsed_tmux);
+                        match crate::daemon::protocol::read_frame_into(&mut reader, &mut frame_buf) {
+                            Ok(crate::daemon::protocol::FrameTag::Data) => {
+                                let bytes_slice: &[u8] = if tmux_parser.is_passthrough_fast(&frame_buf) {
+                                    &frame_buf
+                                } else {
+                                    passthrough.clear();
+                                    parsed_tmux.clear();
+                                    tmux_parser.feed(&frame_buf, &mut passthrough, &mut parsed_tmux);
+                                    if !parsed_tmux.is_empty() {
+                                        if let Ok(mut q) = tmux_bg.lock() {
+                                            q.append(&mut parsed_tmux);
+                                        }
+                                        has_tmux_bg.store(true, Ordering::Release);
+                                        let _ = wake_bg.try_send(());
                                     }
-                                    has_tmux_bg.store(true, Ordering::Release);
-                                    let _ = wake_bg.try_send(());
-                                }
-                                if !passthrough.is_empty() {
+                                    &passthrough
+                                };
+                                if !bytes_slice.is_empty() {
                                     let now = Instant::now();
-                                    if osc_scanner.needs_feed(&passthrough)
+                                    let osc_fed = if osc_scanner.needs_feed(bytes_slice)
                                         && let (Ok(mut st), Ok(mut prog), Ok(mut o7)) =
                                             (osc133_bg.lock(), progress_bg.lock(), osc7_bg.lock())
                                     {
                                         osc_scanner.feed(
-                                            &passthrough,
+                                            bytes_slice,
                                             &mut st,
                                             &mut prog,
                                             &mut o7,
                                             local_host_bg.as_deref(),
                                             now,
                                         );
-                                    }
+                                        true
+                                    } else {
+                                        false
+                                    };
                                     {
                                         let mut guard = term_bg
                                             .lock()
                                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                        parser.advance(&mut *guard, &passthrough);
+                                        parser.advance(&mut *guard, bytes_slice);
                                         cached_mode_bg.store(guard.mode().bits(), Ordering::Release);
                                         guard.send_graphics_updates();
                                     }
-                                    if let Ok(mut t) = timing_bg.lock() {
-                                        t.record_output(now, passthrough.len());
+                                    listener_bg.flush_deferred();
+                                    let new_burst = timing_bg
+                                        .lock()
+                                        .is_ok_and(|mut t| t.record_output(now, bytes_slice.len()));
+                                    if !dirty_bg.swap(true, Ordering::AcqRel) || new_burst || osc_fed {
+                                        let _ = wake_bg.try_send(());
                                     }
-                                    dirty_bg.store(true, Ordering::Release);
-                                    let _ = wake_bg.try_send(());
                                 }
                             }
-                            Ok(Frame::Json(raw)) => {
+                            Ok(crate::daemon::protocol::FrameTag::Json) => {
                                 if matches!(
-                                    serde_json::from_slice::<DaemonResp>(&raw),
+                                    serde_json::from_slice::<DaemonResp>(&frame_buf),
                                     Ok(DaemonResp::Exited { .. })
                                 ) {
                                     break;
                                 }
                             }
-                            Ok(Frame::Resize { .. }) => {}
+                            Ok(crate::daemon::protocol::FrameTag::Resize) => {}
                             Err(_) => break,
                         }
                     }
@@ -320,6 +336,7 @@ impl PtySession {
         Ok(Self {
             title,
             term,
+            listener: listener_session,
             cached_mode,
             textures,
             retired_textures,

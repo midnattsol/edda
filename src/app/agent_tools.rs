@@ -376,21 +376,6 @@ impl EddaApp {
         }
     }
 
-    /// Captures per-pane `(Option<(process_or_agent_label, is_agent)>, subtree_memory_bytes)`
-    /// in a single OS process-tree pass (used when opening Mission Control).
-    pub fn capture_pane_telemetry(
-        &self,
-    ) -> std::collections::HashMap<PaneId, (Option<(String, bool)>, u64)> {
-        let tree = crate::platform::ProcessTreeSnapshot::capture();
-        let mut map = std::collections::HashMap::with_capacity(self.panes.len());
-        for (&pid, session) in &self.panes {
-            let mem = session.shell_pid().map_or(0, |p| tree.subtree_memory_bytes(p));
-            let badge = self.detect_pane_process(pid, None, &tree);
-            map.insert(pid, (badge, mem));
-        }
-        map
-    }
-
     pub(super) fn set_pending_close(&mut self, target: super::PendingClose) {
         let procs = self.active_process_names_for_pending(target);
         self.pending_close = Some((target, procs));
@@ -542,7 +527,7 @@ impl EddaApp {
         let cell_w = self.cell_width_px().round() as u16;
         let cell_h = self.line_height_px().round() as u16;
         #[cfg(unix)]
-        let use_daemon = self.config.window.persist_sessions && self.config.window.restore_session;
+        let use_daemon = self.config.window.persist_sessions;
         #[cfg(not(unix))]
         let use_daemon = false;
         let session_res = if use_daemon {

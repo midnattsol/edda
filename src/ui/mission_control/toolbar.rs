@@ -218,6 +218,29 @@ pub(super) fn render_header_bar(
             }),
         ));
     }
+    if !app.detached_sessions.is_empty() || state.status_filter == StatusFilter::Detached {
+        let detached_lbl = if app.language() == crate::i18n::Language::En {
+            format!("⟲ {} detached", app.detached_sessions.len())
+        } else {
+            format!("⟲ {} en 2º plano", app.detached_sessions.len())
+        };
+        summary_pills = summary_pills.child(filter_pill(
+            "mc-sf-detached",
+            detached_lbl,
+            None,
+            t.accent_hsla(),
+            state.status_filter == StatusFilter::Detached,
+            cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                if let Some(mc) = this.mission_control.as_mut() {
+                    mc.status_filter.toggle(StatusFilter::Detached);
+                    mc.reset_view();
+                }
+                this.refresh_detached_sessions(cx);
+                cx.notify();
+            }),
+        ));
+    }
     let subscribers = app.control_subscriber_count();
     if subscribers > 0 {
         summary_pills = summary_pills.child(status_badge(

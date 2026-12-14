@@ -43,6 +43,7 @@ pub(super) fn resolve_link_path(raw: &str, base_cwd: &Path) -> PathBuf {
 
 impl EddaApp {
     pub(crate) fn clear_hovered_link(&mut self, cx: &mut Context<Self>) {
+        self.last_hover_cell = None;
         if self.hovered_link.take().is_some() {
             cx.notify();
         }
@@ -73,9 +74,7 @@ impl EddaApp {
         let in_text = {
             let painted = self.painted_layouts.borrow();
             if let Some(layout) = painted.get(&pane_id) {
-                px_x >= layout.origin_x
-                    && layout.row_bounds.first().is_some_and(|&(t, _)| px_y >= t)
-                    && layout.row_bounds.last().is_some_and(|&(_, b)| px_y < b)
+                px_x >= layout.origin_x && layout.contains_y(px_y)
             } else {
                 px_x >= x + self.config.window.padding_x && px_y >= y + self.config.window.padding_y
             }
@@ -84,15 +83,29 @@ impl EddaApp {
             self.clear_hovered_link(cx);
             return;
         }
-        let next = self.point_to_cell_click(pane_id, pos).and_then(|(row, col)| {
-            self.panes.get(&pane_id).and_then(|s| s.link_at(row, col)).map(|link| {
+        let Some((row, col)) = self.point_to_cell_click(pane_id, pos) else {
+            self.clear_hovered_link(cx);
+            return;
+        };
+        let snap_gen = self
+            .snapshots
+            .get(&pane_id)
+            .map_or(0, |s| s.generation);
+        if self.last_hover_cell == Some((pane_id, row, col, snap_gen)) {
+            return;
+        }
+        self.last_hover_cell = Some((pane_id, row, col, snap_gen));
+        let next = self
+            .panes
+            .get(&pane_id)
+            .and_then(|s| s.link_at(row, col))
+            .map(|link| {
                 let (start_col, end_col) = match &link {
                     DetectedLink::Url { start_col, end_col, .. }
                     | DetectedLink::FileLine { start_col, end_col, .. } => (*start_col, *end_col),
                 };
                 HoveredLink { pane_id, row, start_col, end_col, link }
-            })
-        });
+            });
         if self.hovered_link != next {
             self.hovered_link = next;
             cx.notify();
@@ -166,6 +179,7 @@ impl EddaApp {
 
     fn stop_cursor_blink(&mut self, cx: &mut Context<Self>) {
         self.cursor_blink_task_active = false;
+        self.cursor_blink_task = None;
         if !self.cursor_blink_on {
             self.cursor_blink_on = true;
             cx.notify();
@@ -187,7 +201,7 @@ impl EddaApp {
         let blink_gen = self.cursor_blink_gen;
         self.cursor_blink_task_active = true;
         let mut interval = Duration::from_millis(self.config.terminal.cursor_blink_interval_ms);
-        cx.spawn(async move |this, cx| loop {
+        self.cursor_blink_task = Some(cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(interval).await;
             let next = this.update(cx, |app, cx| {
                 if app.cursor_blink_gen != blink_gen {
@@ -205,8 +219,7 @@ impl EddaApp {
                 Ok(Some(d)) => interval = d,
                 _ => return,
             }
-        })
-        .detach();
+        }));
     }
 
     pub(crate) fn reset_cursor_blink(&mut self, cx: &mut Context<Self>) {
@@ -214,6 +227,7 @@ impl EddaApp {
         self.cursor_blink_on = true;
         self.cursor_blink_gen = self.cursor_blink_gen.wrapping_add(1);
         self.cursor_blink_task_active = false;
+        self.cursor_blink_task = None;
         if was_off {
             cx.notify();
         }

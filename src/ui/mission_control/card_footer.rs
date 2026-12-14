@@ -1,8 +1,8 @@
 //! Mission Control pane card contextual footer and terminal preview line renderer.
 
 use gpui::{
-    Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, Styled, div, px,
+    Context, Div, FontWeight, Hsla, InteractiveElement, MouseButton, ParentElement, SharedString,
+    Styled, div, px,
 };
 
 use crate::app::EddaApp;
@@ -246,87 +246,71 @@ pub(super) fn render_card_footer(
     }
 }
 
-pub(super) fn render_preview_line(
-    line: &TermLine,
-    cursor_col: Option<usize>,
+/// Renders all preview lines of a Mission Control card in a single GPUI `canvas`, replacing
+/// hundreds of per-span `div()` flexbox nodes with direct `shape_line` + GPU painting.
+pub(super) fn render_preview_canvas(
+    lines: Vec<TermLine>,
+    cursor: Option<(usize, usize)>,
+    font_family: SharedString,
+    ligatures: bool,
+    font_size_px: f32,
     line_h: f32,
     t: Theme,
-) -> impl IntoElement {
-    use unicode_width::UnicodeWidthChar;
+) -> gpui::AnyElement {
+    use gpui::{Bounds, FontFeatures, IntoElement, Pixels, TextAlign, canvas, font, point};
+    use crate::ui::terminal_view::build_line_text_and_runs;
 
-    let mut row_el = div()
-        .flex()
-        .flex_row()
-        .whitespace_nowrap()
-        .overflow_x_hidden()
-        .flex_shrink_0();
-
-    let Some(target_col) = cursor_col else {
-        if line.spans.is_empty() {
-            return row_el.h(px(line_h));
-        }
-        for span in &line.spans {
-            let (fg, _) = t.resolve_span_colors(span.fg, span.bg);
-            row_el = row_el.child(
-                div()
-                    .text_color(fg)
-                    .child(SharedString::from(span.text.clone())),
-            );
-        }
-        return row_el;
-    };
-
-    let mut col = 0usize;
-    let mut cursor_drawn = false;
-    for span in &line.spans {
-        let (fg, _) = t.resolve_span_colors(span.fg, span.bg);
-        if cursor_drawn {
-            row_el = row_el.child(
-                div()
-                    .text_color(fg)
-                    .child(SharedString::from(span.text.clone())),
-            );
-            continue;
-        }
-        let mut before = String::new();
-        let mut cursor_ch = None;
-        let mut after = String::new();
-        for ch in span.text.chars() {
-            let w = ch.width().unwrap_or(1).max(1);
-            if !cursor_drawn && col <= target_col && target_col < col + w {
-                cursor_ch = Some(ch);
-                cursor_drawn = true;
-            } else if !cursor_drawn {
-                before.push(ch);
-            } else {
-                after.push(ch);
+    canvas(
+        move |_bounds: Bounds<Pixels>, window, _| {
+            let mut base_font = font(font_family.clone());
+            if !ligatures {
+                base_font.features = FontFeatures::disable_ligatures();
             }
-            col += w;
-        }
-        if !before.is_empty() {
-            row_el = row_el.child(div().text_color(fg).child(SharedString::from(before)));
-        }
-        if let Some(ch) = cursor_ch {
-            row_el = row_el.child(
-                div()
-                    .bg(t.cursor_hsla())
-                    .text_color(t.bg_hsla())
-                    .child(SharedString::from(ch.to_string())),
-            );
-        }
-        if !after.is_empty() {
-            row_el = row_el.child(div().text_color(fg).child(SharedString::from(after)));
-        }
-    }
-
-    if !cursor_drawn {
-        let pad = target_col.saturating_sub(col).min(80);
-        if pad > 0 {
-            row_el = row_el.child(div().child(SharedString::from(" ".repeat(pad))));
-        }
-        row_el = row_el.child(div().bg(t.cursor_hsla()).text_color(t.bg_hsla()).child(" "));
-    }
-
-    row_el
+            let mut shaped = Vec::with_capacity(lines.len());
+            for (row_idx, line) in lines.iter().enumerate() {
+                let cursor_col = cursor.and_then(|(cr, cc)| (cr == row_idx).then_some(cc));
+                if line.spans.is_empty() && cursor_col.is_none() {
+                    shaped.push(None);
+                    continue;
+                }
+                let (text, runs) =
+                    build_line_text_and_runs(line, cursor_col, None, &[], None, &base_font, t);
+                if text.is_empty() {
+                    shaped.push(None);
+                } else {
+                    shaped.push(Some(window.text_system().shape_line(
+                        SharedString::from(text),
+                        px(font_size_px),
+                        &runs,
+                        None,
+                    )));
+                }
+            }
+            shaped
+        },
+        move |bounds: Bounds<Pixels>, shaped_lines, window, cx| {
+            let line_h_px = px(line_h);
+            for (row_idx, line_opt) in shaped_lines.into_iter().enumerate() {
+                let Some(shaped) = line_opt else {
+                    continue;
+                };
+                let origin = point(bounds.origin.x, bounds.origin.y + px(row_idx as f32 * line_h));
+                let _ = shaped.paint_background(
+                    origin,
+                    line_h_px,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+                let _ = shaped.paint(origin, line_h_px, TextAlign::Left, None, window, cx);
+            }
+        },
+    )
+    .flex_1()
+    .w_full()
+    .min_h(px(0.0))
+    .overflow_hidden()
+    .into_any_element()
 }
 

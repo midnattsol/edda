@@ -14,10 +14,16 @@ use crate::ui::text_input::TextInputOutcome;
 use super::{EddaApp, LIVE_FILTER_MAX_LINES};
 
 impl EddaApp {
+    pub(crate) fn clear_live_filter(&mut self) {
+        self.live_filter = None;
+        self.live_filter_gen = self.live_filter_gen.wrapping_add(1);
+        self.live_filter_trailing_task = None;
+    }
+
     pub fn close_overlays(&mut self, cx: &mut Context<Self>) {
         self.context_menu = None;
         self.search = None;
-        self.live_filter = None;
+        self.clear_live_filter();
         self.history = None;
         self.palette = None;
         self.diff_modal = None;
@@ -25,6 +31,12 @@ impl EddaApp {
         self.settings_overlay = None;
         self.ssh_overlay = None;
         self.hovered_link = None;
+        self.last_hover_cell = None;
+        self.ssh_load_gen = self.ssh_load_gen.wrapping_add(1);
+        self.palette_load_gen = self.palette_load_gen.wrapping_add(1);
+        self.history_load_gen = self.history_load_gen.wrapping_add(1);
+        self.mc_telemetry_gen = self.mc_telemetry_gen.wrapping_add(1);
+        self.search_gen = self.search_gen.wrapping_add(1);
         self.ensure_cursor_blink_task(cx);
     }
 
@@ -32,11 +44,28 @@ impl EddaApp {
         self.commit_rename(cx);
         if self.ssh_overlay.is_some() {
             self.ssh_overlay = None;
-        } else {
-            self.close_overlays(cx);
-            self.ssh_overlay = Some(SshOverlayState::load(&self.recent_ssh_hosts, self.language()));
+            self.ssh_load_gen = self.ssh_load_gen.wrapping_add(1);
+            cx.notify();
+            return;
         }
-        cx.notify();
+        self.close_overlays(cx);
+        let req_gen = self.ssh_load_gen;
+        let recent = self.recent_ssh_hosts.clone();
+        let lang = self.language();
+        cx.spawn(async move |this, cx| {
+            let state = cx
+                .background_executor()
+                .spawn(async move { SshOverlayState::load(&recent, lang) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.ssh_load_gen != req_gen {
+                    return;
+                }
+                app.ssh_overlay = Some(state);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn connect_ssh_target(
@@ -86,7 +115,34 @@ impl EddaApp {
                         .or_insert_with(|| std::sync::Arc::new(session.snapshot()));
                 }
             }
-            self.mission_control = Some(MissionControlState::with_telemetry(self));
+            // Open Mission Control immediately and capture OS process telemetry asynchronously
+            // so `sysinfo` never stalls the GPUI main thread.
+            self.mission_control = Some(MissionControlState::default());
+            self.mc_telemetry_gen = self.mc_telemetry_gen.wrapping_add(1);
+            let telemetry_gen = self.mc_telemetry_gen;
+            self.refresh_detached_sessions(cx);
+            cx.spawn(async move |this, cx| {
+                let tree = cx
+                    .background_executor()
+                    .spawn(async move { crate::platform::ProcessTreeSnapshot::capture() })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    if app.mission_control.is_none() || app.mc_telemetry_gen != telemetry_gen {
+                        return;
+                    }
+                    let mut telemetry = std::collections::HashMap::with_capacity(app.panes.len());
+                    for (&pid, session) in &app.panes {
+                        let mem = session.shell_pid().map_or(0, |p| tree.subtree_memory_bytes(p));
+                        let badge = app.detect_pane_process(pid, None, &tree);
+                        telemetry.insert(pid, (badge, mem));
+                    }
+                    if let Some(mc) = app.mission_control.as_mut() {
+                        mc.pane_telemetry = telemetry;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         }
         cx.notify();
     }
@@ -101,6 +157,9 @@ impl EddaApp {
         self.palette = None;
         self.history = None;
         self.hovered_link = None;
+        self.last_hover_cell = None;
+        self.palette_load_gen = self.palette_load_gen.wrapping_add(1);
+        self.history_load_gen = self.history_load_gen.wrapping_add(1);
         let send_targets = match target {
             ContextMenuTarget::Pane(pid) => self.list_send_targets(pid),
             _ => Vec::new(),
@@ -113,7 +172,7 @@ impl EddaApp {
         let Some(pane_id) = self.active_pane_id() else { return; };
         self.commit_rename(cx);
         if self.live_filter.as_ref().is_some_and(|f| f.pane_id == pane_id) {
-            self.live_filter = None;
+            self.clear_live_filter();
         } else {
             self.close_overlays(cx);
             self.live_filter = Some(LiveFilterState::new(pane_id));
@@ -129,21 +188,66 @@ impl EddaApp {
     }
 
     pub fn refresh_live_filter(&mut self, cx: &mut Context<Self>) {
-        if let Some(state) = self.live_filter.as_mut() {
+        self.live_filter_trailing_task = None;
+        self.run_live_filter_async(true, cx);
+    }
+
+    pub(super) fn run_live_filter_async(&mut self, reset_scroll: bool, cx: &mut Context<Self>) {
+        self.live_filter_gen = self.live_filter_gen.wrapping_add(1);
+        let req_gen = self.live_filter_gen;
+        let Some(state) = self.live_filter.as_mut() else {
+            return;
+        };
+        if reset_scroll {
             state.scroll_offset = 0;
             state.recompile_regex();
-            let q = state.input.text.trim();
-            if q.is_empty() || state.regex_error {
-                state.matched_lines.clear();
-                state.total_lines = 0;
-            } else if let Some(session) = self.panes.get(&state.pane_id) {
-                let (lines, total) =
-                    session.filter_lines(q, state.compiled_regex.as_ref(), LIVE_FILTER_MAX_LINES);
-                state.matched_lines = lines;
-                state.total_lines = total;
-            }
         }
-        cx.notify();
+        let q = state.input.text.trim().to_owned();
+        if q.is_empty() || state.regex_error {
+            state.matched_lines.clear();
+            state.total_lines = 0;
+            cx.notify();
+            return;
+        }
+        let pane_id = state.pane_id;
+        let compiled_re = state.compiled_regex.clone();
+        let Some(handle) = self.panes.get(&pane_id).map(|s| s.term_handle()) else {
+            cx.notify();
+            return;
+        };
+        self.last_live_filter_at = Some(std::time::Instant::now());
+        if reset_scroll {
+            cx.notify();
+        }
+        cx.spawn(async move |this, cx| {
+            let (lines, total) = cx
+                .background_executor()
+                .spawn(async move {
+                    handle.filter_lines(&q, compiled_re.as_ref(), LIVE_FILTER_MAX_LINES)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.live_filter_gen != req_gen {
+                    return;
+                }
+                if let Some(st) = app.live_filter.as_mut()
+                    && st.pane_id == pane_id
+                {
+                    st.matched_lines = lines;
+                    st.total_lines = total;
+                    if !reset_scroll {
+                        let viewport_rows = app
+                            .snapshots
+                            .get(&pane_id)
+                            .map_or(40, |s| s.lines.len().max(1));
+                        let max_offset = st.matched_lines.len().saturating_sub(viewport_rows);
+                        st.scroll_offset = st.scroll_offset.min(max_offset);
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn handle_live_filter_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
@@ -161,7 +265,7 @@ impl EddaApp {
         }
         match ks.key.as_str() {
             "escape" => {
-                self.live_filter = None;
+                self.clear_live_filter();
                 cx.notify();
                 return true;
             }
@@ -198,7 +302,10 @@ impl EddaApp {
 
     pub fn open_search(&mut self, cx: &mut Context<Self>) {
         self.commit_rename(cx);
-        if self.search.is_some() { self.search = None; } else {
+        if self.search.is_some() {
+            self.search = None;
+            self.search_gen = self.search_gen.wrapping_add(1);
+        } else {
             self.close_overlays(cx);
             self.search = Some(SearchState::default());
         }
@@ -209,38 +316,86 @@ impl EddaApp {
         self.commit_rename(cx);
         if self.palette.as_ref().is_some_and(|p| p.snippets_only == snippets_only) {
             self.palette = None;
-        } else {
-            self.close_overlays(cx);
-            let snippets = self.config.load_all_snippets();
-            let lang = self.language();
-            self.palette = Some(if snippets_only { PaletteState::new_snippets_only(&snippets, lang) } else { PaletteState::new_with_snippets(&self.config.keybindings, lang, &snippets) });
+            self.palette_load_gen = self.palette_load_gen.wrapping_add(1);
+            cx.notify();
+            return;
         }
-        cx.notify();
+        self.close_overlays(cx);
+        let req_gen = self.palette_load_gen;
+        let cfg = self.config.clone();
+        let lang = self.language();
+        cx.spawn(async move |this, cx| {
+            let state = cx
+                .background_executor()
+                .spawn(async move {
+                    let snippets = cfg.load_all_snippets();
+                    if snippets_only {
+                        PaletteState::new_snippets_only(&snippets, lang)
+                    } else {
+                        PaletteState::new_with_snippets(&cfg.keybindings, lang, &snippets)
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.palette_load_gen != req_gen {
+                    return;
+                }
+                app.palette = Some(state);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn refresh_search(&mut self, cx: &mut Context<Self>) {
         let Some(pane_id) = self.active_pane_id() else {
             return;
         };
-        let mut new_snap = None;
-        if let Some(session) = self.panes.get(&pane_id)
-            && let Some(state) = self.search.as_mut()
-        {
-            let re = state.compile_regex();
-            state.matches = if state.regex_error {
-                Vec::new()
-            } else {
-                session.search_all_with_options(&state.input.text, state.case_sensitive, re.as_ref())
-            };
-            state.current = state.matches.len().saturating_sub(1);
-            if let Some(m) = state.matches.get(state.current).copied() {
-                new_snap = session.scroll_to_abs_row(m.abs_row);
-            }
+        self.search_gen = self.search_gen.wrapping_add(1);
+        let req_gen = self.search_gen;
+        let Some(state) = self.search.as_mut() else {
+            return;
+        };
+        let re = state.compile_regex();
+        if state.regex_error || state.input.text.trim().is_empty() {
+            state.matches.clear();
+            state.current = 0;
+            cx.notify();
+            return;
         }
-        if let Some(snap) = new_snap {
-            self.snapshots.insert(pane_id, std::sync::Arc::new(snap));
-        }
+        let query = state.input.text.clone();
+        let case_sensitive = state.case_sensitive;
+        let Some(handle) = self.panes.get(&pane_id).map(|s| s.term_handle()) else {
+            cx.notify();
+            return;
+        };
         cx.notify();
+        cx.spawn(async move |this, cx| {
+            let matches = cx
+                .background_executor()
+                .spawn(async move { handle.search_all(&query, case_sensitive, re.as_ref()) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.search_gen != req_gen || app.active_pane_id() != Some(pane_id) {
+                    return;
+                }
+                let mut new_snap = None;
+                if let Some(st) = app.search.as_mut() {
+                    st.matches = matches;
+                    st.current = st.matches.len().saturating_sub(1);
+                    if let Some(m) = st.matches.get(st.current).copied()
+                        && let Some(session) = app.panes.get(&pane_id)
+                    {
+                        new_snap = session.scroll_to_abs_row(m.abs_row);
+                    }
+                }
+                if let Some(snap) = new_snap {
+                    app.snapshots.insert(pane_id, std::sync::Arc::new(snap));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn search_step(&mut self, forward: bool, cx: &mut Context<Self>) {
@@ -310,7 +465,12 @@ impl EddaApp {
             }
         }
         match ks.key.as_str() {
-            "escape" => { self.search = None; cx.notify(); return true; }
+            "escape" => {
+                self.search = None;
+                self.search_gen = self.search_gen.wrapping_add(1);
+                cx.notify();
+                return true;
+            }
             "enter" => { self.search_step(!ks.modifiers.shift, cx); return true; }
             _ => {}
         }
@@ -393,8 +553,26 @@ impl EddaApp {
     pub fn open_history(&mut self, cx: &mut Context<Self>) {
         self.commit_rename(cx);
         self.close_overlays(cx);
-        self.history = Some(HistoryOverlayState::open());
+        self.history_load_gen = self.history_load_gen.wrapping_add(1);
+        let req_gen = self.history_load_gen;
+        self.history = Some(HistoryOverlayState::loading());
         cx.notify();
+        cx.spawn(async move |this, cx| {
+            let entries = cx
+                .background_executor()
+                .spawn(async move { crate::history::load_shell_history() })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.history_load_gen != req_gen {
+                    return;
+                }
+                if let Some(h) = app.history.as_mut() {
+                    h.set_entries(entries);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn apply_history_command(

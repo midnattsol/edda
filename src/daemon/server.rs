@@ -199,6 +199,8 @@ impl ServerState {
             .name(format!("edda-daemon-pty-{id}"))
             .spawn(move || {
                 let mut buf = [0u8; 32 * 1024];
+                let mut targets: Vec<(u64, Arc<Mutex<UnixStream>>)> = Vec::new();
+                let mut dead: Vec<u64> = Vec::new();
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
@@ -217,12 +219,12 @@ impl ServerState {
                                     ring.extend(slice);
                                 }
                             }
-                            let targets: Vec<_> = subscribers
-                                .lock()
-                                .map(|subs| subs.iter().map(|s| (s.sub_id, Arc::clone(&s.stream))).collect())
-                                .unwrap_or_default();
-                            let mut dead = Vec::new();
-                            for (sid, stream) in targets {
+                            targets.clear();
+                            if let Ok(subs) = subscribers.lock() {
+                                targets.extend(subs.iter().map(|s| (s.sub_id, Arc::clone(&s.stream))));
+                            }
+                            dead.clear();
+                            for (sid, stream) in targets.drain(..) {
                                 if !stream.lock().is_ok_and(|mut s| write_data(&mut *s, slice).is_ok()) {
                                     dead.push(sid);
                                 }
@@ -329,6 +331,8 @@ pub fn run_daemon_server(socket_path: &Path, detached_ttl: Option<Duration>) -> 
             while let Ok((stream, _)) = listener.accept() {
                 idle_since = None;
                 let _ = stream.set_nonblocking(false);
+                // Bounded write timeout prevents a stalled subscriber from freezing the PTY reader thread.
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
                 let st = Arc::clone(&state);
                 st.active_conns.fetch_add(1, Ordering::AcqRel);
                 let _ = thread::Builder::new()

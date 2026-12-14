@@ -33,9 +33,12 @@ impl EddaApp {
         self.pane_diff_baselines.remove(&pane_id);
         self.pane_ssh.remove(&pane_id);
         if self.live_filter.as_ref().is_some_and(|f| f.pane_id == pane_id) {
-            self.live_filter = None;
+            self.clear_live_filter();
         }
-        self.panes.remove(&pane_id);
+        if let Some(session) = self.panes.remove(&pane_id) {
+            self.pending_dropped_images
+                .extend(session.drain_all_textures());
+        }
         self.snapshots.remove(&pane_id);
         self.pane_rects.remove(&pane_id);
         if self.scrollbar_drag.is_some_and(|sb| sb.pane_id == pane_id) { self.scrollbar_drag = None; }
@@ -57,6 +60,7 @@ impl EddaApp {
         cx: &mut Context<Self>,
     ) {
         if self.tabs.is_empty() {
+            self.flush_pending_config_save();
             window.remove_window();
             return;
         }
@@ -122,7 +126,7 @@ impl EddaApp {
         let extra_env: Vec<(&str, &str)> = owned_env.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let wsl_cwd = self.active_wsl_cwd();
         #[cfg(unix)]
-        let use_daemon = self.config.window.persist_sessions && self.config.window.restore_session;
+        let use_daemon = self.config.window.persist_sessions;
         #[cfg(not(unix))]
         let use_daemon = false;
         let session_res = if use_daemon {
@@ -267,7 +271,7 @@ impl EddaApp {
         self.commit_rename(cx);
         let changed = self.active_pane_id() != Some(pane_id);
         if self.live_filter.as_ref().is_some_and(|f| f.pane_id != pane_id) {
-            self.live_filter = None;
+            self.clear_live_filter();
         }
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             tab.focused_pane = pane_id;
@@ -352,7 +356,7 @@ impl EddaApp {
                     .as_ref()
                     .is_some_and(|f| f.pane_id != tab.focused_pane)
             {
-                self.live_filter = None;
+                self.clear_live_filter();
             }
         }
         self.commit_layout_change(window, cx);

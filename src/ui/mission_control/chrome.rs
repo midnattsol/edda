@@ -9,7 +9,7 @@ use crate::app::{EddaApp, TabGroupId};
 use crate::i18n::{Language, strings};
 use crate::theme::Theme;
 
-use super::state::MissionControlState;
+use super::state::{MissionControlState, StatusFilter};
 use super::widgets::{kbd_chip, shortcut_hint};
 
 #[allow(clippy::too_many_arguments)]
@@ -41,7 +41,7 @@ pub(super) fn render_footer_and_drawer(
             ("^K", s.mc_sc_send_ctrlc),
             ("^W", s.mc_sc_close),
             ("^N", s.mc_sc_new),
-            ("Alt+0–6", s.mc_sc_filters),
+            ("Alt+0–7", s.mc_sc_filters),
         ];
         let mut row = div()
             .flex_shrink_0()
@@ -114,6 +114,22 @@ pub(super) fn render_footer_and_drawer(
         left_hints = left_hints
             .child(shortcut_hint("Enter", s.mc_sc_send, mono_font.clone(), t))
             .child(shortcut_hint("Esc", s.mc_sc_cancel, mono_font.clone(), t));
+    } else if state.status_filter == StatusFilter::Detached {
+        let is_en = lang == Language::En;
+        left_hints = left_hints
+            .child(shortcut_hint(
+                "Enter / 2×",
+                if is_en { "reattach" } else { "recuperar" },
+                mono_font.clone(),
+                t,
+            ))
+            .child(shortcut_hint(
+                "Del",
+                if is_en { "kill" } else { "cerrar" },
+                mono_font.clone(),
+                t,
+            ))
+            .child(shortcut_hint("/", s.mc_sc_filter, mono_font.clone(), t));
     } else {
         left_hints = left_hints
             .child(shortcut_hint("Click / i", "live", mono_font.clone(), t))

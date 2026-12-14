@@ -110,16 +110,12 @@ use crate::pty::{ProgressStatus, TermCursorShape, TermSnapshot};
     #[test]
     fn painted_layout_row_at_y_handles_fractional_hidpi_rows() {
         // Simulate 40 rows painted at 18.45px pitch (e.g. fractional HiDPI rounding vs 19px nominal).
-        let row_bounds: Vec<(f32, f32)> = (0..40)
-            .map(|r| {
-                let top = 44.0 + r as f32 * 18.45;
-                (top, top + 18.45)
-            })
-            .collect();
         let layout = PanePaintedLayout {
             origin_x: 12.0,
+            origin_y: 44.0,
             cell_w: Some(9.5),
-            row_bounds,
+            line_h: 18.45,
+            row_count: 40,
         };
         assert_eq!(layout.row_at_y(0.0), Some(0));
         assert_eq!(layout.row_at_y(44.5), Some(0));
@@ -147,6 +143,7 @@ use crate::pty::{ProgressStatus, TermCursorShape, TermSnapshot};
             viewport_top_abs: 0,
             exited: false,
             progress: None,
+            last_exit_code: None,
             osc7: None,
             lines: Vec::new(),
             images: Vec::new(),

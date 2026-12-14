@@ -14,9 +14,8 @@ use crate::selection::{TextSelection, word_bounds_at};
 use crate::theme::Theme;
 use crate::ui::context_menu::ContextMenuTarget;
 
-use super::canvas::render_terminal_canvas;
+use super::canvas::{render_live_filter_canvas, render_terminal_canvas};
 use super::decor::resolve_cursor_paint_spec;
-use super::lines::{find_line_query_matches, render_term_line};
 
 pub(super) fn render_terminal_pane(
     app: &EddaApp,
@@ -64,29 +63,25 @@ pub(super) fn render_terminal_pane(
     let diff_baseline = app.pane_diff_baselines.get(&pane_id);
 
     let lines_col: AnyElement = if let Some(filter) = active_live_filter {
-        let mut col = div()
-            .flex_1()
-            .w_full()
-            .min_w_0()
-            .min_h_0()
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .font_family(font_family)
-            .text_size(px(font_size_px))
-            .line_height(px(line_h));
         if filter.matched_lines.is_empty() {
-            col = col.child(
-                div()
-                    .pt(px(8.0))
-                    .text_color(t.muted_hsla())
-                    .child(SharedString::from(format!(
-                        "{} «{}» {}",
-                        s.pane_no_matching_lines,
-                        filter.input.text.trim(),
-                        s.pane_esc_to_return
-                    ))),
-            );
+            div()
+                .flex_1()
+                .w_full()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .font_family(font_family)
+                .text_size(px(font_size_px))
+                .line_height(px(line_h))
+                .pt(px(8.0))
+                .text_color(t.muted_hsla())
+                .child(SharedString::from(format!(
+                    "{} «{}» {}",
+                    s.pane_no_matching_lines,
+                    filter.input.text.trim(),
+                    s.pane_esc_to_return
+                )))
+                .into_any_element()
         } else {
             let viewport_rows = snap.map_or(40, |s| s.lines.len().max(1));
             let query_lower = if filter.compiled_regex.is_none() {
@@ -94,26 +89,19 @@ pub(super) fn render_terminal_pane(
             } else {
                 String::new()
             };
-            let mut row_matches = Vec::new();
-            for line in filter.visible_slice(viewport_rows) {
-                find_line_query_matches(
-                    line,
-                    &query_lower,
-                    filter.compiled_regex.as_ref(),
-                    &mut row_matches,
-                );
-                col = col.child(render_term_line(
-                    line,
-                    None,
-                    None,
-                    &row_matches,
-                    None,
-                    line_h,
-                    t,
-                ));
-            }
+            render_live_filter_canvas(
+                pane_id,
+                filter.visible_slice(viewport_rows).to_vec(),
+                query_lower,
+                filter.compiled_regex.clone(),
+                font_family,
+                font_size_px,
+                app.config.font.ligatures,
+                line_h,
+                t,
+                app.render_caches.clone(),
+            )
         }
-        col.into_any_element()
     } else if let Some(snap) = snap {
         let cursor = resolve_cursor_paint_spec(
             snap.cursor_visible,
@@ -330,26 +318,40 @@ pub(super) fn render_terminal_pane(
     if active_live_filter.is_none()
         && let Some(snap) = snap
     {
-        let cell_w = app.cell_width_px();
+        let cell_w = app
+            .painted_layouts
+            .borrow()
+            .get(&pane_id)
+            .and_then(|l| l.cell_w)
+            .unwrap_or_else(|| app.cell_width_px());
         let pad_x = app.config.window.padding_x;
         let pad_y = app.config.window.padding_y;
+        let pane_bounds = app.pane_rect(pane_id);
         for placement in &snap.images {
             let left = pad_x + placement.col as f32 * cell_w;
             let top = pad_y + placement.vis_row * line_h;
-            let width = placement.cols * cell_w;
-            let height = placement.rows * line_h;
+            let raw_w = placement.cols * cell_w;
+            let raw_h = placement.rows * line_h;
+            let Some((clip_left, clip_top, clip_w, clip_h)) =
+                clip_image_rect(left, top, raw_w, raw_h, pad_x, pad_y, pane_bounds)
+            else {
+                continue;
+            };
             pane = pane.child(
                 div()
                     .absolute()
-                    .left(px(left))
-                    .top(px(top))
-                    .w(px(width))
-                    .h(px(height))
+                    .left(px(clip_left))
+                    .top(px(clip_top))
+                    .w(px(clip_w))
+                    .h(px(clip_h))
                     .overflow_hidden()
                     .child(
                         img(placement.image.clone())
-                            .w(px(width))
-                            .h(px(height))
+                            .absolute()
+                            .left(px(left - clip_left))
+                            .top(px(top - clip_top))
+                            .w(px(raw_w))
+                            .h(px(raw_h))
                             .object_fit(ObjectFit::Contain),
                     ),
             );
@@ -593,5 +595,175 @@ fn try_forward_tui_mouse_down(
         event.modifiers.control,
     );
     true
+}
+
+/// Clips a terminal image placement rect to the padded pane viewport.
+///
+/// Clamps `left`/`top` against `pad_x`/`pad_y` even when `pane_bounds` is `None`,
+/// and returns `None` if the clipped rectangle has non-positive width or height.
+pub(crate) fn clip_image_rect(
+    left: f32,
+    top: f32,
+    raw_w: f32,
+    raw_h: f32,
+    pad_x: f32,
+    pad_y: f32,
+    pane_bounds: Option<(f32, f32, f32, f32)>,
+) -> Option<(f32, f32, f32, f32)> {
+    if !(left.is_finite()
+        && top.is_finite()
+        && raw_w.is_finite()
+        && raw_h.is_finite()
+        && pad_x.is_finite()
+        && pad_y.is_finite()
+        && raw_w > 0.0
+        && raw_h > 0.0)
+    {
+        return None;
+    }
+    let cl = left.max(pad_x);
+    let ct = top.max(pad_y);
+    let (cr, cb) = if let Some((_, _, pw, ph)) = pane_bounds {
+        if !pw.is_finite() || !ph.is_finite() {
+            return None;
+        }
+        (
+            (left + raw_w).min(pw - pad_x),
+            (top + raw_h).min(ph - pad_y),
+        )
+    } else {
+        (left + raw_w, top + raw_h)
+    };
+    let cw = cr - cl;
+    let ch = cb - ct;
+    if cw.is_finite() && ch.is_finite() && cw > 0.0 && ch > 0.0 {
+        Some((cl, ct, cw, ch))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clip_image_rect;
+
+    #[test]
+    fn clip_image_rect_in_bounds() {
+        let res = clip_image_rect(20.0, 30.0, 120.0, 80.0, 10.0, 8.0, Some((0.0, 0.0, 400.0, 300.0)));
+        assert_eq!(res, Some((20.0, 30.0, 120.0, 80.0)));
+    }
+
+    #[test]
+    fn clip_image_rect_scrolled_partially_above_and_below() {
+        // Partially scrolled above top padding (top = -12, pad_y = 8 => 20px cropped off top)
+        let above = clip_image_rect(20.0, -12.0, 120.0, 80.0, 10.0, 8.0, Some((0.0, 0.0, 400.0, 300.0)));
+        assert_eq!(above, Some((20.0, 8.0, 120.0, 60.0)));
+
+        // Partially scrolled below bottom padding (ph = 300, pad_y = 8 => bottom edge = 292)
+        let below = clip_image_rect(20.0, 250.0, 120.0, 80.0, 10.0, 8.0, Some((0.0, 0.0, 400.0, 300.0)));
+        assert_eq!(below, Some((20.0, 250.0, 120.0, 42.0)));
+
+        // Partially scrolled past right edge
+        let right = clip_image_rect(350.0, 30.0, 120.0, 80.0, 10.0, 8.0, Some((0.0, 0.0, 400.0, 300.0)));
+        assert_eq!(right, Some((350.0, 30.0, 40.0, 80.0)));
+    }
+
+    #[test]
+    fn clip_image_rect_completely_off_screen_returns_none() {
+        assert_eq!(
+            clip_image_rect(20.0, -80.0, 120.0, 80.0, 10.0, 8.0, Some((0.0, 0.0, 400.0, 300.0))),
+            None
+        );
+        assert_eq!(
+            clip_image_rect(20.0, 295.0, 120.0, 80.0, 10.0, 8.0, Some((0.0, 0.0, 400.0, 300.0))),
+            None
+        );
+        assert_eq!(
+            clip_image_rect(390.0, 30.0, 120.0, 80.0, 10.0, 8.0, Some((0.0, 0.0, 400.0, 300.0))),
+            None
+        );
+        assert_eq!(
+            clip_image_rect(20.0, 30.0, 0.0, 80.0, 10.0, 8.0, Some((0.0, 0.0, 400.0, 300.0))),
+            None
+        );
+    }
+
+    #[test]
+    fn clip_image_rect_narrow_or_short_pane_returns_none() {
+        // pw == 2 * pad_x -> zero inner width
+        assert_eq!(
+            clip_image_rect(10.0, 8.0, 100.0, 80.0, 10.0, 8.0, Some((0.0, 0.0, 20.0, 300.0))),
+            None
+        );
+        // pw < 2 * pad_x -> negative inner width
+        assert_eq!(
+            clip_image_rect(10.0, 8.0, 100.0, 80.0, 10.0, 8.0, Some((0.0, 0.0, 12.0, 300.0))),
+            None
+        );
+        // ph <= 2 * pad_y
+        assert_eq!(
+            clip_image_rect(10.0, 8.0, 100.0, 80.0, 10.0, 8.0, Some((0.0, 0.0, 400.0, 16.0))),
+            None
+        );
+    }
+
+    #[test]
+    fn clip_image_rect_without_pane_bounds_still_clamps_to_padding() {
+        // In-bounds with None
+        assert_eq!(
+            clip_image_rect(20.0, 30.0, 120.0, 80.0, 10.0, 8.0, None),
+            Some((20.0, 30.0, 120.0, 80.0))
+        );
+        // Partially above pad_y and left of pad_x
+        assert_eq!(
+            clip_image_rect(4.0, -10.0, 100.0, 50.0, 10.0, 8.0, None),
+            Some((10.0, 8.0, 94.0, 32.0))
+        );
+        // Completely clipped above pad_y even with pane_bounds == None
+        assert_eq!(
+            clip_image_rect(20.0, -50.0, 100.0, 50.0, 10.0, 8.0, None),
+            None
+        );
+        // Completely clipped left of pad_x even with pane_bounds == None
+        assert_eq!(
+            clip_image_rect(-95.0, 20.0, 100.0, 50.0, 10.0, 8.0, None),
+            None
+        );
+    }
+
+    #[test]
+    fn clip_image_rect_non_finite_inputs_return_none() {
+        let bounds = Some((0.0, 0.0, 400.0, 300.0));
+        assert_eq!(clip_image_rect(f32::NAN, 30.0, 100.0, 80.0, 10.0, 8.0, bounds), None);
+        assert_eq!(clip_image_rect(20.0, f32::NAN, 100.0, 80.0, 10.0, 8.0, bounds), None);
+        assert_eq!(clip_image_rect(20.0, 30.0, f32::NAN, 80.0, 10.0, 8.0, bounds), None);
+        assert_eq!(clip_image_rect(20.0, 30.0, 100.0, f32::NAN, 10.0, 8.0, bounds), None);
+        assert_eq!(clip_image_rect(20.0, 30.0, 100.0, 80.0, f32::NAN, 8.0, bounds), None);
+        assert_eq!(clip_image_rect(20.0, 30.0, 100.0, 80.0, 10.0, f32::NAN, bounds), None);
+        assert_eq!(
+            clip_image_rect(20.0, 30.0, 100.0, 80.0, 10.0, 8.0, Some((0.0, 0.0, f32::NAN, 300.0))),
+            None
+        );
+        assert_eq!(
+            clip_image_rect(20.0, 30.0, 100.0, 80.0, 10.0, 8.0, Some((0.0, 0.0, 400.0, f32::NAN))),
+            None
+        );
+        assert_eq!(
+            clip_image_rect(20.0, 30.0, f32::INFINITY, 80.0, 10.0, 8.0, None),
+            None
+        );
+        assert_eq!(
+            clip_image_rect(20.0, 30.0, 100.0, f32::INFINITY, 10.0, 8.0, None),
+            None
+        );
+        assert_eq!(
+            clip_image_rect(f32::NEG_INFINITY, 30.0, 100.0, 80.0, 10.0, 8.0, bounds),
+            None
+        );
+        assert_eq!(
+            clip_image_rect(20.0, 30.0, 100.0, 80.0, 10.0, 8.0, Some((0.0, 0.0, f32::INFINITY, 300.0))),
+            None
+        );
+    }
 }
 

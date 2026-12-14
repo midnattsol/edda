@@ -52,13 +52,12 @@ pub use agent_tools::{AgentAuditEntry, SendTarget};
 pub(crate) use hover::is_primary_cmd_modifier;
 pub use crate::theme::{TAB_GROUP_COLOR_COUNT, group_color, tab_group_color};
 pub use state::{
-    BroadcastMode, ClosedTabRecord, DIFF_MODAL_VISIBLE_ROWS, DiffModalState, DiffRow, HoveredLink,
-    LaunchArgs, PanePaintedLayout, PaneProposal, PendingClose, RenameTarget, ScrollbarDragState,
-    SplitDragState, Tab, TabGroup, TabGroupId,
+    BroadcastMode, ClosedTabRecord, DIFF_MODAL_VISIBLE_ROWS, DetachedSessionInfo, DiffModalState,
+    DiffRow, HoveredLink, LaunchArgs, PanePaintedLayout, PaneProposal, PendingClose, RenameTarget,
+    ScrollbarDragState, SplitDragState, Tab, TabGroup, TabGroupId,
 };
 use state::{TmuxGatewayState, TmuxPendingCmd};
 use layout::{PT_TO_PX, measure_cell_width};
-use settings::collect_monospace_fonts;
 use tab_groups::next_tab_index;
 
 pub const TITLEBAR_HEIGHT: f32 = DS_TITLEBAR_HEIGHT;
@@ -81,6 +80,7 @@ pub struct EddaApp {
     pub snapshots: HashMap<PaneId, Arc<TermSnapshot>>,
     pub pane_groups: HashMap<PaneId, u8>,
     pub pane_grants: tieline::GrantTable,
+    pub has_pane_grants: bool,
     pub pane_owners: HashMap<PaneId, (u32, String)>,
     pub pending_proposals: HashMap<PaneId, PaneProposal>,
     pub agent_audit_log: VecDeque<AgentAuditEntry>,
@@ -100,17 +100,34 @@ pub struct EddaApp {
     pub tui_mouse_down: Option<(PaneId, u8)>,
     pub selection: Option<TextSelection>,
     pub hovered_link: Option<HoveredLink>,
+    last_hover_cell: Option<(PaneId, usize, usize, u64)>,
     cursor_blink_on: bool,
     cursor_blink_gen: u64,
     cursor_blink_task_active: bool,
+    cursor_blink_task: Option<gpui::Task<()>>,
+    config_save_task: Option<gpui::Task<()>>,
+    config_save_gen: u64,
+    config_dirty: bool,
+    pending_dropped_images: Vec<Arc<gpui::RenderImage>>,
     window_active: bool,
     pub context_menu: Option<ContextMenuState>,
     pub search: Option<SearchState>,
     pub live_filter: Option<LiveFilterState>,
+    live_filter_gen: u64,
+    last_live_filter_at: Option<std::time::Instant>,
+    live_filter_trailing_task: Option<gpui::Task<()>>,
+    search_gen: u64,
+    history_load_gen: u64,
+    ssh_load_gen: u64,
+    palette_load_gen: u64,
+    detached_refresh_gen: u64,
+    mc_telemetry_gen: u64,
+    proc_scan_in_flight: bool,
     pub history: Option<HistoryOverlayState>,
     pub palette: Option<PaletteState>,
     pub diff_modal: Option<DiffModalState>,
     pub mission_control: Option<MissionControlState>,
+    pub detached_sessions: Vec<DetachedSessionInfo>,
     pub settings_overlay: Option<SettingsOverlayState>,
     pub ssh_overlay: Option<SshOverlayState>,
     pub pane_ssh: HashMap<PaneId, crate::ssh_transfer::SshPaneInfo>,
@@ -133,7 +150,7 @@ impl EddaApp {
         let theme_idx = Theme::index_by_name(&config.theme);
         let language = config.language;
         let font_family: SharedString = config.font.family.clone().into();
-        let available_fonts = collect_monospace_fonts(&config.font.family, cx);
+        let available_fonts = Vec::new();
         let font_size = config.font.size;
         let cell_width = measure_cell_width(&config.font.family, (font_size * PT_TO_PX).round(), cx);
         let focus = cx.focus_handle();
@@ -154,6 +171,7 @@ impl EddaApp {
             snapshots: HashMap::new(),
             pane_groups: HashMap::new(),
             pane_grants: tieline::GrantTable::default(),
+            has_pane_grants: false,
             pane_owners: HashMap::new(),
             pending_proposals: HashMap::new(),
             agent_audit_log: VecDeque::new(),
@@ -173,17 +191,34 @@ impl EddaApp {
             tui_mouse_down: None,
             selection: None,
             hovered_link: None,
+            last_hover_cell: None,
             cursor_blink_on: true,
             cursor_blink_gen: 0,
             cursor_blink_task_active: false,
+            cursor_blink_task: None,
+            config_save_task: None,
+            config_save_gen: 0,
+            config_dirty: false,
+            pending_dropped_images: Vec::new(),
             window_active: true,
             context_menu: None,
             search: None,
             live_filter: None,
+            live_filter_gen: 0,
+            last_live_filter_at: None,
+            live_filter_trailing_task: None,
+            search_gen: 0,
+            history_load_gen: 0,
+            ssh_load_gen: 0,
+            palette_load_gen: 0,
+            detached_refresh_gen: 0,
+            mc_telemetry_gen: 0,
+            proc_scan_in_flight: false,
             history: None,
             palette: None,
             diff_modal: None,
             mission_control: None,
+            detached_sessions: Vec::new(),
             settings_overlay: None,
             ssh_overlay: None,
             pane_ssh: HashMap::new(),
@@ -228,6 +263,7 @@ impl EddaApp {
             app.spawn_tab_with_command(&start_dir, cmd_ref);
         }
         app.ensure_cursor_blink_task(cx);
+        app.refresh_detached_sessions(cx);
 
         let (radar_tx, radar_rx) = async_channel::bounded::<()>(1);
 
@@ -322,7 +358,7 @@ impl EddaApp {
         if let Some(theme) = THEMES.get(idx) {
             self.theme_idx = idx;
             self.config.theme = theme.id.to_owned();
-            self.config.save();
+            self.save_config_debounced(cx);
             cx.notify();
         }
     }
@@ -425,6 +461,7 @@ impl EddaApp {
     }
 
     pub fn reload_config(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.discard_pending_config_save();
         let cfg = EddaConfig::load_or_create();
         self.theme_idx = Theme::index_by_name(&cfg.theme);
         self.language = cfg.language;
@@ -448,6 +485,7 @@ impl EddaApp {
         }
         self.update_cell_width(cx);
         self.reset_cursor_blink(cx);
+        self.refresh_detached_sessions(cx);
         self.commit_layout_change(window, cx);
     }
 
@@ -471,7 +509,7 @@ impl EddaApp {
         {
             tab.focused_pane = next;
             if self.live_filter.as_ref().is_some_and(|f| f.pane_id != next) {
-                self.live_filter = None;
+                self.clear_live_filter();
             }
             if self.search.is_some() {
                 self.refresh_search(cx);

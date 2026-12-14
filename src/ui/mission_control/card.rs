@@ -12,7 +12,7 @@ use crate::theme::Theme;
 use crate::ui::ds::{backdrop, shadow};
 use crate::ui::text_input::TextInput;
 
-use super::card_footer::{render_card_footer, render_preview_line};
+use super::card_footer::{render_card_footer, render_preview_canvas};
 use super::card_header::render_card_header;
 use super::state::{GridDensity, MissionCard, MissionCardMenu};
 
@@ -86,6 +86,7 @@ pub(super) fn render_pane_card(
     has_groups: bool,
     reply_input: &TextInput,
     mono_font: SharedString,
+    ligatures: bool,
     terminal_bg: Hsla,
     lang: Language,
     t: Theme,
@@ -251,14 +252,16 @@ pub(super) fn render_pane_card(
             );
         }
     } else {
-        for (row_idx, line) in card.preview.iter().enumerate() {
-            let cursor_col = if is_live {
-                card.cursor.and_then(|(cr, cc)| (cr == row_idx).then_some(cc))
-            } else {
-                None
-            };
-            preview_box = preview_box.child(render_preview_line(line, cursor_col, line_h, t));
-        }
+        let font_size_px = if compact { 10.5 } else { 11.5 };
+        preview_box = preview_box.child(render_preview_canvas(
+            card.preview.clone(),
+            if is_live { card.cursor } else { None },
+            mono_font.clone(),
+            ligatures,
+            font_size_px,
+            line_h + 1.0,
+            t,
+        ));
     }
 
 

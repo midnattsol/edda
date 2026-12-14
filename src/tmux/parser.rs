@@ -26,6 +26,26 @@ impl TmuxControlParser {
         self.in_control_mode
     }
 
+    /// Zero-copy fast-path check: returns `true` when the parser is not in control mode, has no
+    /// buffered DCS/ST prefix, and `input` contains no `\x1bP` (or trailing `0x1b`), so callers can
+    /// pass `input` straight through without copying into `passthrough`.
+    #[inline]
+    pub fn is_passthrough_fast(&self, input: &[u8]) -> bool {
+        if self.in_control_mode || !self.dcs_prefix.is_empty() || self.consume_trailing_st != 0 {
+            return false;
+        }
+        let mut idx = 0;
+        while let Some(rel) = input[idx..].iter().position(|&b| b == 0x1b) {
+            let esc = idx + rel;
+            match input.get(esc + 1) {
+                Some(&b'P') | None => return false,
+                Some(&0x1b) => idx = esc + 1,
+                _ => idx = esc + 2,
+            }
+        }
+        true
+    }
+
     /// Feeds raw bytes from the PTY reader thread.
     ///
     /// - Any bytes meant for normal terminal rendering are appended to `passthrough`.
@@ -97,8 +117,10 @@ impl TmuxControlParser {
                     if self.line_buf.last() == Some(&b'\r') {
                         self.line_buf.pop();
                     }
-                    let line = std::mem::take(&mut self.line_buf);
+                    let mut line = std::mem::take(&mut self.line_buf);
                     self.process_control_line(&line, events);
+                    line.clear();
+                    self.line_buf = line;
                     continue;
                 }
 
@@ -106,8 +128,10 @@ impl TmuxControlParser {
                 if b == b'\\' && self.line_buf.last() == Some(&0x1b) {
                     self.line_buf.pop();
                     if !self.line_buf.is_empty() {
-                        let line = std::mem::take(&mut self.line_buf);
+                        let mut line = std::mem::take(&mut self.line_buf);
                         self.process_control_line(&line, events);
+                        line.clear();
+                        self.line_buf = line;
                     }
                     if self.in_control_mode {
                         self.in_control_mode = false;
@@ -166,26 +190,48 @@ impl TmuxControlParser {
 
         // Inside `%begin ... %end`, every non-control line belongs to the command output.
         if let Some((_, lines)) = &mut self.in_block {
-            lines.push(String::from_utf8_lossy(raw).into_owned());
+            if lines.len() < 65_536 {
+                lines.push(String::from_utf8_lossy(raw).into_owned());
+            }
             return;
         }
 
-        // Asynchronous notifications:
+        // Asynchronous notifications (coalesce consecutive `%output` chunks for the same pane):
         if let Some(rest) = raw.strip_prefix(b"%output ") {
             if let Some((pane_id, payload)) = parse_output_line(rest) {
-                events.push(TmuxEvent::Output {
-                    tmux_pane_id: pane_id,
-                    data: decode_tmux_octal(payload),
-                });
+                let decoded = decode_tmux_octal(payload);
+                if let Some(TmuxEvent::Output {
+                    tmux_pane_id,
+                    data,
+                }) = events.last_mut()
+                    && *tmux_pane_id == pane_id
+                {
+                    data.extend_from_slice(&decoded);
+                } else {
+                    events.push(TmuxEvent::Output {
+                        tmux_pane_id: pane_id,
+                        data: decoded,
+                    });
+                }
             }
             return;
         }
         if let Some(rest) = raw.strip_prefix(b"%extended-output ") {
             if let Some((pane_id, payload)) = parse_extended_output_line(rest) {
-                events.push(TmuxEvent::Output {
-                    tmux_pane_id: pane_id,
-                    data: decode_tmux_octal(payload),
-                });
+                let decoded = decode_tmux_octal(payload);
+                if let Some(TmuxEvent::Output {
+                    tmux_pane_id,
+                    data,
+                }) = events.last_mut()
+                    && *tmux_pane_id == pane_id
+                {
+                    data.extend_from_slice(&decoded);
+                } else {
+                    events.push(TmuxEvent::Output {
+                        tmux_pane_id: pane_id,
+                        data: decoded,
+                    });
+                }
             }
             return;
         }
@@ -302,4 +348,73 @@ pub fn decode_tmux_octal(input: &[u8]) -> Vec<u8> {
 #[inline]
 fn is_octal(b: u8) -> bool {
     (b'0'..=b'7').contains(&b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_passthrough_fast_matches_feed_across_csi_double_esc_and_split_esc() {
+        let mut parser = TmuxControlParser::default();
+        let mut passthrough = Vec::new();
+        let mut events = Vec::new();
+
+        // 1. Pure CSI / SGR color chunks take the zero-copy fast path and pass through verbatim.
+        let csi = b"\x1b[38;2;255;128;0mhello\x1b[0m\r\n\x1b[1;4H";
+        assert!(parser.is_passthrough_fast(csi));
+        parser.feed(csi, &mut passthrough, &mut events);
+        assert_eq!(passthrough, csi);
+        assert!(events.is_empty());
+        assert!(!parser.is_active());
+
+        // 2. Trailing ESC cannot take fast path because next chunk might be `P1000p`.
+        passthrough.clear();
+        let trailing_esc = b"abc\x1b";
+        assert!(!parser.is_passthrough_fast(trailing_esc));
+        parser.feed(trailing_esc, &mut passthrough, &mut events);
+        assert_eq!(passthrough, b"abc");
+        assert!(events.is_empty());
+
+        // While partial prefix is buffered, even CSI bytes must go through `feed()`.
+        let cont_csi = b"[32mok\x1b[0m";
+        assert!(!parser.is_passthrough_fast(cont_csi));
+        passthrough.clear();
+        parser.feed(cont_csi, &mut passthrough, &mut events);
+        assert_eq!(passthrough, b"\x1b[32mok\x1b[0m");
+        assert!(events.is_empty());
+        assert!(parser.is_passthrough_fast(b"\x1b[0m"));
+
+        // 3. `\x1b\x1bP1000p` must reject fast path, pass the first `\x1b` through, and enter control mode.
+        let double_esc_dcs = b"\x1b\x1bP1000p%output %1 hi\n";
+        assert!(!parser.is_passthrough_fast(double_esc_dcs));
+        passthrough.clear();
+        events.clear();
+        parser.feed(double_esc_dcs, &mut passthrough, &mut events);
+        assert_eq!(passthrough, b"\x1b");
+        assert!(parser.is_active());
+        assert_eq!(
+            events,
+            vec![
+                TmuxEvent::Entered,
+                TmuxEvent::Output {
+                    tmux_pane_id: 1,
+                    data: b"hi".to_vec(),
+                }
+            ]
+        );
+
+        // Inside control mode, fast path stays false even for plain bytes.
+        assert!(!parser.is_passthrough_fast(b"plain"));
+
+        // 4. `%exit` followed by trailing ST (`\x1b\\`) keeps fast path false until ST is consumed.
+        events.clear();
+        passthrough.clear();
+        parser.feed(b"%exit\n", &mut passthrough, &mut events);
+        assert!(!parser.is_active());
+        assert!(!parser.is_passthrough_fast(b"\x1b\\ok"));
+        parser.feed(b"\x1b\\ok", &mut passthrough, &mut events);
+        assert_eq!(passthrough, b"ok");
+        assert!(parser.is_passthrough_fast(b"\x1b[31mred\x1b[0m"));
+    }
 }

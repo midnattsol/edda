@@ -230,7 +230,7 @@ impl Default for FontConfig {
 
 impl Default for WindowConfig {
     fn default() -> Self {
-        Self { width: 1180.0, height: 760.0, padding_x: 12.0, padding_y: 8.0, opacity: 1.0, blur: false, confirm_close_running: true, close_on_exit: true, restore_session: true, persist_sessions: true, daemon_detached_ttl_days: 30 }
+        Self { width: 1180.0, height: 760.0, padding_x: 12.0, padding_y: 8.0, opacity: 1.0, blur: false, confirm_close_running: true, close_on_exit: true, restore_session: false, persist_sessions: true, daemon_detached_ttl_days: 30 }
     }
 }
 
@@ -478,8 +478,12 @@ mod tests {
     fn parses_default_toml_clamps_values_and_keeps_security_defaults() {
         let parsed: EddaConfig = toml::from_str(&EddaConfig::default().to_commented_toml()).expect("valid toml");
         assert_eq!(parsed.font.family, "MesloLGS NF");
+        assert!(parsed.font.ligatures);
         assert_eq!(parsed.language, Language::Es);
         assert_eq!(parsed.window.opacity, 1.0);
+        assert!(!parsed.window.restore_session);
+        assert!(parsed.window.persist_sessions);
+        assert_eq!(parsed.window.daemon_detached_ttl_days, 30);
         assert_eq!(parsed.terminal.cursor_blink, CursorBlinkConfig::Auto);
         assert_eq!(parsed.terminal.cursor_blink_interval_ms, 530);
         assert!(!parsed.terminal.shell_integration);

@@ -43,92 +43,6 @@ impl PtySession {
         lines.join("\n")
     }
 
-    /// Searches across scrollback + visible grid with optional case sensitivity and compiled regex.
-    /// Returned matches are guaranteed sorted by `(abs_row, start_col)`.
-    pub fn search_all_with_options(
-        &self,
-        query: &str,
-        case_sensitive: bool,
-        regex: Option<&regex::Regex>,
-    ) -> Vec<SearchMatch> {
-        let trimmed = query.trim();
-        if trimmed.is_empty() {
-            return Vec::new();
-        }
-        let q = if regex.is_some() {
-            String::new()
-        } else if case_sensitive {
-            trimmed.to_owned()
-        } else {
-            trimmed.to_lowercase()
-        };
-        let q_width = display_width(&q);
-        let guard = self.lock_term();
-        let cols = guard.columns();
-        let rows = guard.screen_lines();
-        let hist = guard.history_size();
-        let scan_hist = hist.min(MAX_SYNC_SCAN_HISTORY);
-        let base_abs = guard.lines_evicted() as i64 + hist as i64;
-        let mut matches = Vec::new();
-        let mut buf = String::with_capacity(cols);
-        let mut lower_buf = String::with_capacity(cols);
-
-        'rows: for line_i32 in -(scan_hist as i32)..(rows as i32) {
-            extract_plain_line(&guard, Line(line_i32), cols, &mut buf);
-            if buf.is_empty() {
-                continue;
-            }
-            let abs_row = base_abs + i64::from(line_i32);
-            if let Some(re) = regex {
-                for m in re.find_iter(&buf) {
-                    if m.start() == m.end() {
-                        continue;
-                    }
-                    let start_col = display_width(&buf[..m.start()]);
-                    let end_col = start_col + display_width(m.as_str());
-                    matches.push(SearchMatch {
-                        abs_row,
-                        start_col,
-                        end_col,
-                    });
-                    if matches.len() >= MAX_SEARCH_MATCHES {
-                        break 'rows;
-                    }
-                }
-                continue;
-            }
-            let (haystack, is_ascii) = if case_sensitive {
-                (buf.as_str(), buf.is_ascii())
-            } else {
-                lowercase_into(&mut buf, &mut lower_buf)
-            };
-            let mut search_from = 0usize;
-            let mut cell_col = 0usize;
-            while let Some(rel) = haystack[search_from..].find(&q) {
-                let byte_start = search_from + rel;
-                let byte_end = byte_start + q.len();
-                let start_col = if is_ascii {
-                    byte_start
-                } else {
-                    cell_col += display_width(&haystack[search_from..byte_start]);
-                    cell_col
-                };
-                let end_col = start_col + q_width;
-                matches.push(SearchMatch {
-                    abs_row,
-                    start_col,
-                    end_col,
-                });
-                if matches.len() >= MAX_SEARCH_MATCHES {
-                    break 'rows;
-                }
-                cell_col = end_col;
-                search_from = byte_end;
-            }
-        }
-        matches
-    }
-
     /// Scrolls the viewport so `abs_row` is visible near the center and returns the fresh snapshot.
     pub fn scroll_to_abs_row(&self, abs_row: i64) -> Option<TermSnapshot> {
         let snap = {
@@ -193,22 +107,25 @@ impl PtySession {
             .map(|p| p.to_string_lossy().into_owned())
     }
 
-    fn live_title(&self) -> String {
-        if let Some(loc) = self.osc7_location()
+    fn live_title_with_osc7(&self, osc7: Option<&super::Osc7Location>) -> String {
+        if let Some(loc) = osc7
             && loc.is_remote
         {
             let host = loc.host.as_deref().unwrap_or("remote");
             let base = remote_path_basename(&loc.path).unwrap_or(&loc.path);
             return format!("{host}:{base}");
         }
-        self.current_cwd()
-            .and_then(|p| {
-                p.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .or_else(|| (p == Path::new("/")).then(|| "/".to_owned()))
-            })
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| self.title.clone())
+        let cwd = osc7
+            .filter(|loc| !loc.is_remote)
+            .map(|loc| PathBuf::from(&loc.path))
+            .or_else(|| self.current_cwd());
+        cwd.and_then(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .or_else(|| (p == Path::new("/")).then(|| "/".to_owned()))
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| self.title.clone())
     }
 
     pub fn snapshot(&self) -> TermSnapshot {
@@ -220,7 +137,11 @@ impl PtySession {
     }
 
     pub(super) fn finish_snapshot(&self, mut snap: TermSnapshot) -> TermSnapshot {
-        snap.title = self.live_title();
+        snap.progress = if snap.exited { None } else { self.progress() };
+        snap.last_exit_code = if snap.exited { None } else { self.last_exit_code() };
+        let osc7 = self.osc7_location();
+        snap.title = self.live_title_with_osc7(osc7.as_ref());
+        snap.osc7 = osc7;
         snap
     }
 
@@ -245,10 +166,10 @@ impl PtySession {
         let viewport_top_abs =
             guard.lines_evicted() as i64 + history_size as i64 - display_offset as i64;
         let mut images = Vec::new();
-        if let Ok(tex_map) = self.textures.lock() {
+        if let Ok(mut tex_map) = self.textures.lock() {
             for p in guard.graphics.kitty_placements.values() {
                 let key = kitty_image_key(p.image_id);
-                let Some(img) = tex_map.get(&key) else {
+                let Some((img, exposed)) = tex_map.get_mut(&key) else {
                     continue;
                 };
                 let vis_row = (p.dest_row - viewport_top_abs) as f32;
@@ -256,6 +177,7 @@ impl PtySession {
                 if vis_row + span_rows <= 0.0 || vis_row >= rows as f32 {
                     continue;
                 }
+                *exposed = true;
                 images.push(TermImagePlacement {
                     image: Arc::clone(img),
                     col: p.dest_col,
@@ -266,7 +188,7 @@ impl PtySession {
                 });
             }
             for p in &guard.graphics.atlas_placements {
-                let Some(img) = tex_map.get(&p.image_key) else {
+                let Some((img, exposed)) = tex_map.get_mut(&p.image_key) else {
                     continue;
                 };
                 let vis_row = (p.abs_row - viewport_top_abs) as f32;
@@ -274,6 +196,7 @@ impl PtySession {
                 if vis_row + span_rows <= 0.0 || vis_row >= rows as f32 {
                     continue;
                 }
+                *exposed = true;
                 images.push(TermImagePlacement {
                     image: Arc::clone(img),
                     col: p.col,
@@ -298,8 +221,9 @@ impl PtySession {
             history_size,
             viewport_top_abs,
             exited,
-            progress: if exited { None } else { self.progress() },
-            osc7: self.osc7_location(),
+            progress: None,
+            last_exit_code: None,
+            osc7: None,
             lines,
             images,
         }
@@ -344,6 +268,89 @@ pub(super) fn plain_line_effective_cols<T: EventListener>(
         break;
     }
     effective
+}
+
+pub(super) fn search_all_locked<T: EventListener>(
+    guard: &Crosswords<T>,
+    query: &str,
+    case_sensitive: bool,
+    regex: Option<&regex::Regex>,
+) -> Vec<SearchMatch> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let q = if regex.is_some() {
+        String::new()
+    } else if case_sensitive {
+        trimmed.to_owned()
+    } else {
+        trimmed.to_lowercase()
+    };
+    let q_width = display_width(&q);
+    let cols = guard.columns();
+    let rows = guard.screen_lines();
+    let hist = guard.history_size();
+    let scan_hist = hist.min(MAX_SYNC_SCAN_HISTORY);
+    let base_abs = guard.lines_evicted() as i64 + hist as i64;
+    let mut matches = Vec::new();
+    let mut buf = String::with_capacity(cols);
+    let mut lower_buf = String::with_capacity(cols);
+
+    'rows: for line_i32 in -(scan_hist as i32)..(rows as i32) {
+        extract_plain_line(guard, Line(line_i32), cols, &mut buf);
+        if buf.is_empty() {
+            continue;
+        }
+        let abs_row = base_abs + i64::from(line_i32);
+        if let Some(re) = regex {
+            for m in re.find_iter(&buf) {
+                if m.start() == m.end() {
+                    continue;
+                }
+                let start_col = display_width(&buf[..m.start()]);
+                let end_col = start_col + display_width(m.as_str());
+                matches.push(SearchMatch {
+                    abs_row,
+                    start_col,
+                    end_col,
+                });
+                if matches.len() >= MAX_SEARCH_MATCHES {
+                    break 'rows;
+                }
+            }
+            continue;
+        }
+        let (haystack, is_ascii) = if case_sensitive {
+            (buf.as_str(), buf.is_ascii())
+        } else {
+            lowercase_into(&mut buf, &mut lower_buf)
+        };
+        let mut search_from = 0usize;
+        let mut cell_col = 0usize;
+        while let Some(rel) = haystack[search_from..].find(&q) {
+            let byte_start = search_from + rel;
+            let byte_end = byte_start + q.len();
+            let start_col = if is_ascii {
+                byte_start
+            } else {
+                cell_col += display_width(&haystack[search_from..byte_start]);
+                cell_col
+            };
+            let end_col = start_col + q_width;
+            matches.push(SearchMatch {
+                abs_row,
+                start_col,
+                end_col,
+            });
+            if matches.len() >= MAX_SEARCH_MATCHES {
+                break 'rows;
+            }
+            cell_col = end_col;
+            search_from = byte_end;
+        }
+    }
+    matches
 }
 
 pub(super) fn filter_lines_locked<T: EventListener>(

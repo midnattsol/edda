@@ -99,7 +99,7 @@ pub fn extract_line<T: EventListener>(term: &Crosswords<T>, line_idx: Line, cols
         return TermLine { spans: Vec::new() };
     }
 
-    let mut spans: Vec<TermSpan> = Vec::new();
+    let mut spans: Vec<TermSpan> = Vec::with_capacity(4);
     #[allow(clippy::type_complexity)]
     let mut cached_style: Option<(
         u16,
