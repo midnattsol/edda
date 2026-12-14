@@ -1123,7 +1123,6 @@ impl WaylandWindowStatePtr {
                 let mut state = self.state.borrow_mut();
 
                 if let Some(mut configure) = state.in_progress_configure.take() {
-                    let got_unmaximized = state.maximized && !configure.maximized;
                     let fullscreen_changed = state.fullscreen != configure.fullscreen;
                     let mode_changed = fullscreen_changed || state.maximized != configure.maximized;
                     state.fullscreen = configure.fullscreen;
@@ -1140,11 +1139,14 @@ impl WaylandWindowStatePtr {
                             state.resize_throttle = true;
                         }
                         if !configure.fullscreen && !configure.maximized {
-                            configure.size = if got_unmaximized {
-                                Some(state.window_bounds.size)
-                            } else {
-                                compute_outer_size(state.inset(), configure.size, state.tiling)
-                            };
+                            // The compositor positions the restored window under the pointer
+                            // using its requested size. Only fall back when it leaves sizing to us.
+                            configure.size = compute_outer_size(
+                                state.inset(),
+                                configure.size,
+                                state.tiling,
+                                mode_changed.then_some(state.window_bounds.size),
+                            );
                             if let Some(size) = configure.size {
                                 state.window_bounds = Bounds {
                                     origin: Point::default(),
@@ -2598,23 +2600,39 @@ fn compute_outer_size(
     inset: Pixels,
     new_size: Option<Size<Pixels>>,
     tiling: Tiling,
+    restore_size: Option<Size<Pixels>>,
 ) -> Option<Size<Pixels>> {
-    new_size.map(|mut new_size| {
-        if !tiling.top {
-            new_size.height += inset;
-        }
-        if !tiling.bottom {
-            new_size.height += inset;
-        }
-        if !tiling.left {
-            new_size.width += inset;
-        }
-        if !tiling.right {
-            new_size.width += inset;
-        }
+    let Some(mut new_size) = new_size else {
+        return restore_size;
+    };
+    if !tiling.top {
+        new_size.height += inset;
+    }
+    if !tiling.bottom {
+        new_size.height += inset;
+    }
+    if !tiling.left {
+        new_size.width += inset;
+    }
+    if !tiling.right {
+        new_size.width += inset;
+    }
+    Some(new_size)
+}
 
-        new_size
-    })
+#[cfg(test)]
+mod restore_tests {
+    use super::{Tiling, compute_outer_size, px, size};
+
+    #[test]
+    fn drag_from_maximized_uses_compositor_geometry_before_cached_size() {
+        let cached = Some(size(px(1280.), px(768.)));
+        let requested = Some(size(px(960.), px(576.)));
+        assert_eq!(compute_outer_size(px(0.), requested, Tiling::default(), cached), requested);
+        // Cached sizes already include decorations, even with no compositor suggestion.
+        assert_eq!(compute_outer_size(px(6.), None, Tiling::default(), cached), cached);
+        assert_eq!(compute_outer_size(px(6.), None, Tiling::default(), None), None);
+    }
 }
 
 fn inset_by_tiling(mut bounds: Bounds<Pixels>, inset: Pixels, tiling: Tiling) -> Bounds<Pixels> {

@@ -641,8 +641,12 @@ impl EddaApp {
     }
 
     fn save_before_close(&self, window: &Window) {
-        let size = window.viewport_size();
-        crate::config::EddaConfig::save_window_size(size.width.into(), size.height.into());
+        // The viewport can cover the entire monitor. Persist the floating size instead.
+        let bounds = window.window_bounds();
+        if !matches!(bounds, gpui::WindowBounds::Windowed(_)) || !window.is_maximized() {
+            let size = bounds.get_bounds().size;
+            crate::config::EddaConfig::save_window_size(size.width.into(), size.height.into());
+        }
         self.save_workspace_session();
     }
 
