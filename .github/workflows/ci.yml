@@ -65,6 +65,15 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Verify macOS text rendering support
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo tree --locked --color never --target "$target" -e features -i gpui-pre-macos |
+              grep -F 'gpui-pre-macos feature "font-kit"'
+          done
+
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 
