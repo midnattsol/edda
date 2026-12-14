@@ -282,14 +282,16 @@ pub(super) fn render_tab_strip_and_spacer(
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    // The root commits edits on mouse down, including a newly opened one.
+                    cx.stop_propagation();
                     if is_renaming {
-                        cx.stop_propagation();
                         return;
                     }
                     if event.click_count == 2 {
                         this.start_tab_rename(idx, cx);
                     } else {
                         this.select_tab(idx, window, cx);
+                        this.clicked_tab_id = this.tabs.get(idx).map(|tab| tab.id);
                     }
                 }),
             )

@@ -87,6 +87,9 @@ impl Render for EddaApp {
         }
 
         let mut root = root
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| {
+                this.clicked_tab_id = None;
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {

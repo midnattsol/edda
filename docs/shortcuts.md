@@ -33,7 +33,7 @@ All shortcuts below can be customized under `[keybindings]` in `config.toml`.
 | `toggle_broadcast` | `Ctrl+Shift+B` | `Cmd+Shift+B` | Broadcast input to tab group / splits |
 | `jump_attention` | `Ctrl+Shift+Space` | `Cmd+Shift+Space` | Jump to next pane needing attention (Agent Radar) |
 | `ssh_connect` | `Ctrl+Shift+S` | `Cmd+Shift+S` | Open SSH Quick-Connect (`Alt+T` toggles `tmux -CC`) |
-| `rename_tab` | `F2` | `F2` | Rename active tab (outside alt-screen) |
+| `rename_tab` | `F2` | `F2` | Rename active tab. In alternate screen, click the tab first. Double-click also starts editing. |
 | `reload_config` | `Ctrl+Shift+,` | `Cmd+Shift+,` | Reload `config.toml` live |
 | `cycle_theme` | `Ctrl+Shift+L` | `Cmd+Shift+L` | Cycle built-in themes live |
 

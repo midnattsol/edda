@@ -37,6 +37,7 @@ impl EddaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let clicked_tab_id = self.clicked_tab_id.take();
         if self.pending_close.is_some() {
             match event.keystroke.key.as_str() {
                 "escape" => {
@@ -180,7 +181,9 @@ impl EddaApp {
                 .active_pane_id()
                 .and_then(|id| self.panes.get(&id))
                 .is_some_and(PtySession::alt_screen_active);
-            if !in_alt_screen {
+            let clicked_active_tab = clicked_tab_id
+                .is_some_and(|id| self.tabs.get(self.active_tab).is_some_and(|tab| tab.id == id));
+            if !in_alt_screen || clicked_active_tab {
                 self.start_tab_rename(self.active_tab, cx);
                 return;
             }

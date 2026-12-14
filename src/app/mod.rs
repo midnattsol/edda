@@ -142,6 +142,8 @@ pub struct EddaApp {
     wake_tx: async_channel::Sender<()>,
     next_id: u64,
     pub focus: FocusHandle,
+    /// A tab click gives the next key priority over an alternate-screen app.
+    pub clicked_tab_id: Option<u64>,
     pub titlebar_drag_origin: Option<Point<Pixels>>,
 }
 
@@ -233,6 +235,7 @@ impl EddaApp {
             wake_tx,
             next_id: 1,
             focus,
+            clicked_tab_id: None,
             titlebar_drag_origin: None,
         };
 
