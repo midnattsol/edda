@@ -418,14 +418,22 @@ pub(super) fn render_tab_strip_and_spacer(
             .flex()
             .items_center()
             .justify_center();
+        let marked = tab.keep_alive
+            && app.config.window.persist_sessions == crate::config::SessionPersistence::Selected;
+        if marked {
+            leading_indicator = leading_indicator.child(icon(icons::KEEP_ALIVE, 15., t.accent_hsla()));
+        }
         if !active && (tab.needs_attention || tab.is_working) {
             let color = if tab.needs_attention {
                 t.warning_hsla()
             } else {
                 t.success_hsla()
             };
-            leading_indicator =
-                leading_indicator.child(div().size(px(7.)).rounded_full().bg(color));
+            let mut dot = div().size(px(7.)).rounded_full().bg(color);
+            if marked {
+                dot = dot.absolute().top(px(-1.)).right(px(-1.)).size(px(5.));
+            }
+            leading_indicator = leading_indicator.relative().child(dot);
         }
 
         // Left & right half drop zones show a crisp Zed/VS Code insertion bar between tabs.

@@ -24,6 +24,9 @@ pub const SETTINGS: &[u8] = outline!(
 );
 pub const COLUMNS: &[u8] = outline!("M4 3h12q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V5q0-2 2-2ZM10 3v14");
 pub const ROWS: &[u8] = outline!("M4 3h12q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V5q0-2 2-2ZM2 10h16");
+pub const KEEP_ALIVE: &[u8] = outline!(
+    "M10 10C7.5 6.5 6.5 5.5 4.8 5.5a4.5 4.5 0 0 0 0 9C8.5 14.5 11.5 5.5 15.2 5.5a4.5 4.5 0 0 1 0 9C13.5 14.5 12.5 13.5 10 10Z"
+);
 pub const ADD: &[u8] = outline!("M10 3.5v13M3.5 10h13");
 pub const CLOSE: &[u8] = outline!("M4 4l12 12M4 16L16 4");
 pub const MIN: &[u8] = outline!("M3 10h14");

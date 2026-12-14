@@ -4,7 +4,7 @@
 use gpui::{Context, KeyDownEvent, Window, WindowBackgroundAppearance};
 
 use crate::config::{
-    ControlScope, CursorBlinkConfig, EddaConfig, MAX_LINE_HEIGHT, MAX_WINDOW_OPACITY,
+    SessionPersistence, ControlScope, CursorBlinkConfig, EddaConfig, MAX_LINE_HEIGHT, MAX_WINDOW_OPACITY,
     MIN_LINE_HEIGHT, MIN_WINDOW_OPACITY,
 };
 use crate::i18n::Language;
@@ -184,6 +184,7 @@ impl EddaApp {
                     opts.len(),
                 )
             }
+            SettingsDropdown::Persistence => pos(&SessionPersistence::OPTIONS, &self.config.window.persist_sessions),
             SettingsDropdown::CursorBlink => pos(&CURSOR_BLINK_OPTIONS, &terminal.cursor_blink),
             SettingsDropdown::Scrollback => pos(&SCROLLBACK_OPTIONS, &terminal.scrollback_lines),
             SettingsDropdown::NotifyLongCommand => {
@@ -231,6 +232,11 @@ impl EddaApp {
                 if let Some((spec, _)) = opts.get(idx) {
                     self.apply_settings_shell(spec.clone(), cx);
                 }
+            }
+            SettingsDropdown::Persistence => {
+                self.config.window.persist_sessions = SessionPersistence::OPTIONS[idx];
+                self.save_config_debounced(cx);
+                cx.notify();
             }
             SettingsDropdown::CursorBlink => {
                 self.apply_settings_cursor_blink(CURSOR_BLINK_OPTIONS[idx], cx)
@@ -451,13 +457,6 @@ impl EddaApp {
     pub fn apply_settings_restore_session(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.config.window.restore_session = enabled;
         self.save_config_debounced(cx);
-        cx.notify();
-    }
-
-    pub fn apply_settings_persist_sessions(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        self.config.window.persist_sessions = enabled;
-        self.save_config_debounced(cx);
-        self.refresh_detached_sessions(cx);
         cx.notify();
     }
 

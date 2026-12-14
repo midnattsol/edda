@@ -15,6 +15,7 @@ use crate::pty::{ProgressStatus, TermCursorShape, TermSnapshot};
 
     fn dummy_tab(id: u64, group_id: Option<TabGroupId>) -> Tab {
         Tab {
+            keep_alive: false,
             id,
             root: PaneNode::Leaf(PaneId(id)),
             focused_pane: PaneId(id),

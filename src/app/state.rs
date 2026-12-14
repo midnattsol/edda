@@ -22,6 +22,7 @@ pub enum RenameTarget {
 }
 
 pub struct Tab {
+    pub keep_alive: bool,
     pub id: u64,
     pub root: PaneNode,
     pub focused_pane: PaneId,

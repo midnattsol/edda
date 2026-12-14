@@ -151,6 +151,40 @@ pub struct FontConfig {
     pub ligatures: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionPersistence {
+    Never,
+    Selected,
+    Always,
+}
+
+impl SessionPersistence {
+    pub const OPTIONS: [Self; 3] = [Self::Never, Self::Selected, Self::Always];
+
+    pub fn uses_daemon(self) -> bool {
+        self != Self::Never
+    }
+
+    pub fn keeps(self, marked: bool) -> bool {
+        self == Self::Always || (self == Self::Selected && marked)
+    }
+}
+
+fn deserialize_persistence<'de, D: Deserializer<'de>>(d: D) -> Result<SessionPersistence, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Setting {
+        Mode(SessionPersistence),
+        Legacy(bool),
+    }
+    Ok(match Setting::deserialize(d)? {
+        Setting::Mode(mode) => mode,
+        Setting::Legacy(true) => SessionPersistence::Always,
+        Setting::Legacy(false) => SessionPersistence::Never,
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WindowConfig {
@@ -165,8 +199,9 @@ pub struct WindowConfig {
     pub confirm_close_running: bool,
     pub close_on_exit: bool,
     pub restore_session: bool,
-    /// Keeps live PTYs running in a background `edda daemon` so closing/upgrading Edda preserves shells & agents.
-    pub persist_sessions: bool,
+    /// Which tabs to detach when closing a window. Older configs used a boolean.
+    #[serde(deserialize_with = "deserialize_persistence")]
+    pub persist_sessions: SessionPersistence,
     /// Auto-reap detached daemon PTYs untouched for this many days (default: 30; 0 disables expiry).
     pub daemon_detached_ttl_days: u64,
 }
@@ -230,7 +265,7 @@ impl Default for FontConfig {
 
 impl Default for WindowConfig {
     fn default() -> Self {
-        Self { width: 1180.0, height: 760.0, padding_x: 12.0, padding_y: 8.0, opacity: 1.0, blur: false, confirm_close_running: true, close_on_exit: true, restore_session: false, persist_sessions: true, daemon_detached_ttl_days: 30 }
+        Self { width: 1180.0, height: 760.0, padding_x: 12.0, padding_y: 8.0, opacity: 1.0, blur: false, confirm_close_running: true, close_on_exit: true, restore_session: false, persist_sessions: SessionPersistence::Selected, daemon_detached_ttl_days: 30 }
     }
 }
 
@@ -475,6 +510,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn persistence_modes_and_legacy_settings() {
+        use SessionPersistence::*;
+        for (value, mode) in [
+            ("true", Always), ("false", Never), ("\"selected\"", Selected),
+            ("\"never\"", Never), ("\"always\"", Always),
+        ] {
+            let config: WindowConfig = toml::from_str(&format!("persist_sessions = {value}")).unwrap();
+            assert_eq!(config.persist_sessions, mode);
+        }
+        let empty: WindowConfig = toml::from_str("").unwrap();
+        assert_eq!(empty.persist_sessions, Selected);
+        assert!(!Never.keeps(true) && !Never.keeps(false));
+        assert!(Selected.keeps(true) && !Selected.keeps(false));
+        assert!(Always.keeps(true) && Always.keeps(false));
+    }
+
+    #[test]
     fn parses_default_toml_clamps_values_and_keeps_security_defaults() {
         let parsed: EddaConfig = toml::from_str(&EddaConfig::default().to_commented_toml()).expect("valid toml");
         assert_eq!(parsed.font.family, "MesloLGS NF");
@@ -482,7 +534,7 @@ mod tests {
         assert_eq!(parsed.language, Language::Es);
         assert_eq!(parsed.window.opacity, 1.0);
         assert!(!parsed.window.restore_session);
-        assert!(parsed.window.persist_sessions);
+        assert_eq!(parsed.window.persist_sessions, SessionPersistence::Selected);
         assert_eq!(parsed.window.daemon_detached_ttl_days, 30);
         assert_eq!(parsed.terminal.cursor_blink, CursorBlinkConfig::Auto);
         assert_eq!(parsed.terminal.cursor_blink_interval_ms, 530);

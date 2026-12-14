@@ -66,6 +66,8 @@ pub struct SavedTabGroup {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedTab {
     #[serde(default)]
+    pub keep_alive: bool,
+    #[serde(default)]
     pub custom_title: Option<String>,
     #[serde(default)]
     pub group_id: Option<u64>,
@@ -151,6 +153,7 @@ mod tests {
             }],
             tabs: vec![
                 SavedTab {
+                    keep_alive: true,
                     custom_title: Some("API".to_owned()),
                     group_id: Some(10),
                     zoomed: false,
@@ -172,6 +175,7 @@ mod tests {
                     },
                 },
                 SavedTab {
+                    keep_alive: false,
                     custom_title: None,
                     group_id: None,
                     zoomed: true,

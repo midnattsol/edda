@@ -47,8 +47,8 @@ opacity = 1.0        # 0.2..=1.0 (< 1.0 enables transparent window background)
 blur = false         # enable background blur when opacity < 1.0
 confirm_close_running = true
 close_on_exit = true
-restore_session = false         # false = start fresh (reattach on demand); true = auto-restore layout
-persist_sessions = true         # keep PTYs alive in background daemon when closing window (Unix)
+restore_session = false         # auto-restore layout at startup only. New windows always start fresh.
+persist_sessions = "selected"   # "never", "selected" or "always" (Linux/macOS)
 daemon_detached_ttl_days = 30   # auto-reap detached daemon sessions after N days (0 = never)
 
 [terminal]
@@ -167,5 +167,9 @@ run = false
 
 ## Persistent Session Daemon & External Plugins
 
-- **Session Daemon (Linux/macOS):** With `persist_sessions = true` (default) and `restore_session = false` (default), closing Edda detaches running shells/agents into `edda daemon` while reopening starts with a clean tab. Open Mission Control and press `Alt+7` to see the detached session count and **Reattach** or **Terminate** individually or in bulk. Use `edda daemon ls` to inspect sessions. Terminating detached sessions from the UI requires a daemon that supports checking the session identity and attachment status. When upgrading an older daemon, save your work before restarting it. **`edda daemon stop` ends all hosted sessions.**
+- **Session Daemon (Linux/macOS):** By default, right-click a tab and choose **Keep alive on window close** to mark it with ∞. Closing the window keeps all panes of marked tabs running and ends the rest. Explicitly closing a tab or pane ends its processes even when marked. Reopening starts with a clean tab by default.
+
+  Under **Settings → Terminal**, choose **Never**, **Selected only** (default), or **Always**. Existing boolean values `false` and `true` map to `"never"` and `"always"`. Tabs created in Never mode use local processes and cannot be marked later. Changing modes leaves previously detached processes alone.
+
+  Reattached panes open as individual marked tabs in Selected mode. Open Mission Control and press `Alt+7` to see the detached session count and **Reattach** or **Terminate** individually or in bulk. Use `edda daemon ls` to inspect sessions. Terminating detached sessions from the UI requires a daemon that supports checking the session identity and attachment status. When upgrading an older daemon, save your work before restarting it. **`edda daemon stop` ends all hosted sessions.**
 - **External Plugins:** Place any executable (or symlink) in `~/.config/edda/plugins/` (e.g. `edda-arcade`, `edda-tetris`). Edda automatically exposes it as `edda <name>` from CLI and as **`Plugin: <name>`** in the Command Palette (`Ctrl+Shift+P`). See [plugins/edda-arcade/README.md](../plugins/edda-arcade/README.md).

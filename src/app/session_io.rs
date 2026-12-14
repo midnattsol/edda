@@ -19,11 +19,14 @@ impl EddaApp {
         if self.config_dirty {
             self.config.save();
         }
-        // Always detach live daemon-backed PTYs on window close when `persist_sessions` is enabled,
-        // even if `restore_session` is `false` (fresh startup + on-demand reattach from Mission Control).
-        if self.config.window.persist_sessions {
-            for session in self.panes.values() {
-                session.mark_detach_on_drop();
+        // Layout restoration and process lifetime are independent.
+        for tab in &self.tabs {
+            if self.config.window.persist_sessions.keeps(tab.keep_alive) {
+                tab.root.for_each_leaf(&mut |id| {
+                    if let Some(session) = self.panes.get(&id) {
+                        session.mark_detach_on_drop();
+                    }
+                });
             }
         }
         if !self.config.window.restore_session {
@@ -48,8 +51,11 @@ impl EddaApp {
             if idx == self.active_tab {
                 active_tab_out = tabs.len();
             }
-            let root = self.serialize_pane_node(&tab.root, tab.focused_pane, &fallback);
+            let root = self.serialize_pane_node(&tab.root, tab.focused_pane, &fallback,
+                self.config.window.persist_sessions.keeps(tab.keep_alive),
+            );
             tabs.push(SavedTab {
+                keep_alive: tab.keep_alive,
                 custom_title: tab.custom_title.clone(),
                 group_id: tab.group_id,
                 zoomed: tab.zoomed,
@@ -88,6 +94,7 @@ impl EddaApp {
         node: &PaneNode,
         focused_pane: PaneId,
         fallback: &Path,
+        keep_alive: bool,
     ) -> SavedPaneNode {
         match node {
             PaneNode::Leaf(pid) => {
@@ -95,11 +102,7 @@ impl EddaApp {
                 let cwd = session
                     .and_then(PtySession::current_cwd)
                     .unwrap_or_else(|| fallback.to_path_buf());
-                let daemon_pane_id = if self.config.window.persist_sessions {
-                    session.and_then(PtySession::daemon_pane_id)
-                } else {
-                    None
-                };
+                let daemon_pane_id = keep_alive.then(|| session.and_then(PtySession::daemon_pane_id)).flatten();
                 let ssh_target = self
                     .pane_ssh
                     .get(pid)
@@ -120,8 +123,8 @@ impl EddaApp {
             } => SavedPaneNode::Split {
                 axis: SavedSplitAxis::from(*axis),
                 ratio: *ratio,
-                first: Box::new(self.serialize_pane_node(first, focused_pane, fallback)),
-                second: Box::new(self.serialize_pane_node(second, focused_pane, fallback)),
+                first: Box::new(self.serialize_pane_node(first, focused_pane, fallback, keep_alive)),
+                second: Box::new(self.serialize_pane_node(second, focused_pane, fallback, keep_alive)),
             },
         }
     }
@@ -153,6 +156,7 @@ impl EddaApp {
             let focused = focused_pane.unwrap_or_else(|| root.first_leaf());
             let tab_id = self.alloc_id();
             self.tabs.push(Tab {
+                keep_alive: saved_tab.keep_alive,
                 id: tab_id,
                 root,
                 focused_pane: focused,
@@ -195,7 +199,7 @@ impl EddaApp {
             } => {
                 let dir = if cwd.is_dir() { cwd.as_path() } else { fallback };
                 let attached_id = daemon_pane_id
-                    .filter(|_| self.config.window.persist_sessions)
+                    .filter(|_| self.config.window.persist_sessions.uses_daemon())
                     .and_then(|id| self.attach_daemon_pane(id));
                 let pane_id = attached_id.or_else(|| self.spawn_pane(dir, None))?;
                 if attached_id.is_some()
@@ -276,13 +280,6 @@ impl EddaApp {
         let req_gen = self.detached_refresh_gen;
         #[cfg(unix)]
         {
-            if !self.config.window.persist_sessions {
-                if !self.detached_sessions.is_empty() {
-                    self.detached_sessions.clear();
-                    cx.notify();
-                }
-                return;
-            }
             cx.spawn(async move |this, cx| {
                 let detached = cx
                     .background_executor()
@@ -329,7 +326,7 @@ impl EddaApp {
                     })
                     .await;
                 let _ = this.update(cx, |app, cx| {
-                    if app.detached_refresh_gen != req_gen || !app.config.window.persist_sessions {
+                    if app.detached_refresh_gen != req_gen {
                         return;
                     }
                     app.detached_sessions = detached;
@@ -409,7 +406,7 @@ impl EddaApp {
                             app.reattaching.remove(&id);
                             app.detached_sessions.retain(|d| d.daemon_pane_id != id);
                             let Some((session, snap)) = result else { return };
-                            if !app.config.window.persist_sessions || session.is_exited() {
+                            if session.is_exited() {
                                 return;
                             }
                             session.claim_reattached_session();
@@ -418,6 +415,7 @@ impl EddaApp {
                             app.snapshots.insert(pane_id, std::sync::Arc::new(snap));
                             let tab_id = app.alloc_id();
                             app.tabs.push(Tab {
+                                keep_alive: true,
                                 id: tab_id,
                                 root: PaneNode::Leaf(pane_id),
                                 focused_pane: pane_id,

@@ -343,6 +343,7 @@ impl EddaApp {
             self.tabs.insert(
                 insert_at,
                 Tab {
+                    keep_alive: false,
                     id: tab_id,
                     root: new_root,
                     focused_pane: first_leaf,

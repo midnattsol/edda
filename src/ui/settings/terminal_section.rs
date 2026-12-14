@@ -3,7 +3,7 @@
 use gpui::{Context, Div, FontWeight, ParentElement, Styled, div};
 
 use crate::app::EddaApp;
-use crate::config::CursorBlinkConfig;
+use crate::config::{CursorBlinkConfig, SessionPersistence};
 use crate::i18n::Language;
 use crate::theme::Theme;
 
@@ -125,6 +125,25 @@ pub(super) fn render_terminal(
         t,
         cx,
     );
+
+    let persistence = app.config.window.persist_sessions;
+    let label = |mode| match (mode, is_en) {
+        (SessionPersistence::Never, true) => "Never",
+        (SessionPersistence::Never, false) => "Nunca",
+        (SessionPersistence::Selected, true) => "Selected only",
+        (SessionPersistence::Selected, false) => "Solo seleccionadas",
+        (SessionPersistence::Always, true) => "Always",
+        (SessionPersistence::Always, false) => "Siempre",
+    };
+    let persistence_items = if state.open_dropdown == Some(SettingsDropdown::Persistence) {
+        SessionPersistence::OPTIONS.into_iter().map(|mode| {
+            let active = mode == persistence;
+            let weight = if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL };
+            dropdown_option(active, plain_label(label(mode), weight, t.fg_hsla()), t)
+        }).collect()
+    } else {
+        Vec::new()
+    };
 
     let cur_sb = app.config.terminal.scrollback_lines;
     let sb_open = state.open_dropdown == Some(SettingsDropdown::Scrollback);
@@ -323,26 +342,22 @@ pub(super) fn render_terminal(
         t,
     ))
     .child(row_shell(
-        if is_en {
-            "Persistent PTY sessions (daemon)"
-        } else {
-            "Sesiones PTY persistentes (daemon)"
-        },
+        if is_en { "Keep tabs alive on window close" } else { "Mantener pestañas al cerrar la ventana" },
         Some(if is_en {
-            "Keep shells & AI agents alive when closing or upgrading Edda"
+            "Right-click a tab to keep its processes running"
         } else {
-            "Mantiene vivos los shells y agentes IA al cerrar o actualizar Edda"
+            "Clic derecho en una pestaña para mantener sus procesos"
         }),
-        toggle_btn(
+        dropdown_control(
             offset + 4,
             "settings-persist-sess",
-            app.config.window.persist_sessions,
+            "settings-persist-menu",
+            state,
+            SettingsDropdown::Persistence,
+            plain_label(label(persistence), FontWeight::MEDIUM, t.fg_hsla()),
+            persistence_items,
             t,
-            cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                let next = !this.config.window.persist_sessions;
-                this.apply_settings_persist_sessions(next, cx);
-            }),
+            cx,
         ),
         false,
         t,

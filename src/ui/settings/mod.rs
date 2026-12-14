@@ -90,6 +90,7 @@ pub enum SettingsDropdown {
     Opacity,
     Shell,
     CursorBlink,
+    Persistence,
     Scrollback,
     NotifyLongCommand,
     AllowRead,

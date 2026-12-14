@@ -201,14 +201,32 @@ fn parse_cli_args() -> Result<LaunchArgs, i32> {
     parse_cli_args_from(std::env::args().skip(1).collect(), EddaConfig::load_or_create)
 }
 
-/// Opens a new Edda terminal window using default launch args.
-pub fn open_window(cx: &mut App) {
-    open_window_with_args(cx, LaunchArgs::default());
+enum WindowLaunch {
+    Startup(LaunchArgs),
+    NewWindow,
 }
 
-/// Opens a new Edda terminal window with optional CLI `--working-dir` / `--command` / `--workspace`.
-pub fn open_window_with_args(cx: &mut App, launch: LaunchArgs) {
+impl WindowLaunch {
+    fn should_restore(&self, config: &EddaConfig) -> bool {
+        config.window.restore_session
+            && matches!(
+                self,
+                Self::Startup(LaunchArgs { working_dir: None, command: None, workspace: None })
+            )
+    }
+}
+
+pub fn open_window(cx: &mut App) {
+    open_window_with_args(cx, WindowLaunch::NewWindow);
+}
+
+fn open_window_with_args(cx: &mut App, origin: WindowLaunch) {
     let config = EddaConfig::load_or_create();
+    let restore_on_open = origin.should_restore(&config);
+    let launch = match origin {
+        WindowLaunch::Startup(args) => args,
+        WindowLaunch::NewWindow => LaunchArgs::default(),
+    };
     let (win_w, win_h) = config.load_window_size();
     let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
     let window_background = if config.window.opacity < 1.0 {
@@ -239,7 +257,7 @@ pub fn open_window_with_args(cx: &mut App, launch: LaunchArgs) {
             ..Default::default()
         },
         move |window, cx| {
-            let app = cx.new(|cx| EddaApp::new(config, launch, cx));
+            let app = cx.new(|cx| EddaApp::new(config, launch, restore_on_open, cx));
             let app_for_close = app.clone();
             window.on_window_should_close(cx, move |window, cx| {
                 app_for_close.update(cx, |this, cx| this.prepare_window_close(window, cx))
@@ -268,7 +286,7 @@ fn main() {
             }
         })
         .detach();
-        open_window_with_args(cx, launch.clone());
+        open_window_with_args(cx, WindowLaunch::Startup(launch.clone()));
     });
 }
 
@@ -285,6 +303,23 @@ title = "Server"
 "#,
         )
         .expect("valid test config")
+    }
+
+    #[test]
+    fn only_plain_startup_can_restore_saved_tabs() {
+        let mut config = test_config_with_workspace();
+        let startup = WindowLaunch::Startup(LaunchArgs::default());
+        assert!(!startup.should_restore(&config));
+        config.window.restore_session = true;
+        assert!(startup.should_restore(&config));
+        assert!(!WindowLaunch::NewWindow.should_restore(&config));
+        for args in [
+            LaunchArgs { working_dir: Some("/".into()), ..Default::default() },
+            LaunchArgs { command: Some(("sh".into(), vec![])), ..Default::default() },
+            LaunchArgs { workspace: Some("api".into()), ..Default::default() },
+        ] {
+            assert!(!WindowLaunch::Startup(args).should_restore(&config));
+        }
     }
 
     #[test]

@@ -156,7 +156,7 @@ pub struct EddaApp {
 }
 
 impl EddaApp {
-    pub fn new(config: EddaConfig, launch: LaunchArgs, cx: &mut Context<Self>) -> Self {
+    pub fn new(config: EddaConfig, launch: LaunchArgs, restore_on_open: bool, cx: &mut Context<Self>) -> Self {
         let theme_idx = Theme::index_by_name(&config.theme);
         let language = config.language;
         let font_family = layout::terminal_font(&config.font.family, cx);
@@ -259,8 +259,6 @@ impl EddaApp {
             app.start_control_server(cx);
         }
 
-        let has_explicit_launch =
-            launch.working_dir.is_some() || launch.command.is_some() || launch.workspace.is_some();
         let start_dir = launch
             .working_dir
             .filter(|p| p.is_dir())
@@ -270,9 +268,7 @@ impl EddaApp {
         let launched = if let Some(ws_name) = launch.workspace.as_deref() {
             app.launch_workspace(ws_name, &start_dir)
         } else {
-            app.config.window.restore_session
-                && !has_explicit_launch
-                && app.try_restore_workspace_session(&start_dir)
+            restore_on_open && app.try_restore_workspace_session(&start_dir)
         };
         if !launched {
             let cmd_ref = launch

@@ -72,6 +72,7 @@ pub const ES: UiStrings = UiStrings {
     ctx_tab_leave_group: "Sacar del grupo",
     pty_spawn_failed: "No se pudo abrir la terminal. Revisa las sesiones antes de reintentar.",
     pty_input_failed: "No se pudo enviar toda la entrada a la terminal",
+    ctx_tab_keep_alive: "Mantener al cerrar ventana",
     ctx_tab_rename: "Renombrar pestaña",
     ctx_tab_close: "Cerrar pestaña",
     ctx_grp_rename: "Renombrar grupo",

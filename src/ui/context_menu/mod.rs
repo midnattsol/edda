@@ -147,9 +147,9 @@ pub fn render(
                 .filter(|g| Some(g.id) != tab.group_id)
                 .count();
             let leave_row = usize::from(tab.group_id.is_some());
-            // 3 base items (new group, rename, close) + other groups + optional leave + 1 divider + padding
-            let rows = 3 + other_groups + leave_row;
-            (240.0f32, 12.0 + rows as f32 * 33.0 + 11.0)
+            let keep_row = usize::from(tab_menu::show_keep_alive(app));
+            let rows = 3 + other_groups + leave_row + keep_row;
+            (268.0f32, 12.0 + rows as f32 * 33.0 + 11.0)
         }
         ContextMenuTarget::TabGroup(group_id) => {
             if app.tab_group(group_id).is_none() {

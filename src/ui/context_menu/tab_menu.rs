@@ -32,6 +32,10 @@ macro_rules! item {
     };
 }
 
+pub(super) fn show_keep_alive(app: &EddaApp) -> bool {
+    cfg!(unix) && app.config.window.persist_sessions == crate::config::SessionPersistence::Selected
+}
+
 pub(super) fn populate_tab_menu(
     mut popup: Stateful<Div>,
     app: &EddaApp,
@@ -120,8 +124,28 @@ pub(super) fn populate_tab_menu(
             Box::new(move |this, _, cx| {
                 this.start_tab_rename(tab_idx, cx);
             }),
-        ))
-        .child(item!(rows, cx, mono_font, t;
+        ));
+    if show_keep_alive(app) && let Some(tab) = app.tabs.get(tab_idx) {
+        let id = tab.id;
+        let mut supported = true;
+        tab.root.for_each_leaf(&mut |pid| {
+            supported &= app.panes.get(&pid).is_some_and(|p| p.daemon_pane_id().is_some());
+        });
+        popup = popup.child(item!(rows, cx, mono_font, t;
+            "ctx-tab-keep-alive",
+            s.ctx_tab_keep_alive,
+            if tab.keep_alive { "✓".to_owned() } else { String::new() },
+            supported || tab.keep_alive,
+            false,
+            true,
+            Box::new(move |this, _, _| {
+                if let Some(tab) = this.tabs.iter_mut().find(|tab| tab.id == id) {
+                    tab.keep_alive = !tab.keep_alive;
+                }
+            }),
+        ));
+    }
+    popup = popup.child(item!(rows, cx, mono_font, t;
             "ctx-tab-close",
             s.ctx_tab_close,
             String::new(),

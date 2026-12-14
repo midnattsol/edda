@@ -131,7 +131,7 @@ impl EddaApp {
         let extra_env: Vec<(&str, &str)> = owned_env.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let wsl_cwd = self.active_wsl_cwd();
         #[cfg(unix)]
-        let use_daemon = self.config.window.persist_sessions;
+        let use_daemon = self.config.window.persist_sessions.uses_daemon();
         #[cfg(not(unix))]
         let use_daemon = false;
         let session_res = if use_daemon {
@@ -172,6 +172,7 @@ impl EddaApp {
         };
         let tab_id = self.alloc_id();
         self.tabs.push(Tab {
+            keep_alive: false,
             id: tab_id,
             root: PaneNode::Leaf(pane_id),
             focused_pane: pane_id,
@@ -470,6 +471,7 @@ impl EddaApp {
         self.tabs.insert(
             tab_idx,
             Tab {
+                keep_alive: old_tab.keep_alive,
                 id: old_tab.id,
                 root: new_root,
                 focused_pane: next_focus,
@@ -487,6 +489,7 @@ impl EddaApp {
         self.tabs.insert(
             insert_at,
             Tab {
+                keep_alive: old_tab.keep_alive,
                 id: new_tab_id,
                 root: PaneNode::Leaf(pane_id),
                 focused_pane: pane_id,
@@ -533,6 +536,7 @@ impl EddaApp {
             self.tabs.insert(
                 tab_idx,
                 Tab {
+                    keep_alive: old_tab.keep_alive,
                     id: old_tab.id,
                     root: new_root,
                     focused_pane: next_focus,
@@ -599,9 +603,20 @@ impl EddaApp {
         self.finalize_after_tab_removal(removed_active, window, cx);
     }
 
-    pub(super) fn will_terminate_running_job(&self, session: &PtySession) -> bool {
-        !(self.config.window.persist_sessions && session.daemon_pane_id().is_some())
-            && session.has_running_job()
+    pub(super) fn jobs_ending_on_close(&self) -> Vec<PaneId> {
+        let mut jobs = Vec::new();
+        for tab in &self.tabs {
+            let keep = self.config.window.persist_sessions.keeps(tab.keep_alive);
+            tab.root.for_each_leaf(&mut |id| {
+                if let Some(session) = self.panes.get(&id)
+                    && !(keep && session.daemon_pane_id().is_some())
+                    && session.has_running_job()
+                {
+                    jobs.push(id);
+                }
+            });
+        }
+        jobs
     }
 
     /// Both the native close request and the custom titlebar use this gate.
@@ -614,10 +629,7 @@ impl EddaApp {
             return false;
         }
         if self.config.window.confirm_close_running
-            && self
-                .panes
-                .values()
-                .any(|session| self.will_terminate_running_job(session))
+            && !self.jobs_ending_on_close().is_empty()
         {
             window.focus(&self.focus, cx);
             self.set_pending_close(PendingClose::Window);

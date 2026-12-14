@@ -395,12 +395,7 @@ impl EddaApp {
     pub fn active_process_names_for_pending(&self, pending: &super::PendingClose) -> Vec<String> {
         let mut pane_ids = Vec::new();
         match pending {
-            super::PendingClose::Window => pane_ids.extend(
-                self.panes
-                    .iter()
-                    .filter(|(_, session)| self.will_terminate_running_job(session))
-                    .map(|(&id, _)| id),
-            ),
+            super::PendingClose::Window => pane_ids = self.jobs_ending_on_close(),
             super::PendingClose::Detached(_) => return Vec::new(),
             super::PendingClose::Pane(id) => pane_ids.push(*id),
             super::PendingClose::Tab(idx) => {
@@ -542,7 +537,7 @@ impl EddaApp {
         let cell_w = self.cell_width_px().round() as u16;
         let cell_h = self.line_height_px().round() as u16;
         #[cfg(unix)]
-        let use_daemon = self.config.window.persist_sessions;
+        let use_daemon = self.config.window.persist_sessions.uses_daemon();
         #[cfg(not(unix))]
         let use_daemon = false;
         let session_res = if use_daemon {
