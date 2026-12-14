@@ -287,6 +287,7 @@ impl PtySession {
             daemon_handle: None,
             last_size: (cols, rows, cell_w, cell_h),
             shell_pid,
+            direct_command: command.is_some(),
             wsl_distro,
         })
     }
@@ -379,6 +380,7 @@ impl PtySession {
             daemon_handle: None,
             last_size: (cols, rows, cell_w, cell_h),
             shell_pid: None,
+            direct_command: false,
             wsl_distro: None,
         })
     }

@@ -60,6 +60,11 @@ impl EddaApp {
         cx: &mut Context<Self>,
     ) {
         if self.tabs.is_empty() {
+            if self.config.window.restore_session
+                && let Some(restored) = self.restored_session.take()
+            {
+                crate::session::clear_restored_session(&restored);
+            }
             self.flush_pending_config_save();
             window.remove_window();
             return;
@@ -155,13 +160,15 @@ impl EddaApp {
         }
     }
 
-    pub(super) fn spawn_tab_at(&mut self, cwd: &Path) {
-        self.spawn_tab_with_command(cwd, None);
-    }
-
-    pub(super) fn spawn_tab_with_command(&mut self, cwd: &Path, command: Option<(&str, &[String])>) {
+    pub(super) fn spawn_tab_with_command(
+        &mut self,
+        cwd: &Path,
+        command: Option<(&str, &[String])>,
+        cx: &mut Context<Self>,
+    ) -> Option<&mut Tab> {
         let Some(pane_id) = self.spawn_pane(cwd, command) else {
-            return;
+            self.show_toast(crate::i18n::strings(self.language()).pty_spawn_failed.to_owned(), cx);
+            return None;
         };
         let tab_id = self.alloc_id();
         self.tabs.push(Tab {
@@ -177,6 +184,7 @@ impl EddaApp {
             group_id: None,
         });
         self.active_tab = self.tabs.len() - 1;
+        self.tabs.last_mut()
     }
 
     pub fn new_tab(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -187,14 +195,14 @@ impl EddaApp {
             return;
         }
         let cwd = self.active_cwd();
-        self.spawn_tab_at(&cwd);
+        self.spawn_tab_with_command(&cwd, None, cx);
         self.commit_layout_change(window, cx);
     }
 
     pub fn open_wsl_tab(&mut self, distro: &str, window: &Window, cx: &mut Context<Self>) {
         let cwd = self.active_cwd();
         let args = vec!["-d".to_owned(), distro.to_owned()];
-        self.spawn_tab_with_command(&cwd, Some(("wsl.exe", &args)));
+        self.spawn_tab_with_command(&cwd, Some(("wsl.exe", &args)), cx);
         self.commit_layout_change(window, cx);
     }
 
@@ -396,7 +404,7 @@ impl EddaApp {
             && self
                 .panes
                 .get(&pane_id)
-                .is_some_and(PtySession::has_running_child)
+                .is_some_and(PtySession::has_running_job)
         {
             self.set_pending_close(PendingClose::Pane(pane_id));
             cx.notify();
@@ -429,14 +437,15 @@ impl EddaApp {
             return;
         };
         let dir = if rec.cwd.is_dir() {
-            rec.cwd
+            rec.cwd.clone()
         } else {
             self.active_cwd()
         };
-        self.spawn_tab_at(&dir);
-        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-            tab.custom_title = rec.custom_title;
-        }
+        let Some(tab) = self.spawn_tab_with_command(&dir, None, cx) else {
+            self.closed_tabs.push(rec);
+            return;
+        };
+        tab.custom_title = rec.custom_title;
         self.commit_layout_change(window, cx);
     }
 
@@ -560,7 +569,7 @@ impl EddaApp {
                     && self
                         .panes
                         .get(&id)
-                        .is_some_and(PtySession::has_running_child)
+                        .is_some_and(PtySession::has_running_job)
                 {
                     has_active = true;
                 }
@@ -590,9 +599,9 @@ impl EddaApp {
         self.finalize_after_tab_removal(removed_active, window, cx);
     }
 
-    pub(super) fn will_terminate_running_child(&self, session: &PtySession) -> bool {
+    pub(super) fn will_terminate_running_job(&self, session: &PtySession) -> bool {
         !(self.config.window.persist_sessions && session.daemon_pane_id().is_some())
-            && session.has_running_child()
+            && session.has_running_job()
     }
 
     /// Both the native close request and the custom titlebar use this gate.
@@ -608,7 +617,7 @@ impl EddaApp {
             && self
                 .panes
                 .values()
-                .any(|session| self.will_terminate_running_child(session))
+                .any(|session| self.will_terminate_running_job(session))
         {
             window.focus(&self.focus, cx);
             self.set_pending_close(PendingClose::Window);

@@ -106,6 +106,22 @@ pub fn load_session_from(path: &Path) -> Option<SavedSession> {
     Some(session)
 }
 
+// Another window may have saved a different workspace since startup.
+fn clear_restored_session_at(path: &Path, restored: &SavedSession) -> std::io::Result<()> {
+    if load_session_from(path).as_ref() == Some(restored) {
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+pub fn clear_restored_session(restored: &SavedSession) {
+    if let Some(path) = session_file_path()
+        && let Err(err) = clear_restored_session_at(&path, restored)
+    {
+        eprintln!("edda: failed to clear restored session: {err}");
+    }
+}
+
 pub fn save_session(session: &SavedSession) {
     if let Some(path) = session_file_path() {
         let _ = save_session_to(&path, session);
@@ -172,6 +188,14 @@ mod tests {
         save_session_to(&path, &session).expect("save session");
         let loaded = load_session_from(&path).expect("load session");
         assert_eq!(loaded, session);
+
+        let mut newer = loaded.clone();
+        newer.tabs[0].custom_title = Some("new workspace".into());
+        save_session_to(&path, &newer).unwrap();
+        clear_restored_session_at(&path, &loaded).unwrap();
+        assert_eq!(load_session_from(&path).as_ref(), Some(&newer));
+        clear_restored_session_at(&path, &newer).unwrap();
+        assert!(!path.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

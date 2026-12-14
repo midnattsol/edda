@@ -266,7 +266,7 @@ impl EddaApp {
                         && self
                             .panes
                             .get(&id)
-                            .is_some_and(PtySession::has_running_child)
+                            .is_some_and(PtySession::has_running_job)
                     {
                         has_active = true;
                     }

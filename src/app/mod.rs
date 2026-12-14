@@ -74,6 +74,7 @@ pub struct EddaApp {
     pub font_size: f32,
     cell_width: f32,
     pub tabs: Vec<Tab>,
+    restored_session: Option<crate::session::SavedSession>,
     pub tab_groups: Vec<TabGroup>,
     pub active_tab: usize,
     pub panes: HashMap<PaneId, PtySession>,
@@ -170,6 +171,7 @@ impl EddaApp {
             font_size,
             cell_width,
             tabs: Vec::new(),
+            restored_session: None,
             tab_groups: Vec::new(),
             active_tab: 0,
             panes: HashMap::new(),
@@ -269,7 +271,7 @@ impl EddaApp {
                 .command
                 .as_ref()
                 .map(|(prog, args)| (prog.as_str(), args.as_slice()));
-            app.spawn_tab_with_command(&start_dir, cmd_ref);
+            app.spawn_tab_with_command(&start_dir, cmd_ref, cx);
         }
         app.ensure_cursor_blink_task(cx);
         app.refresh_detached_sessions(cx);

@@ -398,7 +398,7 @@ impl EddaApp {
             super::PendingClose::Window => pane_ids.extend(
                 self.panes
                     .iter()
-                    .filter(|(_, session)| self.will_terminate_running_child(session))
+                    .filter(|(_, session)| self.will_terminate_running_job(session))
                     .map(|(&id, _)| id),
             ),
             super::PendingClose::Detached(_) => return Vec::new(),
@@ -435,8 +435,7 @@ impl EddaApp {
         cx: &mut Context<Self>,
     ) {
         let cwd = self.active_cwd();
-        self.spawn_tab_with_command(&cwd, Some((&path.to_string_lossy(), &[])));
-        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+        if let Some(tab) = self.spawn_tab_with_command(&cwd, Some((&path.to_string_lossy(), &[])), cx) {
             tab.custom_title = Some(name);
         }
         self.commit_layout_change(window, cx);

@@ -28,6 +28,8 @@ pub enum ClientReq {
         rows: u16,
         width_px: u16,
         height_px: u16,
+        #[serde(default)]
+        direct_command: bool,
         program: String,
         args: Vec<String>,
         env: Vec<(String, String)>,
@@ -77,6 +79,8 @@ pub enum DaemonResp {
         id: u64,
         shell_pid: Option<u32>,
         alive: bool,
+        #[serde(default)]
+        direct_command: bool,
         replay_len: usize,
     },
     Exited {

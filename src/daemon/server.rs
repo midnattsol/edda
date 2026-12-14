@@ -92,6 +92,7 @@ struct Subscriber {
 struct DaemonPty {
     id: u64,
     shell_pid: Option<u32>,
+    direct_command: bool,
     alive: Arc<AtomicBool>,
     master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
     writer: PtyWriter,
@@ -194,7 +195,7 @@ impl ServerState {
     #[allow(clippy::too_many_arguments)]
     fn spawn_pty(
         &self, cwd: &Path, cols: u16, rows: u16, width_px: u16, height_px: u16,
-        program: &str, args: &[String], env: &[(String, String)], initial: Subscriber,
+        direct_command: bool, program: &str, args: &[String], env: &[(String, String)], initial: Subscriber,
     ) -> Result<Arc<DaemonPty>, String> {
         let pty_system = native_pty_system();
         let pair = pty_system
@@ -242,6 +243,7 @@ impl ServerState {
         let pty = Arc::new(DaemonPty {
             id,
             shell_pid,
+            direct_command,
             alive: Arc::clone(&alive),
             master: Arc::new(Mutex::new(pair.master)),
             writer,
@@ -514,6 +516,7 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                         rows,
                         width_px,
                         height_px,
+                        direct_command,
                         program,
                         args,
                         env,
@@ -527,13 +530,14 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                         if s.start().is_err() { break; }
                         let initial = Subscriber { sub_id, stream: Arc::clone(&write_stream) };
                         let response = match state.spawn_pty(
-                            &cwd, cols, rows, width_px, height_px, &program, &args, &env, initial,
+                            &cwd, cols, rows, width_px, height_px, direct_command, &program, &args, &env, initial,
                         ) {
                             Ok(pty) => {
                                 let response = DaemonResp::Attached {
                                     id: pty.id,
                                     shell_pid: pty.shell_pid,
                                     alive: true,
+                                    direct_command,
                                     replay_len: 0,
                                 };
                                 attached = Some(pty);
@@ -592,6 +596,7 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                                 id: pty.id,
                                 shell_pid: pty.shell_pid,
                                 alive,
+                                direct_command: pty.direct_command,
                                 replay_len: replay.len(),
                             };
                             if s.send(Outgoing::Response(response)).is_err()

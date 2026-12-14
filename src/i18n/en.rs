@@ -70,6 +70,7 @@ pub const EN: UiStrings = UiStrings {
     ctx_tab_move_group: "Move to group",
     ctx_tab_move_to: "Move to",
     ctx_tab_leave_group: "Remove from group",
+    pty_spawn_failed: "Could not open the terminal. Check existing sessions before retrying.",
     pty_input_failed: "Could not send all input to the terminal",
     ctx_tab_rename: "Rename tab",
     ctx_tab_close: "Close tab",

@@ -46,6 +46,31 @@ fn start_test_daemon(tag: &str, ttl: Option<Duration>) -> PathBuf {
 }
 
 #[test]
+fn spawn_reports_a_lost_reply_after_submission() {
+    let (client, mut server) = UnixStream::pair().unwrap();
+    let peer = thread::spawn(move || {
+        let Frame::Json(raw) = read_frame(&mut server).unwrap() else {
+            panic!("expected spawn request");
+        };
+        assert!(matches!(serde_json::from_slice(&raw), Ok(ClientReq::Spawn { .. })));
+        // Simulate disconnect after accepting the request.
+    });
+    let request = ClientReq::Spawn {
+        cwd: std::env::temp_dir(),
+        cols: 80,
+        rows: 24,
+        width_px: 640,
+        height_px: 384,
+        direct_command: true,
+        program: "/bin/true".into(),
+        args: vec![],
+        env: vec![],
+    };
+    assert!(super::client::submit_spawn(client, &request).is_err());
+    peer.join().unwrap();
+}
+
+#[test]
 fn daemon_spawn_detach_reattach_replays_output_and_kills_cleanly() {
     let sock = start_test_daemon("lifecycle", Some(Duration::from_secs(3600)));
 
@@ -59,6 +84,7 @@ fn daemon_spawn_detach_reattach_replays_output_and_kills_cleanly() {
             rows: 24,
             width_px: 640,
             height_px: 384,
+            direct_command: true,
             program: "/bin/sh".to_owned(),
             args: vec!["-c".to_owned(), "printf 'EDDA_DAEMON_ALIVE\\n'; sleep 5".to_owned()],
             env: vec![("TERM".to_owned(), "xterm-256color".to_owned())],
@@ -93,7 +119,7 @@ fn daemon_spawn_detach_reattach_replays_output_and_kills_cleanly() {
     let Frame::Json(raw2) = read_frame(&mut s2).unwrap() else {
         panic!("expected Attached json on reattach");
     };
-    let DaemonResp::Attached { alive: alive2, replay_len, .. } =
+    let DaemonResp::Attached { alive: alive2, direct_command: true, replay_len, .. } =
         serde_json::from_slice(&raw2).unwrap()
     else {
         panic!("expected Attached on reattach");
@@ -136,6 +162,7 @@ fn daemon_reaps_detached_pane_after_ttl_expires() {
             rows: 24,
             width_px: 640,
             height_px: 384,
+            direct_command: true,
             program: "/bin/sh".to_owned(),
             args: vec!["-c".to_owned(), "sleep 10".to_owned()],
             env: vec![],
@@ -191,6 +218,7 @@ fn detached_termination_respects_reattachment_and_process_identity() {
             rows: 24,
             width_px: 640,
             height_px: 384,
+            direct_command: true,
             program: "/bin/sh".into(),
             args: vec!["-c".into(), "sleep 10".into()],
             env: vec![],
@@ -265,6 +293,7 @@ fn immediate_exit_delivers_handshake_then_output_then_exit() {
         rows: 24,
         width_px: 640,
         height_px: 384,
+        direct_command: true,
         program: "/bin/sh".into(),
         args: vec!["-c".into(), "printf first".into()],
         env: vec![],
@@ -308,6 +337,7 @@ fn reconnect_during_output_receives_each_byte_once() {
     write_json(&mut first, &ClientReq::Spawn {
         cwd: std::env::temp_dir(),
         cols: 80, rows: 24, width_px: 640, height_px: 384,
+        direct_command: true,
         program: "/bin/sh".into(),
         args: vec!["-c".into(),
             "printf start; i=0; while [ $i -lt 10000 ]; do printf '%05d' $i; i=$((i+1)); done; read done; printf end".into()],
@@ -363,6 +393,7 @@ fn spawn_shell(sock: &std::path::Path, command: &str) -> (UnixStream, u64, u32) 
     write_json(&mut stream, &ClientReq::Spawn {
         cwd: std::env::temp_dir(),
         cols: 80, rows: 24, width_px: 640, height_px: 384,
+        direct_command: true,
         program: "/bin/sh".into(),
         args: vec!["-c".into(), command.into()],
         env: vec![],

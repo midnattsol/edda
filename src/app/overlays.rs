@@ -92,11 +92,11 @@ impl EddaApp {
         let (prog, args) = build_ssh_command(target, auto_tmux);
         let cwd = self.active_cwd();
         self.close_overlays(cx);
-        self.spawn_tab_with_command(&cwd, Some((&prog, &args)));
-        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+        if let Some(tab) = self.spawn_tab_with_command(&cwd, Some((&prog, &args)), cx) {
             let short = target.split_whitespace().next().unwrap_or(target);
             tab.custom_title = Some(format!("ssh:{short}"));
-            self.pane_ssh.insert(tab.focused_pane, crate::ssh_transfer::SshPaneInfo { target: target.to_owned(), auto_tmux });
+            let pane_id = tab.focused_pane;
+            self.pane_ssh.insert(pane_id, crate::ssh_transfer::SshPaneInfo { target: target.to_owned(), auto_tmux });
         }
         self.commit_layout_change(window, cx);
         window.focus(&self.focus, cx);

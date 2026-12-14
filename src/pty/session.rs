@@ -54,6 +54,7 @@ pub struct PtySession {
         Option<(u64, Arc<Mutex<std::os::unix::net::UnixStream>>, Arc<AtomicBool>)>,
     pub(super) last_size: (u16, u16, u16, u16),
     pub(super) shell_pid: Option<u32>,
+    pub(super) direct_command: bool,
     pub(super) wsl_distro: Option<String>,
 }
 
@@ -472,6 +473,11 @@ impl PtySession {
             return false;
         }
         self.shell_pid.is_some_and(crate::platform::has_child_process)
+    }
+
+    /// An explicit command is itself the job, even when it has no children.
+    pub fn has_running_job(&self) -> bool {
+        !self.is_exited() && (self.direct_command || self.has_running_child())
     }
 
     /// Returns the OS PID of this pane's root shell while it is still running.

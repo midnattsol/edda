@@ -466,6 +466,17 @@ fn hidden_pane_detects_new_prompt_without_publishing_a_frame() {
     assert!(session.is_dirty());
 }
 
+#[cfg(unix)]
+#[test]
+fn direct_command_without_children_is_a_running_job() {
+    let (wake, _) = async_channel::bounded(1);
+    let session = PtySession::spawn_with_shell_integration(
+        &std::env::temp_dir(), 80, 24, 8, 16, 100, None,
+        Some(("/bin/sleep", &["10".into()])), &[], wake, false, None,
+    ).unwrap();
+    assert!(session.has_running_job());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn retained_local_pane_reaps_shell_and_rejects_input() {
@@ -480,5 +491,6 @@ fn retained_local_pane_reaps_shell_and_rejects_input() {
         assert!(Instant::now() < deadline, "local child not reaped");
         std::thread::sleep(Duration::from_millis(10));
     }
+    assert!(!session.has_running_job());
     assert!(session.try_write_input(b"lost").is_err());
 }

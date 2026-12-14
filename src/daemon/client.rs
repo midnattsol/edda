@@ -18,6 +18,7 @@ use super::protocol::{
 /// Active connection to a single daemon-hosted PTY.
 pub struct DaemonAttachment {
     pub daemon_pane_id: u64,
+    pub direct_command: bool,
     pub shell_pid: Option<u32>,
     pub alive: bool,
     pub replay: Vec<u8>,
@@ -193,44 +194,21 @@ pub fn stop_daemon() -> Result<(), String> {
     Ok(())
 }
 
-/// Spawns a new persistent PTY on `edda daemon` and returns its live attachment.
-#[allow(clippy::too_many_arguments)]
-pub fn spawn_on_daemon(
-    cwd: &Path,
-    cols: u16,
-    rows: u16,
-    width_px: u16,
-    height_px: u16,
-    program: String,
-    args: Vec<String>,
-    env: Vec<(String, String)>,
-    detached_ttl_days: u64,
+/// A local fallback is safe only while no Spawn frame could have been sent.
+pub fn connect_for_spawn(detached_ttl_days: u64) -> Option<UnixStream> {
+    UnixStream::connect(daemon_socket_path()).ok().or_else(|| {
+        UnixStream::connect(ensure_daemon_running(detached_ttl_days)?).ok()
+    })
+}
+
+/// A lost reply does not imply the child was never started. Never retry here.
+pub(crate) fn submit_spawn(
+    mut stream: UnixStream,
+    request: &ClientReq,
 ) -> Result<DaemonAttachment, String> {
-    let sock = daemon_socket_path();
-    let mut stream = match UnixStream::connect(&sock) {
-        Ok(s) => s,
-        Err(_) => {
-            let ready_sock = ensure_daemon_running(detached_ttl_days)
-                .ok_or_else(|| "daemon unavailable".to_owned())?;
-            UnixStream::connect(&ready_sock).map_err(|e| format!("connect daemon failed: {e}"))?
-        }
-    };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    write_json(
-        &mut stream,
-        &ClientReq::Spawn {
-            cwd: cwd.to_path_buf(),
-            cols,
-            rows,
-            width_px,
-            height_px,
-            program,
-            args,
-            env,
-        },
-    )
-    .map_err(|e| format!("send spawn failed: {e}"))?;
+    write_json(&mut stream, request).map_err(|e| format!("send spawn failed: {e}"))?;
     finish_attach(stream)
 }
 
@@ -272,6 +250,7 @@ fn finish_attach(mut stream: UnixStream) -> Result<DaemonAttachment, String> {
     let DaemonResp::Attached {
         id,
         shell_pid,
+        direct_command,
         alive,
         replay_len,
     } = resp
@@ -300,6 +279,7 @@ fn finish_attach(mut stream: UnixStream) -> Result<DaemonAttachment, String> {
     Ok(DaemonAttachment {
         daemon_pane_id: id,
         shell_pid,
+        direct_command,
         alive,
         replay,
         reader: stream,

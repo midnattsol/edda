@@ -146,7 +146,7 @@ impl EddaApp {
                         self.show_toast(err, cx);
                     }
                 } else if self.tmux_pane_map.contains_key(&pane_id) || self.tmux_gateways.contains_key(&pane_id) {
-                    self.spawn_tab_with_command(&base_cwd, Some((&prog, &args)));
+                    self.spawn_tab_with_command(&base_cwd, Some((&prog, &args)), cx);
                     self.commit_layout_change(window, cx);
                 } else {
                     self.split_active_with_command(SplitAxis::Horizontal, &base_cwd, Some((&prog, &args)), window, cx);

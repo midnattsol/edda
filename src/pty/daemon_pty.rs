@@ -12,8 +12,8 @@ use rio_vt::crosswords::Crosswords;
 use rio_vt::event::WindowId;
 use rio_vt::performer::handler::Processor;
 
-use crate::daemon::client::{DaemonAttachment, DaemonPtyWriter, attach_on_daemon, spawn_on_daemon};
-use crate::daemon::protocol::DaemonResp;
+use crate::daemon::client::{DaemonAttachment, DaemonPtyWriter, attach_on_daemon, connect_for_spawn, submit_spawn};
+use crate::daemon::protocol::{ClientReq, DaemonResp};
 use crate::tmux::TmuxControlParser;
 
 use super::extract::{make_crosswords_size, normalize_size};
@@ -41,6 +41,22 @@ impl PtySession {
         wsl_cwd: Option<&str>,
         detached_ttl_days: u64,
     ) -> Result<Self, String> {
+        let Some(stream) = connect_for_spawn(detached_ttl_days) else {
+            return Self::spawn_with_shell_integration(
+                cwd,
+                cols,
+                rows,
+                cell_w,
+                cell_h,
+                scrollback_lines,
+                shell_override,
+                command,
+                extra_env,
+                wake_tx,
+                shell_integration,
+                wsl_cwd,
+            );
+        };
         let (cols, rows, cell_w, cell_h, width_px, height_px) =
             normalize_size(cols, rows, cell_w, cell_h);
 
@@ -81,45 +97,22 @@ impl PtySession {
             env.push((k.to_owned(), v.to_owned()));
         }
 
-        if let Ok(attachment) = spawn_on_daemon(
-            cwd,
+        let mut attachment = submit_spawn(stream, &ClientReq::Spawn {
+            cwd: cwd.to_owned(),
             cols,
             rows,
             width_px,
             height_px,
+            direct_command: command.is_some(),
             program,
-            cmd_args,
+            args: cmd_args,
             env,
-            detached_ttl_days,
-        ) {
-            return Self::from_daemon_attachment(
-                title,
-                attachment,
-                cols,
-                rows,
-                cell_w,
-                cell_h,
-                width_px,
-                height_px,
-                scrollback_lines,
-                wake_tx,
-            );
-        }
-
-        // Graceful fallback to local PTY if daemon could not be reached/started.
-        Self::spawn_with_shell_integration(
-            cwd,
-            cols,
-            rows,
-            cell_w,
-            cell_h,
-            scrollback_lines,
-            shell_override,
-            command,
-            extra_env,
-            wake_tx,
-            shell_integration,
-            wsl_cwd,
+        })?;
+        // A running daemon from an older release may omit the new flag.
+        attachment.direct_command = command.is_some();
+        Self::from_daemon_attachment(
+            title, attachment, cols, rows, cell_w, cell_h, width_px, height_px,
+            scrollback_lines, wake_tx,
         )
     }
 
@@ -359,6 +352,7 @@ impl PtySession {
             daemon_handle: Some((attachment.daemon_pane_id, attachment.writer, detach_on_drop)),
             last_size: (cols, rows, cell_w, cell_h),
             shell_pid: attachment.shell_pid,
+            direct_command: attachment.direct_command,
             wsl_distro: None,
         })
     }

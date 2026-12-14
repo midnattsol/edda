@@ -175,6 +175,7 @@ impl EddaApp {
 
         self.prune_empty_tab_groups();
         self.active_tab = saved.active_tab.min(self.tabs.len() - 1);
+        self.restored_session = Some(saved);
         self.bump_layout_version();
         true
     }
