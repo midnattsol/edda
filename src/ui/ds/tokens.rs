@@ -20,6 +20,23 @@ pub mod space {
     pub const LG: f32 = 12.0;
     pub const XL: f32 = 16.0;
 
+    /// Leave room above pickers for the tab strip and below for the result list.
+    pub fn picker_top() -> Pixels {
+        px(64.)
+    }
+    pub fn palette_top() -> Pixels {
+        px(80.)
+    }
+    pub fn diff_top() -> Pixels {
+        px(56.)
+    }
+    pub fn hairline() -> Pixels {
+        px(1.)
+    }
+    pub fn xxl() -> Pixels {
+        px(20.)
+    }
+
     #[inline]
     pub fn xxs() -> Pixels {
         px(XXS)
@@ -55,6 +72,9 @@ pub mod radius {
     pub const LG: f32 = 10.0;
     pub const XL: f32 = 12.0;
     pub const PILL: f32 = 999.0;
+    pub fn stroke() -> Pixels {
+        px(1.)
+    }
 
     #[inline]
     pub fn xs() -> Pixels {
@@ -92,6 +112,9 @@ pub mod text {
     pub const MD: f32 = 12.5;
     pub const LG: f32 = 13.0;
     pub const XL: f32 = 14.0;
+    pub fn heading() -> Pixels {
+        px(17.)
+    }
 
     #[inline]
     pub fn xxs() -> Pixels {

@@ -64,8 +64,8 @@ pub fn action_button(
         ButtonTone::DangerSolid => (
             t.danger_hsla(),
             t.danger_hsla(),
-            t.bar_hsla(),
-            t.danger_hsla().opacity(0.88),
+            t.on_danger_hsla(),
+            t.danger_hsla(),
             FontWeight::SEMIBOLD,
         ),
     };
@@ -84,7 +84,14 @@ pub fn action_button(
         .text_size(text::base())
         .font_weight(weight)
         .text_color(fg)
-        .hover(move |s| s.bg(hover_bg))
+        .hover(move |s| {
+            let hovered = s.bg(hover_bg);
+            if tone == ButtonTone::DangerSolid {
+                hovered.border_color(fg)
+            } else {
+                hovered
+            }
+        })
         .child(label.into())
 }
 
@@ -98,6 +105,29 @@ pub fn compact_button(
     action_button(id, label, tone, t)
         .px(space::md())
         .py(px(3.0))
-        .rounded(px(5.0))
+        .rounded(radius::md())
         .text_size(text::sm())
+}
+
+pub fn icon_btn(
+    id: &'static str,
+    label: String,
+    icon: gpui::AnyElement,
+    t: Theme,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> impl gpui::IntoElement {
+    use gpui::StatefulInteractiveElement;
+    div()
+        .id(id)
+        .tooltip(super::tooltip(label, t))
+        .w(px(28.0))
+        .h(px(26.0))
+        .rounded(radius::md())
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |s| s.bg(t.tab_hover_hsla()))
+        .on_click(on_click)
+        .child(icon)
 }

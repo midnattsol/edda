@@ -1,7 +1,5 @@
 //! Reusable badge, status dot, and keycap primitives for Edda's Design System.
 
-#![allow(dead_code)]
-
 use gpui::{Div, FontWeight, Hsla, IntoElement, ParentElement, SharedString, Styled, div, px};
 
 use crate::theme::Theme;
@@ -16,7 +14,7 @@ pub fn shortcut_badge(
     t: Theme,
 ) -> impl IntoElement {
     let fg = if enabled {
-        t.fg_hsla().opacity(0.66)
+        t.fg_hsla().opacity(0.82)
     } else {
         t.fg_hsla().opacity(0.25)
     };
@@ -24,7 +22,8 @@ pub fn shortcut_badge(
         .px(space::sm())
         .py(space::xxs())
         .rounded(radius::sm())
-        .bg(t.bar_hsla().opacity(0.75))
+        .bg(t.bar_hsla())
+        .flex_shrink_0()
         .font_family(mono_font)
         .text_size(text::xs())
         .font_weight(FontWeight::NORMAL)

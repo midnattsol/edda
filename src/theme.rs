@@ -55,7 +55,7 @@ pub const THEMES: &[Theme] = &[
         tab_hover: 0x242436,
         border: 0x313244,
         fg: 0xCDD6F4,
-        muted: 0x6C7086,
+        muted: 0x9DA3BD,
         accent: 0xCBA6F7,
         danger: 0xF38BA8,
         cursor: 0xF5E0DC,
@@ -74,7 +74,7 @@ pub const THEMES: &[Theme] = &[
         tab_hover: 0x323842,
         border: 0x3B4048,
         fg: 0xDCDFE4,
-        muted: 0x7F848E,
+        muted: 0xA9AFBC,
         accent: 0x61AFEF,
         danger: 0xE06C75,
         cursor: 0xDCDFE4,
@@ -93,7 +93,7 @@ pub const THEMES: &[Theme] = &[
         tab_hover: 0x252532,
         border: 0x363646,
         fg: 0xDCD7BA,
-        muted: 0x727169,
+        muted: 0xABA99E,
         accent: 0x7E9CD8,
         danger: 0xE82424,
         cursor: 0xC8C093,
@@ -112,7 +112,7 @@ pub const THEMES: &[Theme] = &[
         tab_hover: 0x1F2335,
         border: 0x292E42,
         fg: 0xC0CAF5,
-        muted: 0x565F89,
+        muted: 0x99A4CE,
         accent: 0x7AA2F7,
         danger: 0xF7768E,
         cursor: 0xC0CAF5,
@@ -131,7 +131,7 @@ pub const THEMES: &[Theme] = &[
         tab_hover: 0x343B48,
         border: 0x3B4252,
         fg: 0xECEFF4,
-        muted: 0x7B88A1,
+        muted: 0xA6B4CF,
         accent: 0x88C0D0,
         danger: 0xBF616A,
         cursor: 0xD8DEE9,
@@ -150,7 +150,7 @@ pub const THEMES: &[Theme] = &[
         tab_hover: 0x1F1D2E,
         border: 0x403D52,
         fg: 0xE0DEF4,
-        muted: 0x6E6A86,
+        muted: 0xA69FBF,
         accent: 0xC4A7E7,
         danger: 0xEB6F92,
         cursor: 0xEBBCBA,
@@ -169,7 +169,7 @@ pub const THEMES: &[Theme] = &[
         tab_hover: 0x161616,
         border: 0x262626,
         fg: 0xFFFFFF,
-        muted: 0x7E7E7E,
+        muted: 0xA0A0A0,
         accent: 0xFFC799,
         danger: 0xFF8080,
         cursor: 0xFFC799,
@@ -211,6 +211,11 @@ impl Theme {
 
     pub fn fg_hsla(&self) -> Hsla {
         rgb(self.fg).into()
+    }
+
+    /// Foreground on a solid destructive action, including pointer hover.
+    pub fn on_danger_hsla(&self) -> Hsla {
+        rgb(ensure_contrast_rgb(self.bar, self.danger, 4.5)).into()
     }
 
     pub fn muted_hsla(&self) -> Hsla {
@@ -483,6 +488,26 @@ mod tests {
         let vesper = THEMES.iter().find(|t| t.id == "vesper").expect("vesper");
         let (vr, vg, vb) = unpack_rgb(vesper.themed_xterm_gray(237));
         assert_eq!((vr, vg, vb), (58, 58, 58), "neutral theme stays neutral gray");
+    }
+
+    #[test]
+    fn dialog_and_destructive_text_meet_contrast_target() {
+        let luminance = |color: Hsla| {
+            let rgb = color.to_rgb();
+            rel_luminance_u8(to_u8(rgb.r), to_u8(rgb.g), to_u8(rgb.b))
+        };
+        for t in THEMES {
+            for (fg, bg) in [
+                (t.muted_hsla(), t.tab_active_hsla()),
+                (t.muted_hsla(), t.tab_hover_hsla()),
+                (t.muted_hsla(), t.bar_hsla()),
+                (t.muted_hsla(), t.bg_hsla()),
+                (t.on_danger_hsla(), t.danger_hsla()),
+            ] {
+                let ratio = contrast_ratio(luminance(fg), luminance(bg));
+                assert!(ratio >= 4.5, "{}: {ratio} ({fg:?} on {bg:?})", t.id);
+            }
+        }
     }
 
     #[test]
