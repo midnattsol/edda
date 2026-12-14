@@ -1,13 +1,14 @@
 //! Mission Control floating right-click context menu for a pane card.
 
 use gpui::{
-    Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, Styled, Window, div, px,
+    Context, IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
+    px,
 };
 
 use crate::app::EddaApp;
 use crate::theme::Theme;
-use crate::ui::ds::{TITLEBAR_HEIGHT, shadow};
+use crate::ui::ds;
+use crate::ui::ds::TITLEBAR_HEIGHT;
 
 use super::state::{MissionCardMenu, MissionControlState, next_grant_scope};
 use super::widgets::kbd_chip;
@@ -42,13 +43,8 @@ pub(super) fn render_card_context_menu(
     let x = f32::from(menu.position.x).clamp(12.0, max_x);
     let y = (f32::from(menu.position.y) - TITLEBAR_HEIGHT).clamp(8.0, max_y);
 
-    let divider = || {
-        div()
-            .my(px(4.0))
-            .mx(px(6.0))
-            .h(px(1.0))
-            .bg(t.border_hsla().opacity(0.75))
-    };
+    let rows = ds::surface::MenuRows::default();
+    let divider = || rows.separator(t);
 
     type CardMenuAction = Box<dyn Fn(&mut EddaApp, &mut Window, &mut Context<EddaApp>)>;
 
@@ -57,38 +53,16 @@ pub(super) fn render_card_context_menu(
                     key: &'static str,
                     danger: bool,
                     on_click: CardMenuAction| {
-        let fg = if danger { t.danger_hsla() } else { t.fg_hsla() };
-        let mut r = div()
-            .id(id)
-            .h(px(29.0))
-            .px(px(9.0))
-            .rounded(px(6.0))
-            .cursor_pointer()
-            .hover(move |s| {
-                if danger {
-                    s.bg(t.danger_hsla()).text_color(t.bar_hsla())
-                } else {
-                    s.bg(t.accent_hsla().opacity(0.22)).text_color(t.fg_hsla())
+        let mut r = ds::menu_row(rows.next(), id, true, danger, t)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                window.focus(&this.focus, cx);
+                cx.stop_propagation();
+                if let Some(mc) = this.mission_control.as_mut() {
+                    mc.card_menu = None;
                 }
-            })
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(10.0))
-            .text_size(px(12.0))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(fg)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    if let Some(mc) = this.mission_control.as_mut() {
-                        mc.card_menu = None;
-                    }
-                    on_click(this, window, cx);
-                    cx.notify();
-                }),
-            )
+                on_click(this, window, cx);
+                cx.notify();
+            }))
             .child(label);
         if !key.is_empty() {
             r = r.child(kbd_chip(key, mono_font.clone(), t));
@@ -96,24 +70,18 @@ pub(super) fn render_card_context_menu(
         r
     };
 
-    let mut panel = div()
-        .id("mc-card-context-menu")
-        .occlude()
+    let mut panel = ds::popover_shell("mc-card-context-menu", t)
         .absolute()
         .left(px(x))
         .top(px(y))
         .w(px(menu_w))
-        .p(px(5.0))
-        .rounded(px(10.0))
-        .bg(t.tab_active_hsla())
-        .border_1()
-        .border_color(t.border_hsla())
-        .shadow(shadow::popover())
-        .flex()
-        .flex_col()
-        .gap(px(1.0))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .max_h(px(
+            (f32::from(vp.height) - TITLEBAR_HEIGHT - y - 8.).max(40.)
+        ))
+        .overflow_y_scroll()
+        .track_scroll(&state.menu_scroll)
+        .p(ds::space::sm())
+        .gap(ds::space::hairline())
         .child(row_item(
             "mc-cm-open",
             s.mc_cm_open.into(),
@@ -155,7 +123,7 @@ pub(super) fn render_card_context_menu(
         .child(row_item(
             "mc-cm-llm",
             s.ctx_copy_llm.into(),
-            "^L",
+            "Ctrl+L",
             false,
             Box::new(move |this, _, cx| {
                 this.copy_pane_for_llm(pane_id, cx);
@@ -168,7 +136,7 @@ pub(super) fn render_card_context_menu(
             } else {
                 SharedString::from(format!("± {}", s.diff_before_after))
             },
-            "^D",
+            "Ctrl+D",
             false,
             Box::new(move |this, _, cx| {
                 this.toggle_pane_diff_baseline(pane_id, cx);
@@ -177,7 +145,7 @@ pub(super) fn render_card_context_menu(
         .child(row_item(
             "mc-cm-mcp",
             mcp_label.into(),
-            "^M",
+            "Ctrl+M",
             false,
             Box::new(move |this, _, cx| {
                 this.set_pane_grant(pane_id, next_grant_scope(grant_scope), None, cx);
@@ -201,7 +169,7 @@ pub(super) fn render_card_context_menu(
         .child(row_item(
             "mc-cm-ctrlc",
             s.mc_cm_send_ctrlc.into(),
-            "^K",
+            "Ctrl+K",
             false,
             Box::new(move |this, _, cx| {
                 if let Some(session) = this.panes.get(&pane_id) {
@@ -214,7 +182,7 @@ pub(super) fn render_card_context_menu(
         .child(row_item(
             "mc-cm-close",
             s.ctx_close_pane.into(),
-            "^W",
+            "Ctrl+W",
             true,
             Box::new(move |this, window, cx| {
                 this.close_pane(pane_id, window, cx);

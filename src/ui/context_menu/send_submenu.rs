@@ -21,30 +21,39 @@ pub(super) fn render_send_to_submenu(
     x: f32,
     y: f32,
     w: f32,
+    height: f32,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> impl IntoElement {
     let is_en = app.language() == Language::En;
-    let agents: Vec<&SendTarget> = targets.iter().filter(|tgt| tgt.agent_name.is_some()).collect();
-    let others: Vec<&SendTarget> = targets.iter().filter(|tgt| tgt.agent_name.is_none()).collect();
+    let agents: Vec<&SendTarget> = targets
+        .iter()
+        .filter(|tgt| tgt.agent_name.is_some())
+        .collect();
+    let others: Vec<&SendTarget> = targets
+        .iter()
+        .filter(|tgt| tgt.agent_name.is_none())
+        .collect();
 
     let mut sub = popover_shell("edda-send-to-submenu", t)
         .absolute()
         .left(px(x))
         .top(px(y))
         .w(px(w))
+        .max_h(px(height))
+        .overflow_y_scroll()
         .p(space::sm())
-        .gap(px(2.0))
+        .gap(space::xxs())
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
     let section_hdr = |label: &'static str| {
         div()
-            .px(px(8.0))
-            .pt(px(3.0))
-            .pb(px(2.0))
-            .text_size(px(10.0))
+            .px(space::md())
+            .pt(space::xs())
+            .pb(space::xxs())
+            .text_size(text::xxs())
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(t.muted_hsla().opacity(0.85))
+            .text_color(t.muted_hsla())
             .child(label)
     };
 
@@ -58,10 +67,12 @@ pub(super) fn render_send_to_submenu(
             acc.child(
                 div()
                     .id(("ctx-send-target", pid.0))
-                    .px(px(8.0))
-                    .py(px(5.0))
+                    .px(space::md())
+                    .py(space::xs())
                     .rounded(radius::md())
                     .cursor_pointer()
+                    .tab_index(0)
+                    .focus(move |s| s.bg(t.accent_hsla().opacity(0.35)))
                     .hover(move |st| st.bg(t.border_hsla()))
                     .on_hover(cx.listener(move |this, &hovered, _, cx| {
                         if let Some(m) = this.context_menu.as_mut() {
@@ -78,18 +89,16 @@ pub(super) fn render_send_to_submenu(
                             }
                         }
                     }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.context_menu = None;
-                            this.send_context_to_pane(source_pane, pid, &label, window, cx);
-                            cx.notify();
-                        }),
-                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.context_menu = None;
+                        window.focus(&this.focus, cx);
+                        this.send_context_to_pane(source_pane, pid, &label, window, cx);
+                        cx.notify();
+                    }))
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(space::md())
                     .child(
                         div()
                             .w(px(6.0))
@@ -99,7 +108,7 @@ pub(super) fn render_send_to_submenu(
                             .bg(if is_agent {
                                 t.accent_hsla()
                             } else {
-                                t.muted_hsla().opacity(0.45)
+                                t.muted_hsla()
                             }),
                     )
                     .child(
@@ -137,7 +146,11 @@ pub(super) fn render_send_to_submenu(
         if !agents.is_empty() {
             sub = sub.child(menu_sep(t));
         }
-        sub = sub.child(section_hdr(if is_en { "OTHER PANES" } else { "OTROS PANELES" }));
+        sub = sub.child(section_hdr(if is_en {
+            "OTHER PANES"
+        } else {
+            "OTROS PANELES"
+        }));
         sub = push_rows(sub, &others, false);
     }
     sub

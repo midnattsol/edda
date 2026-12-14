@@ -312,6 +312,8 @@ pub(super) fn render_pane_card(
                 cx.stop_propagation();
                 if let Some(mc) = this.mission_control.as_mut() {
                     mc.selected = global_idx;
+                    mc.exit_live();
+                    mc.menu_scroll = gpui::ScrollHandle::new();
                     mc.card_menu = Some(MissionCardMenu {
                         pane_id,
                         tab_idx,

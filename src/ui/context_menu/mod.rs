@@ -5,14 +5,15 @@ mod send_submenu;
 mod tab_menu;
 
 use gpui::{
-    Context, Div, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
-    Point, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, px,
+    Context, Div, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Point,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
 use crate::app::{BroadcastMode, EddaApp, SendTarget, TabGroupId};
 use crate::pane::{PaneId, PaneNode};
 use crate::theme::Theme;
-use crate::ui::ds::{TITLEBAR_HEIGHT, divider, popover_shell, radius, space, text};
+use crate::ui::ds;
+use crate::ui::ds::{TITLEBAR_HEIGHT, divider, popover_shell, space};
 
 pub(super) type MenuAction = Box<dyn Fn(&mut EddaApp, &mut Window, &mut Context<EddaApp>)>;
 
@@ -27,6 +28,7 @@ pub enum ContextMenuTarget {
 pub struct ContextMenuState {
     pub target: ContextMenuTarget,
     pub position: Point<Pixels>,
+    pub scroll: gpui::ScrollHandle,
     pub send_to_open: bool,
     pub hovered_send_target: Option<PaneId>,
     pub send_targets: Vec<SendTarget>,
@@ -41,6 +43,7 @@ impl ContextMenuState {
         Self {
             target,
             position,
+            scroll: gpui::ScrollHandle::new(),
             send_to_open: false,
             hovered_send_target: None,
             send_targets,
@@ -48,9 +51,9 @@ impl ContextMenuState {
     }
 }
 
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn menu_item(
+    index: isize,
     id: &'static str,
     label: SharedString,
     shortcut: String,
@@ -62,54 +65,14 @@ pub(super) fn menu_item(
     cx: &mut Context<EddaApp>,
     on_click: MenuAction,
 ) -> impl IntoElement + use<> {
-    let fg = if !enabled {
-        t.fg_hsla().opacity(0.35)
-    } else if danger {
-        t.danger_hsla()
-    } else {
-        t.fg_hsla()
-    };
-
-    let mut row = div()
-        .id(id)
-        .h(px(28.0))
-        .px(px(10.0))
-        .rounded(radius::md())
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(14.0))
-        .text_size(text::md())
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(fg)
-        .child(label);
-
+    let mut row =
+        ds::menu_row(index, id, enabled, danger, t).child(div().min_w_0().truncate().child(label));
     if !shortcut.is_empty() {
-        let sc_fg = if enabled {
-            t.muted_hsla().opacity(0.9)
-        } else {
-            t.fg_hsla().opacity(0.22)
-        };
-        row = row.child(
-            div()
-                .font_family(mono_font)
-                .text_size(text::xs())
-                .font_weight(FontWeight::NORMAL)
-                .text_color(sc_fg)
-                .child(shortcut),
-        );
+        row = row.child(ds::shortcut_badge(shortcut, mono_font, enabled, t));
     }
 
     if enabled {
         row = row
-            .cursor_pointer()
-            .hover(move |s| {
-                if danger {
-                    s.bg(t.danger_hsla()).text_color(t.bar_hsla())
-                } else {
-                    s.bg(t.border_hsla()).text_color(t.fg_hsla())
-                }
-            })
             .on_hover(cx.listener(|this, &hovered, _, cx| {
                 if hovered
                     && let Some(m) = this.context_menu.as_mut()
@@ -120,18 +83,15 @@ pub(super) fn menu_item(
                     cx.notify();
                 }
             }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.context_menu = None;
-                    on_click(this, window, cx);
-                    window.focus(&this.focus, cx);
-                    if auto_notify {
-                        cx.notify();
-                    }
-                }),
-            );
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.context_menu = None;
+                on_click(this, window, cx);
+                window.focus(&this.focus, cx);
+                if auto_notify {
+                    cx.notify();
+                }
+            }));
     }
     row
 }
@@ -164,7 +124,7 @@ pub fn render(
                 rows += 1;
             }
             if has_splits {
-                rows += 1; // zoom
+                rows += 2; // zoom + move pane
             }
             if show_broadcast {
                 rows += 2; // broadcast toggle + group pills
@@ -207,9 +167,12 @@ pub fn render(
         .absolute()
         .left(px(x))
         .top(px(y))
+        .max_h(px((f32::from(vp.height) - y - 8.).max(40.)))
+        .overflow_y_scroll()
+        .track_scroll(&menu.scroll)
         .w(px(menu_w))
         .p(space::sm())
-        .gap(px(1.0));
+        .gap(space::hairline());
 
     let mono_font = app.font_family.clone();
     popup = match menu.target {
@@ -270,6 +233,7 @@ pub fn render(
             sub_x,
             sub_y,
             sub_w,
+            (f32::from(vp.height) - sub_y - 8.).clamp(40., 360.),
             t,
             cx,
         ));

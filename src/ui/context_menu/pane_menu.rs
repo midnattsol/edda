@@ -1,22 +1,35 @@
 //! Terminal pane context menu items (compact, contextual, with inline split & AI pills).
 
 use gpui::{
-    Context, Div, FontWeight, InteractiveElement, MouseButton, ParentElement, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+    Context, Div, FontWeight, InteractiveElement, ParentElement, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
 
 use crate::app::{BroadcastMode, EddaApp, group_color};
 use crate::i18n::{Language, UiStrings, strings};
 use crate::pane::{PaneId, PaneNode, SplitAxis};
 use crate::theme::Theme;
+use crate::ui::ds;
 use crate::ui::ds::{radius, text};
 use crate::ui::format_shortcut;
 
-use super::{ContextMenuState, menu_item, menu_sep};
+use super::{ContextMenuState, menu_item};
 
 macro_rules! item {
-    ($cx:expr, $mono:expr, $t:expr; $id:expr, $label:expr, $sc:expr, $en:expr, $danger:expr, $auto:expr, $act:expr $(,)?) => {
-        menu_item($id, SharedString::from($label), $sc, $en, $danger, $auto, $mono.clone(), $t, $cx, $act)
+    ($rows:expr, $cx:expr, $mono:expr, $t:expr; $id:expr, $label:expr, $sc:expr, $en:expr, $danger:expr, $auto:expr, $act:expr $(,)?) => {
+        menu_item(
+            $rows.next(),
+            $id,
+            SharedString::from($label),
+            $sc,
+            $en,
+            $danger,
+            $auto,
+            $mono.clone(),
+            $t,
+            $cx,
+            $act,
+        )
     };
 }
 
@@ -29,6 +42,7 @@ pub(super) fn populate_pane_menu(
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> Stateful<Div> {
+    let rows = ds::surface::MenuRows::default();
     let has_sel = app.selection.is_some_and(|s| s.is_non_empty());
     let is_broadcast = app.broadcast != BroadcastMode::Off;
     let active_tab = app.tabs.get(app.active_tab);
@@ -43,7 +57,7 @@ pub(super) fn populate_pane_menu(
 
     // 1. Clipboard
     popup = popup
-        .child(item!(cx, mono_font, t;
+        .child(item!(rows, cx, mono_font, t;
             "ctx-copy",
             s.ctx_copy,
             format_shortcut(&kb.copy),
@@ -54,7 +68,7 @@ pub(super) fn populate_pane_menu(
                 this.copy_selection_to_clipboard(cx);
             }),
         ))
-        .child(item!(cx, mono_font, t;
+        .child(item!(rows, cx, mono_font, t;
             "ctx-paste",
             s.ctx_paste,
             format_shortcut(&kb.paste),
@@ -65,7 +79,7 @@ pub(super) fn populate_pane_menu(
                 this.paste_clipboard(pane_id, cx);
             }),
         ))
-        .child(item!(cx, mono_font, t;
+        .child(item!(rows, cx, mono_font, t;
             "ctx-paste-redacted",
             s.ctx_paste_redacted,
             format_shortcut(&kb.paste_redacted),
@@ -76,7 +90,7 @@ pub(super) fn populate_pane_menu(
                 this.paste_redacted(pane_id, cx);
             }),
         ))
-        .child(item!(cx, mono_font, t;
+        .child(item!(rows, cx, mono_font, t;
             "ctx-copy-llm",
             s.ctx_copy_llm,
             format_shortcut(&kb.copy_for_llm),
@@ -89,18 +103,25 @@ pub(super) fn populate_pane_menu(
         ));
 
     if !menu.send_targets.is_empty() {
-        let lbl = if app.language() == Language::En { "Send to" } else { "Enviar a" };
+        let lbl = if app.language() == Language::En {
+            "Send to"
+        } else {
+            "Enviar a"
+        };
         let open = menu.send_to_open;
         popup = popup.child(
             div()
                 .id("ctx-send-to-trigger")
+                .flex_shrink_0()
                 .h(px(28.0))
-                .px(px(10.0))
+                .px(ds::space::md())
                 .rounded(radius::md())
                 .flex()
                 .items_center()
                 .justify_between()
                 .cursor_pointer()
+                .tab_index(rows.next())
+                .focus(move |s| s.bg(t.accent_hsla().opacity(0.35)))
                 .text_size(text::md())
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(t.fg_hsla())
@@ -115,28 +136,30 @@ pub(super) fn populate_pane_menu(
                         cx.notify();
                     }
                 }))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        if let Some(m) = this.context_menu.as_mut() {
-                            m.send_to_open = !m.send_to_open;
-                            if !m.send_to_open {
-                                m.hovered_send_target = None;
-                            }
-                            cx.notify();
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(m) = this.context_menu.as_mut() {
+                        m.send_to_open = !m.send_to_open;
+                        if !m.send_to_open {
+                            m.hovered_send_target = None;
                         }
-                    }),
-                )
+                        cx.notify();
+                    }
+                }))
                 .child(lbl)
-                .child(div().text_size(text::xs()).text_color(t.muted_hsla()).child("▸")),
+                .child(
+                    div()
+                        .text_size(text::xs())
+                        .text_color(t.muted_hsla())
+                        .child("▸"),
+                ),
         );
     }
 
     popup = popup
-        .child(menu_sep(t))
+        .child(rows.separator(t))
         // 2. Output / Inspection
-        .child(item!(cx, mono_font, t;
+        .child(item!(rows, cx, mono_font, t;
             "ctx-search",
             s.ctx_search_scrollback,
             format_shortcut(&kb.search),
@@ -147,7 +170,7 @@ pub(super) fn populate_pane_menu(
                 this.open_search(cx);
             }),
         ))
-        .child(item!(cx, mono_font, t;
+        .child(item!(rows, cx, mono_font, t;
             "ctx-live-filter",
             s.ctx_live_filter,
             format_shortcut(&kb.live_filter),
@@ -160,7 +183,7 @@ pub(super) fn populate_pane_menu(
         ));
 
     if has_diff_baseline {
-        popup = popup.child(item!(cx, mono_font, t;
+        popup = popup.child(item!(rows, cx, mono_font, t;
             "ctx-pane-diff",
             s.ctx_diff_compare,
             format_shortcut(&kb.toggle_diff),
@@ -174,7 +197,7 @@ pub(super) fn populate_pane_menu(
     }
 
     popup = popup
-        .child(item!(cx, mono_font, t;
+        .child(item!(rows, cx, mono_font, t;
             "ctx-clear",
             s.ctx_clear_terminal,
             String::new(),
@@ -185,12 +208,12 @@ pub(super) fn populate_pane_menu(
                 this.clear_pane(pane_id);
             }),
         ))
-        .child(menu_sep(t))
+        .child(rows.separator(t))
         // 3. Layout & Agents (compact inline controls + contextual items)
-        .child(render_split_row(s, t, cx));
+        .child(render_split_row(rows.next(), s, t, cx));
 
     if has_splits || is_zoomed {
-        popup = popup.child(item!(cx, mono_font, t;
+        popup = popup.child(item!(rows, cx, mono_font, t;
             "ctx-zoom",
             if is_zoomed {
                 s.ctx_zoom_restore
@@ -213,7 +236,7 @@ pub(super) fn populate_pane_menu(
         } else {
             "Mover panel a pestaña nueva"
         };
-        popup = popup.child(item!(cx, mono_font, t;
+        popup = popup.child(item!(rows, cx, mono_font, t;
             "ctx-detach-pane",
             detach_lbl,
             String::new(),
@@ -228,7 +251,7 @@ pub(super) fn populate_pane_menu(
 
     if show_broadcast {
         popup = popup
-            .child(item!(cx, mono_font, t;
+            .child(item!(rows, cx, mono_font, t;
                 "ctx-broadcast",
                 if is_broadcast {
                     s.ctx_broadcast_disable
@@ -246,6 +269,7 @@ pub(super) fn populate_pane_menu(
                 }),
             ))
             .child(render_broadcast_group_row(
+                rows.next(),
                 pane_id,
                 current_group,
                 s.ctx_broadcast_label,
@@ -256,59 +280,71 @@ pub(super) fn populate_pane_menu(
 
     if app.config.control.enabled {
         let grant_scope = app.pane_grant_scope(pane_id);
-        popup = popup.child(render_ai_access_row(pane_id, grant_scope, s.ctx_ai_access, t, cx));
+        popup = popup.child(render_ai_access_row(
+            rows.next(),
+            pane_id,
+            grant_scope,
+            s.ctx_ai_access,
+            t,
+            cx,
+        ));
     }
 
     // 4. Destructive action at bottom
-    popup.child(menu_sep(t)).child(item!(cx, mono_font, t;
-        "ctx-close",
-        s.ctx_close_pane,
-        format_shortcut(&kb.close_pane),
-        true,
-        true,
-        false,
-        Box::new(move |this, window, cx| {
-            this.close_pane(pane_id, window, cx);
-        }),
-    ))
+    popup
+        .child(rows.separator(t))
+        .child(item!(rows, cx, mono_font, t;
+            "ctx-close",
+            s.ctx_close_pane,
+            format_shortcut(&kb.close_pane),
+            true,
+            true,
+            false,
+            Box::new(move |this, window, cx| {
+                this.close_pane(pane_id, window, cx);
+            }),
+        ))
 }
 
-fn render_split_row(s: &UiStrings, t: Theme, cx: &mut Context<EddaApp>) -> Div {
+fn render_split_row(index: isize, s: &UiStrings, t: Theme, cx: &mut Context<EddaApp>) -> Div {
     let pill = |id: &'static str, text_lbl: &'static str, axis: SplitAxis| {
         div()
             .id(id)
             .h(px(22.0))
-            .px(px(8.0))
-            .rounded(px(5.0))
+            .px(ds::space::md())
+            .rounded(radius::md())
             .bg(t.bar_hsla().opacity(0.65))
             .border_1()
             .border_color(t.border_hsla().opacity(0.7))
             .flex()
             .items_center()
             .cursor_pointer()
+            .tab_index(index)
+            .focus(move |s| s.bg(t.accent_hsla().opacity(0.35)))
             .text_size(text::xs())
             .font_weight(FontWeight::MEDIUM)
             .text_color(t.fg_hsla())
-            .hover(move |s| s.bg(t.border_hsla()).border_color(t.accent_hsla().opacity(0.6)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.context_menu = None;
-                    this.split_active(axis, window, cx);
-                    window.focus(&this.focus, cx);
-                }),
-            )
+            .hover(move |s| {
+                s.bg(t.border_hsla())
+                    .border_color(t.accent_hsla().opacity(0.6))
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.context_menu = None;
+                this.split_active(axis, window, cx);
+                window.focus(&this.focus, cx);
+            }))
             .child(text_lbl)
     };
 
     div()
+        .flex_shrink_0()
         .h(px(28.0))
-        .px(px(10.0))
+        .px(ds::space::md())
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(6.0))
+        .gap(ds::space::sm())
         .child(
             div()
                 .text_size(text::md())
@@ -320,27 +356,36 @@ fn render_split_row(s: &UiStrings, t: Theme, cx: &mut Context<EddaApp>) -> Div {
             div()
                 .flex()
                 .items_center()
-                .gap(px(5.0))
-                .child(pill("ctx-split-h", s.ctx_split_right_short, SplitAxis::Horizontal))
-                .child(pill("ctx-split-v", s.ctx_split_down_short, SplitAxis::Vertical)),
+                .gap(ds::space::xs())
+                .child(pill(
+                    "ctx-split-h",
+                    s.ctx_split_right_short,
+                    SplitAxis::Horizontal,
+                ))
+                .child(pill(
+                    "ctx-split-v",
+                    s.ctx_split_down_short,
+                    SplitAxis::Vertical,
+                )),
         )
 }
 
 fn render_broadcast_group_row(
+    index: isize,
     pane_id: PaneId,
     current_group: Option<u8>,
     label: &'static str,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> Div {
-    let mut pills = div().flex().items_center().gap(px(4.0));
+    let mut pills = div().flex().items_center().gap(ds::space::xs());
     let none_active = current_group.is_none();
     pills = pills.child(
         div()
             .id("ctx-grp-none")
             .h(px(22.0))
-            .px(px(7.0))
-            .rounded(px(5.0))
+            .px(ds::space::md())
+            .rounded(radius::md())
             .bg(if none_active {
                 t.border_hsla()
             } else {
@@ -349,6 +394,8 @@ fn render_broadcast_group_row(
             .flex()
             .items_center()
             .cursor_pointer()
+            .tab_index(index)
+            .focus(move |s| s.bg(t.accent_hsla().opacity(0.35)))
             .text_size(text::xs())
             .text_color(if none_active {
                 t.fg_hsla()
@@ -356,16 +403,13 @@ fn render_broadcast_group_row(
                 t.muted_hsla()
             })
             .hover(move |s| s.bg(t.border_hsla()).text_color(t.fg_hsla()))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.context_menu = None;
-                    this.set_pane_group(pane_id, None);
-                    window.focus(&this.focus, cx);
-                    cx.notify();
-                }),
-            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.context_menu = None;
+                this.set_pane_group(pane_id, None);
+                window.focus(&this.focus, cx);
+                cx.notify();
+            }))
             .child("—"),
     );
 
@@ -376,39 +420,39 @@ fn render_broadcast_group_row(
             div()
                 .id(("ctx-grp", u64::from(g)))
                 .h(px(22.0))
-                .px(px(7.0))
-                .rounded(px(5.0))
+                .px(ds::space::md())
+                .rounded(radius::md())
                 .bg(g_col.opacity(if active { 0.32 } else { 0.12 }))
                 .border_1()
                 .border_color(if active { g_col } else { g_col.opacity(0.35) })
                 .flex()
                 .items_center()
                 .cursor_pointer()
+                .tab_index(index)
+                .focus(move |s| s.bg(t.accent_hsla().opacity(0.35)))
                 .text_size(text::xs())
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(g_col)
                 .hover(move |s| s.bg(g_col.opacity(0.35)))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.context_menu = None;
-                        this.set_pane_group(pane_id, Some(g));
-                        window.focus(&this.focus, cx);
-                        cx.notify();
-                    }),
-                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.context_menu = None;
+                    this.set_pane_group(pane_id, Some(g));
+                    window.focus(&this.focus, cx);
+                    cx.notify();
+                }))
                 .child(SharedString::from(format!("G{g}"))),
         );
     }
 
     div()
+        .flex_shrink_0()
         .h(px(28.0))
-        .px(px(10.0))
+        .px(ds::space::md())
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(6.0))
+        .gap(ds::space::sm())
         .child(
             div()
                 .text_size(text::base())
@@ -420,6 +464,7 @@ fn render_broadcast_group_row(
 }
 
 fn render_ai_access_row(
+    index: isize,
     pane_id: PaneId,
     current: tieline::CapabilityScope,
     label: &'static str,
@@ -455,14 +500,16 @@ fn render_ai_access_row(
         div()
             .id(id)
             .h(px(22.0))
-            .px(px(7.5))
-            .rounded(px(5.0))
+            .px(ds::space::md())
+            .rounded(radius::md())
             .bg(bg)
             .border_1()
             .border_color(border)
             .flex()
             .items_center()
             .cursor_pointer()
+            .tab_index(index)
+            .focus(move |s| s.bg(t.accent_hsla().opacity(0.35)))
             .text_size(text::xs())
             .font_weight(if active {
                 FontWeight::SEMIBOLD
@@ -470,28 +517,24 @@ fn render_ai_access_row(
                 FontWeight::MEDIUM
             })
             .text_color(fg)
-            .hover(move |s| {
-                s.bg(color.map_or_else(|| t.border_hsla(), |c| c.opacity(0.35)))
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.context_menu = None;
-                    this.set_pane_grant(pane_id, target, ttl, cx);
-                    window.focus(&this.focus, cx);
-                }),
-            )
+            .hover(move |s| s.bg(color.map_or_else(|| t.border_hsla(), |c| c.opacity(0.35))))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.context_menu = None;
+                this.set_pane_grant(pane_id, target, ttl, cx);
+                window.focus(&this.focus, cx);
+            }))
             .child(lbl)
     };
 
     div()
+        .flex_shrink_0()
         .h(px(28.0))
-        .px(px(10.0))
+        .px(ds::space::md())
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(6.0))
+        .gap(ds::space::sm())
         .child(
             div()
                 .text_size(text::base())
@@ -503,7 +546,7 @@ fn render_ai_access_row(
             div()
                 .flex()
                 .items_center()
-                .gap(px(4.0))
+                .gap(ds::space::xs())
                 .child(scope_pill(
                     "ctx-ai-off",
                     "Off",

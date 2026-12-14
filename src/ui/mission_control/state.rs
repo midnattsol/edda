@@ -132,6 +132,7 @@ pub struct MissionControlState {
     pub reply_input: TextInput,
     pub replying_pane: Option<PaneId>,
     pub broadcast_mode: bool,
+    pub menu_scroll: gpui::ScrollHandle,
     pub broadcast_input: TextInput,
     pub interactive_pane: Option<PaneId>,
     pub pinned_panes: Vec<PaneId>,

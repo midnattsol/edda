@@ -51,6 +51,35 @@ impl EddaApp {
             return;
         }
 
+        // An open menu owns the keyboard even before its first item gets focus.
+        if self.context_menu.is_some()
+            || self
+                .mission_control
+                .as_ref()
+                .is_some_and(|m| m.card_menu.is_some())
+        {
+            match event.keystroke.key.as_str() {
+                "escape" => {
+                    self.context_menu = None;
+                    if let Some(mc) = self.mission_control.as_mut() {
+                        mc.card_menu = None;
+                    }
+                    window.focus(&self.focus, cx);
+                    cx.notify();
+                }
+                "up" | "left" => window.focus_prev(cx),
+                "tab" if event.keystroke.modifiers.shift => window.focus_prev(cx),
+                "down" | "right" | "tab" => window.focus_next(cx),
+                _ => return,
+            }
+            if let Some(menu) = &self.context_menu {
+                crate::ui::ds::surface::follow_focus(&menu.scroll, window, cx);
+            } else if let Some(mc) = &self.mission_control {
+                crate::ui::ds::surface::follow_focus(&mc.menu_scroll, window, cx);
+            }
+            return;
+        }
+
         if self.handle_mission_control_key(event, window, cx) {
             return;
         }
@@ -91,14 +120,6 @@ impl EddaApp {
                 }
             }
             return;
-        }
-
-        if self.context_menu.is_some() {
-            self.context_menu = None;
-            cx.notify();
-            if event.keystroke.key == "escape" {
-                return;
-            }
         }
 
         if self.handle_tab_rename_key(event, cx) {
