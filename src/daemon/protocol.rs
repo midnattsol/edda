@@ -42,6 +42,10 @@ pub enum ClientReq {
     Detach {
         id: u64,
     },
+    KillDetached {
+        id: u64,
+        shell_pid: Option<u32>,
+    },
     Kill {
         id: u64,
     },

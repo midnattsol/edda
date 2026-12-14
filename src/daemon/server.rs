@@ -476,8 +476,12 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                         if let Some(prev) = attached.take() {
                             prev.detach_subscriber(sub_id);
                         }
-                        let found = state.panes.lock().ok().and_then(|m| m.get(&id).cloned());
+                        // Serialize lookup and subscriber registration with KillDetached.
+                        // Release the map before writing the replay to the socket.
+                        let panes = state.panes.lock().ok();
+                        let found = panes.as_ref().and_then(|m| m.get(&id).cloned());
                         let Some(pty) = found else {
+                            drop(panes);
                             let _ = send_resp(
                                 &write_stream,
                                 &DaemonResp::Error {
@@ -500,6 +504,7 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                         if let Ok(mut s) = write_stream.lock() {
                             let replay =
                                 pty.snapshot_and_attach(sub_id, Arc::clone(&write_stream), alive);
+                            drop(panes);
                             let _ = write_json(
                                 &mut *s,
                                 &DaemonResp::Attached {
@@ -525,6 +530,27 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                             prev.detach_subscriber(sub_id);
                         }
                         let _ = send_resp(&write_stream, &DaemonResp::Ok);
+                        break;
+                    }
+                    ClientReq::KillDetached { id, shell_pid } => {
+                        let target = state.panes.lock().ok().and_then(|mut map| {
+                            let pty = map.get(&id)?;
+                            if pty.shell_pid != shell_pid
+                                || !pty.subscribers.lock().ok()?.is_empty()
+                            {
+                                return None;
+                            }
+                            map.remove(&id)
+                        });
+                        let reply = if let Some(pty) = target {
+                            pty.kill();
+                            DaemonResp::Ok
+                        } else {
+                            DaemonResp::Error {
+                                message: "Session changed or reattached".into(),
+                            }
+                        };
+                        let _ = send_resp(&write_stream, &reply);
                         break;
                     }
                     ClientReq::Kill { id } => {

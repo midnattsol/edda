@@ -178,3 +178,49 @@ fn daemon_reaps_detached_pane_after_ttl_expires() {
     }
     let _ = std::fs::remove_file(&sock);
 }
+
+#[test]
+fn detached_termination_respects_reattachment_and_process_identity() {
+    let sock = start_test_daemon("filtered", None);
+    let mut session = UnixStream::connect(&sock).unwrap();
+    write_json(
+        &mut session,
+        &ClientReq::Spawn {
+            cwd: std::env::temp_dir(),
+            cols: 80,
+            rows: 24,
+            width_px: 640,
+            height_px: 384,
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "sleep 10".into()],
+            env: vec![],
+        },
+    )
+    .unwrap();
+    let Frame::Json(raw) = read_frame(&mut session).unwrap() else {
+        panic!("no session")
+    };
+    let DaemonResp::Attached { id, shell_pid, .. } = serde_json::from_slice(&raw).unwrap() else {
+        panic!("not attached")
+    };
+    let terminate = |shell_pid| {
+        let mut client = UnixStream::connect(&sock).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        write_json(&mut client, &ClientReq::KillDetached { id, shell_pid }).unwrap();
+        let Frame::Json(raw) = read_frame(&mut client).unwrap() else {
+            panic!("no reply")
+        };
+        serde_json::from_slice::<DaemonResp>(&raw).unwrap()
+    };
+    assert!(matches!(terminate(shell_pid), DaemonResp::Error { .. }));
+    write_json(&mut session, &ClientReq::Detach { id }).unwrap();
+    wait_for_ok(&mut session);
+    assert!(matches!(terminate(Some(0)), DaemonResp::Error { .. }));
+    assert!(matches!(terminate(shell_pid), DaemonResp::Ok));
+    assert!(matches!(terminate(shell_pid), DaemonResp::Error { .. }));
+    let mut client = UnixStream::connect(&sock).unwrap();
+    write_json(&mut client, &ClientReq::Shutdown).unwrap();
+    wait_for_ok(&mut client);
+}
