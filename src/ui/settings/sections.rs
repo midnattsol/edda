@@ -110,7 +110,7 @@ pub(super) fn render_appearance(
     );
 
     let font_open = state.open_dropdown == Some(SettingsDropdown::FontFamily);
-    let cur_font = app.config.font.family.as_str();
+    let cur_font: &str = &app.font_family;
     let font_items = if font_open {
         app.available_fonts
             .iter()

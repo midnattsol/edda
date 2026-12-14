@@ -98,6 +98,7 @@ pub struct EddaApp {
     pub split_drag: Option<SplitDragState>,
     pub scrollbar_drag: Option<ScrollbarDragState>,
     pub closed_tabs: Vec<ClosedTabRecord>,
+    pub last_tui_hover: Option<(PaneId, usize, usize, u8)>,
     pub tui_mouse_down: Option<(PaneId, u8)>,
     pub selection: Option<TextSelection>,
     pub hovered_link: Option<HoveredLink>,
@@ -155,10 +156,10 @@ impl EddaApp {
     pub fn new(config: EddaConfig, launch: LaunchArgs, cx: &mut Context<Self>) -> Self {
         let theme_idx = Theme::index_by_name(&config.theme);
         let language = config.language;
-        let font_family: SharedString = config.font.family.clone().into();
+        let font_family = layout::terminal_font(&config.font.family, cx);
         let available_fonts = Vec::new();
         let font_size = config.font.size;
-        let cell_width = measure_cell_width(&config.font.family, (font_size * PT_TO_PX).round(), cx);
+        let cell_width = measure_cell_width(&font_family, (font_size * PT_TO_PX).round(), cx);
         let focus = cx.focus_handle();
         let (wake_tx, wake_rx) = async_channel::bounded::<()>(1);
 
@@ -196,6 +197,7 @@ impl EddaApp {
             scrollbar_drag: None,
             closed_tabs: Vec::new(),
             tui_mouse_down: None,
+            last_tui_hover: None,
             selection: None,
             hovered_link: None,
             last_hover_cell: None,
@@ -354,7 +356,7 @@ impl EddaApp {
     }
 
     pub(super) fn update_cell_width(&mut self, cx: &App) {
-        self.cell_width = measure_cell_width(&self.config.font.family, self.font_size_px(), cx);
+        self.cell_width = measure_cell_width(&self.font_family, self.font_size_px(), cx);
     }
 
     pub(super) fn bump_layout_version(&mut self) {
@@ -478,11 +480,8 @@ impl EddaApp {
         let cfg = EddaConfig::load_or_create();
         self.theme_idx = Theme::index_by_name(&cfg.theme);
         self.language = cfg.language;
-        if !cfg.font.family.is_empty() && !self.available_fonts.iter().any(|f| f == &cfg.font.family) {
-            self.available_fonts.push(cfg.font.family.clone());
-            self.available_fonts.sort_by_key(|f| f.to_ascii_lowercase());
-        }
-        self.font_family = cfg.font.family.clone().into();
+        self.available_fonts.clear();
+        self.font_family = layout::terminal_font(&cfg.font.family, cx);
         self.font_size = cfg.font.size;
         let control_enabled = cfg.control.enabled;
         let effective_sb = cfg.terminal.effective_scrollback_lines();

@@ -137,7 +137,7 @@ impl EddaApp {
         } else {
             self.close_overlays(cx);
             if self.available_fonts.is_empty() {
-                self.available_fonts = collect_monospace_fonts(&self.config.font.family, cx);
+                self.available_fonts = collect_monospace_fonts(&self.font_family, cx);
             }
             self.settings_overlay = Some(SettingsOverlayState::default());
         }
@@ -169,7 +169,7 @@ impl EddaApp {
                 THEMES.len(),
             ),
             SettingsDropdown::Language => (usize::from(self.language == Language::En), 2),
-            SettingsDropdown::FontFamily => pos(&self.available_fonts, &self.config.font.family),
+            SettingsDropdown::FontFamily => pos(&self.available_fonts, &self.font_family.to_string()),
             SettingsDropdown::Opacity => pos(
                 &OPACITY_STOPS,
                 &((self.window_opacity() * 100.).round() as u32),
@@ -338,7 +338,7 @@ impl EddaApp {
         cx: &mut Context<Self>,
     ) {
         self.config.font.family = family.clone();
-        self.font_family = family.into();
+        self.font_family = super::layout::terminal_font(&family, cx);
         self.update_cell_width(cx);
         self.bump_layout_version();
         self.sync_pane_sizes(window);

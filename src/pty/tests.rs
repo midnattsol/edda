@@ -448,6 +448,20 @@ fn scrolling_does_not_publish_partial_synchronized_output() {
 }
 
 #[test]
+fn resizing_preserves_sync_deadline_and_completed_frame() {
+    let mut session = small_terminal();
+    session.feed_output(b"\x1b[?2026h\x1b[2J");
+    let deadline = session.lock_term().sync_update_deadline().unwrap();
+    session.resize(30, 6, 8, 16);
+    assert_eq!(session.lock_term().sync_update_deadline(), Some(deadline));
+    std::thread::sleep(Duration::from_millis(REDRAW_GRACE_MS + 2));
+    assert!(session.take_ready_snapshot().is_none());
+    session.feed_output(b"\x1b[Hdone\x1b[?2026l");
+    std::thread::sleep(Duration::from_millis(BURST_SETTLE_MS + 1));
+    assert_eq!(session.take_ready_snapshot().unwrap().lines[0].plain_text(), "done");
+}
+
+#[test]
 fn continuous_redraw_has_a_frame_deadline() {
     let session = small_terminal();
     session.feed_output(b"\x1b[Hframe");

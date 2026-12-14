@@ -21,6 +21,10 @@ impl PtySession {
         self.mode_snapshot().intersects(Mode::MOUSE_MODE)
     }
 
+    pub fn mouse_motion_active(&self) -> bool {
+        self.mode_snapshot().contains(Mode::MOUSE_MOTION)
+    }
+
     pub fn mouse_drag_active(&self) -> bool {
         self.mode_snapshot()
             .intersects(Mode::MOUSE_DRAG | Mode::MOUSE_MOTION)
@@ -124,20 +128,21 @@ impl PtySession {
         if ctrl {
             cb |= 16;
         }
-        let cx = col + 1;
-        let cy = row + 1;
+        let (cols, rows, ..) = self.last_size;
+        let cx = col.min(usize::from(cols) - 1) + 1;
+        let cy = row.min(usize::from(rows) - 1) + 1;
         if mode.contains(Mode::SGR_MOUSE) {
             let suffix = if pressed { 'M' } else { 'm' };
             let mut buf = [0u8; 32];
             let mut cursor = Cursor::new(&mut buf[..]);
             if write!(cursor, "\x1b[<{cb};{cx};{cy}{suffix}").is_ok() {
                 let len = cursor.position() as usize;
-                self.write_input(&buf[..len]);
+                let _ = self.writer.input(buf[..len].into());
             }
         } else if cx <= 223 && cy <= 223 {
             let b = if pressed { cb } else { 3 };
             let bytes = [0x1b, b'[', b'M', b.saturating_add(32), (cx as u8) + 32, (cy as u8) + 32];
-            self.write_input(&bytes);
+            let _ = self.writer.input(bytes.as_slice().into());
         }
     }
 

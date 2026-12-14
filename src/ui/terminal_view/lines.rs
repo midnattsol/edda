@@ -3,7 +3,8 @@
 use std::ops::Range;
 
 use gpui::{FontStyle, FontWeight, HighlightStyle, UnderlineStyle, px};
-use unicode_width::UnicodeWidthChar;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use crate::pty::{SearchMatch, TermLine, TermUnderline};
 use crate::theme::Theme;
@@ -17,7 +18,7 @@ fn span_display_width(text: &str) -> usize {
     if text.is_ascii() {
         text.len()
     } else {
-        text.chars().map(|ch| ch.width().unwrap_or(1)).sum()
+        text.width()
     }
 }
 
@@ -116,8 +117,8 @@ pub(super) fn build_line_text_and_highlights_with_decors(
         let span_start_col = current_col;
 
         if needs_per_char {
-            for ch in span.text.chars() {
-                let w = ch.width().unwrap_or(1);
+            for ch in span.text.graphemes(true) {
+                let w = ch.width();
                 let char_col = if w == 0 {
                     prev_col
                 } else {
@@ -125,7 +126,7 @@ pub(super) fn build_line_text_and_highlights_with_decors(
                     current_col
                 };
                 let start = text.len();
-                text.push(ch);
+                text.push_str(ch);
                 let end = text.len();
                 let is_cursor = cursor_col == Some(char_col);
                 let is_selected =
@@ -255,15 +256,15 @@ pub(super) fn find_line_query_matches(
     let mut col = 0usize;
 
     for span in &line.spans {
-        for ch in span.text.chars() {
-            let w = ch.width().unwrap_or(1);
+        for ch in span.text.graphemes(true) {
+            let w = ch.width();
             let start_b = text.len();
             if regex.is_some() {
-                text.push(ch);
+                text.push_str(ch);
             } else if ch.is_ascii() {
-                text.push(ch.to_ascii_lowercase());
+                text.extend(ch.chars().map(|c| c.to_ascii_lowercase()));
             } else {
-                for lc in ch.to_lowercase() {
+                for lc in ch.chars().flat_map(char::to_lowercase) {
                     text.push(lc);
                 }
             }

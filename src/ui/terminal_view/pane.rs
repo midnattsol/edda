@@ -2,7 +2,7 @@
 
 use gpui::{
     AnyElement, Context, CursorStyle, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ObjectFit, ParentElement, ScrollDelta, ScrollEvent, SharedString, Styled,
+    MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement, ScrollDelta, ScrollEvent, SharedString, Styled,
     StyledImage, div, img, px,
 };
 
@@ -96,6 +96,7 @@ pub(super) fn render_terminal_pane(
                 filter.compiled_regex.clone(),
                 font_family,
                 font_size_px,
+                app.cell_width_px(),
                 app.config.font.ligatures,
                 line_h,
                 t,
@@ -121,6 +122,7 @@ pub(super) fn render_terminal_pane(
             active_match,
             font_family,
             font_size_px,
+            app.cell_width_px(),
             app.config.font.ligatures,
             line_h,
             t,
@@ -248,6 +250,28 @@ pub(super) fn render_terminal_pane(
                 this.paste_primary(pane_id, cx);
             }),
         )
+        .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, _| {
+            let mods = &event.modifiers;
+            if event.pressed_button.is_some() || mods.shift || this.has_active_overlay()
+                || this.tui_mouse_down.is_some()
+            {
+                this.last_tui_hover = None;
+                return;
+            }
+            if let Some(session) = this.panes.get(&pane_id)
+                && session.mouse_motion_active()
+                && let Some((row, col)) = this.point_to_cell_click(pane_id, event.position)
+            {
+                let key = (pane_id, row, col, u8::from(mods.alt) | (u8::from(mods.control) << 1));
+                if this.last_tui_hover != Some(key) {
+                    // Xterm motion without a pressed button uses button code 3.
+                    session.send_mouse_event(3, col, row, true, true, false, mods.alt, mods.control);
+                    this.last_tui_hover = Some(key);
+                }
+            } else {
+                this.last_tui_hover = None;
+            }
+        }))
         .on_scroll(cx.listener(move |this, event: &ScrollEvent, window, cx| {
             let delta_lines = match event.delta {
                 ScrollDelta::Lines(pt) => (pt.y * 3.0).round() as i32,
@@ -583,6 +607,7 @@ fn try_forward_tui_mouse_down(
     if !session.mouse_reporting_active() {
         return false;
     }
+    app.last_tui_hover = None;
     app.tui_mouse_down = Some((pane_id, button));
     session.send_mouse_event(
         button,

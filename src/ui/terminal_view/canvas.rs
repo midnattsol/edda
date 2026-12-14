@@ -18,7 +18,8 @@ use gpui::{
     AnyElement, Bounds, Font, FontFeatures, FontStyle, FontWeight, IntoElement, Pixels, ShapedLine,
     SharedString, Styled, TextAlign, TextRun, UnderlineStyle, canvas, font, point, px,
 };
-use unicode_width::UnicodeWidthChar;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use crate::app::PanePaintedLayout;
 use crate::pane::PaneId;
@@ -41,7 +42,6 @@ pub struct PaneLineCache {
     font_family: SharedString,
     ligatures: bool,
     base_font: Font,
-    cell_w: Option<f32>,
     last_snap_gen: u64,
     last_overlay_hash: u64,
     /// Prepared rows for the last rendered frame (shared via `Rc` for O(1) fast-path hits).
@@ -60,7 +60,6 @@ impl Default for PaneLineCache {
             font_family: SharedString::default(),
             ligatures: false,
             base_font: font("monospace"),
-            cell_w: None,
             last_snap_gen: 0,
             last_overlay_hash: 0,
             last_prepared: Rc::new(Vec::new()),
@@ -90,34 +89,60 @@ fn hash_overlays(
     h.finish()
 }
 
-/// Extracts the grapheme (base char + trailing zero-width combining marks/variation selectors)
-/// and display width at `target_col` on `line` for block-cursor overlay painting.
 fn cell_char_at(line: &TermLine, target_col: usize) -> Option<(String, usize, bool, bool)> {
-    let mut col = 0usize;
-    let mut found: Option<(String, usize, bool, bool)> = None;
+    let mut col = 0;
     for span in &line.spans {
-        for ch in span.text.chars() {
-            let w = ch.width().unwrap_or(1);
-            if w == 0 {
-                if let Some((ref mut grapheme, _, _, _)) = found {
-                    grapheme.push(ch);
-                }
-                continue;
+        for cluster in span.text.graphemes(true) {
+            let width = cluster.width();
+            if col == target_col && width > 0 {
+                return Some((cluster.to_owned(), width, span.bold, span.italic));
             }
-            if found.is_some() {
-                return found;
-            }
-            if col == target_col {
-                let mut g = String::with_capacity(4);
-                g.push(ch);
-                found = Some((g, w, span.bold, span.italic));
-            } else if col > target_col {
+            col += width;
+            if col > target_col {
                 return None;
             }
-            col += w;
         }
     }
-    found
+    None
+}
+
+// Glyph indices are byte offsets, including when a fallback font shapes a
+// wide character. Keep every cluster anchored to the terminal grid.
+fn cluster_columns(text: &str) -> Vec<usize> {
+    let mut columns = Vec::with_capacity(text.len() + 1);
+    let mut col = 0;
+    for cluster in text.graphemes(true) {
+        columns.resize(columns.len() + cluster.len(), col);
+        col += cluster.width();
+    }
+    columns.push(col);
+    columns
+}
+
+fn align_to_grid(mut shaped: ShapedLine, cell_w: f32) -> ShapedLine {
+    let text = &shaped.text;
+    if text.is_ascii() && (f32::from(shaped.width) - text.len() as f32 * cell_w).abs() < 0.1 {
+        return shaped;
+    }
+    let columns = (!text.is_ascii()).then(|| cluster_columns(text));
+    let x = |byte: usize| {
+        let col = columns.as_ref().map_or(byte, |map| map[byte.min(text.len())]);
+        px(col as f32 * cell_w)
+    };
+    // GPUI shares the original layout across windows. Only copy on a row cache miss.
+    let mut runs = shaped.runs.clone();
+    for glyph in runs.iter_mut().flat_map(|run| &mut run.glyphs) {
+        glyph.position.x = x(glyph.index);
+    }
+    *shaped = Arc::new(gpui::LineLayout {
+        width: x(text.len()),
+        font_size: shaped.font_size,
+        ascent: shaped.ascent,
+        descent: shaped.descent,
+        len: shaped.len,
+        runs,
+    });
+    shaped
 }
 
 fn hash_row(
@@ -289,6 +314,7 @@ pub(super) fn render_live_filter_canvas(
     compiled_regex: Option<regex::Regex>,
     font_family: SharedString,
     font_size_px: f32,
+    cell_w: f32,
     ligatures: bool,
     line_h: f32,
     t: Theme,
@@ -316,31 +342,12 @@ pub(super) fn render_live_filter_canvas(
                     f.features = FontFeatures::disable_ligatures();
                 }
                 cache.base_font = f;
-                cache.cell_w = None;
                 cache.last_snap_gen = 0;
                 cache.last_prepared = Rc::new(Vec::new());
                 cache.row_pool.clear();
                 cache.prev_pool.clear();
             }
 
-            if cache.cell_w.is_none() {
-                let sample = SharedString::from("0123456789");
-                let run = TextRun {
-                    len: sample.len(),
-                    font: cache.base_font.clone(),
-                    color: gpui::black(),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let shaped = window
-                    .text_system()
-                    .shape_line(sample, px(font_size_px), &[run], None);
-                let measured_w = f32::from(shaped.width) / 10.0;
-                cache.cell_w = (measured_w > 3.0 && measured_w < 60.0).then_some(measured_w);
-            }
-
-            let cell_w = cache.cell_w.unwrap_or(font_size_px * 0.6);
             let max_pool = (lines.len() * 2).max(128);
             if cache.row_pool.len() > max_pool {
                 cache.prev_pool = std::mem::take(&mut cache.row_pool);
@@ -380,12 +387,13 @@ pub(super) fn render_live_filter_canvas(
                 let shaped = if text.is_empty() {
                     None
                 } else {
-                    Some(Rc::new(window.text_system().shape_line(
+                    let shaped = window.text_system().shape_line(
                         SharedString::from(text),
                         px(font_size_px),
                         &runs,
                         None,
-                    )))
+                    );
+                    Some(Rc::new(align_to_grid(shaped, cell_w)))
                 };
                 let decors = if decors_vec.is_empty() {
                     Rc::clone(&empty_decors)
@@ -440,6 +448,7 @@ pub(super) fn render_terminal_canvas(
     active_match: Option<SearchMatch>,
     font_family: SharedString,
     font_size_px: f32,
+    cell_w: f32,
     ligatures: bool,
     line_h: f32,
     t: Theme,
@@ -478,31 +487,12 @@ pub(super) fn render_terminal_canvas(
                     f.features = FontFeatures::disable_ligatures();
                 }
                 cache.base_font = f;
-                cache.cell_w = None;
                 cache.last_snap_gen = 0;
                 cache.last_prepared = Rc::new(Vec::new());
                 cache.row_pool.clear();
                 cache.prev_pool.clear();
             }
 
-            if cache.cell_w.is_none() {
-                let sample = SharedString::from("0123456789");
-                let run = TextRun {
-                    len: sample.len(),
-                    font: cache.base_font.clone(),
-                    color: gpui::black(),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let shaped = window
-                    .text_system()
-                    .shape_line(sample, px(font_size_px), &[run], None);
-                let measured_w = f32::from(shaped.width) / 10.0;
-                cache.cell_w = (measured_w > 3.0 && measured_w < 60.0).then_some(measured_w);
-            }
-
-            let cell_w = cache.cell_w.unwrap_or(font_size_px * 0.6);
             let origin_x = f32::from(bounds.origin.x);
             let origin_y = f32::from(bounds.origin.y);
             let row_count = snap.lines.len();
@@ -511,7 +501,7 @@ pub(super) fn render_terminal_canvas(
                 PanePaintedLayout {
                     origin_x,
                     origin_y,
-                    cell_w: cache.cell_w,
+                    cell_w: Some(cell_w),
                     line_h,
                     row_count,
                 },
@@ -587,12 +577,13 @@ pub(super) fn render_terminal_canvas(
                 let shaped = if text.is_empty() {
                     None
                 } else {
-                    Some(Rc::new(window.text_system().shape_line(
+                    let shaped = window.text_system().shape_line(
                         SharedString::from(text),
                         px(font_size_px),
                         &runs,
                         None,
-                    )))
+                    );
+                    Some(Rc::new(align_to_grid(shaped, cell_w)))
                 };
                 let decors = if decors_vec.is_empty() {
                     Rc::clone(&empty_decors)
@@ -773,6 +764,18 @@ mod tests {
             cell_char_at(&combining, 1),
             Some(("y".to_owned(), 1, true, false))
         );
+    }
+
+    #[test]
+    fn clusters_keep_the_following_glyph_on_its_cell() {
+        for (prefix, width) in [("A", 1), ("漢", 2), ("🔥", 2), ("👨‍💻", 2), ("e\u{301}", 1)] {
+            let text = format!("{prefix}X");
+            let columns = cluster_columns(&text);
+            assert!(columns[..prefix.len()].iter().all(|&col| col == 0));
+            assert_eq!(columns[prefix.len()..], [width, width + 1]);
+            let line = make_line(&[(&text, false, false)]);
+            assert_eq!(cell_char_at(&line, width).unwrap().0, "X");
+        }
     }
 
     #[test]

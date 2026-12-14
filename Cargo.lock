@@ -1184,6 +1184,7 @@ dependencies = [
  "sysinfo 0.35.2",
  "tieline",
  "toml 0.8.23",
+ "unicode-segmentation",
  "unicode-width",
 ]
 

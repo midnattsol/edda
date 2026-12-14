@@ -12,16 +12,26 @@ use super::{EddaApp, TITLEBAR_HEIGHT, TmuxPendingCmd};
 
 pub(super) const PT_TO_PX: f32 = 96.0 / 72.0;
 
+pub(super) fn terminal_font(requested: &str, cx: &App) -> SharedString {
+    choose_font(requested, &cx.text_system().all_font_names()).into()
+}
+
+fn choose_font(requested: &str, installed: &[String]) -> String {
+    [requested, "Menlo", "Cascadia Mono", "Consolas", "DejaVu Sans Mono",
+        "Liberation Mono", "Noto Sans Mono", "Ubuntu Mono", "Courier New"]
+        .into_iter()
+        .find_map(|name| installed.iter().find(|f| f.eq_ignore_ascii_case(name)))
+        .or_else(|| installed.iter().find(|f| f.to_ascii_lowercase().contains("mono")))
+        .cloned()
+        .unwrap_or_else(|| "monospace".to_owned())
+}
+
 pub(super) fn measure_cell_width(family: &str, size_px: f32, cx: &App) -> f32 {
     let font_id = cx
         .text_system()
         .resolve_font(&font(SharedString::from(family.to_owned())));
-    cx.text_system()
-        .advance(font_id, px(size_px), 'M')
-        .ok()
-        .map(|sz| f32::from(sz.width))
-        .filter(|&w| w > 3.0 && w < 60.0)
-        .unwrap_or(size_px * 0.6)
+    let width = f32::from(cx.text_system().layout_width(font_id, px(size_px), '0'));
+    if width > 3.0 && width < 60.0 { width } else { size_px * 0.6 }
 }
 
 impl EddaApp {
@@ -681,5 +691,17 @@ pub(super) fn merge_progress(
                 Some(a)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::choose_font;
+
+    #[test]
+    fn missing_font_uses_an_installed_monospace_family() {
+        let installed = ["Arial".into(), "DejaVu Sans Mono".into(), "Iosevka".into()];
+        assert_eq!(choose_font("MesloLGS NF", &installed), "DejaVu Sans Mono");
+        assert_eq!(choose_font("iosevka", &installed), "Iosevka");
     }
 }

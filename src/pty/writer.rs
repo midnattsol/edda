@@ -162,6 +162,26 @@ mod tests {
     }
 
     #[test]
+    fn mouse_motion_and_drag_stay_inside_the_terminal_grid() {
+        let (resume, release) = mpsc::channel();
+        let (output, received) = mpsc::channel();
+        let (wake, _) = async_channel::bounded(1);
+        let sink = PausedSink { release, output };
+        let session = crate::pty::PtySession::spawn_virtual(
+            "mouse".into(), 27, 12, 8, 16, 100, Box::new(sink), wake,
+        ).unwrap();
+        session.feed_output(b"\x1b[?1002h\x1b[?1006h");
+        assert!(!session.mouse_motion_active());
+        session.feed_output(b"\x1b[?1003h");
+        assert!(session.mouse_motion_active());
+        for (button, expected) in [(3, b"\x1b[<35;27;12M"), (0, b"\x1b[<32;27;12M")] {
+            session.send_mouse_event(button, 45, 99, true, true, false, false, false);
+            resume.send(()).unwrap();
+            assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn blocked_writer_does_not_block_paste_or_reorder_keys() {
         let (resume, release) = mpsc::channel();
         let (output, received) = mpsc::channel();

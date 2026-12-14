@@ -10,7 +10,8 @@ use portable_pty::{Child, MasterPty, PtySize};
 use rio_vt::crosswords::pos::{Column, Line};
 use rio_vt::crosswords::square::Square;
 use rio_vt::crosswords::{Crosswords, Mode};
-use rio_vt::performer::handler::Processor;
+use rio_vt::ansi::mode::{NamedPrivateMode, PrivateMode};
+use rio_vt::performer::handler::{Handler, Processor};
 
 use crate::tmux::TmuxEvent;
 
@@ -372,9 +373,16 @@ impl PtySession {
                     }
                 }
             }
+            // rio-vt ends synchronized output on resize. Keep the last complete
+            // frame until the application finishes, without extending its deadline.
+            let sync_start = guard.sync_update_started;
             guard.resize(make_crosswords_size(
                 cols, rows, width_px, height_px, cell_w, cell_h,
             ));
+            if let Some(start) = sync_start {
+                guard.set_private_mode(PrivateMode::Named(NamedPrivateMode::SyncUpdate));
+                guard.sync_update_started = Some(start);
+            }
         }
         if let Some(master_lock) = &self.master
             && let Ok(master) = master_lock.lock()
