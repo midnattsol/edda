@@ -8,6 +8,7 @@ use gpui::{
     StyledText, div, px,
 };
 
+use crate::ui::ds;
 use crate::theme::Theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -411,16 +412,21 @@ impl TextInput {
             }
         };
 
-        let caret = div().relative().w(px(0.0)).h(px(14.0)).flex_shrink_0().child(
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left(px(-0.75))
-                .w(px(1.5))
-                .rounded(px(1.0))
-                .bg(t.accent_hsla()),
-        );
+        let caret = div()
+            .relative()
+            .w(px(0.0))
+            .h(px(14.0))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(px(-0.75))
+                    .w(px(1.5))
+                    .rounded(ds::radius::stroke())
+                    .bg(t.accent_hsla()),
+            );
 
         let mut row = div().flex().items_center().whitespace_nowrap();
         row = if centered {

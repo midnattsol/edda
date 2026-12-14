@@ -5,7 +5,7 @@ use gpui::{
     ParentElement, ScrollEvent, SharedString, Styled, div, px,
 };
 
-use crate::app::{DIFF_MODAL_VISIBLE_ROWS, DiffModalState, DiffRow, EddaApp};
+use crate::app::{DiffModalState, DiffRow, EddaApp};
 use crate::i18n::{Language, strings};
 use crate::theme::Theme;
 use crate::ui::ds::{
@@ -28,7 +28,7 @@ pub fn render_diff_modal(
         .overflow_hidden()
         .flex()
         .flex_col()
-        .gap(px(1.0))
+        .gap(space::hairline())
         .font_family(mono_font)
         .text_size(text::base())
         .line_height(px(18.0));
@@ -37,8 +37,8 @@ pub fn render_diff_modal(
     if diff.added == 0 && diff.removed == 0 {
         list = list.child(
             div()
-                .py(px(14.0))
-                .px(px(10.0))
+                .py(space::lg())
+                .px(space::md())
                 .text_color(t.muted_hsla())
                 .child(s.diff_no_differences),
         );
@@ -47,7 +47,7 @@ pub fn render_diff_modal(
             .rows
             .iter()
             .skip(diff.scroll_offset)
-            .take(DIFF_MODAL_VISIBLE_ROWS)
+            .take(diff.visible_rows)
         {
             let (prefix, line, bg, fg) = match row {
                 DiffRow::Removed(s) => ("- ", s.as_str(), red.opacity(0.16), red),
@@ -71,9 +71,9 @@ pub fn render_diff_modal(
 
     let summary = format!("{}  (+{} / -{})", diff.title, diff.added, diff.removed);
     let mut header_actions = div().flex().items_center().gap(space::sm());
-    if total_rows > DIFF_MODAL_VISIBLE_ROWS {
+    if total_rows > diff.visible_rows {
         let start = diff.scroll_offset + 1;
-        let end = (diff.scroll_offset + DIFF_MODAL_VISIBLE_ROWS).min(total_rows);
+        let end = (diff.scroll_offset + diff.visible_rows).min(total_rows);
         header_actions = header_actions.child(
             div()
                 .text_size(text::xs())
@@ -113,7 +113,7 @@ pub fn render_diff_modal(
     let dialog = modal_shell("edda-diff-modal", px(780.0), t)
         .p(space::lg())
         .shadow(shadow::modal_lg())
-        .gap(px(10.0))
+        .gap(space::md())
         .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
             cx.stop_propagation();
             let delta = crate::ui::scroll_delta_steps(event.delta);
@@ -135,16 +135,18 @@ pub fn render_diff_modal(
                         .text_size(text::lg())
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(t.fg_hsla())
+                        .min_w_0()
+                        .truncate()
                         .child(SharedString::from(summary)),
                 )
-                .child(header_actions),
+                .child(header_actions.flex_shrink_0()),
         )
         .child(list);
 
     modal_backdrop("edda-diff-backdrop", true)
         .items_start()
         .justify_center()
-        .pt(px(56.0))
+        .pt(space::diff_top())
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _, window, cx| {

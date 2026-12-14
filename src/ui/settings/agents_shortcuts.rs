@@ -6,6 +6,7 @@ use crate::app::EddaApp;
 use crate::config::ControlScope;
 use crate::i18n::Language;
 use crate::theme::Theme;
+use crate::ui::ds;
 use crate::ui::ds::text;
 use crate::ui::format_shortcut;
 
@@ -14,7 +15,13 @@ use super::{SettingsDropdown, SettingsOverlayState};
 
 fn scope_label(scope: ControlScope, is_en: bool) -> &'static str {
     match (scope, is_en) {
-        (ControlScope::None, _) => "Off",
+        (ControlScope::None, _) => {
+            if is_en {
+                "Off"
+            } else {
+                "Desactivado"
+            }
+        }
         (ControlScope::Shared, true) => "Shared",
         (ControlScope::Shared, false) => "Compartidos",
         (ControlScope::All, true) => "All",
@@ -37,23 +44,17 @@ pub(super) fn render_agents(
     let read_items = if read_open {
         scopes
             .into_iter()
-            .enumerate()
-            .map(|(idx, sc)| {
+            .map(|sc| {
                 let active = read_scope == sc;
-                let weight = if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL };
+                let weight = if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                };
                 dropdown_option(
-                    ("settings-read-opt", idx),
                     active,
                     plain_label(scope_label(sc, is_en), weight, t.fg_hsla()),
                     t,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.apply_settings_allow_read(sc, cx);
-                        if let Some(st) = this.settings_overlay.as_mut() {
-                            st.open_dropdown = None;
-                        }
-                        cx.notify();
-                    }),
                 )
             })
             .collect()
@@ -61,11 +62,16 @@ pub(super) fn render_agents(
         Vec::new()
     };
     let read_control = dropdown_control(
+        2,
         "settings-read-dropdown",
         "settings-read-menu",
-        read_open,
+        state,
         SettingsDropdown::AllowRead,
-        plain_label(scope_label(read_scope, is_en), FontWeight::MEDIUM, t.fg_hsla()),
+        plain_label(
+            scope_label(read_scope, is_en),
+            FontWeight::MEDIUM,
+            t.fg_hsla(),
+        ),
         read_items,
         t,
         cx,
@@ -76,23 +82,17 @@ pub(super) fn render_agents(
     let send_items = if send_open {
         scopes
             .into_iter()
-            .enumerate()
-            .map(|(idx, sc)| {
+            .map(|sc| {
                 let active = send_scope == sc;
-                let weight = if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL };
+                let weight = if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                };
                 dropdown_option(
-                    ("settings-send-opt", idx),
                     active,
                     plain_label(scope_label(sc, is_en), weight, t.fg_hsla()),
                     t,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.apply_settings_allow_send(sc, cx);
-                        if let Some(st) = this.settings_overlay.as_mut() {
-                            st.open_dropdown = None;
-                        }
-                        cx.notify();
-                    }),
                 )
             })
             .collect()
@@ -100,11 +100,16 @@ pub(super) fn render_agents(
         Vec::new()
     };
     let send_control = dropdown_control(
+        3,
         "settings-send-dropdown",
         "settings-send-menu",
-        send_open,
+        state,
         SettingsDropdown::AllowSend,
-        plain_label(scope_label(send_scope, is_en), FontWeight::MEDIUM, t.fg_hsla()),
+        plain_label(
+            scope_label(send_scope, is_en),
+            FontWeight::MEDIUM,
+            t.fg_hsla(),
+        ),
         send_items,
         t,
         cx,
@@ -125,9 +130,9 @@ pub(super) fn render_agents(
                 "Habilita edda ctl y edda mcp sobre socket local"
             }),
             toggle_btn(
+                0,
                 "settings-ctrl-enabled",
                 app.config.control.enabled,
-                lang,
                 t,
                 cx.listener(|this, _, _, cx| {
                     cx.stop_propagation();
@@ -146,9 +151,9 @@ pub(super) fn render_agents(
             },
             None,
             toggle_btn(
+                1,
                 "settings-allow-spawn",
                 app.config.control.allow_spawn,
-                lang,
                 t,
                 cx.listener(|this, _, _, cx| {
                     cx.stop_propagation();
@@ -186,18 +191,18 @@ pub(super) fn render_agents(
 
 fn render_agent_audit_section(app: &EddaApp, is_en: bool, t: Theme) -> Div {
     let mut section = div()
-        .mt(px(20.0))
-        .pt(px(14.0))
+        .mt(ds::space::xxl())
+        .pt(ds::space::lg())
         .border_t_1()
         .border_color(t.border_hsla().opacity(0.45))
         .flex()
         .flex_col()
-        .gap(px(6.0))
+        .gap(ds::space::sm())
         .child(
             div()
-                .text_size(px(10.5))
+                .text_size(ds::text::xs())
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(t.fg_hsla().opacity(0.50))
+                .text_color(t.muted_hsla())
                 .child(if is_en {
                     "RECENT AGENT ACTIVITY"
                 } else {
@@ -208,9 +213,9 @@ fn render_agent_audit_section(app: &EddaApp, is_en: bool, t: Theme) -> Div {
     if app.agent_audit_log.is_empty() {
         return section.child(
             div()
-                .py(px(8.0))
+                .py(ds::space::md())
                 .text_size(text::xs())
-                .text_color(t.fg_hsla().opacity(0.55))
+                .text_color(t.muted_hsla())
                 .child(if is_en {
                     "No agent IPC / MCP activity recorded in this session yet."
                 } else {
@@ -222,22 +227,22 @@ fn render_agent_audit_section(app: &EddaApp, is_en: bool, t: Theme) -> Div {
     for entry in app.agent_audit_log.iter().take(12) {
         section = section.child(
             div()
-                .py(px(4.0))
+                .py(ds::space::xs())
                 .flex()
                 .items_center()
-                .gap(px(8.0))
+                .gap(ds::space::md())
                 .text_size(text::xs())
                 .child(
                     div()
                         .font_family(app.font_family.clone())
-                        .text_color(t.fg_hsla().opacity(0.48))
+                        .text_color(t.muted_hsla())
                         .child(SharedString::from(entry.time.clone())),
                 )
                 .child(
                     div()
-                        .px(px(5.0))
-                        .py(px(1.0))
-                        .rounded(px(4.0))
+                        .px(ds::space::xs())
+                        .py(ds::space::hairline())
+                        .rounded(ds::radius::sm())
                         .bg(t.accent_hsla().opacity(0.16))
                         .text_color(t.accent_hsla())
                         .font_weight(FontWeight::SEMIBOLD)
@@ -268,7 +273,10 @@ pub(super) fn render_shortcuts(app: &EddaApp, lang: Language, t: Theme) -> Div {
     let kb = &app.config.keybindings;
     let is_en = lang == Language::En;
     let rows: &[(&str, &str)] = &[
-        (if is_en { "Settings" } else { "Ajustes" }, &kb.open_settings),
+        (
+            if is_en { "Settings" } else { "Ajustes" },
+            &kb.open_settings,
+        ),
         (
             if is_en {
                 "Command Palette"
@@ -280,7 +288,10 @@ pub(super) fn render_shortcuts(app: &EddaApp, lang: Language, t: Theme) -> Div {
         ("Snippets", &kb.snippets),
         ("Mission Control", &kb.mission_control),
         (if is_en { "New tab" } else { "Nueva pestaña" }, &kb.new_tab),
-        (if is_en { "Close pane" } else { "Cerrar panel" }, &kb.close_pane),
+        (
+            if is_en { "Close pane" } else { "Cerrar panel" },
+            &kb.close_pane,
+        ),
         (
             if is_en {
                 "Split right"
@@ -290,14 +301,13 @@ pub(super) fn render_shortcuts(app: &EddaApp, lang: Language, t: Theme) -> Div {
             &kb.split_right,
         ),
         (
-            if is_en {
-                "Split down"
-            } else {
-                "Dividir abajo"
-            },
+            if is_en { "Split down" } else { "Dividir abajo" },
             &kb.split_down,
         ),
-        (if is_en { "Zoom pane" } else { "Zoom de panel" }, &kb.toggle_zoom),
+        (
+            if is_en { "Zoom pane" } else { "Zoom de panel" },
+            &kb.toggle_zoom,
+        ),
         (
             if is_en {
                 "Broadcast to splits"
@@ -354,19 +364,45 @@ pub(super) fn render_shortcuts(app: &EddaApp, lang: Language, t: Theme) -> Div {
             },
             &kb.paste_redacted,
         ),
-        (if is_en { "Cycle theme" } else { "Cambiar tema" }, &kb.cycle_theme),
         (
-            if is_en { "Reopen closed tab" } else { "Reabrir pestaña cerrada" },
-            if cfg!(target_os = "macos") { "cmd+shift+u" } else { "ctrl+shift+u" },
+            if is_en { "Cycle theme" } else { "Cambiar tema" },
+            &kb.cycle_theme,
         ),
-        (if is_en { "Resize split" } else { "Redimensionar split" }, "alt+shift+arrows"),
-        (if is_en { "Block selection" } else { "Selección en bloque" }, "alt+drag"),
+        (
+            if is_en {
+                "Reopen closed tab"
+            } else {
+                "Reabrir pestaña cerrada"
+            },
+            if cfg!(target_os = "macos") {
+                "cmd+shift+u"
+            } else {
+                "ctrl+shift+u"
+            },
+        ),
+        (
+            if is_en {
+                "Resize split"
+            } else {
+                "Redimensionar split"
+            },
+            "alt+shift+arrows",
+        ),
+        (
+            if is_en {
+                "Block selection"
+            } else {
+                "Selección en bloque"
+            },
+            "alt+drag",
+        ),
     ];
 
     let total = rows.len();
     let mut list = div().flex().flex_col();
     for (idx, (label, spec)) in rows.iter().enumerate() {
         let mut row = div()
+            .flex_shrink_0()
             .h(px(34.0))
             .flex()
             .items_center()
@@ -385,9 +421,7 @@ pub(super) fn render_shortcuts(app: &EddaApp, lang: Language, t: Theme) -> Div {
                     .child(SharedString::from(format_shortcut(spec))),
             );
         if idx + 1 < total {
-            row = row
-                .border_b_1()
-                .border_color(t.border_hsla().opacity(0.35));
+            row = row.border_b_1().border_color(t.border_hsla().opacity(0.35));
         }
         list = list.child(row);
     }

@@ -73,12 +73,13 @@ pub struct DiffModalState {
     pub rows: Vec<DiffRow>,
     pub added: usize,
     pub removed: usize,
+    pub visible_rows: usize,
     pub scroll_offset: usize,
 }
 
 impl DiffModalState {
     pub fn max_scroll(&self) -> usize {
-        self.rows.len().saturating_sub(DIFF_MODAL_VISIBLE_ROWS)
+        self.rows.len().saturating_sub(self.visible_rows)
     }
 
     pub fn scroll_by(&mut self, delta: isize) -> bool {

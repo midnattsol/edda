@@ -29,6 +29,7 @@ impl EddaApp {
                 added,
                 removed,
                 scroll_offset: 0,
+                visible_rows: super::DIFF_MODAL_VISIBLE_ROWS,
             });
             cx.notify();
             return;
@@ -118,6 +119,7 @@ impl EddaApp {
             added,
             removed,
             scroll_offset: 0,
+            visible_rows: super::DIFF_MODAL_VISIBLE_ROWS,
         });
         cx.notify();
     }

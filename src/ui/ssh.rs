@@ -20,6 +20,7 @@ use gpui::{
 use crate::app::EddaApp;
 use crate::i18n::{Language, strings};
 use crate::theme::Theme;
+use crate::ui::ds;
 use crate::ui::ds::{backdrop, modal_backdrop, modal_shell, shadow, space, text};
 use crate::ui::scroll_delta_steps;
 use crate::ui::text_input::TextInput;
@@ -292,6 +293,7 @@ pub fn parse_known_hosts(content: &str) -> Vec<String> {
 pub fn render_ssh_overlay(
     state: &SshOverlayState,
     lang: Language,
+    height: f32,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> impl IntoElement {
@@ -300,9 +302,9 @@ pub fn render_ssh_overlay(
 
     let tmux_toggle = div()
         .id("edda-ssh-tmux-toggle")
-        .px(px(8.0))
-        .py(px(3.0))
-        .rounded(px(5.0))
+        .px(space::md())
+        .py(space::xs())
+        .rounded(ds::radius::md())
         .bg(if state.auto_tmux {
             green.opacity(0.22)
         } else {
@@ -315,9 +317,13 @@ pub fn render_ssh_overlay(
             t.border_hsla()
         })
         .cursor_pointer()
-        .text_size(px(11.0))
+        .text_size(text::xs())
         .font_weight(FontWeight::MEDIUM)
-        .text_color(if state.auto_tmux { green } else { t.muted_hsla() })
+        .text_color(if state.auto_tmux {
+            green
+        } else {
+            t.muted_hsla()
+        })
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _, _, cx| {
@@ -334,58 +340,47 @@ pub fn render_ssh_overlay(
             s.ssh_only_ssh
         });
 
-    let input_row = div()
-        .h(px(36.0))
-        .px(px(10.0))
-        .rounded(px(7.0))
-        .bg(t.bar_hsla())
-        .border_1()
-        .border_color(t.accent_hsla().opacity(0.65))
-        .flex()
-        .items_center()
+    let input_row = ds::controls::text_field(t)
         .justify_between()
-        .gap(px(8.0))
-        .text_size(px(13.0))
+        .gap(space::md())
+        .text_size(text::lg())
         .child(
             div()
                 .flex_1()
                 .overflow_hidden()
-                .child(state.input.render_styled(
-                    Some(s.ssh_placeholder),
-                    false,
-                    t,
-                )),
+                .child(state.input.render_styled(Some(s.ssh_placeholder), false, t)),
         )
         .child(tmux_toggle);
 
-    let mut list = div().flex().flex_col().gap(px(2.0)).overflow_hidden();
+    let mut list = div().flex().flex_col().gap(space::xxs()).overflow_hidden();
     if state.filtered.is_empty() {
         let typed = state.input.text.trim();
         let hint = if typed.is_empty() {
             s.ssh_no_hosts.to_owned()
         } else {
-            format!("{} «{typed}» {}", s.ssh_press_enter, s.ssh_controlmaster_active)
+            format!(
+                "{} «{typed}» {}",
+                s.ssh_press_enter, s.ssh_controlmaster_active
+            )
         };
         list = list.child(
             div()
-                .px(px(10.0))
-                .py(px(12.0))
-                .text_size(px(12.0))
+                .px(space::md())
+                .py(space::lg())
+                .text_size(text::base())
                 .text_color(t.muted_hsla())
                 .child(SharedString::from(hint)),
         );
     } else {
-        for (vis_idx, &entry_idx) in state
-            .filtered
-            .iter()
-            .skip(state.scroll_offset)
-            .take(VISIBLE_HOSTS)
-            .enumerate()
-        {
+        let limit = ds::surface::visible_rows(height, 190., 36., VISIBLE_HOSTS);
+        let start = state
+            .scroll_offset
+            .max((state.selected + 1).saturating_sub(limit));
+        for (vis_idx, &entry_idx) in state.filtered.iter().skip(start).take(limit).enumerate() {
             let Some(entry) = state.hosts.get(entry_idx) else {
                 continue;
             };
-            let abs_idx = state.scroll_offset + vis_idx;
+            let abs_idx = start + vis_idx;
             let is_selected = abs_idx == state.selected;
             let host_clone = entry.host.clone();
             let auto_tmux = state.auto_tmux;
@@ -394,8 +389,8 @@ pub fn render_ssh_overlay(
                 div()
                     .id(("edda-ssh-row", entry_idx))
                     .h(px(32.0))
-                    .px(px(10.0))
-                    .rounded(px(6.0))
+                    .px(space::md())
+                    .rounded(ds::radius::md())
                     .bg(if is_selected {
                         t.accent_hsla().opacity(0.22)
                     } else {
@@ -405,7 +400,7 @@ pub fn render_ssh_overlay(
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(10.0))
+                    .gap(space::md())
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
@@ -415,7 +410,7 @@ pub fn render_ssh_overlay(
                     )
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(text::md())
                             .font_weight(if is_selected {
                                 FontWeight::SEMIBOLD
                             } else {
@@ -428,20 +423,20 @@ pub fn render_ssh_overlay(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(space::md())
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(text::xs())
                                     .text_color(t.muted_hsla())
                                     .child(SharedString::from(entry.detail.clone())),
                             )
                             .child(
                                 div()
-                                    .px(px(5.0))
-                                    .py(px(1.0))
-                                    .rounded(px(4.0))
+                                    .px(space::xs())
+                                    .py(space::hairline())
+                                    .rounded(ds::radius::sm())
                                     .bg(t.border_hsla().opacity(0.6))
-                                    .text_size(px(10.0))
+                                    .text_size(text::xxs())
                                     .text_color(t.muted_hsla())
                                     .child(entry.source),
                             ),
@@ -453,7 +448,7 @@ pub fn render_ssh_overlay(
     let dialog = modal_shell("edda-ssh-dialog", px(620.0), t)
         .p(space::lg())
         .shadow(shadow::modal_lg())
-        .gap(px(10.0))
+        .gap(space::md())
         .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
             cx.stop_propagation();
             let delta = scroll_delta_steps(event.delta);
@@ -489,7 +484,7 @@ pub fn render_ssh_overlay(
     modal_backdrop("edda-ssh-backdrop", true)
         .items_start()
         .justify_center()
-        .pt(px(64.0))
+        .pt(space::picker_top())
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _, window, cx| {

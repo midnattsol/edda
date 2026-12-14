@@ -10,6 +10,7 @@ use crate::i18n::{Language, strings};
 use crate::pane::PaneId;
 use crate::pty::{SearchMatch, TermLine};
 use crate::theme::Theme;
+use crate::ui::ds;
 use crate::ui::ds::shadow;
 use crate::ui::text_input::TextInput;
 
@@ -120,12 +121,7 @@ impl LiveFilterState {
     }
 }
 
-fn floating_bar(
-    id: &'static str,
-    width: f32,
-    border_color: Hsla,
-    t: Theme,
-) -> Stateful<Div> {
+fn floating_bar(id: &'static str, width: f32, border_color: Hsla, t: Theme) -> Stateful<Div> {
     div()
         .id(id)
         .absolute()
@@ -133,15 +129,15 @@ fn floating_bar(
         .right(px(14.0))
         .w(px(width))
         .h(px(38.0))
-        .px(px(10.0))
-        .rounded(px(9.0))
+        .px(ds::space::md())
+        .rounded(ds::radius::lg())
         .bg(t.tab_active_hsla())
         .border_1()
         .border_color(border_color)
         .shadow(shadow::popover())
         .flex()
         .items_center()
-        .gap(px(8.0))
+        .gap(ds::space::md())
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
 }
@@ -151,7 +147,7 @@ fn bar_input_box(input: &TextInput, placeholder: &'static str, t: Theme) -> Div 
         .flex_1()
         .min_w_0()
         .overflow_hidden()
-        .text_size(px(13.0))
+        .text_size(ds::text::lg())
         .font_weight(FontWeight::MEDIUM)
         .text_color(t.fg_hsla())
         .child(input.render_styled(Some(placeholder), false, t))
@@ -160,7 +156,7 @@ fn bar_input_box(input: &TextInput, placeholder: &'static str, t: Theme) -> Div 
 fn bar_count_label(label: String, is_error: bool, t: Theme) -> Div {
     div()
         .flex_shrink_0()
-        .text_size(px(11.0))
+        .text_size(ds::text::xs())
         .text_color(if is_error {
             t.danger_hsla()
         } else {
@@ -180,12 +176,12 @@ fn bar_icon_btn(
         .id(id)
         .w(px(24.0))
         .h(px(24.0))
-        .rounded(px(5.0))
+        .rounded(ds::radius::md())
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .text_size(px(12.0))
+        .text_size(ds::text::base())
         .text_color(t.fg_hsla().opacity(0.8))
         .hover(move |s| s.bg(t.border_hsla()).text_color(t.fg_hsla()))
         .on_mouse_down(
@@ -215,23 +211,43 @@ pub fn render(
     } else {
         format!("{}/{}", state.current + 1, state.matches.len())
     };
-    let border = if state.regex_error { t.danger_hsla() } else { t.accent_hsla() };
-    let toggle_pill = |id: &'static str, glyph: &'static str, active: bool, on_click: BarAction, cx: &mut Context<EddaApp>| {
+    let border = if state.regex_error {
+        t.danger_hsla()
+    } else {
+        t.accent_hsla()
+    };
+    let toggle_pill = |id: &'static str,
+                       glyph: &'static str,
+                       active: bool,
+                       on_click: BarAction,
+                       cx: &mut Context<EddaApp>| {
         div()
             .id(id)
             .h(px(22.0))
-            .px(px(6.0))
-            .rounded(px(5.0))
-            .bg(if active { t.accent_hsla().opacity(0.22) } else { t.bar_hsla() })
+            .px(ds::space::sm())
+            .rounded(ds::radius::md())
+            .bg(if active {
+                t.accent_hsla().opacity(0.22)
+            } else {
+                t.bar_hsla()
+            })
             .border_1()
-            .border_color(if active { t.accent_hsla() } else { t.border_hsla() })
+            .border_color(if active {
+                t.accent_hsla()
+            } else {
+                t.border_hsla()
+            })
             .flex()
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .text_size(px(11.0))
+            .text_size(ds::text::xs())
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(if active { t.accent_hsla() } else { t.muted_hsla() })
+            .text_color(if active {
+                t.accent_hsla()
+            } else {
+                t.muted_hsla()
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -324,11 +340,11 @@ pub fn render_live_filter(
     floating_bar("edda-live-filter-bar", 400.0, accent, t)
         .child(
             div()
-                .px(px(5.0))
-                .py(px(1.5))
-                .rounded(px(4.0))
+                .px(ds::space::xs())
+                .py(ds::space::xxs())
+                .rounded(ds::radius::sm())
                 .bg(accent.opacity(0.18))
-                .text_size(px(10.0))
+                .text_size(ds::text::xxs())
                 .font_weight(FontWeight::BOLD)
                 .text_color(accent)
                 .child(s.filter_badge),
@@ -346,8 +362,8 @@ pub fn render_live_filter(
             div()
                 .id("filter-regex-toggle")
                 .h(px(22.0))
-                .px(px(6.0))
-                .rounded(px(5.0))
+                .px(ds::space::sm())
+                .rounded(ds::radius::md())
                 .flex()
                 .items_center()
                 .justify_center()
@@ -358,13 +374,9 @@ pub fn render_live_filter(
                     t.bar_hsla().opacity(0.55)
                 })
                 .border_1()
-                .border_color(if regex_on {
-                    accent
-                } else {
-                    t.border_hsla()
-                })
+                .border_color(if regex_on { accent } else { t.border_hsla() })
                 .hover(move |s| s.bg(accent.opacity(0.32)))
-                .text_size(px(11.0))
+                .text_size(ds::text::xs())
                 .font_weight(FontWeight::BOLD)
                 .text_color(if regex_on { accent } else { t.muted_hsla() })
                 .on_mouse_down(

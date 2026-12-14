@@ -5,11 +5,12 @@ use gpui::{
     SharedString, Styled, Window, div, px,
 };
 
-use crate::app::{EddaApp, TITLEBAR_HEIGHT};
+use crate::app::EddaApp;
 use crate::config::{KeybindingsConfig, SnippetConfig};
 use crate::i18n::{Language, strings};
 use crate::pane::SplitAxis;
 use crate::theme::{THEMES, Theme};
+use crate::ui::ds;
 use crate::ui::ds::{backdrop, modal_backdrop, modal_shell, shadow, space, text};
 use crate::ui::text_input::TextInput;
 use crate::ui::{format_shortcut, scroll_delta_steps, shortcut_badge};
@@ -95,21 +96,46 @@ impl PaletteState {
         Self::new_for_lang_with_snippets(kb, Language::default(), &[])
     }
 
-    pub fn new_with_snippets(kb: &KeybindingsConfig, lang: Language, snippets: &[SnippetConfig]) -> Self {
+    pub fn new_with_snippets(
+        kb: &KeybindingsConfig,
+        lang: Language,
+        snippets: &[SnippetConfig],
+    ) -> Self {
         Self::new_for_lang_with_snippets(kb, lang, snippets)
     }
 
     pub fn new_snippets_only(snippets: &[SnippetConfig], lang: Language) -> Self {
-        let paste_lbl = if lang == Language::En { "paste" } else { "pegar" };
-        let entries: Vec<PaletteEntry> = snippets.iter().filter(|s| !s.name.trim().is_empty() && !s.text.is_empty()).map(|snip| {
-            let label = match snip.category.as_deref() { Some(cat) => format!("{cat} · {}", snip.name), None => snip.name.clone() };
-            let mut e = PaletteEntry::new(label, if snip.run { "↵" } else { paste_lbl }, PaletteAction::RunSnippet(snip.clone()));
-            e.search_key.push('\0');
-            e.search_key.push_str(&snip.text.to_lowercase());
-            e
-        }).collect();
+        let paste_lbl = if lang == Language::En {
+            "paste"
+        } else {
+            "pegar"
+        };
+        let entries: Vec<PaletteEntry> = snippets
+            .iter()
+            .filter(|s| !s.name.trim().is_empty() && !s.text.is_empty())
+            .map(|snip| {
+                let label = match snip.category.as_deref() {
+                    Some(cat) => format!("{cat} · {}", snip.name),
+                    None => snip.name.clone(),
+                };
+                let mut e = PaletteEntry::new(
+                    label,
+                    if snip.run { "↵" } else { paste_lbl },
+                    PaletteAction::RunSnippet(snip.clone()),
+                );
+                e.search_key.push('\0');
+                e.search_key.push_str(&snip.text.to_lowercase());
+                e
+            })
+            .collect();
         let filtered = (0..entries.len()).collect();
-        Self { input: TextInput::default(), selected: 0, snippets_only: true, entries, filtered }
+        Self {
+            input: TextInput::default(),
+            selected: 0,
+            snippets_only: true,
+            entries,
+            filtered,
+        }
     }
 
     #[cfg(test)]
@@ -125,7 +151,11 @@ impl PaletteState {
         let s = strings(lang);
         let mut entries = Vec::with_capacity(27 + THEMES.len());
         entries.extend([
-            PaletteEntry::new(s.ctx_new_tab, format_shortcut(&kb.new_tab), PaletteAction::NewTab),
+            PaletteEntry::new(
+                s.ctx_new_tab,
+                format_shortcut(&kb.new_tab),
+                PaletteAction::NewTab,
+            ),
             PaletteEntry::new(
                 s.pal_new_window,
                 format_shortcut(&kb.new_window),
@@ -151,7 +181,11 @@ impl PaletteState {
                 format_shortcut(&kb.toggle_broadcast),
                 PaletteAction::ToggleBroadcast,
             ),
-            PaletteEntry::new(s.pal_toggle_broadcast_all, "", PaletteAction::ToggleBroadcastAll),
+            PaletteEntry::new(
+                s.pal_toggle_broadcast_all,
+                "",
+                PaletteAction::ToggleBroadcastAll,
+            ),
             PaletteEntry::new(
                 s.pal_copy_llm,
                 format_shortcut(&kb.copy_for_llm),
@@ -200,15 +234,27 @@ impl PaletteState {
                 PaletteAction::OpenHistory,
             ),
             PaletteEntry::new(s.ctx_clear_terminal, "", PaletteAction::ClearTerminal),
-            PaletteEntry::new(s.pal_move_tab_left, "Ctrl+Shift+PgUp", PaletteAction::MoveTabLeft),
-            PaletteEntry::new(s.pal_move_tab_right, "Ctrl+Shift+PgDn", PaletteAction::MoveTabRight),
+            PaletteEntry::new(
+                s.pal_move_tab_left,
+                "Ctrl+Shift+PgUp",
+                PaletteAction::MoveTabLeft,
+            ),
+            PaletteEntry::new(
+                s.pal_move_tab_right,
+                "Ctrl+Shift+PgDn",
+                PaletteAction::MoveTabRight,
+            ),
             PaletteEntry::new(s.pal_group_active_tab, "", PaletteAction::GroupActiveTab),
             PaletteEntry::new(
                 s.pal_toggle_group_collapsed,
                 "",
                 PaletteAction::ToggleActiveGroupCollapsed,
             ),
-            PaletteEntry::new(s.pal_ungroup_active_tab, "", PaletteAction::UngroupActiveTab),
+            PaletteEntry::new(
+                s.pal_ungroup_active_tab,
+                "",
+                PaletteAction::UngroupActiveTab,
+            ),
             PaletteEntry::new(
                 if lang == Language::En {
                     "Open settings"
@@ -226,30 +272,103 @@ impl PaletteState {
         ]);
 
         for (idx, theme) in THEMES.iter().enumerate() {
-            entries.push(PaletteEntry::new(format!("{}: {}", s.pal_theme_prefix, theme.label), theme.id, PaletteAction::SetTheme(idx)));
+            entries.push(PaletteEntry::new(
+                format!("{}: {}", s.pal_theme_prefix, theme.label),
+                theme.id,
+                PaletteAction::SetTheme(idx),
+            ));
         }
-        entries.push(PaletteEntry::new("Idioma: Español", Language::Es.code(), PaletteAction::SetLanguage(Language::Es)));
-        entries.push(PaletteEntry::new("Language: English", Language::En.code(), PaletteAction::SetLanguage(Language::En)));
+        entries.push(PaletteEntry::new(
+            "Idioma: Español",
+            Language::Es.code(),
+            PaletteAction::SetLanguage(Language::Es),
+        ));
+        entries.push(PaletteEntry::new(
+            "Language: English",
+            Language::En.code(),
+            PaletteAction::SetLanguage(Language::En),
+        ));
         let is_en = lang == Language::En;
         for (idx, distro) in crate::wsl::wsl_distros().iter().enumerate() {
-            entries.push(PaletteEntry::new(if is_en { format!("New tab: WSL ({distro})") } else { format!("Nueva pestaña: WSL ({distro})") }, "wsl", PaletteAction::OpenWslTab(idx)));
-            entries.push(PaletteEntry::new(if is_en { format!("Split right: WSL ({distro})") } else { format!("Dividir a la derecha: WSL ({distro})") }, "wsl", PaletteAction::SplitWslRight(idx)));
+            entries.push(PaletteEntry::new(
+                if is_en {
+                    format!("New tab: WSL ({distro})")
+                } else {
+                    format!("Nueva pestaña: WSL ({distro})")
+                },
+                "wsl",
+                PaletteAction::OpenWslTab(idx),
+            ));
+            entries.push(PaletteEntry::new(
+                if is_en {
+                    format!("Split right: WSL ({distro})")
+                } else {
+                    format!("Dividir a la derecha: WSL ({distro})")
+                },
+                "wsl",
+                PaletteAction::SplitWslRight(idx),
+            ));
         }
-        entries.push(PaletteEntry::new(if is_en { "Reopen closed tab" } else { "Reabrir pestaña cerrada" }, if cfg!(target_os = "macos") { "Cmd+Shift+U" } else { "Ctrl+Shift+U" }, PaletteAction::ReopenClosedTab));
-        entries.push(PaletteEntry::new(if is_en { "Detach pane to new tab" } else { "Mover panel a pestaña nueva" }, "split", PaletteAction::DetachPaneToTab));
-        entries.push(PaletteEntry::new(if is_en { "Send context to AI agent pane" } else { "Enviar contexto al panel del agente IA" }, "ai", PaletteAction::SendToAgent));
+        entries.push(PaletteEntry::new(
+            if is_en {
+                "Reopen closed tab"
+            } else {
+                "Reabrir pestaña cerrada"
+            },
+            if cfg!(target_os = "macos") {
+                "Cmd+Shift+U"
+            } else {
+                "Ctrl+Shift+U"
+            },
+            PaletteAction::ReopenClosedTab,
+        ));
+        entries.push(PaletteEntry::new(
+            if is_en {
+                "Detach pane to new tab"
+            } else {
+                "Mover panel a pestaña nueva"
+            },
+            "split",
+            PaletteAction::DetachPaneToTab,
+        ));
+        entries.push(PaletteEntry::new(
+            if is_en {
+                "Send context to AI agent pane"
+            } else {
+                "Enviar contexto al panel del agente IA"
+            },
+            "ai",
+            PaletteAction::SendToAgent,
+        ));
         for snip in snippets {
             if !snip.name.trim().is_empty() && !snip.text.is_empty() {
-                let title = match snip.category.as_deref() { Some(cat) => format!("Snippet · {cat}: {}", snip.name), None => format!("Snippet: {}", snip.name) };
-                entries.push(PaletteEntry::new(title, if snip.run { "↵" } else { "paste" }, PaletteAction::RunSnippet(snip.clone())));
+                let title = match snip.category.as_deref() {
+                    Some(cat) => format!("Snippet · {cat}: {}", snip.name),
+                    None => format!("Snippet: {}", snip.name),
+                };
+                entries.push(PaletteEntry::new(
+                    title,
+                    if snip.run { "↵" } else { "paste" },
+                    PaletteAction::RunSnippet(snip.clone()),
+                ));
             }
         }
         for plugin in crate::plugins::discover_plugins() {
-            entries.push(PaletteEntry::new(format!("Plugin: {}", plugin.name), "plugin", PaletteAction::LaunchPlugin(plugin.name, plugin.path)));
+            entries.push(PaletteEntry::new(
+                format!("Plugin: {}", plugin.name),
+                "plugin",
+                PaletteAction::LaunchPlugin(plugin.name, plugin.path),
+            ));
         }
 
         let filtered = (0..entries.len()).collect();
-        Self { input: TextInput::default(), selected: 0, snippets_only: false, entries, filtered }
+        Self {
+            input: TextInput::default(),
+            selected: 0,
+            snippets_only: false,
+            entries,
+            filtered,
+        }
     }
 
     pub fn refilter(&mut self) {
@@ -419,6 +538,7 @@ pub fn execute_action(
 pub fn render(
     app: &EddaApp,
     state: &PaletteState,
+    height: f32,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> impl IntoElement {
@@ -428,19 +548,18 @@ pub fn render(
     let mono_font = app.font_family.clone();
 
     // Sliding window so pressing Down scrolls smoothly through all commands & themes.
-    let window_start = if selected >= MAX_VISIBLE_ROWS {
-        selected + 1 - MAX_VISIBLE_ROWS
-    } else {
-        0
-    };
-    let window_end = (window_start + MAX_VISIBLE_ROWS).min(total);
+    let limit = ds::surface::visible_rows(
+        height,
+        192.,
+        if state.snippets_only { 54. } else { 36. },
+        MAX_VISIBLE_ROWS,
+    );
+    let window_start = (selected + 1).saturating_sub(limit);
+    let window_end = (window_start + limit).min(total);
 
-    let mut list = div().flex().flex_col().gap(px(2.0)).overflow_hidden();
+    let mut list = div().flex().flex_col().gap(space::xxs()).overflow_hidden();
 
-    for (vis_idx, &entry_idx) in state.filtered[window_start..window_end]
-        .iter()
-        .enumerate()
-    {
+    for (vis_idx, &entry_idx) in state.filtered[window_start..window_end].iter().enumerate() {
         let idx = window_start + vis_idx;
         let entry = &state.entries[entry_idx];
         let is_sel = idx == selected;
@@ -449,24 +568,69 @@ pub fn render(
             (PaletteAction::RunSnippet(snip), true) => Some(snip.text.replace('\n', " ")),
             _ => None,
         };
-        let mut row = div().id(("edda-pal-item", idx)).px(px(10.0)).rounded(px(6.0)).flex().items_center().justify_between().gap(px(12.0)).cursor_pointer()
-            .bg(if is_sel { t.border_hsla() } else { backdrop::transparent() })
-            .border_l_2().border_color(if is_sel { t.accent_hsla() } else { backdrop::transparent() })
-            .hover(move |s| s.bg(t.border_hsla())).text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(t.fg_hsla())
-            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
-                cx.stop_propagation();
-                this.palette = None;
-                execute_action(this, action.clone(), window, cx);
-                window.focus(&this.focus, cx);
-            }));
+        let mut row = div()
+            .id(("edda-pal-item", idx))
+            .px(space::md())
+            .rounded(ds::radius::md())
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(space::lg())
+            .cursor_pointer()
+            .bg(if is_sel {
+                t.border_hsla()
+            } else {
+                backdrop::transparent()
+            })
+            .border_l_2()
+            .border_color(if is_sel {
+                t.accent_hsla()
+            } else {
+                backdrop::transparent()
+            })
+            .hover(move |s| s.bg(t.border_hsla()))
+            .text_size(text::lg())
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(t.fg_hsla())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.palette = None;
+                    execute_action(this, action.clone(), window, cx);
+                    window.focus(&this.focus, cx);
+                }),
+            );
         row = if let Some(prev) = preview {
-            row.py(px(6.0)).child(div().flex().flex_col().min_w_0().flex_1().gap(px(2.0)).child(entry.label.clone()).child(div().font_family(mono_font.clone()).text_size(px(11.0)).font_weight(FontWeight::NORMAL).text_color(t.fg_hsla().opacity(if is_sel { 0.78 } else { 0.58 })).truncate().child(SharedString::from(prev))))
+            row.py(space::sm()).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .flex_1()
+                    .gap(space::xxs())
+                    .child(entry.label.clone())
+                    .child(
+                        div()
+                            .font_family(mono_font.clone())
+                            .text_size(text::xs())
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(t.fg_hsla().opacity(if is_sel { 0.78 } else { 0.58 }))
+                            .truncate()
+                            .child(SharedString::from(prev)),
+                    ),
+            )
         } else {
             row.h(px(34.0)).child(entry.label.clone())
         };
 
         if !entry.hint.is_empty() {
-            row = row.child(shortcut_badge(entry.hint.clone(), mono_font.clone(), true, t));
+            row = row.child(shortcut_badge(
+                entry.hint.clone(),
+                mono_font.clone(),
+                true,
+                t,
+            ));
         }
 
         list = list.child(row);
@@ -474,7 +638,11 @@ pub fn render(
 
     let footer_text = if total == 0 {
         if state.snippets_only && state.entries.is_empty() {
-            let dir = if cfg!(windows) { "%APPDATA%\\edda\\snippets\\" } else { "~/.config/edda/snippets/" };
+            let dir = if cfg!(windows) {
+                "%APPDATA%\\edda\\snippets\\"
+            } else {
+                "~/.config/edda/snippets/"
+            };
             if app.language() == Language::En {
                 format!("No snippets yet · add .toml files in {dir}")
             } else {
@@ -488,7 +656,7 @@ pub fn render(
     };
 
     let modal = modal_shell("edda-palette", px(480.0), t)
-        .p(px(10.0))
+        .p(space::md())
         .shadow(shadow::modal_lg())
         .gap(space::md())
         .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
@@ -502,20 +670,24 @@ pub fn render(
             }
         }))
         .child(
-            div()
-                .h(px(36.0))
-                .px(px(10.0))
-                .rounded(px(7.0))
-                .bg(t.bar_hsla())
-                .border_1()
-                .border_color(t.accent_hsla().opacity(0.65))
-                .flex()
-                .items_center()
+            ds::controls::text_field(t)
                 .overflow_hidden()
-                .text_size(px(13.5))
+                .text_size(text::xl())
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(t.fg_hsla())
-                .child(state.input.render_styled(Some(if state.snippets_only { if app.language() == Language::En { "Search snippets..." } else { "Buscar snippets..." } } else { s.pal_placeholder }), false, t)),
+                .child(state.input.render_styled(
+                    Some(if state.snippets_only {
+                        if app.language() == Language::En {
+                            "Search snippets..."
+                        } else {
+                            "Buscar snippets..."
+                        }
+                    } else {
+                        s.pal_placeholder
+                    }),
+                    false,
+                    t,
+                )),
         )
         .child(list)
         .child(
@@ -525,12 +697,12 @@ pub fn render(
                 .border_t_1()
                 .border_color(t.border_hsla())
                 .text_size(text::xs())
-                .text_color(t.fg_hsla().opacity(0.55))
+                .text_color(t.muted_hsla())
                 .child(SharedString::from(footer_text)),
         );
 
     modal_backdrop("edda-palette-backdrop", false)
-        .pt(px(TITLEBAR_HEIGHT + 44.0))
+        .pt(space::palette_top())
         .justify_center()
         .items_start()
         .on_mouse_down(
@@ -584,13 +756,31 @@ mod tests {
         let es = PaletteState::new_for_lang(&kb, Language::Es);
 
         assert!(en.entries.iter().any(|e| e.label.as_ref() == "New tab"));
-        assert!(en.entries.iter().any(|e| e.label.as_ref().starts_with("Theme: ")));
-        assert!(es.entries.iter().any(|e| e.label.as_ref() == "Nueva pestaña"));
-        assert!(es.entries.iter().any(|e| e.label.as_ref().starts_with("Tema: ")));
+        assert!(
+            en.entries
+                .iter()
+                .any(|e| e.label.as_ref().starts_with("Theme: "))
+        );
+        assert!(
+            es.entries
+                .iter()
+                .any(|e| e.label.as_ref() == "Nueva pestaña")
+        );
+        assert!(
+            es.entries
+                .iter()
+                .any(|e| e.label.as_ref().starts_with("Tema: "))
+        );
 
         for st in [&en, &es] {
-            assert!(st.entries.iter().any(|e| matches!(e.action, PaletteAction::SetLanguage(Language::En)) && e.label.as_ref() == "Language: English"));
-            assert!(st.entries.iter().any(|e| matches!(e.action, PaletteAction::SetLanguage(Language::Es)) && e.label.as_ref() == "Idioma: Español"));
+            assert!(st.entries.iter().any(|e| matches!(
+                e.action,
+                PaletteAction::SetLanguage(Language::En)
+            ) && e.label.as_ref() == "Language: English"));
+            assert!(st.entries.iter().any(|e| matches!(
+                e.action,
+                PaletteAction::SetLanguage(Language::Es)
+            ) && e.label.as_ref() == "Idioma: Español"));
         }
     }
 }

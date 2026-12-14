@@ -7,7 +7,7 @@ use crate::keys::{KittyKeyboardFlags, key_event_to_bytes_for_mode, key_up_event_
 use crate::pane::{Direction, SplitAxis};
 use crate::pty::PtySession;
 
-use super::{DIFF_MODAL_VISIBLE_ROWS, EddaApp};
+use super::EddaApp;
 
 impl EddaApp {
     pub(super) fn handle_key_up(
@@ -71,8 +71,8 @@ impl EddaApp {
                 let moved = match event.keystroke.key.as_str() {
                     "up" | "k" => diff.scroll_by(-1),
                     "down" | "j" => diff.scroll_by(1),
-                    "pageup" => diff.scroll_by(-(DIFF_MODAL_VISIBLE_ROWS as isize / 2)),
-                    "pagedown" => diff.scroll_by(DIFF_MODAL_VISIBLE_ROWS as isize / 2),
+                    "pageup" => diff.scroll_by(-((diff.visible_rows as isize / 2).max(1))),
+                    "pagedown" => diff.scroll_by((diff.visible_rows as isize / 2).max(1)),
                     "home" => {
                         let was = diff.scroll_offset;
                         diff.scroll_offset = 0;
@@ -106,6 +106,7 @@ impl EddaApp {
         }
 
         if matches_shortcut(event, &self.config.keybindings.open_settings) {
+            window.focus(&self.focus, cx);
             self.toggle_settings(cx);
             return;
         }

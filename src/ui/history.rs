@@ -12,6 +12,7 @@ use crate::app::EddaApp;
 use crate::history::{HistoryEntry, HistoryMatch, filter_history};
 use crate::i18n::{Language, strings};
 use crate::theme::Theme;
+use crate::ui::ds;
 use crate::ui::ds::{backdrop, modal_backdrop, modal_shell, radius, shadow, space, text};
 use crate::ui::scroll_delta_steps;
 use crate::ui::text_input::TextInput;
@@ -77,11 +78,7 @@ impl HistoryOverlayState {
 }
 
 /// Formats a command into a single-line display string with GPUI highlight ranges for matched chars.
-fn build_highlighted_command(
-    command: &str,
-    matched_chars: &[usize],
-    t: Theme,
-) -> StyledText {
+fn build_highlighted_command(command: &str, matched_chars: &[usize], t: Theme) -> StyledText {
     let mut display = String::with_capacity(command.len().min(MAX_DISPLAY_CHARS * 2));
     let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
     let accent_style = HighlightStyle {
@@ -162,6 +159,7 @@ fn format_relative_age(ts: u64, now_secs: u64) -> String {
 pub fn render(
     app: &EddaApp,
     state: &HistoryOverlayState,
+    height: f32,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> impl IntoElement {
@@ -175,16 +173,13 @@ pub fn render(
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    let window_start = if selected >= MAX_VISIBLE_ROWS {
-        selected + 1 - MAX_VISIBLE_ROWS
-    } else {
-        0
-    };
-    let window_end = (window_start + MAX_VISIBLE_ROWS).min(matched_count);
+    let limit = ds::surface::visible_rows(height, 192., 32., MAX_VISIBLE_ROWS);
+    let window_start = (selected + 1).saturating_sub(limit);
+    let window_end = (window_start + limit).min(matched_count);
 
     let count_badge = format!("{matched_count}/{total_entries}");
 
-    let mut list = div().flex().flex_col().gap(px(2.0)).overflow_hidden();
+    let mut list = div().flex().flex_col().gap(space::xxs()).overflow_hidden();
 
     for (vis_idx, m) in state.matches[window_start..window_end].iter().enumerate() {
         let idx = window_start + vis_idx;
@@ -195,12 +190,12 @@ pub fn render(
         let mut row = div()
             .id(("edda-hist-item", idx))
             .h(px(30.0))
-            .px(px(10.0))
-            .rounded(px(6.0))
+            .px(space::md())
+            .rounded(radius::md())
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(10.0))
+            .gap(space::md())
             .overflow_hidden()
             .cursor_pointer()
             .bg(if is_sel {
@@ -216,7 +211,7 @@ pub fn render(
             })
             .hover(move |s| s.bg(t.border_hsla()))
             .font_family(mono_font.clone())
-            .text_size(px(12.5))
+            .text_size(text::md())
             .text_color(if is_sel {
                 t.fg_hsla()
             } else {
@@ -233,7 +228,11 @@ pub fn render(
                 div()
                     .min_w_0()
                     .overflow_hidden()
-                    .child(build_highlighted_command(&entry.command, &m.matched_chars, t)),
+                    .child(build_highlighted_command(
+                        &entry.command,
+                        &m.matched_chars,
+                        t,
+                    )),
             );
 
         if let Some(ts) = entry.timestamp
@@ -242,7 +241,7 @@ pub fn render(
             row = row.child(
                 div()
                     .flex_shrink_0()
-                    .text_size(px(11.0))
+                    .text_size(text::xs())
                     .text_color(t.muted_hsla())
                     .child(SharedString::from(format_relative_age(ts, now_secs))),
             );
@@ -265,10 +264,10 @@ pub fn render(
         list = list.child(
             div()
                 .h(px(40.0))
-                .px(px(10.0))
+                .px(space::md())
                 .flex()
                 .items_center()
-                .text_size(px(12.5))
+                .text_size(text::md())
                 .text_color(t.muted_hsla())
                 .child(empty_msg),
         );
@@ -281,7 +280,7 @@ pub fn render(
     };
 
     let modal = modal_shell("edda-history-overlay", px(680.0), t)
-        .p(px(10.0))
+        .p(space::md())
         .shadow(shadow::modal_lg())
         .gap(space::md())
         .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
@@ -295,15 +294,7 @@ pub fn render(
             }
         }))
         .child(
-            div()
-                .h(px(36.0))
-                .px(px(10.0))
-                .rounded(px(7.0))
-                .bg(t.bar_hsla())
-                .border_1()
-                .border_color(t.accent_hsla().opacity(0.65))
-                .flex()
-                .items_center()
+            ds::controls::text_field(t)
                 .justify_between()
                 .gap(space::md())
                 .child(
@@ -315,7 +306,11 @@ pub fn render(
                         .text_size(text::lg())
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(t.fg_hsla())
-                        .child(state.input.render_styled(Some(s.hist_placeholder), false, t)),
+                        .child(
+                            state
+                                .input
+                                .render_styled(Some(s.hist_placeholder), false, t),
+                        ),
                 )
                 .child(
                     div()
@@ -344,7 +339,7 @@ pub fn render(
     modal_backdrop("edda-history-backdrop", false)
         .items_start()
         .justify_center()
-        .pt(px(64.0))
+        .pt(space::picker_top())
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _, window, cx| {

@@ -144,148 +144,179 @@ impl EddaApp {
         cx.notify();
     }
 
+    pub fn open_settings_dropdown(&mut self, kind: SettingsDropdown, cx: &mut Context<Self>) {
+        let (index, _) = self.dropdown_position(kind);
+        if let Some(st) = &mut self.settings_overlay {
+            st.open_dropdown = (st.open_dropdown != Some(kind)).then_some(kind);
+            st.highlighted = index;
+            st.option_scroll = gpui::ScrollHandle::new();
+            st.option_scroll.scroll_to_item(index);
+            cx.notify();
+        }
+    }
+
+    fn dropdown_position(&self, kind: SettingsDropdown) -> (usize, usize) {
+        fn pos<T: PartialEq>(list: &[T], value: &T) -> (usize, usize) {
+            (
+                list.iter().position(|v| v == value).unwrap_or(0),
+                list.len(),
+            )
+        }
+        let terminal = &self.config.terminal;
+        match kind {
+            SettingsDropdown::Theme => (
+                crate::theme::Theme::index_by_name(self.theme().id),
+                THEMES.len(),
+            ),
+            SettingsDropdown::Language => (usize::from(self.language == Language::En), 2),
+            SettingsDropdown::FontFamily => pos(&self.available_fonts, &self.config.font.family),
+            SettingsDropdown::Opacity => pos(
+                &OPACITY_STOPS,
+                &((self.window_opacity() * 100.).round() as u32),
+            ),
+            SettingsDropdown::Shell => {
+                let opts =
+                    crate::ui::settings::shell_profile_options(self.language == Language::En);
+                (
+                    opts.iter()
+                        .position(|(spec, _)| spec == &terminal.shell)
+                        .unwrap_or(0),
+                    opts.len(),
+                )
+            }
+            SettingsDropdown::CursorBlink => pos(&CURSOR_BLINK_OPTIONS, &terminal.cursor_blink),
+            SettingsDropdown::Scrollback => pos(&SCROLLBACK_OPTIONS, &terminal.scrollback_lines),
+            SettingsDropdown::NotifyLongCommand => {
+                pos(&NOTIFY_SECS_OPTIONS, &terminal.notify_long_command_secs)
+            }
+            SettingsDropdown::AllowRead => {
+                pos(&CONTROL_SCOPE_OPTIONS, &self.config.control.allow_read)
+            }
+            SettingsDropdown::AllowSend => {
+                pos(&CONTROL_SCOPE_OPTIONS, &self.config.control.allow_send)
+            }
+        }
+    }
+
+    pub fn choose_settings_option(
+        &mut self,
+        kind: SettingsDropdown,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(st) = &mut self.settings_overlay else {
+            return;
+        };
+        if st.open_dropdown != Some(kind) {
+            return;
+        }
+        st.open_dropdown = None;
+        match kind {
+            SettingsDropdown::Theme => self.apply_settings_theme(idx, cx),
+            SettingsDropdown::Language => {
+                self.apply_settings_language([Language::Es, Language::En][idx], cx)
+            }
+            SettingsDropdown::FontFamily => {
+                if let Some(f) = self.available_fonts.get(idx) {
+                    self.apply_settings_font_family(f.clone(), window, cx);
+                }
+            }
+            SettingsDropdown::Opacity => {
+                self.apply_settings_opacity(OPACITY_STOPS[idx] as f32 / 100., window, cx)
+            }
+            SettingsDropdown::Shell => {
+                let opts =
+                    crate::ui::settings::shell_profile_options(self.language == Language::En);
+                if let Some((spec, _)) = opts.get(idx) {
+                    self.apply_settings_shell(spec.clone(), cx);
+                }
+            }
+            SettingsDropdown::CursorBlink => {
+                self.apply_settings_cursor_blink(CURSOR_BLINK_OPTIONS[idx], cx)
+            }
+            SettingsDropdown::Scrollback => {
+                self.apply_settings_scrollback(SCROLLBACK_OPTIONS[idx], cx)
+            }
+            SettingsDropdown::NotifyLongCommand => {
+                self.apply_settings_notify_secs(NOTIFY_SECS_OPTIONS[idx], cx)
+            }
+            SettingsDropdown::AllowRead => {
+                self.apply_settings_allow_read(CONTROL_SCOPE_OPTIONS[idx], cx)
+            }
+            SettingsDropdown::AllowSend => {
+                self.apply_settings_allow_send(CONTROL_SCOPE_OPTIONS[idx], cx)
+            }
+        }
+        cx.notify();
+    }
+
     pub(super) fn handle_settings_key(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.settings_overlay.is_none() {
+        let Some(st) = &self.settings_overlay else {
             return false;
-        }
-        let open_dd = self.settings_overlay.and_then(|st| st.open_dropdown);
-        match event.keystroke.key.as_str() {
-            "escape" => {
-                if let Some(st) = self.settings_overlay.as_mut()
-                    && st.open_dropdown.take().is_some()
-                {
-                    cx.notify();
-                    return true;
+        };
+        let key = event.keystroke.key.as_str();
+        if let Some(kind) = st.open_dropdown {
+            let count = self.dropdown_position(kind).1;
+            let st = self.settings_overlay.as_mut().unwrap();
+            match key {
+                "escape" | "tab" => st.open_dropdown = None,
+                "enter" | "space" if count > 0 => {
+                    let idx = st.highlighted.min(count - 1);
+                    // Do not let the key release reopen the trigger.
+                    window.focus(&self.focus, cx);
+                    self.choose_settings_option(kind, idx, window, cx);
                 }
+                "up" | "down" | "home" | "end" if count > 0 => {
+                    st.highlighted = match key {
+                        "home" => 0,
+                        "end" => count - 1,
+                        "up" => (st.highlighted + count - 1) % count,
+                        _ => (st.highlighted + 1) % count,
+                    };
+                    st.option_scroll.scroll_to_item(st.highlighted);
+                }
+                _ => {}
+            }
+            cx.notify();
+            return true;
+        }
+        match key {
+            "escape" => {
                 self.settings_overlay = None;
                 window.focus(&self.focus, cx);
                 cx.notify();
             }
-            "enter" if open_dd.is_some() => {
-                if let Some(st) = self.settings_overlay.as_mut() {
-                    st.open_dropdown = None;
-                    cx.notify();
-                }
-            }
-            "up" | "down" if open_dd.is_some() => {
-                let forward = event.keystroke.key.as_str() == "down";
-                if let Some(dd) = open_dd {
-                    match dd {
-                        SettingsDropdown::Theme => {
-                            let cur = THEMES
-                                .iter()
-                                .position(|th| th.id == self.theme().id)
-                                .unwrap_or(0);
-                            let next = if forward {
-                                (cur + 1) % THEMES.len()
-                            } else {
-                                (cur + THEMES.len() - 1) % THEMES.len()
-                            };
-                            self.apply_settings_theme(next, cx);
-                        }
-                        SettingsDropdown::Language => {
-                            let next = match self.language {
-                                Language::Es => Language::En,
-                                Language::En => Language::Es,
-                            };
-                            self.apply_settings_language(next, cx);
-                        }
-                        SettingsDropdown::FontFamily => {
-                            if !self.available_fonts.is_empty() {
-                                let cur = self
-                                    .available_fonts
-                                    .iter()
-                                    .position(|f| f == &self.config.font.family)
-                                    .unwrap_or(0);
-                                let next = if forward {
-                                    (cur + 1) % self.available_fonts.len()
-                                } else {
-                                    (cur + self.available_fonts.len() - 1)
-                                        % self.available_fonts.len()
-                                };
-                                let family = self.available_fonts[next].clone();
-                                self.apply_settings_font_family(family, window, cx);
-                            }
-                        }
-                        SettingsDropdown::Opacity => {
-                            let cur_pct = (self.window_opacity() * 100.0).round() as u32;
-                            let idx = OPACITY_STOPS.iter().position(|&p| p == cur_pct).unwrap_or(0);
-                            let next = if forward { (idx + 1).min(OPACITY_STOPS.len() - 1) } else { idx.saturating_sub(1) };
-                            self.apply_settings_opacity(OPACITY_STOPS[next] as f32 / 100.0, window, cx);
-                        }
-                        SettingsDropdown::Shell => {
-                            let is_en = self.language == Language::En;
-                            let opts = crate::ui::settings::shell_profile_options(is_en);
-                            if !opts.is_empty() {
-                                let cur = opts
-                                    .iter()
-                                    .position(|(spec, _)| spec.as_deref() == self.config.terminal.shell.as_deref())
-                                    .unwrap_or(0);
-                                let next = if forward {
-                                    (cur + 1) % opts.len()
-                                } else {
-                                    (cur + opts.len() - 1) % opts.len()
-                                };
-                                self.apply_settings_shell(opts[next].0.clone(), cx);
-                            }
-                        }
-                        SettingsDropdown::CursorBlink => {
-                            let cur = CURSOR_BLINK_OPTIONS.iter().position(|&m| m == self.config.terminal.cursor_blink).unwrap_or(0);
-                            let next = if forward { (cur + 1) % CURSOR_BLINK_OPTIONS.len() } else { (cur + CURSOR_BLINK_OPTIONS.len() - 1) % CURSOR_BLINK_OPTIONS.len() };
-                            self.apply_settings_cursor_blink(CURSOR_BLINK_OPTIONS[next], cx);
-                        }
-                        SettingsDropdown::Scrollback => {
-                            let cur = SCROLLBACK_OPTIONS.iter().position(|&n| n == self.config.terminal.scrollback_lines).unwrap_or(1);
-                            let next = if forward { (cur + 1).min(SCROLLBACK_OPTIONS.len() - 1) } else { cur.saturating_sub(1) };
-                            self.apply_settings_scrollback(SCROLLBACK_OPTIONS[next], cx);
-                        }
-                        SettingsDropdown::NotifyLongCommand => {
-                            let cur = NOTIFY_SECS_OPTIONS.iter().position(|&s| s == self.config.terminal.notify_long_command_secs).unwrap_or(0);
-                            let next = if forward { (cur + 1).min(NOTIFY_SECS_OPTIONS.len() - 1) } else { cur.saturating_sub(1) };
-                            self.apply_settings_notify_secs(NOTIFY_SECS_OPTIONS[next], cx);
-                        }
-                        SettingsDropdown::AllowRead | SettingsDropdown::AllowSend => {
-                            let cur_val = if dd == SettingsDropdown::AllowRead { self.config.control.allow_read } else { self.config.control.allow_send };
-                            let cur = CONTROL_SCOPE_OPTIONS.iter().position(|&s| s == cur_val).unwrap_or(1);
-                            let next = if forward { (cur + 1) % CONTROL_SCOPE_OPTIONS.len() } else { (cur + CONTROL_SCOPE_OPTIONS.len() - 1) % CONTROL_SCOPE_OPTIONS.len() };
-                            if dd == SettingsDropdown::AllowRead {
-                                self.apply_settings_allow_read(CONTROL_SCOPE_OPTIONS[next], cx);
-                            } else {
-                                self.apply_settings_allow_send(CONTROL_SCOPE_OPTIONS[next], cx);
-                            }
-                        }
-                    }
-                }
-            }
             "tab" => {
-                if let Some(st) = self.settings_overlay.as_mut() {
-                    st.active_tab = if event.keystroke.modifiers.shift {
-                        st.active_tab.prev()
-                    } else {
-                        st.active_tab.next()
-                    };
-                    st.open_dropdown = None;
-                    cx.notify();
+                if event.keystroke.modifiers.shift {
+                    window.focus_prev(cx);
+                } else {
+                    window.focus_next(cx);
                 }
+                crate::ui::ds::surface::follow_focus(&st.page_scroll, window, cx);
             }
-            "up" => {
-                if let Some(st) = self.settings_overlay.as_mut() {
-                    st.active_tab = st.active_tab.prev();
-                    st.open_dropdown = None;
-                    cx.notify();
-                }
+            "pageup" | "pagedown" => {
+                let mut offset = st.page_scroll.offset();
+                let delta = st.page_scroll.bounds().size.height * 0.8;
+                offset.y += if key == "pageup" { delta } else { -delta };
+                st.page_scroll.set_offset(offset);
+                cx.notify();
             }
-            "down" => {
-                if let Some(st) = self.settings_overlay.as_mut() {
-                    st.active_tab = st.active_tab.next();
-                    st.open_dropdown = None;
-                    cx.notify();
-                }
+            "up" | "down" => {
+                let st = self.settings_overlay.as_mut().unwrap();
+                st.active_tab = if key == "up" {
+                    st.active_tab.prev()
+                } else {
+                    st.active_tab.next()
+                };
+                st.page_scroll.set_offset(Default::default());
+                window.focus(&self.focus, cx);
+                cx.notify();
             }
             _ => {}
         }
@@ -346,8 +377,11 @@ impl EddaApp {
     ) {
         self.config.font.line_height =
             ((self.config.font.line_height + delta) * 100.0).round() / 100.0;
-        self.config.font.line_height =
-            self.config.font.line_height.clamp(MIN_LINE_HEIGHT, MAX_LINE_HEIGHT);
+        self.config.font.line_height = self
+            .config
+            .font
+            .line_height
+            .clamp(MIN_LINE_HEIGHT, MAX_LINE_HEIGHT);
         self.bump_layout_version();
         self.sync_pane_sizes(window);
         self.save_config_debounced(cx);
@@ -378,12 +412,7 @@ impl EddaApp {
         cx.notify();
     }
 
-    pub fn apply_settings_blur(
-        &mut self,
-        enabled: bool,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn apply_settings_blur(&mut self, enabled: bool, window: &Window, cx: &mut Context<Self>) {
         self.config.window.blur = enabled;
         window.set_background_appearance(self.window_background_appearance());
         self.save_config_debounced(cx);

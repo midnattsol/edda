@@ -6,9 +6,10 @@ use gpui::{
 };
 
 use crate::app::EddaApp;
-use crate::i18n::Language;
+
 use crate::theme::Theme;
-use crate::ui::ds::{backdrop, radius, shadow, space, text};
+use crate::ui::ds;
+use crate::ui::ds::{backdrop, radius, space, text};
 
 use super::SettingsDropdown;
 
@@ -19,7 +20,7 @@ pub(super) fn row_shell(
     is_last: bool,
     t: Theme,
 ) -> Div {
-    let mut left = div().flex().flex_col().gap(px(2.0)).child(
+    let mut left = div().min_w_0().flex().flex_col().gap(space::xxs()).child(
         div()
             .text_size(text::lg())
             .font_weight(FontWeight::MEDIUM)
@@ -35,125 +36,24 @@ pub(super) fn row_shell(
         );
     }
     let mut row = div()
+        .flex_shrink_0()
         .min_h(px(52.0))
-        .py(px(10.0))
+        .py(space::md())
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(20.0))
+        .flex_wrap()
+        .gap_x(space::md())
+        .gap_y(space::xs())
         .child(left)
         .child(control);
     if !is_last {
-        row = row
-            .border_b_1()
-            .border_color(t.border_hsla().opacity(0.45));
+        row = row.border_b_1().border_color(t.border_hsla().opacity(0.45));
     }
     row
 }
 
-pub(super) fn seg_group(t: Theme) -> Div {
-    div()
-        .p(px(2.0))
-        .rounded(radius::md())
-        .bg(t.bar_hsla())
-        .border_1()
-        .border_color(t.border_hsla().opacity(0.75))
-        .flex()
-        .items_center()
-        .gap(px(2.0))
-}
-
-pub(super) fn seg_btn(
-    id: impl Into<gpui::ElementId>,
-    label: impl Into<SharedString>,
-    active: bool,
-    t: Theme,
-    on_click: impl Fn(&gpui::MouseDownEvent, &mut gpui::Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .h(px(24.0))
-        .px(px(10.0))
-        .rounded(radius::sm())
-        .bg(if active {
-            t.tab_active_hsla()
-        } else {
-            backdrop::transparent()
-        })
-        .border_1()
-        .border_color(if active {
-            t.border_hsla().opacity(0.9)
-        } else {
-            backdrop::transparent()
-        })
-        .cursor_pointer()
-        .flex()
-        .items_center()
-        .text_size(text::xs())
-        .font_weight(if active {
-            FontWeight::SEMIBOLD
-        } else {
-            FontWeight::MEDIUM
-        })
-        .text_color(if active {
-            t.fg_hsla()
-        } else {
-            t.fg_hsla().opacity(0.70)
-        })
-        .hover(move |s| {
-            if active {
-                s
-            } else {
-                s.text_color(t.fg_hsla())
-            }
-        })
-        .on_mouse_down(MouseButton::Left, on_click)
-        .child(label.into())
-}
-
-pub(super) fn toggle_btn(
-    id: &'static str,
-    enabled: bool,
-    _lang: Language,
-    t: Theme,
-    on_click: impl Fn(&gpui::MouseDownEvent, &mut gpui::Window, &mut gpui::App) + 'static,
-) -> AnyElement {
-    let accent = t.accent_hsla();
-    div()
-        .id(id)
-        .w(px(40.0))
-        .h(px(22.0))
-        .px(px(3.0))
-        .rounded(radius::pill())
-        .bg(if enabled {
-            accent.opacity(0.85)
-        } else {
-            t.bar_hsla()
-        })
-        .border_1()
-        .border_color(if enabled {
-            accent
-        } else {
-            t.border_hsla()
-        })
-        .cursor_pointer()
-        .flex()
-        .items_center()
-        .justify_end()
-        .when(!enabled, |d| d.justify_start())
-        .on_mouse_down(MouseButton::Left, on_click)
-        .child(
-            div()
-                .w(px(14.0))
-                .h(px(14.0))
-                .rounded(radius::pill())
-                .bg(if enabled { t.bar_hsla() } else { t.muted_hsla() }),
-        )
-        .into_any_element()
-}
-
-pub(super) const DROPDOWN_WIDTH: f32 = 200.0;
-
+pub(super) use crate::ui::ds::controls::{seg_btn, seg_group, toggle_btn};
 pub(super) fn plain_label(
     label: impl Into<SharedString>,
     weight: FontWeight,
@@ -169,140 +69,92 @@ pub(super) fn plain_label(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dropdown_control(
+    row: isize,
     trigger_id: &'static str,
     menu_id: &'static str,
-    is_open: bool,
+    state: &super::SettingsOverlayState,
     kind: SettingsDropdown,
     trigger_content: AnyElement,
     menu_items: Vec<AnyElement>,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> AnyElement {
-    let mut root = div().relative().child(
-        div()
-            .id(trigger_id)
-            .w(px(DROPDOWN_WIDTH))
-            .h(px(30.0))
-            .px(px(10.0))
-            .rounded(radius::md())
-            .bg(t.bar_hsla())
-            .border_1()
-            .border_color(if is_open {
-                t.accent_hsla().opacity(0.8)
-            } else {
-                t.border_hsla().opacity(0.85)
-            })
-            .hover(move |s| s.border_color(t.accent_hsla().opacity(0.6)))
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(space::sm())
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    if let Some(st) = this.settings_overlay.as_mut() {
-                        st.open_dropdown = if st.open_dropdown == Some(kind) {
-                            None
-                        } else {
-                            Some(kind)
-                        };
-                        cx.notify();
-                    }
-                }),
-            )
-            .child(div().w(px(14.0)).flex_shrink_0())
-            .child(
+    let open = state.open_dropdown == Some(kind);
+    let mut root = div()
+        .relative()
+        .flex_shrink_0()
+        .child(ds::controls::dropdown(
+            row,
+            trigger_id,
+            trigger_content,
+            open,
+            t,
+            cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.open_settings_dropdown(kind, cx);
+            }),
+        ));
+    if open {
+        let mut menu = ds::popover_shell(menu_id, t)
+            .w(px(224.))
+            .max_h(px(240.))
+            .overflow_y_scroll()
+            .track_scroll(&state.option_scroll)
+            .p(space::xs())
+            .gap(space::xxs());
+        for (idx, content) in menu_items.into_iter().enumerate() {
+            let highlighted = idx == state.highlighted;
+            menu = menu.child(
                 div()
-                    .flex_1()
+                    .id((menu_id, idx))
+                    .flex_shrink_0()
+                    .h(px(28.))
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .child(trigger_content),
-            )
-            .child(
-                div()
-                    .w(px(14.0))
-                    .flex_shrink_0()
-                    .flex()
-                    .justify_end()
-                    .text_size(text::xs())
-                    .text_color(t.muted_hsla())
-                    .child(if is_open { "▴" } else { "▾" }),
-            ),
-    );
-
-    if is_open {
-        let mut menu = div()
-            .id(menu_id)
-            .occlude()
-            .absolute()
-            .top(px(34.0))
-            .right_0()
-            .w(px(DROPDOWN_WIDTH))
-            .max_h(px(260.0))
-            .overflow_y_scroll()
-            .p(px(4.0))
-            .rounded(radius::md())
-            .bg(t.tab_active_hsla())
-            .border_1()
-            .border_color(t.border_hsla())
-            .shadow(shadow::popover())
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-        for item in menu_items {
-            menu = menu.child(item);
+                    .px(space::md())
+                    .rounded(radius::sm())
+                    .cursor_pointer()
+                    .bg(if highlighted {
+                        t.accent_hsla().opacity(0.2)
+                    } else {
+                        backdrop::transparent()
+                    })
+                    .hover(move |s| s.bg(t.tab_hover_hsla()))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.choose_settings_option(kind, idx, window, cx);
+                        }),
+                    )
+                    .child(content),
+            );
         }
-        root = root.child(deferred(menu).with_priority(1));
+        root = root.child(
+            deferred(
+                gpui::anchored()
+                    .offset(gpui::point(px(0.), px(34.)))
+                    .snap_to_window_with_margin(space::md())
+                    .child(menu),
+            )
+            .with_priority(1),
+        );
     }
-
     root.into_any_element()
 }
 
-pub(super) fn dropdown_option(
-    id: (&'static str, usize),
-    active: bool,
-    content: AnyElement,
-    t: Theme,
-    on_click: impl Fn(&gpui::MouseDownEvent, &mut gpui::Window, &mut gpui::App) + 'static,
-) -> AnyElement {
+pub(super) fn dropdown_option(active: bool, content: AnyElement, t: Theme) -> AnyElement {
     div()
-        .id(id)
-        .h(px(28.0))
-        .px(px(12.0))
-        .rounded(radius::sm())
-        .bg(if active {
-            t.accent_hsla().opacity(0.18)
-        } else {
-            backdrop::transparent()
-        })
-        .hover(move |s| s.bg(t.tab_hover_hsla()))
-        .cursor_pointer()
         .flex()
+        .w_full()
         .items_center()
         .justify_between()
-        .on_mouse_down(MouseButton::Left, on_click)
-        .child(content)
+        .child(div().min_w_0().overflow_hidden().child(content))
         .child(
             div()
-                .w(px(14.0))
-                .flex_shrink_0()
-                .flex()
-                .justify_end()
                 .text_size(text::xs())
                 .text_color(t.accent_hsla())
                 .child(if active { "✓" } else { "" }),
         )
         .into_any_element()
 }
-
-trait WhenExt: Sized {
-    fn when(self, cond: bool, f: impl FnOnce(Self) -> Self) -> Self {
-        if cond { f(self) } else { self }
-    }
-}
-impl<T> WhenExt for T {}
-

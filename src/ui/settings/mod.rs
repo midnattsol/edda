@@ -30,11 +30,8 @@ pub(crate) const CURSOR_BLINK_OPTIONS: [CursorBlinkConfig; 3] = [
 ];
 pub(crate) const SCROLLBACK_OPTIONS: [usize; 5] = [1_000, 5_000, 10_000, 25_000, 0];
 pub(crate) const NOTIFY_SECS_OPTIONS: [u64; 4] = [0, 10, 30, 60];
-pub(crate) const CONTROL_SCOPE_OPTIONS: [ControlScope; 3] = [
-    ControlScope::None,
-    ControlScope::Shared,
-    ControlScope::All,
-];
+pub(crate) const CONTROL_SCOPE_OPTIONS: [ControlScope; 3] =
+    [ControlScope::None, ControlScope::Shared, ControlScope::All];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsTab {
@@ -99,8 +96,11 @@ pub enum SettingsDropdown {
     AllowSend,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct SettingsOverlayState {
+    pub highlighted: usize,
+    pub option_scroll: gpui::ScrollHandle,
+    pub page_scroll: gpui::ScrollHandle,
     pub active_tab: SettingsTab,
     pub open_dropdown: Option<SettingsDropdown>,
 }
@@ -108,25 +108,27 @@ pub struct SettingsOverlayState {
 pub fn render_settings_overlay(
     app: &EddaApp,
     state: &SettingsOverlayState,
+    width: f32,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> impl IntoElement {
     let lang = app.language();
     let op = app.window_opacity();
+    let narrow = width < 720.;
     let (title, back_lbl, open_toml_lbl) = match lang {
         Language::En => ("SETTINGS", "← Back", "Open config.toml"),
         Language::Es => ("AJUSTES", "← Volver", "Abrir config.toml"),
     };
 
     // Left-anchored subtle sidebar with hairline right divider
-    let mut nav_list = div().flex().flex_col().gap(px(2.0));
+    let mut nav_list = div().flex().flex_col().gap(space::xxs());
     for tab in SettingsTab::ALL {
         let active = state.active_tab == tab;
         nav_list = nav_list.child(
             div()
                 .id(("settings-tab", tab as usize))
                 .h(px(32.0))
-                .px(px(10.0))
+                .px(space::md())
                 .rounded(radius::md())
                 .bg(if active {
                     t.fg_hsla().opacity(0.08)
@@ -156,9 +158,11 @@ pub fn render_settings_overlay(
                 })
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
+                    cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
+                        window.focus(&this.focus, cx);
                         if let Some(st) = this.settings_overlay.as_mut() {
+                            st.page_scroll.set_offset(Default::default());
                             st.active_tab = tab;
                             st.open_dropdown = None;
                             cx.notify();
@@ -170,14 +174,14 @@ pub fn render_settings_overlay(
     }
 
     let sidebar = div()
-        .w(px(220.0))
+        .w(px(if narrow { 136. } else { 220. }))
         .h_full()
         .flex_shrink_0()
         .bg(t.bar_hsla().opacity(op))
         .border_r_1()
         .border_color(t.border_hsla().opacity(0.5))
-        .px(px(14.0))
-        .py(px(16.0))
+        .px(if narrow { space::sm() } else { space::xl() })
+        .py(if narrow { space::md() } else { space::xl() })
         .flex()
         .flex_col()
         .justify_between()
@@ -185,13 +189,13 @@ pub fn render_settings_overlay(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(16.0))
+                .gap(if narrow { space::xs() } else { space::xl() })
                 .child(
                     div()
                         .id("settings-back")
                         .w_full()
                         .h(px(32.0))
-                        .px(px(10.0))
+                        .px(space::md())
                         .rounded(radius::md())
                         .bg(t.fg_hsla().opacity(0.06))
                         .border_1()
@@ -219,14 +223,14 @@ pub fn render_settings_overlay(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(6.0))
-                        .pt(px(4.0))
+                        .gap(space::sm())
+                        .pt(space::xs())
                         .child(
                             div()
-                                .px(px(10.0))
-                                .text_size(px(10.5))
+                                .px(space::md())
+                                .text_size(text::xs())
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.fg_hsla().opacity(0.45))
+                                .text_color(t.muted_hsla())
                                 .child(title),
                         )
                         .child(nav_list),
@@ -243,10 +247,12 @@ pub fn render_settings_overlay(
                 .child(
                     div()
                         .id("settings-open-toml")
+                        .tab_index(isize::MAX)
+                        .focus(move |s| s.border_color(t.accent_hsla()))
                         .tooltip(tooltip(config_path_tip, t))
                         .w_full()
                         .h(px(32.0))
-                        .px(px(10.0))
+                        .px(space::md())
                         .rounded(radius::md())
                         .bg(t.fg_hsla().opacity(0.06))
                         .border_1()
@@ -259,14 +265,8 @@ pub fn render_settings_overlay(
                         .text_size(text::base())
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(t.fg_hsla().opacity(0.85))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.open_config_file_in_editor(cx);
-                            }),
-                        )
-                        .child(open_toml_lbl),
+                        .on_click(cx.listener(|this, _, _, cx| this.open_config_file_in_editor(cx)))
+                        .child(if narrow { "config.toml" } else { open_toml_lbl }),
                 )
         });
 
@@ -280,17 +280,28 @@ pub fn render_settings_overlay(
     let content_header = div()
         .w_full()
         .max_w(px(680.0))
-        .pb(px(14.0))
+        .pb(space::lg())
         .border_b_1()
         .border_color(t.border_hsla().opacity(0.45))
         .flex()
         .items_center()
         .child(
             div()
-                .text_size(px(17.0))
+                .text_size(text::heading())
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(t.fg_hsla())
                 .child(state.active_tab.label(lang)),
+        )
+        .child(div().flex_1())
+        .child(
+            div()
+                .text_size(text::xs())
+                .text_color(t.muted_hsla())
+                .child(if lang == Language::En {
+                    "Saved automatically"
+                } else {
+                    "Guardado automático"
+                }),
         );
 
     let content_pane = div()
@@ -299,15 +310,23 @@ pub fn render_settings_overlay(
         .h_full()
         .min_w(px(0.0))
         .bg(t.bg_hsla().opacity(op))
-        .overflow_y_scroll()
-        .px(px(40.0))
-        .py(px(28.0))
+        .px(if narrow { space::lg() } else { px(40.) })
+        .py(if narrow { space::lg() } else { px(28.) })
         .flex()
         .flex_col()
         .items_center()
-        .gap(px(8.0))
-        .child(content_header)
-        .child(div().w_full().max_w(px(680.0)).pt(px(4.0)).child(section_body));
+        .gap(space::md())
+        .child(content_header.flex_shrink_0())
+        .child(
+            section_body
+                .id(("settings-body", state.active_tab as usize))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .max_w(px(680.0))
+                .overflow_y_scroll()
+                .track_scroll(&state.page_scroll),
+        );
 
     div()
         .id("edda-settings-fullscreen")

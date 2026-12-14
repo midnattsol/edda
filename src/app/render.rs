@@ -3,10 +3,11 @@
 use gpui::{
     Context, DispatchPhase, ExternalPaths, FontWeight, InteractiveElement, IntoElement,
     ModifiersChangedEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Render,
-    SharedString, Styled, Window, canvas, div, px,
+    SharedString, Styled, Window, canvas, div,
 };
 
 use crate::pane::{PaneNode, SplitAxis};
+use crate::ui::ds;
 use crate::ui::mission_control::render_mission_control;
 use crate::ui::modals::{render_close_confirm, render_diff_modal, render_proposal_bar};
 use crate::ui::settings::render_settings_overlay;
@@ -37,6 +38,7 @@ impl Render for EddaApp {
         self.sync_pane_sizes(window);
         let t = self.theme();
         let op = self.window_opacity();
+        let viewport = window.viewport_size();
 
         let body = if self.settings_overlay.is_some() || self.mission_control.is_some() {
             div().flex_1().into_any_element()
@@ -215,6 +217,7 @@ impl Render for EddaApp {
             );
 
         let lang = self.language();
+        let height = f32::from(viewport.height);
         if let Some(search) = &self.search {
             root = root.child(crate::ui::search_bar::render(search, lang, t, cx));
         }
@@ -238,18 +241,21 @@ impl Render for EddaApp {
         }
 
         if let Some(palette) = &self.palette {
-            root = root.child(crate::ui::palette::render(self, palette, t, cx));
+            root = root.child(crate::ui::palette::render(self, palette, height, t, cx));
         }
 
         if let Some(history) = &self.history {
-            root = root.child(crate::ui::history::render(self, history, t, cx));
+            root = root.child(crate::ui::history::render(self, history, height, t, cx));
         }
 
         if let Some(menu) = &self.context_menu {
             root = root.child(crate::ui::context_menu::render(self, menu, t, window, cx));
         }
 
-        if let Some(diff) = &self.diff_modal {
+        if let Some(diff) = &mut self.diff_modal {
+            diff.visible_rows =
+                ds::surface::visible_rows(height, 145., 23., super::DIFF_MODAL_VISIBLE_ROWS);
+            diff.scroll_offset = diff.scroll_offset.min(diff.max_scroll());
             root = root.child(render_diff_modal(diff, self.font_family.clone(), lang, t, cx));
         }
 
@@ -265,27 +271,33 @@ impl Render for EddaApp {
         }
 
         if let Some(settings) = &self.settings_overlay {
-            root = root.child(render_settings_overlay(self, settings, t, cx));
+            root = root.child(render_settings_overlay(
+                self,
+                settings,
+                viewport.width.into(),
+                t,
+                cx,
+            ));
         }
 
         if let Some(ssh) = &self.ssh_overlay {
-            root = root.child(render_ssh_overlay(ssh, lang, t, cx));
+            root = root.child(render_ssh_overlay(ssh, lang, height, t, cx));
         }
 
         if let Some((msg, _)) = &self.toast {
             root = root.child(
                 div()
                     .absolute()
-                    .bottom(px(14.0))
-                    .right(px(16.0))
-                    .px(px(12.0))
-                    .py(px(7.0))
-                    .rounded(px(8.0))
+                    .bottom(ds::space::lg())
+                    .right(ds::space::xl())
+                    .px(ds::space::lg())
+                    .py(ds::space::sm())
+                    .rounded(ds::radius::md())
                     .bg(t.tab_active_hsla())
                     .border_1()
                     .border_color(t.accent_hsla().opacity(0.75))
-                    .shadow(crate::ui::ds::shadow::popover())
-                    .text_size(crate::ui::ds::text::base())
+                    .shadow(ds::shadow::toast())
+                    .text_size(ds::text::base())
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(t.fg_hsla())
                     .child(SharedString::from(msg.clone())),

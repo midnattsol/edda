@@ -5,6 +5,7 @@ use gpui::{Context, Div, FontWeight, IntoElement, ParentElement, SharedString, S
 use crate::app::EddaApp;
 use crate::i18n::Language;
 use crate::theme::{THEMES, Theme};
+use crate::ui::ds;
 use crate::ui::ds::{status_dot, text};
 
 use super::controls::{
@@ -12,17 +13,22 @@ use super::controls::{
 };
 use super::{SettingsDropdown, SettingsOverlayState};
 
-fn theme_swatch_label(th: Theme, dot_size: f32, weight: FontWeight, fg: gpui::Hsla) -> gpui::AnyElement {
+fn theme_swatch_label(
+    th: Theme,
+    dot_size: f32,
+    weight: FontWeight,
+    fg: gpui::Hsla,
+) -> gpui::AnyElement {
     div()
         .flex()
         .items_center()
-        .gap(px(5.0))
+        .gap(ds::space::xs())
         .child(status_dot(th.bg_hsla(), dot_size))
         .child(status_dot(th.accent_hsla(), dot_size))
         .child(status_dot(th.fg_hsla(), dot_size))
         .child(
             div()
-                .pl(px(4.0))
+                .pl(ds::space::xs())
                 .text_size(text::base())
                 .font_weight(weight)
                 .text_color(fg)
@@ -45,33 +51,24 @@ pub(super) fn render_appearance(
     let theme_items = if theme_open {
         THEMES
             .iter()
-            .enumerate()
-            .map(|(idx, th)| {
+            .map(|th| {
                 let active = current_theme.id == th.id;
-                let weight = if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL };
-                dropdown_option(
-                    ("settings-theme-opt", idx),
-                    active,
-                    theme_swatch_label(*th, 7.5, weight, t.fg_hsla()),
-                    t,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.apply_settings_theme(idx, cx);
-                        if let Some(st) = this.settings_overlay.as_mut() {
-                            st.open_dropdown = None;
-                        }
-                        cx.notify();
-                    }),
-                )
+                let weight = if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                };
+                dropdown_option(active, theme_swatch_label(*th, 7.5, weight, t.fg_hsla()), t)
             })
             .collect()
     } else {
         Vec::new()
     };
     let theme_control = dropdown_control(
+        0,
         "settings-theme-dropdown",
         "settings-theme-menu",
-        theme_open,
+        state,
         SettingsDropdown::Theme,
         theme_swatch_label(current_theme, 8.0, FontWeight::MEDIUM, t.fg_hsla()),
         theme_items,
@@ -89,30 +86,22 @@ pub(super) fn render_appearance(
             .into_iter()
             .map(|opt| {
                 let active = lang == opt;
-                let weight = if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL };
-                dropdown_option(
-                    ("settings-lang-opt", opt as usize),
-                    active,
-                    plain_label(lang_label(opt), weight, t.fg_hsla()),
-                    t,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.apply_settings_language(opt, cx);
-                        if let Some(st) = this.settings_overlay.as_mut() {
-                            st.open_dropdown = None;
-                        }
-                        cx.notify();
-                    }),
-                )
+                let weight = if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                };
+                dropdown_option(active, plain_label(lang_label(opt), weight, t.fg_hsla()), t)
             })
             .collect()
     } else {
         Vec::new()
     };
     let lang_control = dropdown_control(
+        1,
         "settings-lang-dropdown",
         "settings-lang-menu",
-        lang_open,
+        state,
         SettingsDropdown::Language,
         plain_label(lang_label(lang), FontWeight::MEDIUM, t.fg_hsla()),
         lang_items,
@@ -125,34 +114,25 @@ pub(super) fn render_appearance(
     let font_items = if font_open {
         app.available_fonts
             .iter()
-            .enumerate()
-            .map(|(idx, fam)| {
+            .map(|fam| {
                 let active = fam == cur_font;
-                let weight = if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL };
+                let weight = if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                };
                 let fam_owned = fam.clone();
-                dropdown_option(
-                    ("settings-font-fam-opt", idx),
-                    active,
-                    plain_label(fam_owned.clone(), weight, t.fg_hsla()),
-                    t,
-                    cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.apply_settings_font_family(fam_owned.clone(), window, cx);
-                        if let Some(st) = this.settings_overlay.as_mut() {
-                            st.open_dropdown = None;
-                        }
-                        cx.notify();
-                    }),
-                )
+                dropdown_option(active, plain_label(fam_owned, weight, t.fg_hsla()), t)
             })
             .collect()
     } else {
         Vec::new()
     };
     let font_family_control = dropdown_control(
+        2,
         "settings-font-fam-dropdown",
         "settings-font-fam-menu",
-        font_open,
+        state,
         SettingsDropdown::FontFamily,
         plain_label(cur_font.to_owned(), FontWeight::MEDIUM, t.fg_hsla()),
         font_items,
@@ -161,9 +141,9 @@ pub(super) fn render_appearance(
     );
 
     let ligatures_toggle = toggle_btn(
+        3,
         "settings-ligatures",
         app.config.font.ligatures,
-        lang,
         t,
         cx.listener(|this, _, _, cx| {
             cx.stop_propagation();
@@ -174,6 +154,7 @@ pub(super) fn render_appearance(
 
     let font_stepper = seg_group(t)
         .child(seg_btn(
+            4,
             "settings-font-dec",
             "−",
             false,
@@ -193,6 +174,7 @@ pub(super) fn render_appearance(
                 .child(SharedString::from(format!("{:.1} pt", app.font_size))),
         )
         .child(seg_btn(
+            4,
             "settings-font-inc",
             "+",
             false,
@@ -206,6 +188,7 @@ pub(super) fn render_appearance(
 
     let lh_stepper = seg_group(t)
         .child(seg_btn(
+            5,
             "settings-lh-dec",
             "−",
             false,
@@ -228,6 +211,7 @@ pub(super) fn render_appearance(
                 ))),
         )
         .child(seg_btn(
+            5,
             "settings-lh-inc",
             "+",
             false,
@@ -246,32 +230,23 @@ pub(super) fn render_appearance(
         super::OPACITY_STOPS
             .into_iter()
             .map(|pct| {
-                let val = pct as f32 / 100.0;
                 let active = cur_op == pct;
-                let weight = if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL };
-                dropdown_option(
-                    ("settings-op-opt", pct as usize),
-                    active,
-                    plain_label(op_label(pct), weight, t.fg_hsla()),
-                    t,
-                    cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.apply_settings_opacity(val, window, cx);
-                        if let Some(st) = this.settings_overlay.as_mut() {
-                            st.open_dropdown = None;
-                        }
-                        cx.notify();
-                    }),
-                )
+                let weight = if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                };
+                dropdown_option(active, plain_label(op_label(pct), weight, t.fg_hsla()), t)
             })
             .collect()
     } else {
         Vec::new()
     };
     let op_control = dropdown_control(
+        6,
         "settings-op-dropdown",
         "settings-op-menu",
-        op_open,
+        state,
         SettingsDropdown::Opacity,
         plain_label(op_label(cur_op), FontWeight::MEDIUM, t.fg_hsla()),
         op_items,
@@ -280,9 +255,9 @@ pub(super) fn render_appearance(
     );
 
     let blur_toggle = toggle_btn(
+        7,
         "settings-blur",
         app.config.window.blur,
-        lang,
         t,
         cx.listener(|this, _, window, cx| {
             cx.stop_propagation();
@@ -294,15 +269,73 @@ pub(super) fn render_appearance(
     div()
         .flex()
         .flex_col()
-        .child(row_shell(if is_en { "Theme" } else { "Tema" }, None, theme_control, false, t))
-        .child(row_shell(if is_en { "Language" } else { "Idioma" }, None, lang_control, false, t))
-        .child(row_shell(if is_en { "Font family" } else { "Fuente" }, None, font_family_control, false, t))
-        .child(row_shell(if is_en { "Font ligatures" } else { "Ligaduras de fuente" }, None, ligatures_toggle, false, t))
-        .child(row_shell(if is_en { "Font size" } else { "Tamaño de fuente" }, None, font_stepper, false, t))
-        .child(row_shell(if is_en { "Line height" } else { "Interlineado" }, None, lh_stepper, false, t))
-        .child(row_shell(if is_en { "Window opacity" } else { "Opacidad de ventana" }, None, op_control, false, t))
         .child(row_shell(
-            if is_en { "Background blur" } else { "Desenfoque de fondo" },
+            if is_en { "Theme" } else { "Tema" },
+            None,
+            theme_control,
+            false,
+            t,
+        ))
+        .child(row_shell(
+            if is_en { "Language" } else { "Idioma" },
+            None,
+            lang_control,
+            false,
+            t,
+        ))
+        .child(row_shell(
+            if is_en { "Font family" } else { "Fuente" },
+            None,
+            font_family_control,
+            false,
+            t,
+        ))
+        .child(row_shell(
+            if is_en {
+                "Font ligatures"
+            } else {
+                "Ligaduras de fuente"
+            },
+            None,
+            ligatures_toggle,
+            false,
+            t,
+        ))
+        .child(row_shell(
+            if is_en {
+                "Font size"
+            } else {
+                "Tamaño de fuente"
+            },
+            None,
+            font_stepper,
+            false,
+            t,
+        ))
+        .child(row_shell(
+            if is_en { "Line height" } else { "Interlineado" },
+            None,
+            lh_stepper,
+            false,
+            t,
+        ))
+        .child(row_shell(
+            if is_en {
+                "Window opacity"
+            } else {
+                "Opacidad de ventana"
+            },
+            None,
+            op_control,
+            false,
+            t,
+        ))
+        .child(row_shell(
+            if is_en {
+                "Background blur"
+            } else {
+                "Desenfoque de fondo"
+            },
             Some(if is_en {
                 "Mica / Vibrancy when opacity < 100%"
             } else {

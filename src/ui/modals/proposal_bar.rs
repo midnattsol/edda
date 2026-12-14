@@ -34,8 +34,8 @@ pub fn render_proposal_bar(
         .bottom(px(14.0))
         .left(space::xl())
         .right(space::xl())
-        .px(px(14.0))
-        .py(px(10.0))
+        .px(space::lg())
+        .py(space::md())
         .rounded(radius::lg())
         .bg(t.bar_hsla())
         .border_1()
@@ -83,27 +83,37 @@ pub fn render_proposal_bar(
                 .items_center()
                 .gap(space::md())
                 .child(
-                    action_button("edda-proposal-approve", s.proposal_run_btn, ButtonTone::Success, t)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.approve_pane_proposal(pane_id, cx);
-                                window.focus(&this.focus, cx);
-                            }),
-                        ),
+                    action_button(
+                        "edda-proposal-approve",
+                        s.proposal_run_btn,
+                        ButtonTone::Success,
+                        t,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.approve_pane_proposal(pane_id, cx);
+                            window.focus(&this.focus, cx);
+                        }),
+                    ),
                 )
                 .child(
-                    action_button("edda-proposal-reject", s.proposal_discard_btn, ButtonTone::Danger, t)
-                        .px(px(10.0))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.reject_pane_proposal(pane_id, cx);
-                                window.focus(&this.focus, cx);
-                            }),
-                        ),
+                    action_button(
+                        "edda-proposal-reject",
+                        s.proposal_discard_btn,
+                        ButtonTone::Danger,
+                        t,
+                    )
+                    .px(space::md())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.reject_pane_proposal(pane_id, cx);
+                            window.focus(&this.focus, cx);
+                        }),
+                    ),
                 ),
         )
 }
