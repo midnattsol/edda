@@ -71,20 +71,26 @@ Open Mission Control with `Ctrl+Shift+M` (`Cmd+Shift+M` on macOS) to monitor and
 
 ### Mission Control Controls
 
+On smaller windows, open **More** to reach the secondary controls. The grid adjusts to the available space.
+
+Before sending with `Ctrl+B`, check the recipient count and hover over it for a list of panes. Scrolling leaves the recipients unchanged. If the matching panes change while you type, the first `Enter` displays a warning. Review the new recipients before pressing `Enter` again. Press `Esc` to cancel.
+
+In **Detached**, bulk actions apply only to the current search results. Termination requires confirmation. A session that has since been reattached is skipped.
+
 | Shortcut / Control | Action |
 |---|---|
 | `Arrows` / `Tab` / `Shift+Tab` | Navigate cards |
 | `Enter` / Double-click | Open selected pane full-screen (or **Reattach** selected session in `Detached` view) |
-| `Backspace` / `Delete` | Kill selected detached session in `Detached` (`Alt+7`) view |
+| `Backspace` / `Delete` | Ask to terminate the selected session in `Detached` (`Alt+7`) view |
 | `1`–`9` | Jump directly to card 1–9 |
 | `Click` / `i` | Enter **Live Interactive** mode inside the card (`Esc` exits, `Shift+Esc` sends literal `Esc`) |
 | `Ctrl+R` | Quick inline reply to the selected pane |
-| `Ctrl+B` | **Broadcast** one command to all currently visible cards |
+| `Ctrl+B` | **Broadcast** one command to all filtered panes, including those off screen |
 | `/` or `Ctrl+F` | Focus text search filter |
 | `Alt+0`–`Alt+7` | Quick status filter (`0` All, `1` Working, `2` Needs Input, `3` Failed, `4` Done, `5` MCP Shared, `6` Proposals, `7` Detached daemon sessions) |
 | `Space` / `F` | Pin/unpin card / toggle Focus Mode (pinned cards only) |
 | `Ctrl+S` | Toggle sort order (Tab Order vs. Urgency) |
-| `Ctrl+G` | Toggle grid density (`3×2` Normal vs. `4×3` Compact) |
+| `Ctrl+G` | Toggle grid density (up to `3×2` Normal or `4×3` Compact) |
 | `Ctrl+M` | Cycle MCP grant on card (`None` → `ReadOnly` → `ReadWrite` → `None`) |
 | `Ctrl+Y` / `Ctrl+X` | Approve pending proposal (or send `y ↵`) / Discard proposal |
 | `Ctrl+K` / `^C` | Send `Ctrl+C` (`\x03`) to selected pane (or all active panes from toolbar) |

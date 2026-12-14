@@ -4,6 +4,10 @@
 
 Press `Ctrl+,` (`Cmd+,` on macOS) or choose **Settings** from the Command Palette (`Ctrl+Shift+P`) to configure Edda interactively. Every change applies live and is saved atomically to `config.toml`.
 
+Use `↑` and `↓` to switch sections, `Tab` and `Shift+Tab` to move between controls, and `Page Up` or `Page Down` to scroll. Press `Enter` or `Space` to activate a control. In a dropdown, browse with the arrow keys, `Home`, or `End`. Confirm with `Enter` or cancel with `Esc`. A second `Esc` closes Settings.
+
+In a context menu, use the arrows or `Tab` to focus an action, `Enter` to activate it, and `Esc` to dismiss the menu.
+
 - **Appearance**: Theme (`Catppuccin Mocha`, `Graphite`, `Kanagawa Wave`, `Tokyo Night`, `Nord`, `Rosé Pine`, `Vesper`), UI language (`es` / `en`), font family, font ligatures, font size, line height, window opacity (`70%`–`100%`), and background blur.
 - **Terminal**: Default shell (including auto-detected WSL distros on Windows), cursor blink (`Auto` / `On` / `Off`), scrollback lines (`1000`–`25000` or `Unlimited`), automatic shell integration, session restore on launch, persistent PTY sessions (daemon), close confirmation, close pane on shell exit, and long-command notifications.
 - **AI & Agents**: Local `tieline/1` IPC / MCP server toggle, spawn permission, and read/write access scopes (`Off` / `Shared` / `All`).
@@ -163,5 +167,5 @@ run = false
 
 ## Persistent Session Daemon & External Plugins
 
-- **Session Daemon (Linux/macOS):** With `persist_sessions = true` (default) and `restore_session = false` (default), closing Edda detaches running shells/agents into `edda daemon` while reopening starts with a clean tab. Live detached sessions appear as a subtle titlebar pill (`⟲ N detached`) and in Mission Control (`Alt+7`) to **Reattach** or **Kill** individually or in bulk. You can also manage them from the CLI via `edda daemon ls` and `edda daemon stop`.
+- **Session Daemon (Linux/macOS):** With `persist_sessions = true` (default) and `restore_session = false` (default), closing Edda detaches running shells/agents into `edda daemon` while reopening starts with a clean tab. Live detached sessions appear as a subtle titlebar pill (`⟲ N detached`) and in Mission Control (`Alt+7`) to **Reattach** or **Terminate** individually or in bulk. Use `edda daemon ls` to inspect sessions. Terminating detached sessions from the UI requires a daemon that supports checking the session identity and attachment status. When upgrading an older daemon, save your work before restarting it. **`edda daemon stop` ends all hosted sessions.**
 - **External Plugins:** Place any executable (or symlink) in `~/.config/edda/plugins/` (e.g. `edda-arcade`, `edda-tetris`). Edda automatically exposes it as `edda <name>` from CLI and as **`Plugin: <name>`** in the Command Palette (`Ctrl+Shift+P`). See [plugins/edda-arcade/README.md](../plugins/edda-arcade/README.md).
