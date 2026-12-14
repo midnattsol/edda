@@ -259,16 +259,7 @@ impl Render for EddaApp {
             root = root.child(render_diff_modal(diff, self.font_family.clone(), lang, t, cx));
         }
 
-        if let Some(mc) = &self.mission_control {
-            root = root.child(render_mission_control(
-                self,
-                mc,
-                self.font_family.clone(),
-                t,
-                window,
-                cx,
-            ));
-        }
+        root = root.children(render_mission_control(self, t, window, cx));
 
         if let Some(settings) = &self.settings_overlay {
             root = root.child(render_settings_overlay(

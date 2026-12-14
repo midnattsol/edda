@@ -9,6 +9,7 @@ use crate::app::EddaApp;
 use crate::i18n::{Language, strings};
 use crate::pty::ProgressStatus;
 use crate::theme::Theme;
+use crate::ui::ds;
 use crate::ui::ds::{backdrop, tooltip};
 
 use super::state::{MissionCard, next_grant_scope};
@@ -51,7 +52,7 @@ pub(super) fn render_card_header(
         .min_w(px(0.0))
         .flex()
         .items_center()
-        .gap(px(6.0))
+        .gap(ds::space::sm())
         .overflow_hidden();
 
     title_row = title_row.child(
@@ -59,7 +60,7 @@ pub(super) fn render_card_header(
             .flex_shrink_0()
             .w(px(19.0))
             .h(px(19.0))
-            .rounded(px(5.0))
+            .rounded(ds::radius::md())
             .bg(if is_live {
                 green.opacity(0.24)
             } else if is_selected {
@@ -78,7 +79,7 @@ pub(super) fn render_card_header(
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(10.0))
+            .text_size(ds::text::xxs())
             .font_weight(FontWeight::BOLD)
             .text_color(if is_live {
                 green
@@ -94,12 +95,12 @@ pub(super) fn render_card_header(
             div()
                 .id(("mc-card-group", pane_id.0))
                 .flex_shrink_0()
-                .px(px(5.5))
-                .py(px(1.5))
-                .rounded(px(4.0))
+                .px(ds::space::sm())
+                .py(ds::space::xxs())
+                .rounded(ds::radius::sm())
                 .bg(gcol.opacity(0.18))
                 .cursor_pointer()
-                .text_size(px(9.5))
+                .text_size(ds::text::xxs())
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(gcol)
                 .on_mouse_down(
@@ -116,14 +117,14 @@ pub(super) fn render_card_header(
             div()
                 .id(("mc-card-add-group", pane_id.0))
                 .flex_shrink_0()
-                .px(px(4.5))
-                .py(px(1.0))
-                .rounded(px(4.0))
+                .px(ds::space::xs())
+                .py(ds::space::hairline())
+                .rounded(ds::radius::sm())
                 .bg(t.fg_hsla().opacity(0.05))
                 .hover(move |s| s.bg(t.fg_hsla().opacity(0.11)))
                 .cursor_pointer()
-                .text_size(px(9.5))
-                .text_color(t.muted_hsla().opacity(0.7))
+                .text_size(ds::text::xxs())
+                .text_color(t.muted_hsla())
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
@@ -138,11 +139,11 @@ pub(super) fn render_card_header(
         title_row = title_row.child(
             div()
                 .flex_shrink_0()
-                .px(px(5.0))
-                .py(px(1.5))
-                .rounded(px(4.0))
+                .px(ds::space::xs())
+                .py(ds::space::xxs())
+                .rounded(ds::radius::sm())
                 .bg(green.opacity(0.18))
-                .text_size(px(9.5))
+                .text_size(ds::text::xxs())
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(green)
                 .child("tmux"),
@@ -151,7 +152,11 @@ pub(super) fn render_card_header(
     title_row = title_row.child(
         div()
             .flex_shrink_0()
-            .text_size(px(if compact { 11.5 } else { 12.5 }))
+            .text_size(if compact {
+                ds::text::sm()
+            } else {
+                ds::text::md()
+            })
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(t.fg_hsla())
             .whitespace_nowrap()
@@ -168,11 +173,11 @@ pub(super) fn render_card_header(
         title_row = title_row.child(
             div()
                 .flex_shrink_0()
-                .px(px(5.5))
-                .py(px(1.5))
-                .rounded(px(4.0))
+                .px(ds::space::sm())
+                .py(ds::space::xxs())
+                .rounded(ds::radius::sm())
                 .bg(bg)
-                .text_size(px(9.5))
+                .text_size(ds::text::xxs())
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(fg)
                 .child(SharedString::from(proc_name.clone())),
@@ -182,21 +187,27 @@ pub(super) fn render_card_header(
         title_row = title_row.child(
             div()
                 .flex_shrink_0()
-                .px(px(5.0))
-                .py(px(1.5))
-                .rounded(px(4.0))
+                .px(ds::space::xs())
+                .py(ds::space::xxs())
+                .rounded(ds::radius::sm())
                 .bg(t.fg_hsla().opacity(0.06))
-                .text_size(px(9.5))
+                .text_size(ds::text::xxs())
                 .text_color(t.fg_hsla().opacity(0.62))
-                .child(SharedString::from(crate::platform::format_memory_bytes(card.memory_bytes))),
+                .child(SharedString::from(crate::platform::format_memory_bytes(
+                    card.memory_bytes,
+                ))),
         );
     }
     if let Some(cwd) = card.cwd.as_deref().filter(|c| !c.is_empty() && *c != "-") {
         title_row = title_row.child(
             div()
                 .min_w(px(0.0))
-                .text_size(px(if compact { 10.0 } else { 11.0 }))
-                .text_color(t.muted_hsla().opacity(0.85))
+                .text_size(if compact {
+                    ds::text::xxs()
+                } else {
+                    ds::text::xs()
+                })
+                .text_color(t.muted_hsla())
                 .whitespace_nowrap()
                 .overflow_hidden()
                 .child(SharedString::from(format!("· {cwd}"))),
@@ -237,9 +248,9 @@ pub(super) fn render_card_header(
         ),
         Language::Es => (
             if is_pinned {
-                "Quitar de Focus Mode (Space)"
+                "Dejar de fijar (Espacio)"
             } else {
-                "Fijar en Focus Mode (Space)"
+                "Fijar panel (Espacio)"
             },
             "Abrir panel a pantalla completa (Enter)",
             "Modo interactivo: escribe directo en el panel (Esc salir)",
@@ -254,7 +265,7 @@ pub(super) fn render_card_header(
         .tooltip(tooltip(pin_tip, t))
         .w(px(20.0))
         .h(px(20.0))
-        .rounded(px(5.0))
+        .rounded(ds::radius::md())
         .bg(if is_pinned {
             accent.opacity(0.20)
         } else {
@@ -278,7 +289,7 @@ pub(super) fn render_card_header(
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(11.0))
+        .text_size(ds::text::xs())
         .text_color(if is_pinned {
             accent
         } else {
@@ -302,13 +313,13 @@ pub(super) fn render_card_header(
         .tooltip(tooltip(expand_tip, t))
         .w(px(20.0))
         .h(px(20.0))
-        .rounded(px(5.0))
+        .rounded(ds::radius::md())
         .hover(move |s| s.bg(t.fg_hsla().opacity(0.10)).text_color(t.fg_hsla()))
         .cursor_pointer()
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(11.5))
+        .text_size(ds::text::sm())
         .text_color(t.fg_hsla().opacity(0.60))
         .on_mouse_down(
             MouseButton::Left,
@@ -321,29 +332,41 @@ pub(super) fn render_card_header(
         )
         .child("⤢");
 
-    let mut right_header = div().flex_shrink_0().flex().items_center().gap(px(4.5));
+    let mut right_header = div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(ds::space::xs());
     if is_live {
         right_header = right_header.child(
             div()
                 .id(("mc-live-pill", pane_id.0))
                 .tooltip(tooltip(live_tip, t))
-                .child(status_badge("LIVE".to_owned(), green)),
+                .child(status_badge(
+                    if lang == Language::En {
+                        "LIVE"
+                    } else {
+                        "EN VIVO"
+                    }
+                    .to_owned(),
+                    green,
+                )),
         );
     } else if card.is_active && !compact {
         right_header = right_header.child(
             div()
                 .id(("mc-current-pill", pane_id.0))
                 .tooltip(tooltip(current_tip, t))
-                .px(px(6.5))
-                .py(px(1.5))
-                .rounded(px(999.0))
+                .px(ds::space::sm())
+                .py(ds::space::xxs())
+                .rounded(ds::radius::pill())
                 .bg(t.fg_hsla().opacity(0.07))
                 .border_1()
                 .border_color(t.fg_hsla().opacity(0.14))
                 .flex()
                 .items_center()
-                .gap(px(4.5))
-                .text_size(px(9.5))
+                .gap(ds::space::xs())
+                .text_size(ds::text::xxs())
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(t.fg_hsla().opacity(0.82))
                 .child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(green))
@@ -361,13 +384,13 @@ pub(super) fn render_card_header(
         };
         right_header = right_header.child(
             div()
-                .px(px(5.5))
-                .py(px(1.5))
-                .rounded(px(5.0))
+                .px(ds::space::sm())
+                .py(ds::space::xxs())
+                .rounded(ds::radius::md())
                 .bg(pcol.opacity(0.16))
                 .border_1()
                 .border_color(pcol.opacity(0.45))
-                .text_size(px(9.5))
+                .text_size(ds::text::xxs())
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(pcol)
                 .child(SharedString::from(progress_badge_label(prog))),
@@ -378,15 +401,15 @@ pub(super) fn render_card_header(
             div()
                 .id(("mc-grant", pane_id.0))
                 .tooltip(tooltip(grant_tip, t))
-                .px(px(6.0))
-                .py(px(1.5))
-                .rounded(px(5.0))
+                .px(ds::space::sm())
+                .py(ds::space::xxs())
+                .rounded(ds::radius::md())
                 .bg(grant_color.opacity(0.18))
                 .border_1()
                 .border_color(grant_color.opacity(0.50))
                 .hover(move |s| s.bg(grant_color.opacity(0.28)))
                 .cursor_pointer()
-                .text_size(px(9.5))
+                .text_size(ds::text::xxs())
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(grant_color)
                 .on_mouse_down(
@@ -403,15 +426,15 @@ pub(super) fn render_card_header(
         right_header = right_header.child(
             div()
                 .id(("mc-diff-badge", pane_id.0))
-                .px(px(6.0))
-                .py(px(1.5))
-                .rounded(px(5.0))
+                .px(ds::space::sm())
+                .py(ds::space::xxs())
+                .rounded(ds::radius::md())
                 .bg(amber.opacity(0.16))
                 .border_1()
                 .border_color(amber.opacity(0.45))
                 .hover(move |s| s.bg(amber.opacity(0.26)))
                 .cursor_pointer()
-                .text_size(px(9.5))
+                .text_size(ds::text::xxs())
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(amber)
                 .on_mouse_down(
@@ -429,14 +452,22 @@ pub(super) fn render_card_header(
     div()
         .id(("mc-card-hdr", pane_id.0))
         .flex_shrink_0()
-        .px(px(if compact { 9.0 } else { 11.0 }))
-        .py(px(if compact { 6.0 } else { 8.0 }))
+        .px(if compact {
+            ds::space::md()
+        } else {
+            ds::space::lg()
+        })
+        .py(if compact {
+            ds::space::sm()
+        } else {
+            ds::space::md()
+        })
         .bg(header_tint)
         .cursor_pointer()
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(8.0))
+        .gap(ds::space::md())
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {

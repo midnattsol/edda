@@ -360,3 +360,49 @@ use super::state::*;
         assert_eq!(by_cwd[0].daemon_pane_id, 30);
         assert!(filter_detached_sessions(&sessions, "nonexistent").is_empty());
     }
+
+#[test]
+fn sending_is_stable_across_scroll_and_detects_replaced_panes() {
+    let mut mc = MissionControlState::default();
+    mc.set_viewport(1180., 760., 7);
+    let targets: Vec<_> = (1..=7).map(PaneId).collect();
+    mc.start_broadcast(targets.clone());
+    assert_eq!(mc.visible_range(7), 0..6);
+    mc.scroll_rows(1, 7);
+    assert_eq!(mc.visible_range(7), 3..7);
+    assert!(!mc.targets_changed(&targets));
+    let mut reordered = targets;
+    reordered.reverse();
+    assert!(!mc.targets_changed(&reordered));
+    reordered[0] = PaneId(99);
+    assert!(mc.targets_changed(&reordered));
+    assert!(mc.targets_changed(&[]));
+}
+
+#[test]
+fn keyboard_navigation_keeps_selected_card_in_responsive_grid() {
+    let mut mc = MissionControlState::default();
+    for density in [GridDensity::Normal, GridDensity::Compact] {
+        mc.density = density;
+        for (w, h) in [(480., 320.), (640., 420.), (800., 520.), (1180., 760.)] {
+            mc.set_viewport(w, h, 13);
+            mc.reset_view();
+            for _ in 1..13 {
+                mc.move_selection(1, 13);
+                assert!(mc.visible_range(13).contains(&mc.selected));
+            }
+        }
+    }
+}
+
+#[test]
+fn resize_preserves_selection_in_two_column_grid_and_detached_list() {
+    let mut mc = MissionControlState::default();
+    mc.set_viewport(480., 320., 4);
+    mc.move_selection(2, 4);
+    mc.set_viewport(1000., 320., 4);
+    assert_eq!(mc.visible_range(4), 2..4);
+    mc.status_filter = StatusFilter::Detached;
+    mc.set_viewport(480., 320., 0);
+    assert_eq!(mc.selected, 2);
+}

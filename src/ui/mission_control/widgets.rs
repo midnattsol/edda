@@ -6,21 +6,11 @@ use gpui::{
 };
 
 use crate::theme::Theme;
+use crate::ui::ds;
 use crate::ui::ds::backdrop;
 
 pub(super) fn kbd_chip(key: &'static str, mono_font: SharedString, t: Theme) -> impl IntoElement {
-    div()
-        .px(px(5.0))
-        .py(px(1.5))
-        .rounded(px(4.0))
-        .bg(t.tab_active_hsla().opacity(0.95))
-        .border_1()
-        .border_color(t.border_hsla().opacity(0.75))
-        .font_family(mono_font)
-        .text_size(px(10.0))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(t.fg_hsla().opacity(0.82))
-        .child(key)
+    ds::shortcut_badge(key, mono_font, true, t)
 }
 
 pub(super) fn shortcut_hint(
@@ -32,12 +22,12 @@ pub(super) fn shortcut_hint(
     div()
         .flex()
         .items_center()
-        .gap(px(5.0))
+        .gap(ds::space::xs())
         .child(kbd_chip(key, mono_font, t))
         .child(
             div()
-                .text_size(px(10.5))
-                .text_color(t.muted_hsla().opacity(0.9))
+                .text_size(ds::text::xs())
+                .text_color(t.muted_hsla())
                 .child(label),
         )
 }
@@ -53,8 +43,8 @@ pub(super) fn toolbar_toggle(
     div()
         .id(id)
         .h(px(22.0))
-        .px(px(8.0))
-        .rounded(px(5.0))
+        .px(ds::space::md())
+        .rounded(ds::radius::md())
         .bg(if active {
             accent.opacity(0.20)
         } else {
@@ -70,17 +60,13 @@ pub(super) fn toolbar_toggle(
         .cursor_pointer()
         .flex()
         .items_center()
-        .text_size(px(10.5))
+        .text_size(ds::text::xs())
         .font_weight(if active {
             FontWeight::SEMIBOLD
         } else {
             FontWeight::MEDIUM
         })
-        .text_color(if active {
-            accent
-        } else {
-            t.muted_hsla()
-        })
+        .text_color(if active { accent } else { t.muted_hsla() })
         .on_mouse_down(MouseButton::Left, on_click)
         .child(SharedString::from(label))
 }
@@ -95,9 +81,9 @@ pub(super) fn filter_pill(
 ) -> impl IntoElement {
     let mut pill = div()
         .id(id)
-        .px(px(8.5))
-        .py(px(3.0))
-        .rounded(px(999.0))
+        .px(ds::space::md())
+        .py(ds::space::xs())
+        .rounded(ds::radius::pill())
         .bg(if active {
             color.opacity(0.20)
         } else {
@@ -116,8 +102,8 @@ pub(super) fn filter_pill(
         .cursor_pointer()
         .flex()
         .items_center()
-        .gap(px(5.0))
-        .text_size(px(10.5))
+        .gap(ds::space::xs())
+        .text_size(ds::text::xs())
         .font_weight(if active {
             FontWeight::SEMIBOLD
         } else {
@@ -134,20 +120,5 @@ pub(super) fn filter_pill(
 }
 
 pub(super) fn status_badge(label: String, color: Hsla) -> impl IntoElement {
-    div()
-        .px(px(7.5))
-        .py(px(2.0))
-        .rounded(px(999.0))
-        .bg(color.opacity(0.15))
-        .border_1()
-        .border_color(color.opacity(0.45))
-        .flex()
-        .items_center()
-        .gap(px(5.0))
-        .text_size(px(10.0))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(color)
-        .child(div().w(px(5.5)).h(px(5.5)).rounded_full().bg(color))
-        .child(SharedString::from(label))
+    ds::tinted_badge(label, color).rounded(ds::radius::pill())
 }
-

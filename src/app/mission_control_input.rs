@@ -6,7 +6,7 @@ use crate::config::matches_shortcut;
 use crate::keys::{KittyKeyboardFlags, key_event_to_bytes_for_mode};
 use crate::pty::PtySession;
 use crate::ui::mission_control::{
-    StatusFilter, adaptive_grid_cols, collect_mission_cards_with_counts, next_grant_scope,
+    StatusFilter, collect_mission_cards_with_counts, next_grant_scope,
 };
 use crate::ui::text_input::TextInputOutcome;
 
@@ -24,6 +24,13 @@ impl EddaApp {
         }
 
         let key = event.keystroke.key.as_str();
+        if key == "escape"
+            && let Some(mc) = &mut self.mission_control
+            && std::mem::take(&mut mc.more_open)
+        {
+            cx.notify();
+            return true;
+        }
 
         // Live interactive PTY passthrough inside Mission Control.
         let live_pane = self
@@ -136,6 +143,24 @@ impl EddaApp {
             .as_ref()
             .is_some_and(|mc| mc.broadcast_mode);
         if in_broadcast {
+            if key == "enter" && event.is_held {
+                return true;
+            }
+            if key == "enter" {
+                let targets: Vec<_> = cards.iter().map(|card| card.pane_id).collect();
+                if let Some(mc) = self.mission_control.as_mut()
+                    && (targets.is_empty() || mc.targets_changed(&targets))
+                {
+                    mc.broadcast_targets = targets;
+                    let message = if self.language() == crate::i18n::Language::En {
+                        "Recipients changed. Review them before sending again."
+                    } else {
+                        "Los destinatarios cambiaron. Revísalos antes de volver a enviar."
+                    };
+                    self.show_toast(message.to_owned(), cx);
+                    return true;
+                }
+            }
             match key {
                 "escape" => {
                     if let Some(mc) = self.mission_control.as_mut() {
@@ -309,11 +334,10 @@ impl EddaApp {
             }
         }
 
-        let density = self
+        let cols = self
             .mission_control
             .as_ref()
-            .map_or(Default::default(), |mc| mc.density);
-        let cols = adaptive_grid_cols(total, density) as isize;
+            .map_or(1, |mc| mc.grid(total).0) as isize;
         if !is_detached_view {
             match key {
                 "left" if !filter_focused => {
@@ -505,9 +529,7 @@ impl EddaApp {
                         && total > 0
                         && let Some(mc) = self.mission_control.as_mut()
                     {
-                        mc.broadcast_mode = true;
-                        mc.replying_pane = None;
-                        mc.broadcast_input.clear();
+                        mc.start_broadcast(cards.iter().map(|card| card.pane_id).collect());
                         cx.notify();
                     }
                     return true;

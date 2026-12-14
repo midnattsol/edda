@@ -2,11 +2,12 @@
 
 use gpui::{
     BoxShadow, Context, Div, FontWeight, Hsla, InteractiveElement, MouseButton, ParentElement,
-    SharedString, Styled, div, point, px,
+    SharedString, StatefulInteractiveElement, Styled, div, point, px,
 };
 
 use crate::app::EddaApp;
 use crate::theme::{Theme, tab_group_color};
+use crate::ui::ds;
 
 use super::state::MissionControlState;
 use super::widgets::filter_pill;
@@ -14,14 +15,18 @@ use super::widgets::filter_pill;
 pub(super) fn render_secondary_bars(
     app: &EddaApp,
     state: &MissionControlState,
-    total: usize,
+    cards: &[super::state::MissionCard],
     terminal_bg: Hsla,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> (Option<Div>, Option<Div>) {
     let s = crate::i18n::strings(app.language());
     let group_bar = if !app.tab_groups.is_empty() {
-        let mut bar = div().flex_shrink_0().flex().items_center().gap(px(6.0));
+        let mut bar = div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(ds::space::sm());
         bar = bar.child(filter_pill(
             "mc-gf-all",
             s.mc_all_groups.to_owned(),
@@ -65,18 +70,40 @@ pub(super) fn render_secondary_bars(
                 }),
             ));
         }
-        Some(bar)
+        Some(
+            div().flex_shrink_0().child(
+                div()
+                    .id("mc-groups")
+                    .overflow_x_scroll()
+                    .child(bar.whitespace_nowrap()),
+            ),
+        )
     } else {
         None
     };
 
     let broadcast_bar = if state.broadcast_mode {
+        let total = cards.len();
+        let hidden = total - state.visible_range(total).len();
+        let en = app.language() == crate::i18n::Language::En;
+        let label = match (en, hidden) {
+            (true, 0) => format!("Send to {total}"),
+            (false, 0) => format!("Enviar a {total}"),
+            (true, _) => format!("Send to {total} · {hidden} off screen"),
+            (false, _) => format!("Enviar a {total} · {hidden} fuera de vista"),
+        };
+        let destinations = cards
+            .iter()
+            .enumerate()
+            .map(|(i, card)| format!("{} · {}", i + 1, card.title))
+            .collect::<Vec<_>>()
+            .join("\n");
         Some(
             div()
                 .flex_shrink_0()
                 .h(px(36.0))
-                .px(px(12.0))
-                .rounded(px(9.0))
+                .px(ds::space::lg())
+                .rounded(ds::radius::lg())
                 .bg(terminal_bg)
                 .border_1()
                 .border_color(t.accent_hsla().opacity(0.85))
@@ -89,30 +116,34 @@ pub(super) fn render_secondary_bars(
                 }])
                 .flex()
                 .items_center()
-                .gap(px(10.0))
+                .gap(ds::space::md())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     div()
                         .flex_shrink_0()
-                        .px(px(7.0))
-                        .py(px(2.0))
-                        .rounded(px(5.0))
+                        .px(ds::space::md())
+                        .py(ds::space::xxs())
+                        .rounded(ds::radius::md())
                         .bg(t.accent_hsla().opacity(0.2))
-                        .text_size(px(10.5))
+                        .text_size(ds::text::xs())
                         .font_weight(FontWeight::BOLD)
                         .text_color(t.accent_hsla())
-                        .child(SharedString::from(format!(
-                            "BROADCAST → {total} {}",
-                            if total == 1 { s.mc_pane_sg } else { s.mc_pane_pl }
-                        ))),
+                        .id("mc-recipients")
+                        .tooltip(ds::tooltip(destinations, t))
+                        .child(SharedString::from(label)),
                 )
-                .child(div().flex_1().text_size(px(12.0)).child(
-                    state.broadcast_input.render_styled(
-                        Some(s.mc_broadcast_placeholder),
-                        false,
-                        t,
-                    ),
-                )),
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_size(ds::text::base())
+                        .child(state.broadcast_input.render_styled(
+                            Some(s.mc_broadcast_placeholder),
+                            false,
+                            t,
+                        )),
+                ),
         )
     } else {
         None

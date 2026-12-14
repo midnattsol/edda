@@ -9,6 +9,7 @@ use crate::app::EddaApp;
 use crate::i18n::{Language, strings, translate_input_hint};
 use crate::pty::{PaneLiveStatus, ProgressStatus};
 use crate::theme::Theme;
+use crate::ui::ds;
 use crate::ui::ds::{backdrop, shadow};
 use crate::ui::text_input::TextInput;
 
@@ -31,9 +32,10 @@ pub(super) fn card_status_pill(
             };
             Some((lbl, t.success_hsla()))
         }
-        PaneLiveStatus::NeedsInput { hint } => {
-            Some((translate_input_hint(hint, lang).to_owned(), t.warning_hsla()))
-        }
+        PaneLiveStatus::NeedsInput { hint } => Some((
+            translate_input_hint(hint, lang).to_owned(),
+            t.warning_hsla(),
+        )),
         PaneLiveStatus::Failed { exit_code } => {
             Some((format!("{} {exit_code}", s.mc_exit_prefix), t.error_hsla()))
         }
@@ -175,7 +177,6 @@ pub(super) fn render_pane_card(
         }]
     };
 
-
     let pane_id = card.pane_id;
     let tab_idx = card.tab_idx;
     let card_header = render_card_header(
@@ -197,10 +198,14 @@ pub(super) fn render_pane_card(
     let mut preview_box = div()
         .id(("mc-card-term", pane_id.0))
         .flex_1()
-        .min_h(px(if compact { 92.0 } else { 145.0 }))
-        .px(px(if compact { 9.0 } else { 12.0 }))
-        .py(px(if compact { 7.0 } else { 10.0 }))
-        .rounded(px(8.0))
+        .min_h_0()
+        .px(if compact {
+            ds::space::md()
+        } else {
+            ds::space::lg()
+        })
+        .py(ds::space::md())
+        .rounded(ds::radius::lg())
         .bg(terminal_bg)
         .border_1()
         .border_color(if is_live {
@@ -213,9 +218,13 @@ pub(super) fn render_pane_card(
         .flex()
         .flex_col()
         .justify_start()
-        .gap(px(1.0))
+        .gap(ds::space::hairline())
         .font_family(mono_font.clone())
-        .text_size(px(if compact { 10.5 } else { 11.5 }))
+        .text_size(if compact {
+            ds::text::xs()
+        } else {
+            ds::text::sm()
+        })
         .line_height(px(line_h))
         .on_mouse_down(
             MouseButton::Left,
@@ -245,11 +254,8 @@ pub(super) fn render_pane_card(
                     .child(div().bg(t.cursor_hsla()).text_color(t.bg_hsla()).child(" ")),
             );
         } else {
-            preview_box = preview_box.child(
-                div()
-                    .text_color(t.muted_hsla().opacity(0.55))
-                    .child(s.mc_empty_pane),
-            );
+            preview_box =
+                preview_box.child(div().text_color(t.muted_hsla()).child(s.mc_empty_pane));
         }
     } else {
         let font_size_px = if compact { 10.5 } else { 11.5 };
@@ -264,16 +270,19 @@ pub(super) fn render_pane_card(
         ));
     }
 
-
     let footer = render_card_footer(card, is_replying, reply_input, terminal_bg, lang, t, cx);
     let mut body = div()
         .flex_1()
         .min_h(px(0.0))
-        .px(px(if compact { 8.0 } else { 10.0 }))
-        .pb(px(if compact { 8.0 } else { 10.0 }))
+        .px(ds::space::md())
+        .pb(ds::space::md())
         .flex()
         .flex_col()
-        .gap(px(if compact { 6.0 } else { 8.0 }))
+        .gap(if compact {
+            ds::space::sm()
+        } else {
+            ds::space::md()
+        })
         .child(preview_box);
 
     if let Some(footer_el) = footer {
@@ -285,7 +294,7 @@ pub(super) fn render_pane_card(
         .flex_1()
         .min_w(px(0.0))
         .min_h(px(0.0))
-        .rounded(px(12.0))
+        .rounded(ds::radius::xl())
         .overflow_hidden()
         .bg(t.tab_active_hsla())
         .border_1()

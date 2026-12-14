@@ -132,6 +132,10 @@ pub struct MissionControlState {
     pub reply_input: TextInput,
     pub replying_pane: Option<PaneId>,
     pub broadcast_mode: bool,
+    pub broadcast_targets: Vec<PaneId>,
+    pub width: f32,
+    pub height: f32,
+    pub more_open: bool,
     pub menu_scroll: gpui::ScrollHandle,
     pub detached_scroll: gpui::ScrollHandle,
     pub broadcast_input: TextInput,
@@ -150,6 +154,58 @@ pub struct MissionControlState {
 }
 
 impl MissionControlState {
+    pub fn set_viewport(&mut self, width: f32, height: f32, total: usize) {
+        if self.width != width || self.height != height {
+            self.width = width;
+            self.height = height;
+            self.more_open = false;
+            if self.status_filter != StatusFilter::Detached {
+                self.clamp_selection(total);
+            }
+        }
+    }
+
+    pub fn grid(&self, total: usize) -> (usize, usize) {
+        let compact = self.density == GridDensity::Compact;
+        let width = if self.width > 0. { self.width } else { 1180. };
+        let height = if self.height > 0. { self.height } else { 760. };
+        let max_cols = ((width - 32.) / if compact { 190. } else { 240. }) as usize;
+        let reserved = 205.
+            + if self.broadcast_mode { 48. } else { 0. }
+            + if self.show_shortcuts { 84. } else { 0. };
+        let max_rows = ((height - reserved) / if compact { 116. } else { 140. }) as usize;
+        (
+            adaptive_grid_cols(total, self.density).min(max_cols.max(1)),
+            self.density.visible_rows().min(max_rows.max(1)),
+        )
+    }
+
+    pub fn visible_range(&self, total: usize) -> std::ops::Range<usize> {
+        let (cols, rows) = self.grid(total);
+        let start = self
+            .scroll_row
+            .min(total.div_ceil(cols).saturating_sub(rows))
+            * cols;
+        start..(start + rows * cols).min(total)
+    }
+
+    pub fn start_broadcast(&mut self, targets: Vec<PaneId>) {
+        self.broadcast_targets = targets;
+        self.broadcast_mode = !self.broadcast_targets.is_empty();
+        self.interactive_pane = None;
+        self.replying_pane = None;
+        self.filter_focused = false;
+        self.more_open = false;
+        self.broadcast_input.clear();
+    }
+
+    pub fn targets_changed(&self, targets: &[PaneId]) -> bool {
+        self.broadcast_targets.len() != targets.len()
+            || targets
+                .iter()
+                .any(|id| !self.broadcast_targets.contains(id))
+    }
+
     pub fn is_pinned(&self, pane_id: PaneId) -> bool {
         self.pinned_panes.contains(&pane_id)
     }
@@ -198,11 +254,11 @@ impl MissionControlState {
             self.scroll_row = 0;
             return;
         }
-        let cols = adaptive_grid_cols(total, self.density);
-        let vis_rows = self.density.visible_rows();
-        if self.selected >= total {
-            self.selected = total - 1;
-        }
+        self.selected = self.selected.min(total - 1);
+        self.fit_selected_row(self.grid(total));
+    }
+
+    fn fit_selected_row(&mut self, (cols, vis_rows): (usize, usize)) {
         let sel_row = self.selected / cols;
         if sel_row < self.scroll_row {
             self.scroll_row = sel_row;
@@ -227,14 +283,15 @@ impl MissionControlState {
     }
 
     pub fn scroll_rows(&mut self, delta: isize, total: usize) -> bool {
-        let cols = adaptive_grid_cols(total, self.density);
-        let vis_rows = self.density.visible_rows();
+        let (cols, vis_rows) = self.grid(total);
         let total_rows = total.div_ceil(cols);
         let max_scroll = total_rows.saturating_sub(vis_rows);
         let next = if delta < 0 {
             self.scroll_row.saturating_sub(delta.unsigned_abs())
         } else {
-            self.scroll_row.saturating_add(delta as usize).min(max_scroll)
+            self.scroll_row
+                .saturating_add(delta as usize)
+                .min(max_scroll)
         };
         if next != self.scroll_row {
             self.scroll_row = next;
@@ -283,7 +340,10 @@ pub struct MissionCard {
 }
 
 fn shorten_path_tail(display: &str) -> String {
-    let parts: Vec<&str> = display.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+    let parts: Vec<&str> = display
+        .split(['/', '\\'])
+        .filter(|p| !p.is_empty())
+        .collect();
     if parts.len() <= 3 {
         display.to_owned()
     } else {
@@ -292,7 +352,11 @@ fn shorten_path_tail(display: &str) -> String {
         } else {
             "…/"
         };
-        format!("{prefix}{}/{}", parts[parts.len() - 2], parts[parts.len() - 1])
+        format!(
+            "{prefix}{}/{}",
+            parts[parts.len() - 2],
+            parts[parts.len() - 1]
+        )
     }
 }
 
@@ -358,16 +422,32 @@ fn card_matches_status(card: &MissionCard, filter: StatusFilter) -> bool {
 
 pub(super) fn format_detached_age(secs: u64, en: bool) -> String {
     if secs < 60 {
-        if en { format!("{secs}s ago") } else { format!("hace {secs}s") }
+        if en {
+            format!("{secs}s ago")
+        } else {
+            format!("hace {secs}s")
+        }
     } else if secs < 3600 {
         let m = secs / 60;
-        if en { format!("{m}m ago") } else { format!("hace {m}m") }
+        if en {
+            format!("{m}m ago")
+        } else {
+            format!("hace {m}m")
+        }
     } else if secs < 86_400 {
         let h = secs / 3600;
-        if en { format!("{h}h ago") } else { format!("hace {h}h") }
+        if en {
+            format!("{h}h ago")
+        } else {
+            format!("hace {h}h")
+        }
     } else {
         let d = secs / 86_400;
-        if en { format!("{d}d ago") } else { format!("hace {d}d") }
+        if en {
+            format!("{d}d ago")
+        } else {
+            format!("hace {d}d")
+        }
     }
 }
 
@@ -608,11 +688,9 @@ pub(super) fn extract_preview_lines_with_cursor(
     cursor: Option<(usize, usize)>,
     max_lines: usize,
 ) -> (Vec<TermLine>, Option<(usize, usize)>) {
-    let last_non_empty = lines.iter().rposition(|l| {
-        l.spans
-            .iter()
-            .any(|s| !s.text.trim().is_empty())
-    });
+    let last_non_empty = lines
+        .iter()
+        .rposition(|l| l.spans.iter().any(|s| !s.text.trim().is_empty()));
     let cursor_row = cursor.map(|(r, _)| r).filter(|&r| r < lines.len());
     let end_idx = match (last_non_empty, cursor_row) {
         (Some(a), Some(b)) => a.max(b),
@@ -636,4 +714,3 @@ pub(super) fn adjust_lightness(mut color: Hsla, delta: f32) -> Hsla {
     color.l = (color.l + delta).clamp(0.0, 1.0);
     color
 }
-

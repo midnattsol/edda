@@ -383,6 +383,7 @@ impl EddaApp {
             settings.open_dropdown = None;
         }
         if let Some(mc) = &mut self.mission_control {
+            mc.more_open = false;
             mc.card_menu = None;
         }
         let procs = self.active_process_names_for_pending(&target);

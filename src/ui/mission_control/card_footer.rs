@@ -9,6 +9,7 @@ use crate::app::EddaApp;
 use crate::i18n::{Language, strings};
 use crate::pty::{PaneLiveStatus, TermLine};
 use crate::theme::Theme;
+use crate::ui::ds;
 use crate::ui::text_input::TextInput;
 
 use super::state::MissionCard;
@@ -35,9 +36,9 @@ pub(super) fn render_card_footer(
                      subtle: bool| {
         div()
             .id((id_tag, pane_id.0))
-            .px(px(7.5))
-            .py(px(2.5))
-            .rounded(px(6.0))
+            .px(ds::space::md())
+            .py(ds::space::xxs())
+            .rounded(ds::radius::md())
             .bg(if subtle {
                 t.fg_hsla().opacity(0.05)
             } else {
@@ -62,7 +63,7 @@ pub(super) fn render_card_footer(
                 })
             })
             .cursor_pointer()
-            .text_size(px(10.5))
+            .text_size(ds::text::xs())
             .font_weight(FontWeight::MEDIUM)
             .text_color(if subtle {
                 t.fg_hsla().opacity(0.85)
@@ -85,15 +86,15 @@ pub(super) fn render_card_footer(
     let llm_btn = |accent: Hsla, label: &'static str| {
         div()
             .id(("mc-llm", pane_id.0))
-            .px(px(8.0))
-            .py(px(2.5))
-            .rounded(px(6.0))
+            .px(ds::space::md())
+            .py(ds::space::xxs())
+            .rounded(ds::radius::md())
             .bg(accent.opacity(0.12))
             .border_1()
             .border_color(accent.opacity(0.32))
             .hover(move |s| s.bg(accent.opacity(0.22)).border_color(accent.opacity(0.6)))
             .cursor_pointer()
-            .text_size(px(10.5))
+            .text_size(ds::text::xs())
             .font_weight(FontWeight::MEDIUM)
             .text_color(accent)
             .on_mouse_down(
@@ -114,20 +115,16 @@ pub(super) fn render_card_footer(
             div()
                 .flex_shrink_0()
                 .h(px(27.0))
-                .px(px(9.0))
-                .rounded(px(7.0))
+                .px(ds::space::md())
+                .rounded(ds::radius::md())
                 .bg(terminal_bg)
                 .border_1()
                 .border_color(t.accent_hsla())
                 .flex()
                 .items_center()
-                .text_size(px(11.0))
+                .text_size(ds::text::xs())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(reply_input.render_styled(
-                    Some(s.mc_reply_placeholder),
-                    false,
-                    t,
-                )),
+                .child(reply_input.render_styled(Some(s.mc_reply_placeholder), false, t)),
         )
     } else if let Some(proposal) = &card.proposal {
         let who = proposal.agent_name.as_deref().unwrap_or(s.agent_fallback);
@@ -137,10 +134,10 @@ pub(super) fn render_card_footer(
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(6.0))
-                .px(px(8.0))
-                .py(px(4.0))
-                .rounded(px(7.0))
+                .gap(ds::space::sm())
+                .px(ds::space::md())
+                .py(ds::space::xs())
+                .rounded(ds::radius::md())
                 .bg(amber.opacity(0.11))
                 .border_1()
                 .border_color(amber.opacity(0.45))
@@ -149,7 +146,7 @@ pub(super) fn render_card_footer(
                     div()
                         .flex_1()
                         .min_w(px(0.0))
-                        .text_size(px(10.5))
+                        .text_size(ds::text::xs())
                         .text_color(t.fg_hsla())
                         .whitespace_nowrap()
                         .overflow_hidden()
@@ -163,19 +160,19 @@ pub(super) fn render_card_footer(
                         .flex_shrink_0()
                         .flex()
                         .items_center()
-                        .gap(px(4.0))
+                        .gap(ds::space::xs())
                         .child(
                             div()
                                 .id(("mc-prop-ok", pane_id.0))
-                                .px(px(8.0))
-                                .py(px(2.0))
-                                .rounded(px(5.0))
+                                .px(ds::space::md())
+                                .py(ds::space::xxs())
+                                .rounded(ds::radius::md())
                                 .bg(green.opacity(0.20))
                                 .border_1()
                                 .border_color(green.opacity(0.55))
                                 .hover(move |s| s.bg(green.opacity(0.30)))
                                 .cursor_pointer()
-                                .text_size(px(10.0))
+                                .text_size(ds::text::xxs())
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(green)
                                 .on_mouse_down(
@@ -190,15 +187,15 @@ pub(super) fn render_card_footer(
                         .child(
                             div()
                                 .id(("mc-prop-no", pane_id.0))
-                                .px(px(6.5))
-                                .py(px(2.0))
-                                .rounded(px(5.0))
+                                .px(ds::space::sm())
+                                .py(ds::space::xxs())
+                                .rounded(ds::radius::md())
                                 .bg(red.opacity(0.12))
                                 .border_1()
                                 .border_color(red.opacity(0.40))
                                 .hover(move |s| s.bg(red.opacity(0.24)))
                                 .cursor_pointer()
-                                .text_size(px(10.0))
+                                .text_size(ds::text::xxs())
                                 .text_color(red)
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -217,7 +214,7 @@ pub(super) fn render_card_footer(
                 .flex_shrink_0()
                 .flex()
                 .items_center()
-                .gap(px(5.0))
+                .gap(ds::space::xs())
                 .child(quick_btn("mc-yes", "y ↵", b"y\r", green, false))
                 .child(quick_btn("mc-no", "n ↵", b"n\r", amber, false))
                 .child(quick_btn("mc-enter", "↵", b"\r", t.fg_hsla(), true))
@@ -229,7 +226,7 @@ pub(super) fn render_card_footer(
                 .flex_shrink_0()
                 .flex()
                 .items_center()
-                .gap(px(5.0))
+                .gap(ds::space::xs())
                 .child(quick_btn("mc-ctrlc", s.mc_stop_ctrlc, b"\x03", red, false)),
         )
     } else if matches!(card.status, PaneLiveStatus::Failed { .. }) {
@@ -238,7 +235,7 @@ pub(super) fn render_card_footer(
                 .flex_shrink_0()
                 .flex()
                 .items_center()
-                .gap(px(5.0))
+                .gap(ds::space::xs())
                 .child(llm_btn(red, s.mc_copy_error_llm)),
         )
     } else {
@@ -257,8 +254,8 @@ pub(super) fn render_preview_canvas(
     line_h: f32,
     t: Theme,
 ) -> gpui::AnyElement {
-    use gpui::{Bounds, FontFeatures, IntoElement, Pixels, TextAlign, canvas, font, point};
     use crate::ui::terminal_view::build_line_text_and_runs;
+    use gpui::{Bounds, FontFeatures, IntoElement, Pixels, TextAlign, canvas, font, point};
 
     canvas(
         move |_bounds: Bounds<Pixels>, window, _| {
@@ -294,15 +291,12 @@ pub(super) fn render_preview_canvas(
                 let Some(shaped) = line_opt else {
                     continue;
                 };
-                let origin = point(bounds.origin.x, bounds.origin.y + px(row_idx as f32 * line_h));
-                let _ = shaped.paint_background(
-                    origin,
-                    line_h_px,
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
+                let origin = point(
+                    bounds.origin.x,
+                    bounds.origin.y + px(row_idx as f32 * line_h),
                 );
+                let _ =
+                    shaped.paint_background(origin, line_h_px, TextAlign::Left, None, window, cx);
                 let _ = shaped.paint(origin, line_h_px, TextAlign::Left, None, window, cx);
             }
         },
@@ -313,4 +307,3 @@ pub(super) fn render_preview_canvas(
     .overflow_hidden()
     .into_any_element()
 }
-

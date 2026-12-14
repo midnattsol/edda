@@ -14,8 +14,8 @@ mod toolbar;
 mod widgets;
 
 use gpui::{
-    Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, ScrollEvent,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    Context, FontWeight, InteractiveElement, MouseButton, ParentElement, ScrollEvent, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 
 use crate::app::EddaApp;
@@ -25,8 +25,8 @@ use crate::ui::ds::TITLEBAR_HEIGHT;
 use crate::ui::scroll_delta_steps;
 
 pub use state::{
-    MissionControlState, StatusFilter, adaptive_grid_cols, collect_mission_cards_with_counts,
-    filter_detached_sessions, next_grant_scope, sort_detached_sessions,
+    MissionControlState, StatusFilter, collect_mission_cards_with_counts, filter_detached_sessions,
+    next_grant_scope, sort_detached_sessions,
 };
 
 use bars::render_secondary_bars;
@@ -37,19 +37,23 @@ use state::{GridDensity, adjust_lightness};
 use toolbar::render_header_bar;
 
 pub fn render_mission_control(
-    app: &EddaApp,
-    state: &MissionControlState,
-    mono_font: SharedString,
+    app: &mut EddaApp,
     t: Theme,
     window: &Window,
     cx: &mut Context<EddaApp>,
-) -> impl IntoElement {
-    let (mut cards, counts) = collect_mission_cards_with_counts(app, state, t);
+) -> Option<gpui::Stateful<gpui::Div>> {
+    let (mut cards, counts) =
+        collect_mission_cards_with_counts(app, app.mission_control.as_ref()?, t);
+    let total = cards.len();
+    let size = window.viewport_size();
+    app.mission_control
+        .as_mut()?
+        .set_viewport(size.width.into(), size.height.into(), total);
+    let state = app.mission_control.as_ref()?;
+    let mono_font = app.font_family.clone();
     let lang = app.language();
     let s = crate::i18n::strings(lang);
-    let total = cards.len();
-    let cols = adaptive_grid_cols(total, state.density);
-    let vis_rows = state.density.visible_rows();
+    let (cols, vis_rows) = state.grid(total);
     let selected = if total == 0 {
         0
     } else {
@@ -82,15 +86,16 @@ pub fn render_mission_control(
         t,
         cx,
     );
-    let (group_bar, broadcast_bar) = render_secondary_bars(app, state, total, terminal_bg, t, cx);
+    let (group_bar, broadcast_bar) = render_secondary_bars(app, state, &cards, terminal_bg, t, cx);
+    let gap = if state.density == GridDensity::Compact {
+        ds::space::md()
+    } else {
+        ds::space::lg()
+    };
     let mut grid = div()
         .flex()
         .flex_col()
-        .gap(px(if state.density == GridDensity::Compact {
-            10.0
-        } else {
-            14.0
-        }))
+        .gap(gap)
         .flex_1()
         .min_h(px(0.0))
         .overflow_hidden();
@@ -99,7 +104,7 @@ pub fn render_mission_control(
     let show_ghost_new = state.filter.text.trim().is_empty()
         && state.status_filter == StatusFilter::All
         && !focus_active;
-    let render_cols = if total == 1 && show_ghost_new {
+    let render_cols = if total == 1 && show_ghost_new && state.width >= 600. {
         2
     } else {
         cols
@@ -368,29 +373,22 @@ pub fn render_mission_control(
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(13.5))
+                .text_size(ds::text::xl())
                 .text_color(t.muted_hsla())
                 .child(s.mc_empty_filters),
         );
     } else {
-        let start_idx = (state.scroll_row * cols).min(cards.len());
-        let total_rows = total.div_ceil(cols);
-        let rows_to_show = total_rows.min(vis_rows);
-        let end_idx = (start_idx + rows_to_show * cols).min(cards.len());
-        state::populate_card_previews(&mut cards[start_idx..end_idx], app, state);
-        let visible_slice = &cards[start_idx..end_idx];
-        let row_gap = if state.density == GridDensity::Compact {
-            10.0
-        } else {
-            14.0
-        };
+        let visible = state.visible_range(total);
+        let start_idx = visible.start;
+        state::populate_card_previews(&mut cards[visible.clone()], app, state);
+        let visible_slice = &cards[visible];
         let mut ghost_placed = false;
 
-        for (row_offset, chunk) in visible_slice.chunks(cols).take(rows_to_show).enumerate() {
+        for (row_offset, chunk) in visible_slice.chunks(cols).enumerate() {
             let mut row_el = div()
                 .flex()
                 .flex_row()
-                .gap(px(row_gap))
+                .gap(gap)
                 .w_full()
                 .flex_1()
                 .min_h(px(0.0));
@@ -457,17 +455,21 @@ pub fn render_mission_control(
         .right_0()
         .bottom_0()
         .bg(canvas_bg)
-        .px(px(22.0))
-        .py(px(14.0))
+        .px(if state.width < 670. {
+            ds::space::md()
+        } else {
+            ds::space::xl()
+        })
+        .py(ds::space::md())
         .flex()
         .flex_col()
-        .gap(px(12.0))
+        .gap(ds::space::lg())
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _, window, cx| {
                 cx.stop_propagation();
                 if let Some(mc) = this.mission_control.as_mut() {
-                    if mc.card_menu.take().is_some() {
+                    if std::mem::take(&mut mc.more_open) || mc.card_menu.take().is_some() {
                         cx.notify();
                         return;
                     }
@@ -524,15 +526,9 @@ pub fn render_mission_control(
 
     if let Some(menu) = state.card_menu {
         container = container.child(render_card_context_menu(
-            app,
-            state,
-            menu,
-            mono_font,
-            t,
-            window,
-            cx,
+            app, state, menu, mono_font, t, window, cx,
         ));
     }
 
-    container
+    Some(container)
 }
