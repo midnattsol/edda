@@ -15,8 +15,8 @@ pub(super) fn render_tab_progress_bar(progress: ProgressStatus, t: Theme) -> Div
     let mut track = div()
         .absolute()
         .top_0()
-        .left_0()
-        .right_0()
+        .left(px(8.))
+        .right(px(8.))
         .h(px(2.0))
         .bg(color.opacity(0.22));
 

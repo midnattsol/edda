@@ -229,7 +229,7 @@ pub fn open_window_with_args(cx: &mut App, launch: LaunchArgs) {
                 title: Some("Edda".into()),
                 appears_transparent: true,
                 #[cfg(target_os = "macos")]
-                traffic_light_position: Some(gpui::point(px(12.0), px(12.0))),
+                traffic_light_position: Some(gpui::point(px(12.0), px(15.0))),
                 #[cfg(not(target_os = "macos"))]
                 traffic_light_position: None,
             }),

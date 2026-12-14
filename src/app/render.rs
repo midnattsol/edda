@@ -82,6 +82,7 @@ impl Render for EddaApp {
 
         let mut root = div()
             .id("edda-root")
+            .font_family(".SystemUIFont")
             .relative()
             .track_focus(&self.focus)
             .size_full()

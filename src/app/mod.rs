@@ -77,6 +77,9 @@ pub struct EddaApp {
     restored_session: Option<crate::session::SavedSession>,
     pub tab_groups: Vec<TabGroup>,
     pub active_tab: usize,
+    pub tab_scroll: gpui::ScrollHandle,
+    pub hovered_tab: Option<u64>,
+    pub last_visible_tab: Option<(u64, usize, u32)>,
     pub panes: HashMap<PaneId, PtySession>,
     pub snapshots: HashMap<PaneId, Arc<TermSnapshot>>,
     pub pane_groups: HashMap<PaneId, u8>,
@@ -175,6 +178,9 @@ impl EddaApp {
             restored_session: None,
             tab_groups: Vec::new(),
             active_tab: 0,
+            tab_scroll: gpui::ScrollHandle::new(),
+            hovered_tab: None,
+            last_visible_tab: None,
             panes: HashMap::new(),
             snapshots: HashMap::new(),
             pane_groups: HashMap::new(),
@@ -276,7 +282,6 @@ impl EddaApp {
             app.spawn_tab_with_command(&start_dir, cmd_ref, cx);
         }
         app.ensure_cursor_blink_task(cx);
-        app.refresh_detached_sessions(cx);
 
         let (radar_tx, radar_rx) = async_channel::bounded::<()>(1);
 

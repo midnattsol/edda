@@ -8,7 +8,7 @@
 use gpui::{BoxShadow, Hsla, Pixels, hsla, point, px};
 
 /// Height of the custom frameless titlebar / tab strip in logical pixels.
-pub const TITLEBAR_HEIGHT: f32 = 36.0;
+pub const TITLEBAR_HEIGHT: f32 = 42.0;
 
 pub mod space {
     use gpui::{Pixels, px};

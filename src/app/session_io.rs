@@ -509,42 +509,4 @@ impl EddaApp {
         })
         .detach();
     }
-
-    /// Opens Mission Control focused directly on the Detached sessions view (while also populating
-    /// live pane snapshots & async telemetry so switching to `All` is instant).
-    pub fn open_mission_control_detached(&mut self, cx: &mut gpui::Context<Self>) {
-        self.commit_rename(cx);
-        self.close_overlays(cx);
-        let mc = crate::ui::mission_control::MissionControlState {
-            status_filter: crate::ui::mission_control::StatusFilter::Detached,
-            ..Default::default()
-        };
-        self.mission_control = Some(mc);
-        self.mc_telemetry_gen = self.mc_telemetry_gen.wrapping_add(1);
-        let telemetry_gen = self.mc_telemetry_gen;
-        self.refresh_detached_sessions(cx);
-        cx.spawn(async move |this, cx| {
-            let tree = cx
-                .background_executor()
-                .spawn(async move { crate::platform::ProcessTreeSnapshot::capture() })
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                if app.mission_control.is_none() || app.mc_telemetry_gen != telemetry_gen {
-                    return;
-                }
-                let mut telemetry = std::collections::HashMap::with_capacity(app.panes.len());
-                for (&pid, session) in &app.panes {
-                    let mem = session.shell_pid().map_or(0, |p| tree.subtree_memory_bytes(p));
-                    let badge = app.detect_pane_process(pid, None, &tree);
-                    telemetry.insert(pid, (badge, mem));
-                }
-                if let Some(mc) = app.mission_control.as_mut() {
-                    mc.pane_telemetry = telemetry;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-        cx.notify();
-    }
 }

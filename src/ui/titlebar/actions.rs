@@ -5,6 +5,7 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, Window, WindowControlArea, div, px,
 };
 
+use super::icons::{self, icon};
 use crate::app::{BroadcastMode, EddaApp, group_color};
 use crate::pane::SplitAxis;
 use crate::theme::Theme;
@@ -17,9 +18,9 @@ pub(super) fn render_status_and_actions(
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> (Div, Div, Div, Div) {
-    let op = app.window_opacity();
     let en = app.language() == crate::i18n::Language::En;
-    let compact = width < 800.;
+    let compact = width < 900.;
+    let narrow = width < 600.;
     let s = crate::i18n::strings(app.language());
     // Status pills (Failed command / Broadcast / Zoom) shown only when active
     let is_broadcast = app.broadcast != BroadcastMode::Off;
@@ -35,64 +36,18 @@ pub(super) fn render_status_and_actions(
             (code != 0 && !snap.exited).then_some((pid, code))
         });
 
-    // Give the active broadcast warning priority when space is limited.
-    let detached_count = if app.settings_overlay.is_none() && !(compact && is_broadcast) {
-        app.detached_sessions.len()
-    } else {
-        0
-    };
-
     let mut status_pills = div()
         .flex_shrink_0()
         .overflow_hidden()
         .h_full()
-        .border_b_1()
-        .border_color(t.border_hsla())
         .flex()
         .items_center()
         .gap(ds::space::sm())
-        .pr(
-            if is_broadcast || is_zoomed || failed_exit.is_some() || detached_count > 0 {
-                ds::space::md()
-            } else {
-                px(0.)
-            },
-        );
-
-    if detached_count > 0 {
-        let lbl = if app.language() == crate::i18n::Language::En {
-            format!("⟲ {detached_count} detached")
+        .pr(if is_broadcast || is_zoomed || failed_exit.is_some() {
+            ds::space::md()
         } else {
-            format!("⟲ {detached_count} en 2º plano")
-        };
-        status_pills = status_pills.child(
-            div()
-                .id("edda-detached-pill")
-                .tooltip(ds::tooltip(lbl.clone(), t))
-                .h(px(22.0))
-                .px(ds::space::md())
-                .rounded(ds::radius::pill())
-                .bg(t.accent_hsla().opacity(0.14))
-                .border_1()
-                .border_color(t.accent_hsla().opacity(0.55))
-                .hover(move |st| st.bg(t.accent_hsla().opacity(0.24)))
-                .flex()
-                .items_center()
-                .cursor_pointer()
-                .text_size(ds::text::xs())
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(t.accent_hsla())
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.open_mission_control_detached(cx);
-                    window.focus(&this.focus, cx);
-                }))
-                .child(SharedString::from(if compact {
-                    format!("⟲ {detached_count}")
-                } else {
-                    lbl
-                })),
-        );
-    }
+            px(0.)
+        });
 
     if let Some((pid, code)) = failed_exit
         && !(compact && is_broadcast)
@@ -106,7 +61,7 @@ pub(super) fn render_status_and_actions(
             div()
                 .id("edda-failed-exit-pill")
                 .tooltip(ds::tooltip(lbl.clone(), t))
-                .h(px(22.0))
+                .h(px(24.0))
                 .px(ds::space::md())
                 .rounded(ds::radius::pill())
                 .bg(t.danger_hsla().opacity(0.14))
@@ -149,7 +104,7 @@ pub(super) fn render_status_and_actions(
             div()
                 .id("edda-broadcast-pill")
                 .tooltip(ds::tooltip(label.clone(), t))
-                .h(px(22.0))
+                .h(px(24.0))
                 .px(ds::space::md())
                 .rounded(ds::radius::pill())
                 .bg(color.opacity(0.2))
@@ -182,7 +137,7 @@ pub(super) fn render_status_and_actions(
             div()
                 .id("edda-zoom-pill")
                 .tooltip(ds::tooltip(s.pill_zoom, t))
-                .h(px(22.0))
+                .h(px(24.0))
                 .px(ds::space::md())
                 .rounded(ds::radius::pill())
                 .bg(t.accent_hsla().opacity(0.18))
@@ -202,75 +157,48 @@ pub(super) fn render_status_and_actions(
         );
     }
 
-    let icon_stroke = t.fg_hsla().opacity(0.78);
-
-    let split_h_icon = div()
-        .w(px(14.0))
-        .h(px(11.0))
-        .rounded(ds::radius::xs())
-        .border_1()
-        .border_color(icon_stroke)
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(div().w(px(1.0)).h_full().bg(icon_stroke))
-        .into_any_element();
-
-    let split_v_icon = div()
-        .w(px(14.0))
-        .h(px(11.0))
-        .rounded(ds::radius::xs())
-        .border_1()
-        .border_color(icon_stroke)
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .child(div().h(px(1.0)).w_full().bg(icon_stroke))
-        .into_any_element();
-
-    let mc_cell = || {
-        div()
-            .w(px(4.0))
-            .h(px(4.0))
-            .rounded(ds::radius::stroke())
-            .border_1()
-            .border_color(icon_stroke)
+    let stroke = t.fg_hsla().opacity(0.87);
+    let symbol = |data, active| {
+        let color = if active { t.accent_hsla() } else { stroke };
+        icon(data, 18., color).into_any_element()
     };
-    let mission_control_icon = div()
-        .w(px(10.0))
-        .h(px(10.0))
-        .flex()
-        .flex_col()
-        .justify_between()
-        .child(
-            div()
-                .flex()
-                .justify_between()
-                .child(mc_cell())
-                .child(mc_cell()),
-        )
-        .child(
-            div()
-                .flex()
-                .justify_between()
-                .child(mc_cell())
-                .child(mc_cell()),
-        )
-        .into_any_element();
-
     let kb = &app.config.keybindings;
     let hint =
         |label: &str, shortcut: &str| format!("{label} · {}", crate::ui::format_shortcut(shortcut));
-    let mut actions = div()
-        .flex_shrink_0()
-        .h_full()
-        .border_b_1()
-        .border_color(t.border_hsla())
+    let splits = div()
         .flex()
         .items_center()
-        .gap(ds::space::xs())
-        .pr(ds::space::md())
+        .rounded(px(9.))
+        .bg(t.fg_hsla().opacity(0.045))
+        .child(icon_btn(
+            "edda-split-h",
+            hint(s.ctx_split_right, &kb.split_right),
+            symbol(icons::COLUMNS, false),
+            t,
+            cx.listener(|this, _, window, cx| {
+                this.split_active(SplitAxis::Horizontal, window, cx);
+                window.focus(&this.focus, cx);
+            }),
+        ))
+        .child(div().w(px(1.)).h(px(14.)).bg(t.fg_hsla().opacity(0.13)))
+        .child(icon_btn(
+            "edda-split-v",
+            hint(s.ctx_split_down, &kb.split_down),
+            symbol(icons::ROWS, false),
+            t,
+            cx.listener(|this, _, window, cx| {
+                this.split_active(SplitAxis::Vertical, window, cx);
+                window.focus(&this.focus, cx);
+            }),
+        ));
+
+    let actions = div()
+        .flex_shrink_0()
+        .h_full()
+        .flex()
+        .items_center()
+        .gap(if narrow { px(0.) } else { ds::space::xs() })
+        .pr(if narrow { px(3.) } else { px(12.) })
         .child(icon_btn(
             "edda-palette-btn",
             hint(
@@ -281,11 +209,7 @@ pub(super) fn render_status_and_actions(
                 },
                 &kb.command_palette,
             ),
-            div()
-                .text_size(ds::text::lg())
-                .text_color(icon_stroke)
-                .child(">_")
-                .into_any_element(),
+            symbol(icons::PALETTE, app.palette.is_some()),
             t,
             cx.listener(|this, _, window, cx| {
                 window.focus(&this.focus, cx);
@@ -295,11 +219,7 @@ pub(super) fn render_status_and_actions(
         .child(icon_btn(
             "edda-settings-btn",
             hint(if en { "Settings" } else { "Ajustes" }, &kb.open_settings),
-            div()
-                .text_size(ds::text::xl())
-                .text_color(icon_stroke)
-                .child("⚙")
-                .into_any_element(),
+            symbol(icons::SETTINGS, app.settings_overlay.is_some()),
             t,
             cx.listener(|this, _, window, cx| {
                 window.focus(&this.focus, cx);
@@ -309,76 +229,26 @@ pub(super) fn render_status_and_actions(
         .child(icon_btn(
             "edda-mission-control-btn",
             hint("Mission Control", &kb.mission_control),
-            mission_control_icon,
+            symbol(icons::GRID, app.mission_control.is_some()),
             t,
             cx.listener(|this, _, _, cx| {
                 this.toggle_mission_control(cx);
             }),
         ))
-        .child(icon_btn(
-            "edda-split-h",
-            hint(s.ctx_split_right, &kb.split_right),
-            split_h_icon,
-            t,
-            cx.listener(|this, _, window, cx| {
-                this.split_active(SplitAxis::Horizontal, window, cx);
-                window.focus(&this.focus, cx);
-            }),
-        ))
-        .child(icon_btn(
-            "edda-split-v",
-            hint(s.ctx_split_down, &kb.split_down),
-            split_v_icon,
-            t,
-            cx.listener(|this, _, window, cx| {
-                this.split_active(SplitAxis::Vertical, window, cx);
-                window.focus(&this.focus, cx);
-            }),
-        ));
+        .child(splits);
 
-    let mut sep = div()
-        .h_full()
-        .border_b_1()
-        .border_color(t.border_hsla())
-        .flex()
-        .items_center()
-        .child(div().w(px(1.0)).h(px(16.0)).bg(t.border_hsla()));
+    let sep = div().w(px(1.)).h(px(16.)).bg(t.fg_hsla().opacity(0.16));
 
-    let min_icon = div()
-        .w(px(10.0))
-        .h(px(1.5))
-        .rounded(ds::radius::stroke())
-        .bg(icon_stroke)
-        .into_any_element();
-
-    let max_icon = div()
-        .w(px(9.0))
-        .h(px(9.0))
-        .rounded(ds::radius::stroke())
-        .border_1()
-        .border_color(icon_stroke)
-        .into_any_element();
-
-    let close_icon = div()
-        .text_size(ds::text::xl())
-        .line_height(px(15.0))
-        .font_weight(FontWeight::MEDIUM)
-        .child("×")
-        .into_any_element();
-
-    let mut win_controls = div()
+    let win_controls = div()
         .flex_shrink_0()
         .h_full()
-        .pl(ds::space::md())
-        .pr(ds::space::md())
-        .border_b_1()
-        .border_color(t.border_hsla())
+        .px(if narrow { px(4.) } else { ds::space::md() })
         .flex()
         .items_center()
-        .gap(ds::space::sm())
+        .gap(if narrow { px(2.) } else { ds::space::sm() })
         .child(win_btn(
             "edda-win-min",
-            min_icon,
+            icon(icons::MIN, 14., stroke).into_any_element(),
             WindowControlArea::Min,
             false,
             t,
@@ -386,7 +256,7 @@ pub(super) fn render_status_and_actions(
         ))
         .child(win_btn(
             "edda-win-max",
-            max_icon,
+            icon(icons::MAX, 14., stroke).into_any_element(),
             WindowControlArea::Max,
             false,
             t,
@@ -394,7 +264,7 @@ pub(super) fn render_status_and_actions(
         ))
         .child(win_btn(
             "edda-win-close",
-            close_icon,
+            icon(icons::CLOSE, 15., stroke).into_any_element(),
             WindowControlArea::Close,
             true,
             t,
@@ -404,14 +274,6 @@ pub(super) fn render_status_and_actions(
                 }
             }),
         ));
-
-    if op < 1.0 {
-        let bar_bg = t.bar_hsla().opacity(op);
-        status_pills = status_pills.bg(bar_bg);
-        actions = actions.bg(bar_bg);
-        sep = sep.bg(bar_bg);
-        win_controls = win_controls.bg(bar_bg);
-    }
 
     (status_pills, actions, sep, win_controls)
 }
@@ -426,20 +288,18 @@ fn win_btn(
 ) -> impl IntoElement {
     div()
         .id(id)
-        .w(px(24.0))
-        .h(px(24.0))
+        .w(px(26.0))
+        .h(px(26.0))
         .rounded_full()
-        .bg(t.tab_active_hsla().opacity(0.65))
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .text_color(t.fg_hsla().opacity(0.85))
         .hover(move |s| {
             if danger {
-                s.bg(t.danger_hsla()).text_color(t.on_danger_hsla())
+                s.bg(t.danger_hsla().opacity(0.36))
             } else {
-                s.bg(t.border_hsla()).text_color(t.fg_hsla())
+                s.bg(t.fg_hsla().opacity(0.1))
             }
         })
         .window_control_area(area)

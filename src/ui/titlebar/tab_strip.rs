@@ -1,17 +1,47 @@
 //! Custom titlebar tab strip, Chrome-style tab groups, drag-and-drop, and inline rename.
 
 use gpui::{
-    AppContext, Context, Div, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, Render, SharedString, Stateful, StatefulInteractiveElement,
-    Styled, Window, WindowControlArea, div, px, relative,
+    AnimationExt, AppContext, Context, Div, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, ParentElement, Render, SharedString, SpringAnimation,
+    SpringConfig, Stateful, StatefulInteractiveElement, Styled, Window, WindowControlArea, div, px,
+    relative,
 };
 
+use super::icons::{self, icon};
 use crate::app::{EddaApp, RenameTarget, TabGroupId, tab_group_color};
 use crate::theme::Theme;
 use crate::ui::context_menu::ContextMenuTarget;
 use crate::ui::ds;
 
 struct TabDrag(usize);
+
+// Critically damped, reaching 99.5% in about 140 ms, even on a 120 Hz screen.
+const TAB_SPRING: SpringConfig = SpringConfig::new(2809., 106., 1.);
+const TAB_EPSILON: f32 = 0.005;
+
+fn tab_surface(tab: Stateful<Div>, t: Theme, intensity: f32) -> Stateful<Div> {
+    let level = intensity.clamp(0., 1.);
+    if level == 0. {
+        return tab.text_color(t.muted_hsla());
+    }
+    let mut tab = tab
+        .text_color(t.muted_hsla().blend(t.fg_hsla().opacity(level)))
+        .bg(t.bg_hsla().opacity(level));
+    // Hover brightens the title. Only selection gets an underline.
+    let selected = ((level - 0.36) / 0.64).clamp(0., 1.);
+    if selected > 0. {
+        tab = tab.child(
+            div()
+                .absolute()
+                .bottom_0()
+                .left(px(16.))
+                .right(px(16.))
+                .h(px(2.))
+                .bg(t.accent_hsla().opacity(selected)),
+        );
+    }
+    tab
+}
 
 struct TabDragPreview {
     label: SharedString,
@@ -23,11 +53,10 @@ impl Render for TabDragPreview {
         div()
             .px(ds::space::lg())
             .py(ds::space::xs())
-            .rounded(ds::radius::md())
-            .bg(self.theme.tab_active_hsla())
-            .border_1()
+            .bg(self.theme.bg_hsla())
+            .border_b_2()
             .border_color(self.theme.accent_hsla())
-            .text_size(ds::text::base())
+            .text_size(px(14.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(self.theme.fg_hsla())
             .child(self.label.clone())
@@ -35,18 +64,21 @@ impl Render for TabDragPreview {
 }
 
 pub(super) fn render_tab_strip_and_spacer(
-    app: &EddaApp,
+    app: &mut EddaApp,
+    width: f32,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> (Stateful<Div>, Stateful<Div>, Div) {
-    let op = app.window_opacity();
     let mut tab_strip = div()
         .id("edda-tab-strip")
         .min_w_0()
         .h_full()
         .flex()
-        .items_end()
-        .overflow_x_scroll();
+        .items_center()
+        .overflow_x_scroll()
+        .track_scroll(&app.tab_scroll);
+    let mut child_index = 0;
+    let mut active_item = None;
 
     let mut prev_group: Option<TabGroupId> = None;
 
@@ -83,7 +115,7 @@ pub(super) fn render_tab_strip_and_spacer(
             let pill_label = &group.name;
 
             let pill_bg = if is_renaming_group {
-                t.bg_hsla().opacity(op)
+                t.bg_hsla().opacity(app.window_opacity())
             } else {
                 g_color
             };
@@ -201,16 +233,13 @@ pub(super) fn render_tab_strip_and_spacer(
                 .pr(ds::space::sm())
                 .flex()
                 .items_center()
-                .bg(t.bar_hsla().opacity(op))
                 .drag_over::<TabDrag>(move |style, _, _, _| style.bg(g_color.opacity(0.18)))
                 .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
                     this.assign_tab_to_group(drag.0, Some(gid), cx);
                 }))
                 .child(pill);
 
-            if group.collapsed {
-                pill_slot = pill_slot.border_b_1().border_color(t.border_hsla());
-            } else {
+            if !group.collapsed {
                 pill_slot = pill_slot.child(
                     div()
                         .absolute()
@@ -223,6 +252,7 @@ pub(super) fn render_tab_strip_and_spacer(
             }
 
             tab_strip = tab_strip.child(pill_slot);
+            child_index += 1;
         }
         prev_group = tab.group_id;
 
@@ -230,11 +260,12 @@ pub(super) fn render_tab_strip_and_spacer(
             continue;
         }
 
+        let id = tab.id;
         let active = idx == app.active_tab;
-        let next_is_active = idx + 1 == app.active_tab
-            && app.tabs.get(idx + 1).is_some_and(|next| {
-                next.group_id == tab.group_id && !app.is_tab_collapsed(idx + 1)
-            });
+        if active {
+            active_item = Some((tab.id, child_index, width.to_bits()));
+        }
+        child_index += 1;
         let pane_count = tab.root.leaf_count();
         let renaming_tab_input = app
             .renaming
@@ -262,16 +293,29 @@ pub(super) fn render_tab_strip_and_spacer(
         let drag_label = label.clone();
         let mut tab_el = div()
             .id(("edda-tab", tab.id))
+            .group("titlebar-tab")
+            .on_hover(cx.listener(move |app, &inside, _, cx| {
+                if inside {
+                    app.hovered_tab = Some(id);
+                } else if app.hovered_tab == Some(id) {
+                    app.hovered_tab = None;
+                } else {
+                    return;
+                }
+                cx.notify();
+            }))
             .h_full()
-            .min_w(px(124.0))
-            .max_w(px(220.0))
-            .px(ds::space::lg())
+            .relative()
+            .min_w(px(if width < 600. { 124. } else { 142. }))
+            .max_w(px(248.0))
+            .px(px(7.0))
             .flex()
             .items_center()
             .justify_between()
-            .gap(ds::space::md())
+            .gap(px(5.))
             .cursor_pointer()
-            .text_size(ds::text::md())
+            .text_size(px(14.0))
+            .line_height(px(20.0))
             .on_drag(TabDrag(idx), move |_, _, _, cx| {
                 let lbl = drag_label.clone();
                 cx.new(move |_| TabDragPreview {
@@ -311,55 +355,38 @@ pub(super) fn render_tab_strip_and_spacer(
             );
 
         let group_bar_color = group_info.map(|g| tab_group_color(g.color_idx, t));
-        let next_in_same_group = tab.group_id.is_some()
-            && app.tabs.get(idx + 1).is_some_and(|next| {
-                next.group_id == tab.group_id && !app.is_tab_collapsed(idx + 1)
-            });
-
-        let mut has_left_border = false;
-        let mut has_right_border = false;
-        if active {
-            tab_el = tab_el
-                .bg(t.bg_hsla().opacity(op))
-                .text_color(t.fg_hsla())
-                .font_weight(FontWeight::MEDIUM)
-                .border_r_1()
-                .border_color(t.border_hsla());
-            has_right_border = true;
-            if idx > 0 {
-                tab_el = tab_el.border_l_1();
-                has_left_border = true;
-            }
+        let intensity = if active {
+            1.0_f32
+        } else if app.hovered_tab == Some(id) {
+            0.36
         } else {
-            tab_el = tab_el
-                .bg(t.bar_hsla().opacity(op))
-                .text_color(t.muted_hsla())
-                .border_color(t.border_hsla())
-                .hover(move |s| s.bg(t.tab_hover_hsla()).text_color(t.fg_hsla()));
-            if group_bar_color.is_none() {
-                tab_el = tab_el.border_b_1();
-            }
-            if !next_is_active {
-                tab_el = tab_el.border_r_1();
-                has_right_border = true;
-            }
-        }
+            0.
+        };
+        tab_el = tab_el.font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        });
 
         if let Some(g_color) = group_bar_color {
-            let left_px = if has_left_border { -1.0 } else { 0.0 };
-            let right_px = if has_right_border && next_in_same_group {
-                -1.0
-            } else {
-                0.0
-            };
             tab_el = tab_el.child(
                 div()
                     .absolute()
-                    .bottom_0()
-                    .left(px(left_px))
-                    .right(px(right_px))
-                    .h(px(2.0))
+                    .left(px(5.))
+                    .top(px(13.))
+                    .bottom(px(13.))
+                    .w(px(2.))
                     .bg(g_color),
+            );
+        } else if !active && idx > 0 && idx - 1 != app.active_tab {
+            tab_el = tab_el.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(px(14.))
+                    .bottom(px(14.))
+                    .w(px(1.))
+                    .bg(t.fg_hsla().opacity(0.13)),
             );
         }
 
@@ -385,39 +412,21 @@ pub(super) fn render_tab_strip_and_spacer(
             }
         };
 
-        let leading_indicator = if tab.needs_attention && !active {
-            // Amber dot: background agent finished / waiting for confirmation
-            div()
-                .w(px(18.0))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .w(px(7.5))
-                        .h(px(7.5))
-                        .rounded_full()
-                        .bg(t.warning_hsla()),
-                )
-        } else if tab.is_working && !active {
-            // Green/cyan dot: background tab actively streaming / working
-            div()
-                .w(px(18.0))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .w(px(6.5))
-                        .h(px(6.5))
-                        .rounded_full()
-                        .bg(t.success_hsla()),
-                )
-        } else {
-            div().w(px(18.0)).flex_shrink_0()
-        };
+        let mut leading_indicator = div()
+            .size(px(20.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center();
+        if !active && (tab.needs_attention || tab.is_working) {
+            let color = if tab.needs_attention {
+                t.warning_hsla()
+            } else {
+                t.success_hsla()
+            };
+            leading_indicator =
+                leading_indicator.child(div().size(px(7.)).rounded_full().bg(color));
+        }
 
         // Left & right half drop zones show a crisp Zed/VS Code insertion bar between tabs.
         let left_drop = div()
@@ -449,7 +458,6 @@ pub(super) fn render_tab_strip_and_spacer(
             }));
 
         let mut tab_el = tab_el
-            .relative()
             .child(left_drop)
             .child(right_drop)
             .child(leading_indicator)
@@ -457,15 +465,15 @@ pub(super) fn render_tab_strip_and_spacer(
             .child(
                 div()
                     .id(("edda-tab-close", tab.id))
-                    .w(px(18.0))
-                    .h(px(18.0))
+                    .w(px(20.0))
+                    .h(px(20.0))
                     .rounded(ds::radius::sm())
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(ds::text::lg())
-                    .text_color(t.muted_hsla())
-                    .hover(move |s| s.bg(t.tab_hover_hsla()).text_color(t.danger_hsla()))
+                    .opacity(if active { 0.65 } else { 0. })
+                    .group_hover("titlebar-tab", |s| s.opacity(1.))
+                    .hover(move |s| s.bg(t.fg_hsla().opacity(0.12)))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
@@ -473,21 +481,35 @@ pub(super) fn render_tab_strip_and_spacer(
                             this.close_tab(idx, window, cx);
                         }),
                     )
-                    .child("×"),
+                    .child(icon(icons::CLOSE, 12., t.fg_hsla())),
             );
         if let Some(progress) = tab.progress {
             tab_el = tab_el.child(super::progress::render_tab_progress_bar(progress, t));
         }
-        tab_strip = tab_strip.child(tab_el);
+        tab_strip = tab_strip.child(
+            tab_el.with_spring(
+                ("tab-surface", id),
+                SpringAnimation::new(TAB_SPRING)
+                    .to(intensity)
+                    .with_epsilon(TAB_EPSILON),
+                move |tab, level| tab_surface(tab, t, level),
+            ),
+        );
     }
 
     let tab_count = app.tabs.len();
-    let mut new_tab_btn = div()
+    // Only follow a change of focus or geometry. Manual horizontal scrolling
+    // must survive terminal output, hover changes and cursor blink frames.
+    if active_item != app.last_visible_tab {
+        if let Some((_, index, _)) = active_item {
+            app.tab_scroll.scroll_to_item(index);
+        }
+        app.last_visible_tab = active_item;
+    }
+    let new_tab_btn = div()
         .id("edda-new-tab-drop")
         .h_full()
         .px(ds::space::sm())
-        .border_b_1()
-        .border_color(t.border_hsla())
         .flex()
         .items_center()
         .drag_over::<TabDrag>(move |style, _, _, _| {
@@ -507,32 +529,25 @@ pub(super) fn render_tab_strip_and_spacer(
                     ),
                     t,
                 ))
-                .w(px(26.0))
-                .h(px(26.0))
+                .w(px(30.0))
+                .h(px(30.0))
                 .rounded(ds::radius::md())
                 .flex()
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .text_size(ds::text::heading())
-                .text_color(t.fg_hsla().opacity(0.75))
                 .hover(move |s| s.bg(t.tab_hover_hsla()).text_color(t.fg_hsla()))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.new_tab(window, cx);
                     window.focus(&this.focus, cx);
                 }))
-                .child("+"),
+                .child(icon(icons::ADD, 17., t.fg_hsla().opacity(0.86))),
         );
-    if op < 1.0 {
-        new_tab_btn = new_tab_btn.bg(t.bar_hsla().opacity(op));
-    }
 
-    let mut drag_space = div()
+    let drag_space = div()
         .flex_1()
-        .min_w(px(32.0))
+        .min_w(px(16.0))
         .h_full()
-        .border_b_1()
-        .border_color(t.border_hsla())
         .window_control_area(WindowControlArea::Drag)
         .on_mouse_down(
             MouseButton::Left,
@@ -545,9 +560,27 @@ pub(super) fn render_tab_strip_and_spacer(
                 }
             }),
         );
-    if op < 1.0 {
-        drag_space = drag_space.bg(t.bar_hsla().opacity(op));
-    }
 
     (tab_strip, new_tab_btn, drag_space)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TAB_EPSILON, TAB_SPRING};
+    use gpui::SpringState;
+
+    #[test]
+    fn tab_transition_settles_without_overshoot() {
+        for fps in [60, 120, 144] {
+            let mut state = SpringState::default();
+            for target in [1., 0.36, 0.] {
+                for _ in 0..(fps * 160 / 1000) {
+                    let before = state.position;
+                    state = TAB_SPRING.step(state, target, 1. / fps as f32);
+                    assert!((before.min(target)..=before.max(target)).contains(&state.position));
+                }
+                assert!(TAB_SPRING.is_settled(state, target, TAB_EPSILON));
+            }
+        }
+    }
 }
