@@ -34,7 +34,10 @@ pub enum ClientReq {
         args: Vec<String>,
         env: Vec<(String, String)>,
     },
+    DeviceReply { text: String },
     Attach {
+        #[serde(default)]
+        shared: bool,
         id: u64,
         cols: u16,
         rows: u16,
@@ -81,6 +84,8 @@ pub enum DaemonResp {
         alive: bool,
         #[serde(default)]
         direct_command: bool,
+        #[serde(default)]
+        device_replies: bool,
         replay_len: usize,
     },
     Exited {

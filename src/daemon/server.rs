@@ -223,9 +223,9 @@ impl ServerState {
             .try_clone_reader()
             .map_err(|e| format!("clone reader failed: {e}"))?;
         // A blocked PTY must never prevent the socket loop from reading Kill or Detach.
-        let writer = PtyWriter::for_daemon(
-            pair.master.take_writer().map_err(|e| format!("take writer failed: {e}"))?,
-        )?;
+        let sink = pair.master.take_writer().map_err(|e| format!("take writer failed: {e}"))?;
+        let master = Arc::new(Mutex::new(pair.master));
+        let writer = PtyWriter::for_master(sink, None, &master)?;
 
         let child = pair
             .slave
@@ -245,7 +245,7 @@ impl ServerState {
             shell_pid,
             direct_command,
             alive: Arc::clone(&alive),
-            master: Arc::new(Mutex::new(pair.master)),
+            master,
             writer,
             child: Mutex::new(child),
             replay: Arc::clone(&replay),
@@ -538,6 +538,7 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                                     shell_pid: pty.shell_pid,
                                     alive: true,
                                     direct_command,
+                                    device_replies: true,
                                     replay_len: 0,
                                 };
                                 attached = Some(pty);
@@ -549,7 +550,19 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                             break;
                         }
                     }
+                    ClientReq::DeviceReply { text } => {
+                        // Only the first viewer answers a query on shared streams.
+                        if let Some(pty) = &attached
+                            && pty.subscribers.lock().is_ok_and(|subs| {
+                                subs.first().is_some_and(|s| s.sub_id == sub_id)
+                            })
+                            && pty.writer.device_reply(text.as_bytes().into()).is_err()
+                        {
+                            break;
+                        }
+                    }
                     ClientReq::Attach {
+                        shared,
                         id,
                         cols,
                         rows,
@@ -573,6 +586,13 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                             );
                             continue;
                         };
+                        if !shared && pty.attached_count() > 0 {
+                            drop(panes);
+                            let _ = send_resp(&write_stream, &DaemonResp::Error {
+                                message: format!("pane {id} is already attached"),
+                            });
+                            continue;
+                        }
                         let alive = pty.alive.load(Ordering::Acquire);
                         if alive && let Ok(master) = pty.master.lock() {
                             let _ = master.resize(PtySize {
@@ -597,6 +617,7 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                                 shell_pid: pty.shell_pid,
                                 alive,
                                 direct_command: pty.direct_command,
+                                device_replies: true,
                                 replay_len: replay.len(),
                             };
                             if s.send(Outgoing::Response(response)).is_err()

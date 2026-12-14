@@ -9,10 +9,10 @@ use unicode_width::UnicodeWidthStr;
 use crate::pty::{SearchMatch, TermLine, TermUnderline};
 use crate::theme::Theme;
 
-use super::decor::UnderlineDecor;
+use super::decor::{DecorKind, LineDecor};
 
 pub(super) type HighlightSpan = (Range<usize>, HighlightStyle);
-pub(super) type LineHighlightsWithDecors = (String, Vec<HighlightSpan>, Vec<UnderlineDecor>);
+pub(super) type LineHighlightsWithDecors = (String, Vec<HighlightSpan>, Vec<LineDecor>);
 
 fn span_display_width(text: &str) -> usize {
     if text.is_ascii() {
@@ -22,7 +22,7 @@ fn span_display_width(text: &str) -> usize {
     }
 }
 
-fn push_merged_decor(decors: &mut Vec<UnderlineDecor>, decor: UnderlineDecor) {
+fn push_merged_decor(decors: &mut Vec<LineDecor>, decor: LineDecor) {
     if decor.start_col >= decor.end_col {
         return;
     }
@@ -66,7 +66,7 @@ pub(super) fn build_line_text_and_highlights_with_decors(
     let text_cap: usize = line.spans.iter().map(|s| s.text.len()).sum();
     let mut text = String::with_capacity(text_cap);
     let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
-    let mut decors: Vec<UnderlineDecor> = Vec::new();
+    let mut decors: Vec<LineDecor> = Vec::new();
     let mut current_col = 0usize;
     let mut prev_col = 0usize;
     let has_row_match = !row_matches.is_empty();
@@ -183,10 +183,10 @@ pub(super) fn build_line_text_and_highlights_with_decors(
         ) {
             push_merged_decor(
                 &mut decors,
-                UnderlineDecor {
+                LineDecor {
                     start_col: span_start_col,
                     end_col: current_col,
-                    kind: span.underline,
+                    kind: DecorKind::Underline(span.underline),
                     color: ul_col,
                 },
             );
@@ -451,11 +451,11 @@ mod tests {
         assert_eq!(decors.len(), 2);
         assert_eq!(decors[0].start_col, 0);
         assert_eq!(decors[0].end_col, 3);
-        assert_eq!(decors[0].kind, TermUnderline::Dotted);
+        assert_eq!(decors[0].kind, DecorKind::Underline(TermUnderline::Dotted));
         assert_eq!(decors[0].color, theme.resolve_span_colors(ul_rgb, None).0);
         assert_eq!(decors[1].start_col, 3);
         assert_eq!(decors[1].end_col, 6);
-        assert_eq!(decors[1].kind, TermUnderline::Dashed);
+        assert_eq!(decors[1].kind, DecorKind::Underline(TermUnderline::Dashed));
     }
 
     #[test]

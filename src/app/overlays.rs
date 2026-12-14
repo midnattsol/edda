@@ -171,7 +171,15 @@ impl EddaApp {
             ContextMenuTarget::Pane(pid) => self.list_send_targets(pid),
             _ => Vec::new(),
         };
-        self.context_menu = Some(ContextMenuState::new(target, position, send_targets));
+        let mut menu = ContextMenuState::new(target, position, send_targets);
+        // Keep the original target even if the TUI scrolls while the menu is open.
+        if let ContextMenuTarget::Pane(pid) = target
+            && !self.live_filter.as_ref().is_some_and(|f| f.pane_id == pid && !f.input.text.trim().is_empty())
+            && let Some((row, col)) = self.point_to_cell_click(pid, position)
+        {
+            menu.link = self.panes.get(&pid).and_then(|p| p.link_at(row, col));
+        }
+        self.context_menu = Some(menu);
         cx.notify();
     }
 

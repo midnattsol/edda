@@ -114,12 +114,9 @@ impl PtySession {
             .master
             .try_clone_reader()
             .map_err(|e| format!("clone pty reader failed: {e}"))?;
-        let writer = super::writer::PtyWriter::start(
-            pair.master
-                .take_writer()
-                .map_err(|e| format!("take pty writer failed: {e}"))?,
-            wake_tx.clone(),
-        )?;
+        let sink = pair.master.take_writer().map_err(|e| format!("take pty writer failed: {e}"))?;
+        let master = Arc::new(Mutex::new(pair.master));
+        let writer = super::writer::PtyWriter::for_master(sink, Some(wake_tx.clone()), &master)?;
 
         let dirty = Arc::new(AtomicBool::new(true));
         let bell = Arc::new(AtomicBool::new(false));
@@ -279,7 +276,7 @@ impl PtySession {
             virtual_parser: None,
             wake_tx,
             writer,
-            master: Some(Mutex::new(pair.master)),
+            master: Some(master),
             child: Some(child),
             #[cfg(unix)]
             daemon_handle: None,

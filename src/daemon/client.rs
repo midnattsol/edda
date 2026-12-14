@@ -21,6 +21,7 @@ pub struct DaemonAttachment {
     pub direct_command: bool,
     pub shell_pid: Option<u32>,
     pub alive: bool,
+    pub device_replies: bool,
     pub replay: Vec<u8>,
     pub reader: UnixStream,
     pub writer: Arc<Mutex<UnixStream>>,
@@ -220,6 +221,10 @@ pub fn attach_on_daemon(
     width_px: u16,
     height_px: u16,
 ) -> Result<DaemonAttachment, String> {
+    // Older daemons allow multiple writers. New daemons repeat this check atomically.
+    if list_daemon_panes()?.iter().any(|p| p.id == id && p.attached_clients > 0) {
+        return Err(format!("pane {id} is already attached"));
+    }
     let sock = daemon_socket_path();
     let mut stream =
         UnixStream::connect(&sock).map_err(|e| format!("connect daemon failed: {e}"))?;
@@ -228,6 +233,7 @@ pub fn attach_on_daemon(
     write_json(
         &mut stream,
         &ClientReq::Attach {
+            shared: false,
             id,
             cols,
             rows,
@@ -252,6 +258,7 @@ fn finish_attach(mut stream: UnixStream) -> Result<DaemonAttachment, String> {
         shell_pid,
         direct_command,
         alive,
+        device_replies,
         replay_len,
     } = resp
     else {
@@ -281,6 +288,7 @@ fn finish_attach(mut stream: UnixStream) -> Result<DaemonAttachment, String> {
         shell_pid,
         direct_command,
         alive,
+        device_replies,
         replay,
         reader: stream,
         writer: Arc::new(Mutex::new(write_clone)),

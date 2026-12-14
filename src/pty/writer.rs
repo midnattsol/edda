@@ -3,8 +3,47 @@ use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 
+type Master = std::sync::Mutex<Box<dyn portable_pty::MasterPty + Send>>;
+#[cfg(unix)]
+type Remote = Arc<std::sync::Mutex<std::os::unix::net::UnixStream>>;
+
+enum ReplyRoute {
+    Direct,
+    #[cfg(unix)]
+    Local(std::sync::Weak<Master>),
+    #[cfg(unix)]
+    Remote(Remote),
+}
+
+impl ReplyRoute {
+    fn send(&self, sink: &mut dyn Write, bytes: &[u8]) -> io::Result<()> {
+        #[cfg(unix)]
+        match self {
+            Self::Local(master) => {
+                // Check at delivery time. A TUI may already have restored the shell's
+                // echo mode while its last device queries were still queued.
+                let Some(master) = master.upgrade() else { return Ok(()) };
+                if let Ok(pty) = master.lock()
+                    && let Some(attrs) = pty.get_termios()
+                    && attrs.local_flags.bits() & libc::ECHO != 0
+                {
+                    return Ok(());
+                }
+            }
+            Self::Remote(stream) => {
+                use crate::daemon::protocol::{ClientReq, write_json};
+                let mut stream = stream.lock().map_err(|_| io::Error::other("daemon writer poisoned"))?;
+                let text = String::from_utf8_lossy(bytes).into_owned();
+                return write_json(&mut *stream, &ClientReq::DeviceReply { text });
+            }
+            Self::Direct => {}
+        }
+        sink.write_all(bytes)
+    }
+}
+
 enum Request {
-    Input(Arc<[u8]>),
+    Input(Arc<[u8]>, bool),
     #[cfg(unix)]
     Control(Box<dyn FnOnce() + Send>),
 }
@@ -30,17 +69,35 @@ impl PtyWriter {
         sink: Box<dyn Write + Send>,
         wake: async_channel::Sender<()>,
     ) -> Result<Self, String> {
-        Self::start_worker(sink, Some(wake))
+        Self::start_worker(sink, Some(wake), ReplyRoute::Direct)
+    }
+
+    pub(crate) fn for_master(
+        sink: Box<dyn Write + Send>,
+        wake: Option<async_channel::Sender<()>>,
+        master: &Arc<Master>,
+    ) -> Result<Self, String> {
+        #[cfg(unix)]
+        let route = ReplyRoute::Local(Arc::downgrade(master));
+        #[cfg(not(unix))]
+        let route = { let _ = master; ReplyRoute::Direct };
+        Self::start_worker(sink, wake, route)
     }
 
     #[cfg(unix)]
-    pub(crate) fn for_daemon(sink: Box<dyn Write + Send>) -> Result<Self, String> {
-        Self::start_worker(sink, None)
+    pub(crate) fn for_remote(
+        sink: Box<dyn Write + Send>,
+        wake: async_channel::Sender<()>,
+        stream: Option<Remote>,
+    ) -> Result<Self, String> {
+        let route = stream.map_or(ReplyRoute::Direct, ReplyRoute::Remote);
+        Self::start_worker(sink, Some(wake), route)
     }
 
     fn start_worker(
         mut sink: Box<dyn Write + Send>,
         wake: Option<async_channel::Sender<()>>,
+        replies: ReplyRoute,
     ) -> Result<Self, String> {
         let (tx, rx) = mpsc::channel();
         let writer = Self {
@@ -57,10 +114,14 @@ impl PtyWriter {
             .spawn(move || {
                 while let Ok(request) = rx.recv() {
                     match request {
-                        Request::Input(bytes) => {
+                        Request::Input(bytes, reply) => {
                             // The in-flight write no longer occupies queue capacity.
                             pending.fetch_sub(queue_cost(&bytes), Ordering::Relaxed);
-                            let result = sink.write_all(&bytes).and_then(|_| sink.flush());
+                            let result = if reply {
+                                replies.send(&mut sink, &bytes)
+                            } else {
+                                sink.write_all(&bytes)
+                            }.and_then(|_| sink.flush());
                             if result.is_err() {
                                 failed.store(true, Ordering::Release);
                                 if let Some(notify) = &notify {
@@ -79,13 +140,21 @@ impl PtyWriter {
     }
 
     pub fn input(&self, bytes: Arc<[u8]>) -> io::Result<()> {
+        self.enqueue(bytes, false)
+    }
+
+    pub fn device_reply(&self, bytes: Arc<[u8]>) -> io::Result<()> {
+        self.enqueue(bytes, true)
+    }
+
+    fn enqueue(&self, bytes: Arc<[u8]>, reply: bool) -> io::Result<()> {
         let cost = queue_cost(&bytes);
         let reserved = self
             .pending
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 (n + cost <= QUEUE_BYTES).then_some(n + cost)
             });
-        if reserved.is_ok() && self.tx.send(Request::Input(bytes)).is_ok() {
+        if reserved.is_ok() && self.tx.send(Request::Input(bytes, reply)).is_ok() {
             return Ok(());
         }
         if reserved.is_ok() {
@@ -158,7 +227,7 @@ mod tests {
         assert!(!writer.take_failure());
         assert!(rx.try_recv().is_err());
         writer.input(vec![1; 256].into()).unwrap();
-        assert!(matches!(rx.try_recv(), Ok(Request::Input(bytes)) if bytes.len() == 256));
+        assert!(matches!(rx.try_recv(), Ok(Request::Input(bytes, false)) if bytes.len() == 256));
     }
 
     #[test]

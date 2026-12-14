@@ -28,12 +28,50 @@ use crate::selection::TextSelection;
 use crate::theme::Theme;
 
 use super::decor::{
-    self, CursorPaintKind, CursorPaintSpec, UnderlineDecor,
+    self, CursorPaintKind, CursorPaintSpec, DecorKind, LineDecor,
 };
 use super::lines::build_line_text_and_highlights_with_decors;
 
-type UnderlineDecors = Rc<Vec<UnderlineDecor>>;
-type PreparedRow = (Option<Rc<ShapedLine>>, UnderlineDecors);
+type LineDecors = Rc<Vec<LineDecor>>;
+type PreparedRow = (Option<Rc<ShapedLine>>, LineDecors);
+
+/// Draw straight box rules across the entire cell, independent of font bearings
+/// and line spacing. Only the canvas shaping copy changes, never the PTY text.
+fn prepare_rules(text: &mut String, runs: &mut [TextRun], decors: &mut Vec<LineDecor>) {
+    if text.is_ascii() || !text.contains(['─', '│']) {
+        return;
+    }
+    let mut output = String::with_capacity(text.len());
+    let mut offset = 0;
+    let mut col = 0;
+    for run in runs {
+        let start = output.len();
+        for cluster in text[offset..offset + run.len].graphemes(true) {
+            let kind = match cluster {
+                "─" => DecorKind::Horizontal,
+                "│" => DecorKind::Vertical,
+                _ => {
+                    output.push_str(cluster);
+                    col += cluster.width();
+                    continue;
+                }
+            };
+            output.push(' ');
+            if kind == DecorKind::Horizontal
+                && let Some(last) = decors.last_mut()
+                && last.kind == kind && last.color == run.color && last.end_col == col
+            {
+                last.end_col += 1;
+            } else {
+                decors.push(LineDecor { start_col: col, end_col: col + 1, kind, color: run.color });
+            }
+            col += 1;
+        }
+        offset += run.len;
+        run.len = output.len() - start;
+    }
+    *text = output;
+}
 
 /// Cached shaped rows for a single terminal pane.
 pub struct PaneLineCache {
@@ -207,7 +245,7 @@ fn hash_row(
     h.finish()
 }
 
-/// Builds `(text, Vec<TextRun>, Vec<UnderlineDecor>)` for GPUI's `TextSystem::shape_line` and overlay painting.
+/// Builds `(text, Vec<TextRun>, Vec<LineDecor>)` for GPUI's `TextSystem::shape_line` and overlay painting.
 pub(super) fn build_line_text_runs_and_decors(
     line: &TermLine,
     cursor_col: Option<usize>,
@@ -216,7 +254,7 @@ pub(super) fn build_line_text_runs_and_decors(
     row_active_match: Option<(usize, usize)>,
     base_font: &Font,
     t: Theme,
-) -> (String, Vec<TextRun>, Vec<UnderlineDecor>) {
+) -> (String, Vec<TextRun>, Vec<LineDecor>) {
     let (text, highlights, decors) = build_line_text_and_highlights_with_decors(
         line,
         cursor_col,
@@ -352,7 +390,7 @@ pub(super) fn render_live_filter_canvas(
             if cache.row_pool.len() > max_pool {
                 cache.prev_pool = std::mem::take(&mut cache.row_pool);
             }
-            let empty_decors: UnderlineDecors = Rc::default();
+            let empty_decors: LineDecors = Rc::default();
             let mut prepared: Vec<PreparedRow> = Vec::with_capacity(lines.len());
             let mut row_matches: Vec<SearchMatch> = Vec::new();
 
@@ -375,7 +413,7 @@ pub(super) fn render_live_filter_canvas(
                     prepared.push(entry);
                     continue;
                 }
-                let (text, runs, decors_vec) = build_line_text_runs_and_decors(
+                let (mut text, mut runs, mut decors_vec) = build_line_text_runs_and_decors(
                     line,
                     None,
                     None,
@@ -384,6 +422,7 @@ pub(super) fn render_live_filter_canvas(
                     &cache.base_font,
                     t,
                 );
+                prepare_rules(&mut text, &mut runs, &mut decors_vec);
                 let shaped = if text.is_empty() {
                     None
                 } else {
@@ -425,7 +464,7 @@ pub(super) fn render_live_filter_canvas(
                     let _ = shaped.paint(origin, line_h_px, TextAlign::Left, None, window, cx);
                 }
                 if !decors.is_empty() {
-                    decor::paint_underlines(origin, max_x, cell_w, line_h, decors, window);
+                    decor::paint_line_decors(origin, max_x, cell_w, line_h, decors, window);
                 }
             }
         },
@@ -524,7 +563,7 @@ pub(super) fn render_terminal_canvas(
                 cache.prev_pool = std::mem::take(&mut cache.row_pool);
             }
 
-            let empty_decors: UnderlineDecors = Rc::default();
+            let empty_decors: LineDecors = Rc::default();
             let mut prepared: Vec<PreparedRow> = Vec::with_capacity(row_count);
             let mut match_cursor = 0usize;
 
@@ -565,7 +604,7 @@ pub(super) fn render_terminal_canvas(
                     continue;
                 }
 
-                let (text, runs, decors_vec) = build_line_text_runs_and_decors(
+                let (mut text, mut runs, mut decors_vec) = build_line_text_runs_and_decors(
                     line,
                     None,
                     sel_range,
@@ -574,6 +613,7 @@ pub(super) fn render_terminal_canvas(
                     &cache.base_font,
                     t,
                 );
+                prepare_rules(&mut text, &mut runs, &mut decors_vec);
                 let shaped = if text.is_empty() {
                     None
                 } else {
@@ -620,7 +660,7 @@ pub(super) fn render_terminal_canvas(
                     let _ = shaped.paint(origin, line_h_px, TextAlign::Left, None, window, cx);
                 }
                 if !decors.is_empty() {
-                    decor::paint_underlines(origin, max_x, cell_w, line_h, decors, window);
+                    decor::paint_line_decors(origin, max_x, cell_w, line_h, decors, window);
                 }
             }
             if let Some((hover_row, start_col, end_col)) = hover_link
@@ -764,6 +804,21 @@ mod tests {
             cell_char_at(&combining, 1),
             Some(("y".to_owned(), 1, true, false))
         );
+    }
+
+    #[test]
+    fn box_rules_merge_across_cells_and_keep_unicode_column_positions() {
+        let line = make_line(&[("中───", false, false), ("│X", true, false)]);
+        let (mut text, mut runs, mut decors) = build_line_text_runs_and_decors(
+            &line, None, None, &[], None, &font("monospace"), crate::theme::THEMES[0],
+        );
+        prepare_rules(&mut text, &mut runs, &mut decors);
+        assert_eq!(text, "中    X");
+        assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), text.len());
+        assert_eq!(decors.len(), 2);
+        assert_eq!((decors[0].start_col, decors[0].end_col), (2, 5));
+        assert_eq!(decors[1].start_col, 5);
+        assert_eq!(line.plain_text(), "中───│X");
     }
 
     #[test]

@@ -160,9 +160,10 @@ impl PtySession {
         scrollback_lines: usize,
         wake_tx: async_channel::Sender<()>,
     ) -> Result<Self, String> {
-        let writer = super::writer::PtyWriter::start(
+        let writer = super::writer::PtyWriter::for_remote(
             Box::new(DaemonPtyWriter::new(Arc::clone(&attachment.writer))),
             wake_tx.clone(),
+            attachment.device_replies.then(|| attachment.writer.clone()),
         )?;
         let dirty = Arc::new(AtomicBool::new(true));
         let bell = Arc::new(AtomicBool::new(false));

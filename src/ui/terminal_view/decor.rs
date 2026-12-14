@@ -5,10 +5,17 @@ use gpui::{BorderStyle, Bounds, Edges, Hsla, Pixels, Point, Window, fill, outlin
 use crate::pty::{TermCursorShape, TermUnderline};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct UnderlineDecor {
+pub(super) enum DecorKind {
+    Underline(TermUnderline),
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct LineDecor {
     pub start_col: usize,
     pub end_col: usize,
-    pub kind: TermUnderline,
+    pub kind: DecorKind,
     pub color: Hsla,
 }
 
@@ -61,12 +68,12 @@ pub(super) fn resolve_cursor_paint_spec(
     Some(CursorPaintSpec { row, col, kind })
 }
 
-pub(super) fn paint_underlines(
+pub(super) fn paint_line_decors(
     row_origin: Point<Pixels>,
     max_x: f32,
     cell_w: f32,
     line_h: f32,
-    decors: &[UnderlineDecor],
+    decors: &[LineDecor],
     window: &mut Window,
 ) {
     let origin_x = f32::from(row_origin.x);
@@ -85,7 +92,21 @@ pub(super) fn paint_underlines(
             continue;
         }
         match decor.kind {
-            TermUnderline::Dotted => {
+            DecorKind::Horizontal => {
+                let y = row_origin.y + px(((line_h - 1.) * 0.5).round());
+                window.paint_quad(fill(
+                    Bounds::new(point(px(x_start), y), size(px(width), px(1.))),
+                    decor.color,
+                ));
+            }
+            DecorKind::Vertical => {
+                let x = px(x_start + ((cell_w - 1.) * 0.5).round());
+                window.paint_quad(fill(
+                    Bounds::new(point(x, row_origin.y), size(px(1.), px(line_h))),
+                    decor.color,
+                ));
+            }
+            DecorKind::Underline(TermUnderline::Dotted) => {
                 // Single dashed-border quad instead of emitting 1 quad per dot.
                 let bounds = Bounds::new(point(px(x_start), y_single), size(px(width), px(1.0)));
                 window.paint_quad(
@@ -97,7 +118,7 @@ pub(super) fn paint_underlines(
                     }),
                 );
             }
-            TermUnderline::Dashed => {
+            DecorKind::Underline(TermUnderline::Dashed) => {
                 let bounds = Bounds::new(point(px(x_start), y_single), size(px(width), px(1.5)));
                 window.paint_quad(
                     outline(bounds, decor.color, BorderStyle::Dashed).border_widths(Edges {
@@ -108,7 +129,7 @@ pub(super) fn paint_underlines(
                     }),
                 );
             }
-            TermUnderline::Double => {
+            DecorKind::Underline(TermUnderline::Double) => {
                 let width_px = px(width);
                 let y1 = row_origin.y + px((line_h - 3.5).max(0.0));
                 let y2 = row_origin.y + px((line_h - 1.5).max(0.0));
@@ -121,7 +142,7 @@ pub(super) fn paint_underlines(
                     decor.color,
                 ));
             }
-            TermUnderline::None | TermUnderline::Single | TermUnderline::Curly => {}
+            DecorKind::Underline(_) => {}
         }
     }
 }

@@ -50,7 +50,7 @@ All shortcuts below can be customized under `[keybindings]` in `config.toml`.
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` (`Cmd+=/-/0` on macOS) | Increase / decrease / reset font size |
 | `Shift+PageUp` / `Shift+PageDown` / Wheel | Scroll terminal history |
 | `Shift+Insert` | Paste from primary selection |
-| `Ctrl+Hover` / `Ctrl+Click` (`Cmd+Hover/Click` on macOS) | Highlight & open URL, `OSC 8` link, or `file:line(:col)` in `$EDITOR` |
+| `Ctrl+Hover` / `Ctrl+Click` (`Cmd+Hover/Click` on macOS) | Highlight and open HTTP(S), `file:///`, or OSC 8 links, or open `file:line(:col)` in `$EDITOR`. Right-click a link to open it or copy its URL. Use Shift + right-click when the TUI captures the mouse. |
 | Double-click tab | Rename tab inline |
 | Drag split divider | Resize split ratio |
 

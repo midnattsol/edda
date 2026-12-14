@@ -117,10 +117,12 @@ impl Render for EddaApp {
             )
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_key_up(cx.listener(Self::handle_key_up))
-            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
-                if !event.modifiers.control {
-                    this.clear_hovered_link(cx);
-                }
+            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, window, cx| {
+                this.update_hovered_link(
+                    window.mouse_position(),
+                    super::is_primary_cmd_modifier(&event.modifiers),
+                    cx,
+                );
             }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 this.handle_external_drop(paths.paths(), cx);

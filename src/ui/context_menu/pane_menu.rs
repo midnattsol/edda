@@ -55,6 +55,31 @@ pub(super) fn populate_pane_menu(
     let kb = &app.config.keybindings;
     let s = strings(app.language());
 
+    if let Some(link) = menu.link.clone() {
+        let is_en = app.language() == Language::En;
+        let shortcut = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" };
+        let target = link.clone();
+        popup = popup.child(item!(rows, cx, mono_font, t;
+            "ctx-open-link",
+            if is_en { "Open link" } else { "Abrir enlace" },
+            format!("{shortcut} + {}", if is_en { "Click" } else { "clic" }),
+            true, false, true,
+            Box::new(move |this, window, cx| {
+                this.open_detected_link(pane_id, target.clone(), window, cx);
+            }),
+        ));
+        if let crate::pty::DetectedLink::Url { url, .. } = link {
+            popup = popup.child(item!(rows, cx, mono_font, t;
+                "ctx-copy-link",
+                if is_en { "Copy link" } else { "Copiar enlace" },
+                String::new(), true, false, true,
+                Box::new(move |_, _, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.clone()));
+                }),
+            ));
+        }
+    }
+
     // 1. Clipboard
     popup = popup
         .child(item!(rows, cx, mono_font, t;

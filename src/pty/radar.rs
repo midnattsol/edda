@@ -159,7 +159,12 @@ impl EddaEventListener {
             .map(|mut q| if q.is_empty() { Vec::new() } else { std::mem::take(&mut *q) })
             .unwrap_or_default();
         for text in writes {
-            let _ = self.writer.input(text.as_bytes().into());
+            // Keep device attributes distinct from keyboard/paste data until PTY delivery.
+            if text.ends_with('c') && (text.starts_with("\x1b[?") || text.starts_with("\x1b[>")) {
+                let _ = self.writer.device_reply(text.as_bytes().into());
+            } else {
+                let _ = self.writer.input(text.as_bytes().into());
+            }
         }
 
         let graphics = self

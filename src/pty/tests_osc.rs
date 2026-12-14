@@ -196,6 +196,17 @@ fn osc_scanner_enforces_4k_cap_without_corrupting_stream() {
 }
 
 #[test]
+fn local_mockup_links_support_osc8_labels_and_plain_file_urls() {
+    let session = spawn_test_virtual();
+    session.feed_output(
+        b"\x1b]8;id=demo;file:///tmp/Cynamon.html\x1b\\Abrir mockup\x1b]8;;\x1b\\\r\nfile:///tmp/My%20Mockup.html",
+    );
+    assert_eq!(session.url_at(0, 7).as_deref(), Some("file:///tmp/Cynamon.html"));
+    assert_eq!(session.url_at(1, 10).as_deref(), Some("file:///tmp/My%20Mockup.html"));
+    assert_eq!(session.url_at(0, 13), None);
+}
+
+#[test]
 fn link_at_detects_osc8_urls_and_file_line_cols() {
     let session = spawn_test_virtual();
     session.feed_output(

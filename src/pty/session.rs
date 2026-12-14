@@ -48,7 +48,7 @@ pub struct PtySession {
     pub(super) virtual_parser: Option<Mutex<(Processor, OscStreamScanner)>>,
     pub(super) wake_tx: async_channel::Sender<()>,
     pub(super) writer: super::writer::PtyWriter,
-    pub(super) master: Option<Mutex<Box<dyn MasterPty + Send>>>,
+    pub(super) master: Option<Arc<Mutex<Box<dyn MasterPty + Send>>>>,
     pub(super) child: Option<Arc<Mutex<Box<dyn Child + Send + Sync>>>>,
     #[cfg(unix)]
     pub(super) daemon_handle:

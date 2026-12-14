@@ -113,7 +113,7 @@ fn daemon_spawn_detach_reattach_replays_output_and_kills_cleanly() {
 
     let mut s2 = UnixStream::connect(&sock).unwrap();
     let _ = s2.set_read_timeout(Some(Duration::from_secs(3)));
-    let attach_req = ClientReq::Attach { id, cols: 80, rows: 24, width_px: 640, height_px: 384 };
+    let attach_req = ClientReq::Attach { shared: false, id, cols: 80, rows: 24, width_px: 640, height_px: 384 };
     write_json(&mut s2, &attach_req).unwrap();
 
     let Frame::Json(raw2) = read_frame(&mut s2).unwrap() else {
@@ -358,7 +358,7 @@ fn reconnect_during_output_receives_each_byte_once() {
     write_json(
         &mut second,
         &ClientReq::Attach {
-            id,
+            shared: true, id,
             cols: 80,
             rows: 24,
             width_px: 640,
@@ -412,6 +412,44 @@ fn shutdown_daemon(sock: &std::path::Path) {
     stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     write_json(&mut stream, &ClientReq::Shutdown).unwrap();
     wait_for_ok(&mut stream);
+}
+
+#[test]
+fn normal_restore_refuses_an_attached_pty_without_resizing_it() {
+    let sock = start_test_daemon("exclusive", None);
+    let (mut original, id, _) = spawn_shell(&sock, "read line; stty size");
+    let mut second = UnixStream::connect(&sock).unwrap();
+    second.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    write_json(&mut second, &ClientReq::Attach {
+        shared: false, id, cols: 120, rows: 40, width_px: 960, height_px: 640,
+    }).unwrap();
+    let Frame::Json(raw) = read_frame(&mut second).unwrap() else { panic!("missing reply") };
+    assert!(matches!(serde_json::from_slice(&raw).unwrap(), DaemonResp::Error { .. }));
+    super::protocol::write_data(&mut original, b"\n").unwrap();
+    let mut out = Vec::new();
+    while let Frame::Data(bytes) = read_frame(&mut original).unwrap() {
+        out.extend(bytes);
+    }
+    assert!(String::from_utf8_lossy(&out).contains("24 80"));
+    shutdown_daemon(&sock);
+}
+
+#[test]
+fn late_device_replies_dont_reach_the_shell_but_user_input_does() {
+    let sock = start_test_daemon("replies", None);
+    let (mut stream, _, _) = spawn_shell(&sock, "stty echo; printf R; read line; printf 'got:%s' \"$line\"");
+    assert_eq!(read_frame(&mut stream).unwrap(), Frame::Data(vec![b'R']));
+    for _ in 0..3 {
+        write_json(&mut stream, &ClientReq::DeviceReply { text: "\x1b[?62;4;6;22;52c".into() }).unwrap();
+    }
+    super::protocol::write_data(&mut stream, b"hello\n").unwrap();
+    let mut out = Vec::new();
+    while let Frame::Data(bytes) = read_frame(&mut stream).unwrap() {
+        out.extend(bytes);
+    }
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("got:hello") && !text.contains("62;"), "{text}");
+    shutdown_daemon(&sock);
 }
 
 #[test]
@@ -481,7 +519,7 @@ fn new_daemon_cannot_reuse_a_saved_pane_id() {
     let mut stream = UnixStream::connect(&next).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     write_json(&mut stream, &ClientReq::Attach {
-        id: saved_id, cols: 80, rows: 24, width_px: 640, height_px: 384,
+        shared: false, id: saved_id, cols: 80, rows: 24, width_px: 640, height_px: 384,
     }).unwrap();
     let Frame::Json(raw) = read_frame(&mut stream).unwrap() else { panic!("missing reply") };
     assert!(matches!(serde_json::from_slice(&raw).unwrap(), DaemonResp::Error { .. }));
@@ -497,7 +535,7 @@ fn healthy_client_receives_output_before_slow_clients_time_out() {
         let mut client = UnixStream::connect(&sock).unwrap();
         client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         write_json(&mut client, &ClientReq::Attach {
-            id, cols: 80, rows: 24, width_px: 640, height_px: 384,
+            shared: true, id, cols: 80, rows: 24, width_px: 640, height_px: 384,
         }).unwrap();
         assert!(matches!(read_frame(&mut client).unwrap(), Frame::Json(_)));
         client

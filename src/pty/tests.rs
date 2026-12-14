@@ -520,6 +520,29 @@ fn hidden_pane_detects_new_prompt_without_publishing_a_frame() {
 
 #[cfg(unix)]
 #[test]
+fn device_queries_work_in_raw_mode_and_stop_after_echo_returns() {
+    let (wake, _) = async_channel::bounded(1);
+    let command = r#"stty raw -echo; printf '\033[c'; dd bs=1 count=16 2>/dev/null | od -An -tu1; stty sane; printf '\033[c\033[c\033[cREADY'; read line; printf 'done:%s' "$line""#;
+    let session = PtySession::spawn_with_shell_integration(
+        &std::env::temp_dir(), 80, 24, 8, 16, 100, None,
+        Some(("/bin/sh", &["-c".into(), command.into()])), &[], wake, false, None,
+    ).unwrap();
+    let wait = |marker: &str| {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let text = session.recent_plain_text(24);
+            if text.contains(marker) { return text; }
+            assert!(Instant::now() < deadline, "missing {marker}: {text:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    assert!(wait("READY").contains("27"));
+    session.write_input(b"ok\n");
+    assert!(!wait("done:ok").contains("62;"));
+}
+
+#[cfg(unix)]
+#[test]
 fn direct_command_without_children_is_a_running_job() {
     let (wake, _) = async_channel::bounded(1);
     let session = PtySession::spawn_with_shell_integration(

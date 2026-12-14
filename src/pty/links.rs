@@ -94,11 +94,12 @@ fn find_url_span_at_col(line: &str, target_col: usize) -> Option<(String, usize,
     let mut scan = 0usize;
     while scan < line.len() {
         let rest = &line[scan..];
-        let rel = match (rest.find("https://"), rest.find("http://")) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) => break,
+        let Some((rel, prefix)) = ["https://", "http://", "file:///"]
+            .into_iter()
+            .filter_map(|prefix| rest.find(prefix).map(|pos| (pos, prefix)))
+            .min_by_key(|&(pos, _)| pos)
+        else {
+            break;
         };
         let byte_start = scan + rel;
         let tail = &line[byte_start..];
@@ -112,12 +113,10 @@ fn find_url_span_at_col(line: &str, target_col: usize) -> Option<(String, usize,
         }
         let col_start = display_width(&line[..byte_start]);
         let col_end = col_start + display_width(candidate);
-        let min_len = if candidate.starts_with("https://") {
-            8
-        } else {
-            7
-        };
-        if target_col >= col_start && target_col < col_end && candidate.len() > min_len {
+        // A trailing editor line number is not part of a local file URL.
+        let location = prefix == "file:///"
+            && candidate.rsplit_once(':').is_some_and(|(_, suffix)| parse_positive_usize(suffix).is_some());
+        if !location && target_col >= col_start && target_col < col_end && candidate.len() > prefix.len() {
             return Some((candidate.to_owned(), col_start, col_end));
         }
         scan = byte_start + byte_len.max(1);

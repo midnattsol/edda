@@ -29,6 +29,7 @@ pub struct ContextMenuState {
     pub target: ContextMenuTarget,
     pub position: Point<Pixels>,
     pub scroll: gpui::ScrollHandle,
+    pub link: Option<crate::pty::DetectedLink>,
     pub send_to_open: bool,
     pub hovered_send_target: Option<PaneId>,
     pub send_targets: Vec<SendTarget>,
@@ -44,6 +45,7 @@ impl ContextMenuState {
             target,
             position,
             scroll: gpui::ScrollHandle::new(),
+            link: None,
             send_to_open: false,
             hovered_send_target: None,
             send_targets,
@@ -120,6 +122,9 @@ pub fn render(
                 || app.panes.len() > 1;
             let show_diff = app.pane_diff_baselines.contains_key(&pane_id);
             let mut rows = 9usize; // 4 clipboard + 3 inspect + 1 split row + 1 close
+            if let Some(link) = &menu.link {
+                rows += 1 + usize::from(matches!(link, crate::pty::DetectedLink::Url { .. }));
+            }
             if show_diff {
                 rows += 1;
             }
