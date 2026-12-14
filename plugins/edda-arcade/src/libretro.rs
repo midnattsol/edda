@@ -183,7 +183,7 @@ unsafe extern "C" fn cb_input_state(port: c_uint, device: c_uint, _index: c_uint
         return 0;
     };
     let pressed = match id {
-        0 => st.pad.btn_b,
+        0 => st.pad.btn_b || st.pad.space,
         1 => st.pad.btn_y,
         2 => st.pad.select,
         3 => st.pad.start,

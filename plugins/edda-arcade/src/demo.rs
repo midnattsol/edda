@@ -144,7 +144,7 @@ impl ArcadeDemo {
         }
 
         if self.game_over {
-            if pad.start || pad.btn_b {
+            if pad.start || pad.btn_b || pad.space {
                 self.reset();
             }
             self.render();
@@ -167,7 +167,7 @@ impl ArcadeDemo {
 
         if self.invuln > 0 { self.invuln -= 1; }
         if self.fire_cd > 0 { self.fire_cd -= 1; }
-        if (pad.btn_b || pad.btn_a) && self.fire_cd == 0 {
+        if (pad.btn_b || pad.btn_a || pad.space) && self.fire_cd == 0 {
             self.bullets.push(Bullet { x: self.px + 10.0, y: self.py - 3.0, vx: 6.8, vy: 0.0, enemy: false });
             self.bullets.push(Bullet { x: self.px + 10.0, y: self.py + 3.0, vx: 6.8, vy: 0.0, enemy: false });
             self.fire_cd = 7;

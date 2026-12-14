@@ -10,7 +10,8 @@ pub struct JoypadState {
     pub down: bool,
     pub left: bool,
     pub right: bool,
-    pub btn_b: bool,     // Z / J / Space (Fire / Jump)
+    pub btn_b: bool,     // Z / J (Fire / Jump / Rotate CCW)
+    pub space: bool,     // Space (Fire / Hard Drop)
     pub btn_a: bool,     // X / K
     pub btn_y: bool,     // A / U
     pub btn_x: bool,     // S / I
@@ -24,6 +25,7 @@ pub struct JoypadState {
     last_left: Option<Instant>,
     last_right: Option<Instant>,
     last_b: Option<Instant>,
+    last_space: Option<Instant>,
     last_a: Option<Instant>,
     last_y: Option<Instant>,
     last_x: Option<Instant>,
@@ -48,6 +50,7 @@ impl JoypadState {
             (&mut self.left, &mut self.last_left),
             (&mut self.right, &mut self.last_right),
             (&mut self.btn_b, &mut self.last_b),
+            (&mut self.space, &mut self.last_space),
             (&mut self.btn_a, &mut self.last_a),
             (&mut self.btn_y, &mut self.last_y),
             (&mut self.btn_x, &mut self.last_x),
@@ -71,6 +74,7 @@ impl JoypadState {
             KeyId::Left => Self::set_btn(&mut self.left, &mut self.last_left, pressed, now),
             KeyId::Right => Self::set_btn(&mut self.right, &mut self.last_right, pressed, now),
             KeyId::B => Self::set_btn(&mut self.btn_b, &mut self.last_b, pressed, now),
+            KeyId::Space => Self::set_btn(&mut self.space, &mut self.last_space, pressed, now),
             KeyId::A => Self::set_btn(&mut self.btn_a, &mut self.last_a, pressed, now),
             KeyId::Y => Self::set_btn(&mut self.btn_y, &mut self.last_y, pressed, now),
             KeyId::X => Self::set_btn(&mut self.btn_x, &mut self.last_x, pressed, now),
@@ -89,6 +93,7 @@ enum KeyId {
     Left,
     Right,
     B,
+    Space,
     A,
     Y,
     X,
@@ -107,7 +112,8 @@ fn map_codepoint(cp: u32) -> Option<KeyId> {
         115 => Some(KeyId::Down),      // 's'
         97 => Some(KeyId::Left),       // 'a'
         100 => Some(KeyId::Right),     // 'd'
-        122 | 106 | 32 => Some(KeyId::B), // 'z', 'j', Space
+        122 | 106 => Some(KeyId::B),   // 'z', 'j'
+        32 => Some(KeyId::Space),      // Space
         120 | 107 => Some(KeyId::A),   // 'x', 'k'
         99 | 117 => Some(KeyId::Y),    // 'c', 'u'
         118 | 105 => Some(KeyId::X),   // 'v', 'i'
