@@ -66,7 +66,7 @@ impl PtySession {
 
     /// Scrolls the viewport so `abs_row` is visible near the center and returns the fresh snapshot.
     pub fn scroll_to_abs_row(&self, abs_row: i64) -> Option<TermSnapshot> {
-        let snap = {
+        {
             let mut guard = self.lock_term();
             let hist = guard.history_size() as i64;
             let rows = guard.screen_lines() as i64;
@@ -74,15 +74,12 @@ impl PtySession {
             let desired_offset = (base_abs - (abs_row - rows / 2)).clamp(0, hist) as usize;
             let current_offset = guard.display_offset();
             let delta = desired_offset as i32 - current_offset as i32;
-            if delta != 0 {
-                guard.scroll_display(Scroll::Delta(delta));
-                self.dirty.store(false, Ordering::Release);
-                Some(self.snapshot_locked(&guard))
-            } else {
-                None
+            if delta == 0 {
+                return None;
             }
-        };
-        snap.map(|s| self.finish_snapshot(s))
+            guard.scroll_display(Scroll::Delta(delta));
+        }
+        self.snapshot_after_scroll()
     }
 
     pub fn osc7_location(&self) -> Option<Osc7Location> {

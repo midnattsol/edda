@@ -318,8 +318,8 @@ impl EddaApp {
                 "up" => {
                     if let Some(id) = self.active_pane_id()
                         && let Some(session) = self.panes.get(&id)
+                        && let Some(snap) = session.scroll_to_prompt(false)
                     {
-                        let snap = session.scroll_to_prompt(false);
                         self.snapshots.insert(id, std::sync::Arc::new(snap));
                         cx.notify();
                     }
@@ -328,8 +328,8 @@ impl EddaApp {
                 "down" => {
                     if let Some(id) = self.active_pane_id()
                         && let Some(session) = self.panes.get(&id)
+                        && let Some(snap) = session.scroll_to_prompt(true)
                     {
-                        let snap = session.scroll_to_prompt(true);
                         self.snapshots.insert(id, std::sync::Arc::new(snap));
                         cx.notify();
                     }

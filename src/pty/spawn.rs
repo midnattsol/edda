@@ -227,18 +227,16 @@ impl PtySession {
                                 } else {
                                     false
                                 };
-                                {
+                                let new_burst = {
                                     let mut guard = term_bg
                                         .lock()
                                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                                     parser.advance(&mut *guard, bytes_slice);
                                     cached_mode_bg.store(guard.mode().bits(), Ordering::Release);
                                     guard.send_graphics_updates();
-                                }
+                                    timing_bg.lock().is_ok_and(|mut t| t.record_frame_chunk(bytes_slice))
+                                };
                                 listener_bg.flush_deferred();
-                                let new_burst = timing_bg
-                                    .lock()
-                                    .is_ok_and(|mut t| t.record_output(now, bytes_slice.len()));
                                 if !dirty_bg.swap(true, Ordering::AcqRel) || new_burst || osc_fed {
                                     let _ = wake_bg.try_send(());
                                 }

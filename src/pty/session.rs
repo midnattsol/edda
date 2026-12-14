@@ -238,7 +238,7 @@ impl PtySession {
         }
         let now = Instant::now();
         let mut osc_fed = false;
-        if let Some(vp) = &self.virtual_parser
+        let new_burst = if let Some(vp) = &self.virtual_parser
             && let Ok(mut vp_guard) = vp.lock()
         {
             let (ref mut parser, ref mut osc_scanner) = *vp_guard;
@@ -250,18 +250,18 @@ impl PtySession {
                 osc_scanner.feed(bytes, &mut st, &mut prog, &mut o7, host, now);
                 osc_fed = true;
             }
-            {
+            let new_burst = {
                 let mut guard = self.lock_term();
                 parser.advance(&mut *guard, bytes);
                 self.cached_mode.store(guard.mode().bits(), Ordering::Release);
                 guard.send_graphics_updates();
-            }
+                self.timing.lock().is_ok_and(|mut t| t.record_frame_chunk(bytes))
+            };
             self.listener.flush_deferred();
-        }
-        let new_burst = self
-            .timing
-            .lock()
-            .is_ok_and(|mut t| t.record_output(now, bytes.len()));
+            new_burst
+        } else {
+            return;
+        };
         if !self.dirty.swap(true, Ordering::AcqRel) || new_burst || osc_fed {
             let _ = self.wake_tx.try_send(());
         }
@@ -353,7 +353,7 @@ impl PtySession {
         let old_cols = self.last_size.0;
         self.last_size = (cols, rows, cell_w, cell_h);
 
-        let shrinking_at_prompt = cols < old_cols && !self.has_running_child();
+        let shrinking_at_prompt = cols < old_cols && !self.is_virtual() && !self.has_running_job();
         {
             let mut guard = self.lock_term();
             // Prevent multi-line shell prompts with right-prompts (e.g. Starship / Powerlevel10k)
@@ -406,10 +406,23 @@ impl PtySession {
         }
 
         let exited = self.exited.load(Ordering::Acquire);
+        // Readers update timing under the terminal lock. Inspect and consume the
+        // same batch atomically so a later write cannot lose its settle window.
+        let mut guard = if exited {
+            self.lock_term()
+        } else {
+            self.term.try_lock().ok()?
+        };
         let now = Instant::now();
-        if !exited
-            && let Ok(t) = self.timing.lock()
-        {
+        if !exited && guard.synchronized_output() {
+            if !guard.sync_update_expired(now) {
+                return None;
+            }
+            guard.end_sync_update();
+            self.cached_mode.store(guard.mode().bits(), Ordering::Release);
+        }
+        let mut t = self.timing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !exited {
             if let Some(until) = t.hold_until {
                 let settled = t.last_write_at.is_some_and(|w| {
                     now.saturating_duration_since(w) >= Duration::from_millis(BURST_SETTLE_MS)
@@ -421,7 +434,7 @@ impl PtySession {
                 let recently_published = t.last_publish_at.is_some_and(|p| {
                     now.saturating_duration_since(p) < Duration::from_millis(MAX_COALESCE_MS)
                 });
-                if (t.bytes_since_publish >= 512 || recently_published)
+                if (t.redraw_pending || t.bytes_since_publish >= 512 || recently_published)
                     && let (Some(first), Some(last)) = (t.first_dirty_at, t.last_write_at)
                 {
                     let quiet = now.saturating_duration_since(last)
@@ -435,31 +448,16 @@ impl PtySession {
             }
         }
 
-        let snap = {
-            let guard = if exited {
-                self.lock_term()
-            } else {
-                self.term.try_lock().ok()?
-            };
-            if !exited
-                && guard.synchronized_output()
-                && !guard.sync_update_expired(now)
-            {
-                return None;
-            }
-            // Clear `dirty` while holding `guard` so any output/graphics arriving after `guard`
-            // drops sees `dirty == false` and sends a fresh wakeup on `wake_tx`.
-            self.dirty.store(false, Ordering::Release);
-            self.snapshot_locked(&guard)
-        };
-
-        if let Ok(mut t) = self.timing.lock() {
-            t.hold_until = None;
-            t.first_dirty_at = None;
-            t.last_write_at = None;
-            t.bytes_since_publish = 0;
-            t.last_publish_at = Some(now);
-        }
+        t.hold_until = None;
+        t.first_dirty_at = None;
+        t.last_write_at = None;
+        t.bytes_since_publish = 0;
+        t.redraw_pending = false;
+        t.last_publish_at = Some(now);
+        drop(t);
+        self.dirty.store(false, Ordering::Release);
+        let snap = self.snapshot_locked(&guard);
+        drop(guard);
         Some(self.finish_snapshot(snap))
     }
 

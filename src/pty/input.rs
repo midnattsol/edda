@@ -142,14 +142,9 @@ impl PtySession {
     }
 
     /// Jumps to the previous (`forward = false`) or next (`forward = true`) OSC 133 shell prompt.
-    pub fn scroll_to_prompt(&self, forward: bool) -> TermSnapshot {
-        let snap = {
-            let mut guard = self.lock_term();
-            guard.scroll_to_prompt(forward);
-            self.dirty.store(false, Ordering::Release);
-            self.snapshot_locked(&guard)
-        };
-        self.finish_snapshot(snap)
+    pub fn scroll_to_prompt(&self, forward: bool) -> Option<TermSnapshot> {
+        self.lock_term().scroll_to_prompt(forward);
+        self.snapshot_after_scroll()
     }
 
     pub fn write_input(&self, bytes: &[u8]) {
@@ -182,24 +177,24 @@ impl PtySession {
         self.writer.take_failure()
     }
 
-    pub fn scroll_lines(&self, delta: i32) -> TermSnapshot {
-        let snap = {
-            let mut guard = self.lock_term();
-            guard.scroll_display(Scroll::Delta(delta));
-            self.dirty.store(false, Ordering::Release);
-            self.snapshot_locked(&guard)
-        };
-        self.finish_snapshot(snap)
+    /// Keep the previous frame visible during a synchronized redraw, even when scrolling.
+    pub(super) fn snapshot_after_scroll(&self) -> Option<TermSnapshot> {
+        self.dirty.store(true, Ordering::Release);
+        let snap = self.take_ready_snapshot();
+        if snap.is_none() {
+            let _ = self.wake_tx.try_send(());
+        }
+        snap
     }
 
-    pub fn scroll_page(&self, up: bool) -> TermSnapshot {
-        let snap = {
-            let mut guard = self.lock_term();
-            guard.scroll_display(if up { Scroll::PageUp } else { Scroll::PageDown });
-            self.dirty.store(false, Ordering::Release);
-            self.snapshot_locked(&guard)
-        };
-        self.finish_snapshot(snap)
+    pub fn scroll_lines(&self, delta: i32) -> Option<TermSnapshot> {
+        self.lock_term().scroll_display(Scroll::Delta(delta));
+        self.snapshot_after_scroll()
+    }
+
+    pub fn scroll_page(&self, up: bool) -> Option<TermSnapshot> {
+        self.lock_term().scroll_display(if up { Scroll::PageUp } else { Scroll::PageDown });
+        self.snapshot_after_scroll()
     }
 
     pub fn clear_screen(&self) {

@@ -421,6 +421,44 @@ fn small_terminal() -> PtySession {
 }
 
 #[test]
+fn redraw_after_idle_does_not_publish_a_standalone_clear() {
+    let session = small_terminal();
+    session.feed_output(b"old");
+    assert!(session.take_ready_snapshot().is_some());
+    session.timing.lock().unwrap().last_publish_at = None;
+    session.feed_output(b"\x1b[H\x1b[2J");
+    assert!(session.take_ready_snapshot().is_none(), "published a blank frame");
+    session.feed_output(b"new");
+    std::thread::sleep(Duration::from_millis(BURST_SETTLE_MS + 1));
+    let snap = session.take_ready_snapshot().unwrap();
+    assert_eq!(snap.lines[0].plain_text().trim_end(), "new");
+}
+
+#[test]
+fn scrolling_does_not_publish_partial_synchronized_output() {
+    let session = small_terminal();
+    session.feed_output(b"\x1b[?2026h\x1b[2J");
+    assert!(session.scroll_lines(1).is_none());
+    assert!(session.is_dirty(), "scroll published an unfinished frame");
+    session.feed_output(b"\x1b[Hcomplete\x1b[?2026l");
+    std::thread::sleep(Duration::from_millis(BURST_SETTLE_MS + 1));
+    let snap = session.take_ready_snapshot().unwrap();
+    // Scrolling into history moves screen row zero down in the viewport.
+    assert_eq!(snap.lines[snap.display_offset].plain_text().trim_end(), "complete");
+}
+
+#[test]
+fn continuous_redraw_has_a_frame_deadline() {
+    let session = small_terminal();
+    session.feed_output(b"\x1b[Hframe");
+    session.timing.lock().unwrap().first_dirty_at =
+        Some(Instant::now() - Duration::from_millis(MAX_COALESCE_MS));
+    session.feed_output(b"\x1b[Hnext!");
+    let snap = session.take_ready_snapshot().unwrap();
+    assert_eq!(snap.lines[0].plain_text().trim_end(), "next!");
+}
+
+#[test]
 fn incremental_read_uses_live_absolute_rows_after_eviction() {
     let session = small_terminal();
     session.feed_output("old\r\n".repeat(40).as_bytes());

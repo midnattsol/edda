@@ -32,8 +32,10 @@ impl EddaApp {
         let panes = &self.panes;
         let snapshots = &mut self.snapshots;
         let mut refresh_one = |id: PaneId| {
-            if let Some(session) = panes.get(&id) {
-                snapshots.insert(id, std::sync::Arc::new(session.snapshot()));
+            if let Some(session) = panes.get(&id)
+                && let Some(snap) = session.take_ready_snapshot()
+            {
+                snapshots.insert(id, std::sync::Arc::new(snap));
             }
         };
         if tab.zoomed {

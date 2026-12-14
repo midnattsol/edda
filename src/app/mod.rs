@@ -426,16 +426,18 @@ impl EddaApp {
     }
 
     pub fn scroll_pane_lines(&mut self, pane_id: PaneId, delta: i32, cx: &mut Context<Self>) {
-        if let Some(session) = self.panes.get(&pane_id) {
-            let snap = session.scroll_lines(delta);
+        if let Some(session) = self.panes.get(&pane_id)
+            && let Some(snap) = session.scroll_lines(delta)
+        {
             self.snapshots.insert(pane_id, Arc::new(snap));
             cx.notify();
         }
     }
 
     pub fn scroll_pane_page(&mut self, pane_id: PaneId, up: bool, cx: &mut Context<Self>) {
-        if let Some(session) = self.panes.get(&pane_id) {
-            let snap = session.scroll_page(up);
+        if let Some(session) = self.panes.get(&pane_id)
+            && let Some(snap) = session.scroll_page(up)
+        {
             self.snapshots.insert(pane_id, Arc::new(snap));
             cx.notify();
         }

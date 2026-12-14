@@ -77,6 +77,7 @@ pub(super) struct SyncTiming {
     pub(super) last_publish_at: Option<Instant>,
     pub(super) hold_until: Option<Instant>,
     pub(super) bytes_since_publish: usize,
+    pub(super) redraw_pending: bool,
     pub(super) work_started_at: Option<Instant>,
     pub(super) last_activity_at: Option<Instant>,
     pub(super) substantial_work: bool,
@@ -85,6 +86,12 @@ pub(super) struct SyncTiming {
 }
 
 impl SyncTiming {
+    /// Small cursor moves and clears can arrive separately from the replacement text.
+    pub(super) fn record_frame_chunk(&mut self, bytes: &[u8]) -> bool {
+        self.redraw_pending |= bytes.contains(&0x1b) || bytes.contains(&b'\r');
+        self.record_output(Instant::now(), bytes.len())
+    }
+
     /// Records incoming PTY bytes and returns `true` when this output starts a new activity burst
     /// (used to ensure background tabs always wake the UI on new bursts without causing a wakeup storm).
     pub(super) fn record_output(&mut self, now: Instant, bytes: usize) -> bool {
