@@ -29,6 +29,7 @@ pub(super) fn render_card_header(
     card: &MissionCard,
     global_idx: usize,
     card_num: usize,
+    gallery: bool,
     is_selected: bool,
     is_live: bool,
     is_pinned: bool,
@@ -55,41 +56,46 @@ pub(super) fn render_card_header(
         .gap(ds::space::sm())
         .overflow_hidden();
 
-    title_row = title_row.child(
-        div()
-            .flex_shrink_0()
-            .w(px(19.0))
-            .h(px(19.0))
-            .rounded(ds::radius::md())
-            .bg(if is_live {
-                green.opacity(0.24)
-            } else if is_selected {
-                t.accent_hsla().opacity(0.24)
-            } else {
-                t.fg_hsla().opacity(0.07)
-            })
-            .border_1()
-            .border_color(if is_live {
-                green.opacity(0.6)
-            } else if is_selected {
-                t.accent_hsla().opacity(0.55)
-            } else {
-                t.border_hsla().opacity(0.5)
-            })
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(ds::text::xxs())
-            .font_weight(FontWeight::BOLD)
-            .text_color(if is_live {
-                green
-            } else if is_selected {
-                t.accent_hsla()
-            } else {
-                t.muted_hsla()
-            })
-            .child(SharedString::from(card_num.to_string())),
-    );
+    if gallery {
+        use crate::ui::titlebar::icons;
+        title_row = title_row.child(icons::icon(icons::PALETTE, 15., t.muted_hsla()));
+    } else {
+        title_row = title_row.child(
+            div()
+                .flex_shrink_0()
+                .w(px(19.0))
+                .h(px(19.0))
+                .rounded(ds::radius::md())
+                .bg(if is_live {
+                    green.opacity(0.24)
+                } else if is_selected {
+                    t.fg_hsla().opacity(0.10)
+                } else {
+                    t.fg_hsla().opacity(0.07)
+                })
+                .border_1()
+                .border_color(if is_live {
+                    green.opacity(0.6)
+                } else if is_selected {
+                    t.fg_hsla().opacity(0.22)
+                } else {
+                    t.border_hsla().opacity(0.5)
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(ds::text::xxs())
+                .font_weight(FontWeight::BOLD)
+                .text_color(if is_live {
+                    green
+                } else if is_selected {
+                    t.fg_hsla()
+                } else {
+                    t.muted_hsla()
+                })
+                .child(SharedString::from(card_num.to_string())),
+        );
+    }
     if let (Some(gname), Some(gcol)) = (&card.group_name, card.group_color) {
         title_row = title_row.child(
             div()
@@ -160,9 +166,17 @@ pub(super) fn render_card_header(
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(t.fg_hsla())
             .whitespace_nowrap()
-            .child(SharedString::from(card.title.clone())),
+            .child(SharedString::from(if gallery {
+                card.process_badge
+                    .as_ref()
+                    .map(|(name, _)| name.clone())
+                    .unwrap_or_else(|| "Terminal".to_owned())
+            } else {
+                card.title.clone()
+            })),
     );
-    if let Some((ref proc_name, is_agent)) = card.process_badge
+    if !gallery
+        && let Some((ref proc_name, is_agent)) = card.process_badge
         && (is_agent || !card.title.eq_ignore_ascii_case(proc_name))
     {
         let (bg, fg) = if is_agent {
@@ -183,7 +197,7 @@ pub(super) fn render_card_header(
                 .child(SharedString::from(proc_name.clone())),
         );
     }
-    if card.memory_bytes >= 1024 * 1024 {
+    if !gallery && card.memory_bytes >= 1024 * 1024 {
         title_row = title_row.child(
             div()
                 .flex_shrink_0()
@@ -198,7 +212,7 @@ pub(super) fn render_card_header(
                 ))),
         );
     }
-    if let Some(cwd) = card.cwd.as_deref().filter(|c| !c.is_empty() && *c != "-") {
+    if !gallery && let Some(cwd) = card.cwd.as_deref().filter(|c| !c.is_empty() && *c != "-") {
         title_row = title_row.child(
             div()
                 .min_w(px(0.0))
@@ -337,7 +351,7 @@ pub(super) fn render_card_header(
         .flex()
         .items_center()
         .gap(ds::space::xs());
-    if is_live {
+    if is_live && !gallery {
         right_header = right_header.child(
             div()
                 .id(("mc-live-pill", pane_id.0))
@@ -352,7 +366,7 @@ pub(super) fn render_card_header(
                     green,
                 )),
         );
-    } else if card.is_active && !compact {
+    } else if card.is_active && !compact && !gallery {
         right_header = right_header.child(
             div()
                 .id(("mc-current-pill", pane_id.0))
@@ -447,22 +461,41 @@ pub(super) fn render_card_header(
                 .child("± Diff"),
         );
     }
+    if gallery {
+        right_header = right_header.child(
+            div()
+                .text_size(px(12.))
+                .text_color(t.muted_hsla())
+                .child(format!("#{}", pane_id.0)),
+        );
+    }
     right_header = right_header.child(pin_btn).child(expand_btn);
 
     div()
         .id(("mc-card-hdr", pane_id.0))
         .flex_shrink_0()
-        .px(if compact {
+        .px(if gallery {
+            px(20.)
+        } else if compact {
             ds::space::md()
         } else {
             ds::space::lg()
         })
-        .py(if compact {
+        .py(if gallery {
+            px(11.)
+        } else if compact {
             ds::space::sm()
         } else {
             ds::space::md()
         })
-        .bg(header_tint)
+        .border_b(px(if gallery { 1. } else { 0. }))
+        .border_color(t.fg_hsla().opacity(0.08))
+        .rounded_t(if gallery { ds::radius::xl() } else { px(0.) })
+        .bg(if gallery {
+            t.fg_hsla().opacity(0.028)
+        } else {
+            header_tint
+        })
         .cursor_pointer()
         .flex()
         .items_center()
@@ -489,7 +522,11 @@ pub(super) fn render_card_header(
                 }
                 if let Some(mc) = this.mission_control.as_mut() {
                     mc.selected = global_idx;
-                    mc.exit_live();
+                    if gallery {
+                        mc.enter_live(pane_id);
+                    } else {
+                        mc.exit_live();
+                    }
                     mc.filter_focused = false;
                     mc.card_menu = None;
                     cx.notify();

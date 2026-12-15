@@ -31,6 +31,7 @@ pub(super) fn render_footer_and_drawer(
     let pins_label = if en { "pinned only" } else { "solo fijados" };
     let shortcuts_drawer = if state.show_shortcuts {
         let items: &[(&str, &str)] = &[
+            (if cfg!(target_os = "macos") { "⌥ ←/→" } else { "Alt ←/→" }, if en { "switch terminals in gallery" } else { "cambiar de terminal en galería" }),
             ("i", live_label),
             ("Space", s.mc_sc_pin),
             ("F", pins_label),

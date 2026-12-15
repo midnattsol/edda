@@ -414,8 +414,23 @@ impl EddaConfig {
         let st = WindowState {
             width: width.round(),
             height: height.round(),
+            mission_windows: Self::mission_windows(),
         };
         Self::write_state(&st);
+    }
+
+    pub fn mission_windows() -> bool {
+        Self::load_state().is_some_and(|s| s.mission_windows)
+    }
+
+    pub fn save_mission_windows(&self, windows: bool) {
+        let mut state = Self::load_state().unwrap_or(WindowState {
+            width: self.window.width,
+            height: self.window.height,
+            mission_windows: false,
+        });
+        state.mission_windows = windows;
+        Self::write_state(&state);
     }
 
     fn load_state() -> Option<WindowState> {
@@ -501,6 +516,8 @@ fn clamp_finite(val: f32, min: f32, max: f32, fallback: f32) -> f32 {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct WindowState {
+    #[serde(default)]
+    mission_windows: bool,
     width: f32,
     height: f32,
 }

@@ -1,15 +1,15 @@
 //! Mission Control top header toolbar, tab-group filter strip, and broadcast bar.
 
 use gpui::{
-    Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px,
+    Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 
 use crate::app::EddaApp;
 use crate::pane::PaneId;
 use crate::pty::PaneLiveStatus;
 use crate::theme::Theme;
-use crate::ui::ds;
+use crate::ui::{ds, titlebar::icons};
 
 use super::state::{
     GridDensity, MissionCard, MissionControlState, MissionCounts, SortMode, StatusFilter,
@@ -18,7 +18,6 @@ use super::widgets::{filter_pill, status_badge, toolbar_toggle};
 
 pub(super) fn detached_button(
     app: &EddaApp,
-    active: bool,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> impl gpui::IntoElement {
@@ -38,39 +37,35 @@ pub(super) fn detached_button(
         }
         cx.notify();
     });
-    if app.mission_control.is_none() {
-        let action = match (en, count) {
-            (true, 1) => "Resume session",
-            (true, _) => "Resume sessions",
-            (false, 1) => "Recuperar sesión",
-            (false, _) => "Recuperar sesiones",
-        };
-        return div()
-            .id("mc-resume-sessions")
-            .h(px(30.))
-            .flex_shrink_0()
-            .px(ds::space::md())
-            .rounded(ds::radius::md())
-            .flex()
-            .items_center()
-            .gap(ds::space::sm())
-            .text_size(ds::text::sm())
-            .text_color(t.muted_hsla())
-            .hover(move |s| s.bg(t.fg_hsla().opacity(0.06)).text_color(t.fg_hsla()))
-            .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, on_click)
-            .child(format!("{action} ({count})"))
-            .child(ds::controls::chevron().text_color(t.muted_hsla()).with_transformation(gpui::Transformation::rotate(
-                gpui::radians(-std::f32::consts::FRAC_PI_2),
-            )))
-            .into_any_element();
-    }
-    let label = if en {
-        format!("{count} detached")
-    } else {
-        format!("{count} en segundo plano")
+    let action = match (en, count) {
+        (true, 1) => "Resume session",
+        (true, _) => "Resume sessions",
+        (false, 1) => "Recuperar sesión",
+        (false, _) => "Recuperar sesiones",
     };
-    toolbar_toggle("mc-sf-detached", label, active, t, on_click).into_any_element()
+    div()
+        .id("mc-resume-sessions")
+        .h(px(30.))
+        .flex_shrink_0()
+        .px(ds::space::md())
+        .rounded(ds::radius::md())
+        .flex()
+        .items_center()
+        .gap(ds::space::sm())
+        .text_size(ds::text::sm())
+        .text_color(t.muted_hsla())
+        .hover(move |s| s.bg(t.fg_hsla().opacity(0.06)).text_color(t.fg_hsla()))
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, on_click)
+        .child(format!("{action} ({count})"))
+        .child(
+            ds::controls::chevron()
+                .text_color(t.muted_hsla())
+                .with_transformation(gpui::Transformation::rotate(gpui::radians(
+                    -std::f32::consts::FRAC_PI_2,
+                ))),
+        )
+        .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -78,19 +73,330 @@ pub(super) fn render_header_bar(
     app: &EddaApp,
     state: &MissionControlState,
     cards: &[MissionCard],
+    total: usize,
     counts: &MissionCounts,
     active_pins: usize,
     focus_active: bool,
-    terminal_bg: Hsla,
     control_bg: Hsla,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> Div {
     let s = crate::i18n::strings(app.language());
-    let total = cards.len();
+
     let en = app.language() == crate::i18n::Language::En;
     let narrow = state.width < 1020.;
     let tiny = state.width < 670.;
+    let filter_active =
+        state.filter_focused && state.replying_pane.is_none() && !state.broadcast_mode;
+    let icon_button = |id: &'static str, image, tip: &'static str| {
+        div()
+            .id(id)
+            .size(px(31.))
+            .flex_shrink_0()
+            .rounded(ds::radius::md())
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |style| style.bg(t.fg_hsla().opacity(0.08)))
+            .tooltip(ds::tooltip(tip.to_owned(), t))
+            .child(icons::icon(image, 18., t.fg_hsla().opacity(0.82)))
+    };
+    let mut tools = div()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap(ds::space::xxs());
+    if filter_active || !state.filter.text.is_empty() {
+        tools = tools.child(
+            div()
+                .w(px(if tiny { 92. } else { 158. }))
+                .h(px(30.))
+                .px(ds::space::md())
+                .rounded(ds::radius::md())
+                .bg(t.fg_hsla().opacity(0.06))
+                .flex()
+                .items_center()
+                .overflow_hidden()
+                .text_size(ds::text::sm())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(mc) = this.mission_control.as_mut() {
+                            mc.focus_search();
+                            this.reset_cursor_blink(cx);
+                            cx.notify();
+                        }
+                    }),
+                )
+                .child(state.filter.render_styled_with_caret(
+                    Some(s.mc_filter_placeholder),
+                    false,
+                    filter_active && app.cursor_blink_visible(),
+                    t,
+                )),
+        );
+    }
+    let selected_pane = cards.get(state.selected).map(|card| card.pane_id);
+    let view_tip = match (state.gallery, en) {
+        (true, true) => "Switch to Windows",
+        (false, true) => "Switch to Gallery",
+        (true, false) => "Cambiar a Ventanas",
+        (false, false) => "Cambiar a Galería",
+    };
+    let group_for_new = state.group_filter;
+    tools = tools
+        .child(
+            icon_button(
+                "mc-search",
+                icons::SEARCH,
+                if en { "Search" } else { "Buscar" },
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(mc) = this.mission_control.as_mut() {
+                        mc.focus_search();
+                        this.reset_cursor_blink(cx);
+                        cx.notify();
+                    }
+                }),
+            ),
+        )
+        .child(
+            icon_button(
+                "mc-view",
+                if state.gallery {
+                    icons::GRID
+                } else {
+                    icons::GALLERY
+                },
+                view_tip,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(mc) = this.mission_control.as_mut() {
+                        mc.exit_live();
+                        mc.switch_view();
+                        if mc.gallery
+                            && !mc.filter_focused
+                            && !mc.broadcast_mode
+                            && mc.replying_pane.is_none()
+                        {
+                            mc.select_gallery(mc.selected, selected_pane);
+                        }
+                        this.mission_windows = !mc.gallery;
+                        this.config.save_mission_windows(this.mission_windows);
+                        cx.notify();
+                    }
+                }),
+            ),
+        )
+        .child(
+            icon_button("mc-new-tab", icons::ADD, s.mc_new_btn).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    if let Some(gid) = group_for_new {
+                        this.new_tab_in_group(gid, window, cx);
+                    } else {
+                        this.new_tab(window, cx);
+                    }
+                    cx.notify();
+                }),
+            ),
+        );
+
+    let back = icon_button(
+        "mc-close",
+        icons::BACK,
+        if en { "Back (Esc)" } else { "Volver (Esc)" },
+    )
+    .on_mouse_down(
+        MouseButton::Left,
+        cx.listener(|this, _, window, cx| {
+            cx.stop_propagation();
+            this.mission_control = None;
+            window.focus(&this.focus, cx);
+            cx.notify();
+        }),
+    );
+    let detached = state.status_filter == StatusFilter::Detached;
+    let mut bar = div()
+        .flex_shrink_0()
+        .h(px(if tiny { 42. } else { 51. }))
+        .border_b_1()
+        .border_color(t.fg_hsla().opacity(0.07))
+        .flex()
+        .items_center()
+        .gap(ds::space::sm());
+    // Mission Control owns the top row. Reserve space for AppKit's traffic lights.
+    #[cfg(target_os = "macos")]
+    {
+        bar = bar.pl(px(72.));
+    }
+    bar = bar
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(back);
+    if !tiny {
+        bar = bar.child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(15.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.fg_hsla())
+                .child("Mission Control"),
+        );
+    }
+    let tab = |id: &'static str, label: &'static str, count: usize, active: bool| {
+        div()
+            .id(id)
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(ds::space::sm())
+            .border_b_1()
+            .border_color(t.fg_hsla().opacity(if active { 0.85 } else { 0. }))
+            .text_color(if active { t.fg_hsla() } else { t.muted_hsla() })
+            .text_size(px(13.))
+            .hover(move |style| style.text_color(t.fg_hsla()))
+            .cursor_pointer()
+            .child(label)
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(t.muted_hsla())
+                    .child(count.to_string()),
+            )
+    };
+    let mut tabs = div().h_full().flex().items_center().gap(ds::space::xl());
+    let panes = if detached {
+        app.panes.len()
+    } else {
+        counts.total
+    };
+    tabs = tabs.child(
+        tab(
+            "mc-panels",
+            if en { "Panels" } else { "Paneles" },
+            panes,
+            !detached,
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|app, _, window, cx| {
+                cx.stop_propagation();
+                if app.tabs.is_empty() {
+                    app.mission_control = None;
+                    window.focus(&app.focus, cx);
+                } else if let Some(mc) = &mut app.mission_control {
+                    mc.status_filter = StatusFilter::All;
+                    mc.focus_mode = false;
+                    mc.filter_focused = false;
+                    mc.reset_view();
+                    app.focus_gallery_selection();
+                }
+                cx.notify();
+            }),
+        ),
+    );
+    if detached || !app.detached_sessions.is_empty() {
+        tabs = tabs.child(
+            tab(
+                "mc-background",
+                if en {
+                    "Background"
+                } else if tiny {
+                    "Sesiones"
+                } else {
+                    "En segundo plano"
+                },
+                app.detached_sessions.len(),
+                detached,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|app, _, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(mc) = &mut app.mission_control {
+                        mc.status_filter = StatusFilter::Detached;
+                        mc.exit_live();
+                        mc.filter_focused = false;
+                        mc.more_open = false;
+                        mc.reset_view();
+                    }
+                    app.refresh_detached_sessions(cx);
+                    cx.notify();
+                }),
+            ),
+        );
+    }
+    let wrap = state.width < 830. || narrow && (filter_active || !state.filter.text.is_empty());
+    let drag = crate::ui::titlebar::drag_space(cx);
+    #[cfg(not(target_os = "macos"))]
+    let controls = crate::ui::titlebar::window_controls(state.width, t, cx).h(px(36.));
+    let mut top_row = None;
+    if wrap {
+        bar = bar.h(px(42.)).child(drag);
+        #[cfg(not(target_os = "macos"))]
+        {
+            bar = bar.child(controls);
+        }
+        top_row = Some(bar);
+        let row = div()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(ds::space::xs())
+            .child(tabs.h(px(36.)))
+            .child(div().flex_1());
+        bar = row;
+        // Stack the tools under the title when horizontal space is limited.
+    } else {
+        bar = bar
+            .child(drag)
+            .child(tabs)
+            .child(crate::ui::titlebar::drag_space(cx));
+        #[cfg(not(target_os = "macos"))]
+        {
+            tools = tools
+                .child(
+                    div()
+                        .mx(px(6.))
+                        .w(px(1.))
+                        .h(px(16.))
+                        .bg(t.fg_hsla().opacity(0.12)),
+                )
+                .child(controls);
+        }
+    }
+    let finish = |bar: Div| {
+        let row = bar.child(tools);
+        if let Some(top) = top_row {
+            div()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .child(top)
+                .child(row)
+        } else {
+            row
+        }
+    };
+    if detached {
+        if total > 1 {
+            let controls =
+                super::detached::bulk_actions(en, total, app.detached_sessions.len(), t, cx);
+            bar = bar.child(options(state, controls, en, t, cx));
+        }
+        return finish(bar);
+    }
     let (cols, rows) = state.grid(total);
     let green = t.success_hsla();
     let amber = t.warning_hsla();
@@ -292,11 +598,6 @@ pub(super) fn render_header_bar(
             }),
         ));
     }
-    if !app.detached_sessions.is_empty() || state.status_filter == StatusFilter::Detached {
-        summary_pills = summary_pills.child(detached_button(
-            app, state.status_filter == StatusFilter::Detached, t, cx,
-        ));
-    }
     let subscribers = app.control_subscriber_count();
     if subscribers > 0 {
         summary_pills = summary_pills.child(status_badge(
@@ -338,20 +639,22 @@ pub(super) fn render_header_bar(
                 }
             }),
         ))
-        .child(toolbar_toggle(
-            "mc-density-toggle",
-            format!("⊞ {cols}×{rows}"),
-            state.density == GridDensity::Compact,
-            t,
-            cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                if let Some(mc) = this.mission_control.as_mut() {
-                    mc.density.toggle();
-                    mc.reset_view();
-                    cx.notify();
-                }
-            }),
-        ));
+        .children((!state.gallery).then(|| {
+            toolbar_toggle(
+                "mc-density-toggle",
+                format!("⊞ {cols}×{rows}"),
+                state.density == GridDensity::Compact,
+                t,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(mc) = this.mission_control.as_mut() {
+                        mc.density.toggle();
+                        mc.reset_view();
+                        cx.notify();
+                    }
+                }),
+            )
+        }));
 
     let active_pane_ids: Vec<PaneId> = cards
         .iter()
@@ -520,157 +823,42 @@ pub(super) fn render_header_bar(
         );
     }
 
-    let filter_active =
-        state.filter_focused && state.replying_pane.is_none() && !state.broadcast_mode;
-    let filter_box = div()
-        .w(px(if tiny { 126. } else { 190. }))
-        .h(px(28.0))
-        .px(ds::space::md())
-        .rounded(ds::radius::md())
-        .bg(terminal_bg)
-        .border_1()
-        .border_color(if filter_active {
-            t.accent_hsla().opacity(0.75)
-        } else if !state.filter.text.is_empty() {
-            t.accent_hsla().opacity(0.45)
-        } else {
-            t.border_hsla().opacity(0.55)
-        })
+    let controls = div()
         .flex()
-        .items_center()
-        .gap(ds::space::sm())
-        .text_size(ds::text::sm())
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                if let Some(mc) = this.mission_control.as_mut() {
-                    mc.more_open = false;
-                    mc.filter_focused = true;
-                    mc.interactive_pane = None;
-                    mc.replying_pane = None;
-                    mc.broadcast_mode = false;
-                    mc.card_menu = None;
-                    this.reset_cursor_blink(cx);
-                    cx.notify();
-                }
-            }),
-        )
-        .child(
-            div()
-                .text_size(ds::text::base())
-                .text_color(if filter_active {
-                    t.accent_hsla()
-                } else {
-                    t.muted_hsla()
-                })
-                .child("⌕"),
-        )
-        .child(div().flex_1().min_w(px(0.0)).overflow_hidden().child(
-            state.filter.render_styled_with_caret(
-                Some(s.mc_filter_placeholder),
-                false,
-                filter_active && app.cursor_blink_visible(),
-                t,
-            ),
-        ));
+        .flex_col()
+        .gap(ds::space::md())
+        .child(summary_pills.flex_wrap())
+        .child(view_controls)
+        .child(fleet_actions.flex_wrap());
+    finish(bar.child(options(state, controls, en, t, cx)))
+}
 
-    let group_for_new = state.group_filter;
-    let accent = t.accent_hsla();
-    let new_tab_btn = div()
-        .id("mc-new-tab")
-        .h(px(28.0))
-        .px(ds::space::md())
-        .rounded(ds::radius::md())
-        .bg(accent.opacity(0.18))
-        .border_1()
-        .border_color(accent.opacity(0.48))
-        .hover(move |s| {
-            s.bg(accent.opacity(0.28))
-                .border_color(accent.opacity(0.75))
-        })
-        .cursor_pointer()
+fn options(
+    state: &MissionControlState,
+    controls: Div,
+    en: bool,
+    t: Theme,
+    cx: &mut Context<EddaApp>,
+) -> Div {
+    let more = div()
+        .id("mc-more")
+        .size(px(31.))
         .flex()
         .items_center()
-        .text_size(ds::text::sm())
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(accent)
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, _, window, cx| {
-                cx.stop_propagation();
-                if let Some(gid) = group_for_new {
-                    this.new_tab_in_group(gid, window, cx);
-                } else {
-                    this.new_tab(window, cx);
-                }
-                cx.notify();
-            }),
-        )
-        .child(s.mc_new_btn);
-
-    let close_mc_btn = div()
-        .id("mc-close")
-        .h(px(28.0))
-        .px(ds::space::md())
+        .justify_center()
         .rounded(ds::radius::md())
-        .bg(t.fg_hsla().opacity(0.04))
-        .border_1()
-        .border_color(t.border_hsla().opacity(0.55))
-        .hover(move |s| s.bg(t.fg_hsla().opacity(0.10)).text_color(t.fg_hsla()))
         .cursor_pointer()
-        .flex()
-        .items_center()
-        .gap(ds::space::xs())
-        .text_size(ds::text::xs())
+        .text_size(px(13.))
         .text_color(t.muted_hsla())
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, window, cx| {
-                cx.stop_propagation();
-                this.mission_control = None;
-                window.focus(&this.focus, cx);
-                cx.notify();
-            }),
-        )
-        .child("Esc");
-
-    let mut bar = div()
-        .flex_shrink_0()
-        .pb(ds::space::md())
-        .border_b_1()
-        .border_color(t.border_hsla())
-        .flex()
-        .items_center()
-        .gap(ds::space::md());
-    if !tiny {
-        bar = bar.child(
-            div()
-                .flex_shrink_0()
-                .text_size(ds::text::xl())
-                .font_weight(FontWeight::BOLD)
-                .text_color(t.fg_hsla())
-                .child("Mission Control"),
-        );
-    }
-    let summary = div()
-        .id("mc-summary")
-        .flex_1()
-        .min_w_0()
-        .overflow_x_scroll()
-        .child(summary_pills.flex_shrink_0().whitespace_nowrap());
-    if narrow {
-        let more = ds::compact_button(
-            "mc-more",
-            if en { "More" } else { "Más" },
-            if state.more_open {
-                ds::ButtonTone::Accent
+        .tooltip(ds::tooltip(
+            if en {
+                "Filters and actions"
             } else {
-                ds::ButtonTone::Neutral
+                "Filtros y acciones"
             },
             t,
-        )
-        .h(px(28.))
+        ))
+        .hover(move |style| style.bg(t.fg_hsla().opacity(0.08)).text_color(t.fg_hsla()))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _, _, cx| {
@@ -681,33 +869,24 @@ pub(super) fn render_header_bar(
                     cx.notify();
                 }
             }),
+        )
+        .child("•••");
+    let mut options = div().relative().child(more);
+    if state.more_open {
+        let menu = ds::popover_shell("mc-more-options", t)
+            .w(px(270.))
+            .p(ds::space::md())
+            .gap(ds::space::md())
+            .child(controls);
+        options = options.child(
+            gpui::deferred(
+                gpui::anchored()
+                    .snap_to_window_with_margin(ds::space::md())
+                    .offset(gpui::point(px(0.), px(34.)))
+                    .child(menu),
+            )
+            .with_priority(1),
         );
-        let mut options = div().relative().child(more);
-        if state.more_open {
-            let menu = ds::popover_shell("mc-more-options", t)
-                .w(px(270.))
-                .p(ds::space::md())
-                .gap(ds::space::md())
-                .child(view_controls)
-                .child(fleet_actions);
-            options = options.child(
-                gpui::deferred(
-                    gpui::anchored()
-                        .snap_to_window_with_margin(ds::space::md())
-                        .offset(gpui::point(px(0.), px(34.)))
-                        .child(menu),
-                )
-                .with_priority(1),
-            );
-        }
-        bar = bar.child(summary).child(options);
-    } else {
-        bar = bar
-            .child(summary)
-            .child(view_controls.flex_shrink_0())
-            .child(fleet_actions.flex_shrink_0());
     }
-    bar.child(filter_box.flex_shrink_0())
-        .child(new_tab_btn.flex_shrink_0())
-        .child(close_mc_btn.flex_shrink_0())
+    options
 }

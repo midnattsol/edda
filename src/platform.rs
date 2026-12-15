@@ -474,6 +474,7 @@ impl ProcessTreeSnapshot {
             sysinfo::ProcessesToUpdate::All,
             true,
             sysinfo::ProcessRefreshKind::nothing()
+                .without_tasks()
                 .with_cmd(sysinfo::UpdateKind::OnlyIfNotSet)
                 .with_memory(),
         );
@@ -526,6 +527,11 @@ impl ProcessTreeSnapshot {
     /// Returns `"<name> <cmdline>"` for all descendant processes of `root_pid` (BFS, depth <= 6).
     pub fn descendant_commands(&self, root_pid: u32) -> Vec<&str> {
         self.descendant_pids(root_pid).into_iter().filter_map(|p| self.commands.get(&p).map(String::as_str)).collect()
+    }
+
+    #[cfg(unix)]
+    pub fn process_name(&self, pid: u32) -> Option<&str> {
+        self.names.get(&pid).map(String::as_str).filter(|name| !name.is_empty())
     }
 
     /// Returns deduplicated executable names of direct child processes of `root_pid`.

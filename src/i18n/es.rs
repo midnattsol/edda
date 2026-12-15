@@ -154,7 +154,7 @@ pub const ES: UiStrings = UiStrings {
     mc_sort_tabs: "↕ Pestañas",
     mc_clean: "Limpiar",
     mc_filter_placeholder: "Filtrar (/)…",
-    mc_new_btn: "+ Nuevo",
+    mc_new_btn: "Nuevo panel",
     mc_all_groups: "Todos los grupos",
     mc_group_default: "Grupo",
     mc_broadcast_placeholder: "Comando para todos los paneles filtrados…",

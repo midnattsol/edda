@@ -548,14 +548,19 @@ pub(super) fn render_tab_strip_and_spacer(
                 .child(icon(icons::ADD, 17., t.fg_hsla().opacity(0.86))),
         );
 
-    let drag_space = div()
+    (tab_strip, new_tab_btn, drag_space(cx))
+}
+
+pub(crate) fn drag_space(cx: &mut Context<EddaApp>) -> Div {
+    div()
         .flex_1()
         .min_w(px(16.0))
         .h_full()
         .window_control_area(WindowControlArea::Drag)
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(|this, event: &MouseDownEvent, window, _| {
+            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
                 // Windows handles HTCAPTION clicks and double clicks in DefWindowProc.
                 if cfg!(windows) {
                     return;
@@ -570,9 +575,7 @@ pub(super) fn render_tab_strip_and_spacer(
                     this.titlebar_drag_origin = Some(event.position);
                 }
             }),
-        );
-
-    (tab_strip, new_tab_btn, drag_space)
+        )
 }
 
 #[cfg(test)]

@@ -7,7 +7,7 @@ use gpui::{
 
 use super::icons::{self, icon};
 use crate::app::{BroadcastMode, EddaApp, group_color};
-use crate::pane::SplitAxis;
+
 use crate::theme::Theme;
 use crate::ui::ds;
 use crate::ui::ds::button::icon_btn;
@@ -20,7 +20,6 @@ pub(super) fn render_status_and_actions(
 ) -> (Div, Div, Div, Div) {
     let en = app.language() == crate::i18n::Language::En;
     let compact = width < 900.;
-    let narrow = width < 600.;
     let s = crate::i18n::strings(app.language());
     // Status pills (Failed command / Broadcast / Zoom) shown only when active
     let is_broadcast = app.broadcast != BroadcastMode::Off;
@@ -158,86 +157,31 @@ pub(super) fn render_status_and_actions(
     }
 
     let stroke = t.fg_hsla().opacity(0.87);
-    let symbol = |data, active| {
-        let color = if active { t.accent_hsla() } else { stroke };
-        icon(data, 18., color).into_any_element()
-    };
-    let kb = &app.config.keybindings;
-    let hint =
-        |label: &str, shortcut: &str| format!("{label} · {}", crate::ui::format_shortcut(shortcut));
-    let splits = div()
-        .flex()
-        .items_center()
-        .gap(ds::space::xs())
-        .child(icon_btn(
-            "edda-split-h",
-            hint(s.ctx_split_right, &kb.split_right),
-            symbol(icons::COLUMNS, false),
-            t,
-            cx.listener(|this, _, window, cx| {
-                this.split_active(SplitAxis::Horizontal, window, cx);
-                window.focus(&this.focus, cx);
-            }),
-        ))
-        .child(icon_btn(
-            "edda-split-v",
-            hint(s.ctx_split_down, &kb.split_down),
-            symbol(icons::ROWS, false),
-            t,
-            cx.listener(|this, _, window, cx| {
-                this.split_active(SplitAxis::Vertical, window, cx);
-                window.focus(&this.focus, cx);
-            }),
-        ));
-
-    let actions = div()
-        .flex_shrink_0()
-        .h_full()
-        .flex()
-        .items_center()
-        .gap(if narrow { px(0.) } else { ds::space::xs() })
-        .pr(if narrow { px(3.) } else { px(12.) })
-        .child(icon_btn(
+    let mut actions = div().flex_shrink_0().flex().items_center();
+    let mut sep = div();
+    if app.mission_control.is_none() {
+        let label = if en { "Command palette" } else { "Paleta de comandos" };
+        let shortcut = crate::ui::format_shortcut(&app.config.keybindings.command_palette);
+        actions = actions.pr(ds::space::md()).child(icon_btn(
             "edda-palette-btn",
-            hint(
-                if en {
-                    "Command palette"
-                } else {
-                    "Paleta de comandos"
-                },
-                &kb.command_palette,
-            ),
-            symbol(icons::PALETTE, app.palette.is_some()),
+            format!("{label} · {shortcut}"),
+            icon(icons::PALETTE, 18., stroke).into_any_element(),
             t,
             cx.listener(|this, _, window, cx| {
                 window.focus(&this.focus, cx);
                 this.toggle_palette(false, cx);
             }),
-        ))
-        .child(icon_btn(
-            "edda-settings-btn",
-            hint(if en { "Settings" } else { "Ajustes" }, &kb.open_settings),
-            symbol(icons::SETTINGS, app.settings_overlay.is_some()),
-            t,
-            cx.listener(|this, _, window, cx| {
-                window.focus(&this.focus, cx);
-                this.toggle_settings(cx);
-            }),
-        ))
-        .child(icon_btn(
-            "edda-mission-control-btn",
-            hint("Mission Control", &kb.mission_control),
-            symbol(icons::GRID, app.mission_control.is_some()),
-            t,
-            cx.listener(|this, _, _, cx| {
-                this.toggle_mission_control(cx);
-            }),
-        ))
-        .child(splits);
+        ));
+        sep = sep.w(px(1.)).h(px(16.)).bg(t.fg_hsla().opacity(0.16));
+    }
 
-    let sep = div().w(px(1.)).h(px(16.)).bg(t.fg_hsla().opacity(0.16));
+    (status_pills, actions, sep, window_controls(width, t, cx))
+}
 
-    let win_controls = div()
+pub(crate) fn window_controls(width: f32, t: Theme, cx: &mut Context<EddaApp>) -> Div {
+    let narrow = width < 600.;
+    let stroke = t.fg_hsla().opacity(0.87);
+    div()
         .flex_shrink_0()
         .h_full()
         .px(if narrow { px(4.) } else { ds::space::md() })
@@ -271,9 +215,7 @@ pub(super) fn render_status_and_actions(
                     window.remove_window();
                 }
             }),
-        ));
-
-    (status_pills, actions, sep, win_controls)
+        ))
 }
 
 fn win_btn(

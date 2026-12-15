@@ -96,7 +96,13 @@ impl EddaApp {
             let short = target.split_whitespace().next().unwrap_or(target);
             tab.custom_title = Some(format!("ssh:{short}"));
             let pane_id = tab.focused_pane;
-            self.pane_ssh.insert(pane_id, crate::ssh_transfer::SshPaneInfo { target: target.to_owned(), auto_tmux });
+            self.pane_ssh.insert(
+                pane_id,
+                crate::ssh_transfer::SshPaneInfo {
+                    target: target.to_owned(),
+                    auto_tmux,
+                },
+            );
         }
         self.commit_layout_change(window, cx);
         window.focus(&self.focus, cx);
@@ -105,9 +111,13 @@ impl EddaApp {
     // A hidden pane can already be dirty when it scrolls into view. Its reader
     // will not send another wake until we consume that first snapshot.
     pub(crate) fn refresh_mission_previews(&mut self) {
-        let Some(mc) = &self.mission_control else { return };
+        let Some(mc) = &self.mission_control else {
+            return;
+        };
         for &id in &mc.preview_panes {
-            let Some(session) = self.panes.get(&id) else { continue };
+            let Some(session) = self.panes.get(&id) else {
+                continue;
+            };
             if let Some(snap) = session.take_ready_snapshot() {
                 self.snapshots.insert(id, Arc::new(snap));
             } else if session.is_dirty() {
@@ -124,10 +134,30 @@ impl EddaApp {
             self.close_overlays(cx);
             // Open Mission Control immediately and capture OS process telemetry asynchronously
             // so `sysinfo` never stalls the GPUI main thread.
-            self.mission_control = Some(MissionControlState::default());
+            let mut mc = MissionControlState::new(self.mission_windows);
+            // Match the initial gallery's tab / split order and route input to that same pane.
+            if mc.gallery
+                && let Some(tab) = self.tabs.get(self.active_tab)
+            {
+                let mut index = self.tabs[..self.active_tab]
+                    .iter()
+                    .map(|t| t.root.leaf_count())
+                    .sum::<usize>();
+                tab.root.for_each_leaf(&mut |id| {
+                    if id == tab.focused_pane {
+                        mc.select_gallery(index, Some(id));
+                    }
+                    index += 1;
+                });
+            }
+            self.mission_control = Some(mc);
             self.mc_telemetry_gen = self.mc_telemetry_gen.wrapping_add(1);
             let telemetry_gen = self.mc_telemetry_gen;
             self.refresh_detached_sessions(cx);
+            if self.panes.is_empty() {
+                cx.notify();
+                return;
+            }
             cx.spawn(async move |this, cx| {
                 let tree = cx
                     .background_executor()
@@ -139,7 +169,9 @@ impl EddaApp {
                     }
                     let mut telemetry = std::collections::HashMap::with_capacity(app.panes.len());
                     for (&pid, session) in &app.panes {
-                        let mem = session.shell_pid().map_or(0, |p| tree.subtree_memory_bytes(p));
+                        let mem = session
+                            .shell_pid()
+                            .map_or(0, |p| tree.subtree_memory_bytes(p));
                         let badge = app.detect_pane_process(pid, None, &tree);
                         telemetry.insert(pid, (badge, mem));
                     }
@@ -170,7 +202,10 @@ impl EddaApp {
         let mut menu = ContextMenuState::new(target, position);
         // Keep the original target even if the TUI scrolls while the menu is open.
         if let ContextMenuTarget::Pane(pid) = target
-            && !self.live_filter.as_ref().is_some_and(|f| f.pane_id == pid && !f.input.text.trim().is_empty())
+            && !self
+                .live_filter
+                .as_ref()
+                .is_some_and(|f| f.pane_id == pid && !f.input.text.trim().is_empty())
             && let Some((row, col)) = self.point_to_cell_click(pid, position)
         {
             menu.link = self.panes.get(&pid).and_then(|p| p.link_at(row, col));
@@ -225,9 +260,15 @@ impl EddaApp {
     }
 
     pub fn open_live_filter(&mut self, cx: &mut Context<Self>) {
-        let Some(pane_id) = self.active_pane_id() else { return; };
+        let Some(pane_id) = self.active_pane_id() else {
+            return;
+        };
         self.commit_rename(cx);
-        if self.live_filter.as_ref().is_some_and(|f| f.pane_id == pane_id) {
+        if self
+            .live_filter
+            .as_ref()
+            .is_some_and(|f| f.pane_id == pane_id)
+        {
             self.clear_live_filter();
         } else {
             self.close_overlays(cx);
@@ -293,7 +334,10 @@ impl EddaApp {
                 .background_executor()
                 .spawn(async move {
                     let (lines, total) = handle.update_filter(
-                        &mut cache, &q, compiled_re.as_ref(), LIVE_FILTER_MAX_LINES,
+                        &mut cache,
+                        &q,
+                        compiled_re.as_ref(),
+                        LIVE_FILTER_MAX_LINES,
                     );
                     (cache, lines, total)
                 })
@@ -306,7 +350,8 @@ impl EddaApp {
                 if let Some(st) = app.live_filter.as_mut()
                     && st.pane_id == pane_id
                 {
-                    let changed = reset_scroll || st.total_lines != total || *st.matched_lines != lines;
+                    let changed =
+                        reset_scroll || st.total_lines != total || *st.matched_lines != lines;
                     st.cache = cache;
                     if changed {
                         st.matched_lines = lines.into();
@@ -332,7 +377,11 @@ impl EddaApp {
         .detach();
     }
 
-    pub(super) fn handle_live_filter_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+    pub(super) fn handle_live_filter_key(
+        &mut self,
+        event: &KeyDownEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.live_filter.is_none() {
             return false;
         }
@@ -352,7 +401,11 @@ impl EddaApp {
                 return true;
             }
             "pageup" | "pagedown" => {
-                let delta: isize = if event.keystroke.key == "pageup" { 10 } else { -10 };
+                let delta: isize = if event.keystroke.key == "pageup" {
+                    10
+                } else {
+                    -10
+                };
                 let pane_id = self.live_filter.as_ref().map(|f| f.pane_id);
                 let viewport_rows = pane_id
                     .and_then(|id| self.snapshots.get(&id))
@@ -396,7 +449,11 @@ impl EddaApp {
 
     pub fn toggle_palette(&mut self, snippets_only: bool, cx: &mut Context<Self>) {
         self.commit_rename(cx);
-        if self.palette.as_ref().is_some_and(|p| p.snippets_only == snippets_only) {
+        if self
+            .palette
+            .as_ref()
+            .is_some_and(|p| p.snippets_only == snippets_only)
+        {
             self.palette = None;
             self.palette_load_gen = self.palette_load_gen.wrapping_add(1);
             cx.notify();
@@ -506,7 +563,11 @@ impl EddaApp {
         cx.notify();
     }
 
-    pub(super) fn handle_tab_rename_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+    pub(super) fn handle_tab_rename_key(
+        &mut self,
+        event: &KeyDownEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some((target, mut input)) = self.renaming.take() else {
             return false;
         };
@@ -531,18 +592,26 @@ impl EddaApp {
         }
     }
 
-    pub(super) fn handle_search_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+    pub(super) fn handle_search_key(
+        &mut self,
+        event: &KeyDownEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.search.is_none() {
             return false;
         }
         let ks = &event.keystroke;
         if ks.modifiers.alt && !ks.modifiers.control && !ks.modifiers.platform {
             if ks.key.eq_ignore_ascii_case("r") {
-                if let Some(st) = self.search.as_mut() { st.use_regex = !st.use_regex; }
+                if let Some(st) = self.search.as_mut() {
+                    st.use_regex = !st.use_regex;
+                }
                 self.refresh_search(cx);
                 return true;
             } else if ks.key.eq_ignore_ascii_case("c") {
-                if let Some(st) = self.search.as_mut() { st.case_sensitive = !st.case_sensitive; }
+                if let Some(st) = self.search.as_mut() {
+                    st.case_sensitive = !st.case_sensitive;
+                }
                 self.refresh_search(cx);
                 return true;
             }
@@ -554,13 +623,18 @@ impl EddaApp {
                 cx.notify();
                 return true;
             }
-            "enter" => { self.search_step(!ks.modifiers.shift, cx); return true; }
+            "enter" => {
+                self.search_step(!ks.modifiers.shift, cx);
+                return true;
+            }
             _ => {}
         }
         let outcome = self
             .search
             .as_mut()
-            .map_or(TextInputOutcome::Ignored, |st| st.input.handle_key(event, cx));
+            .map_or(TextInputOutcome::Ignored, |st| {
+                st.input.handle_key(event, cx)
+            });
         match outcome {
             TextInputOutcome::TextChanged => {
                 self.refresh_search(cx);
@@ -856,5 +930,4 @@ impl EddaApp {
         }
         true
     }
-
 }

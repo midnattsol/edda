@@ -154,7 +154,7 @@ pub const EN: UiStrings = UiStrings {
     mc_sort_tabs: "↕ Tabs",
     mc_clean: "Clean",
     mc_filter_placeholder: "Filter (/)…",
-    mc_new_btn: "+ New",
+    mc_new_btn: "New panel",
     mc_all_groups: "All groups",
     mc_group_default: "Group",
     mc_broadcast_placeholder: "Command for all matching panes…",

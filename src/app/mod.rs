@@ -137,6 +137,7 @@ pub struct EddaApp {
     pub history: Option<HistoryOverlayState>,
     pub palette: Option<PaletteState>,
     pub diff_modal: Option<DiffModalState>,
+    pub mission_windows: bool,
     pub mission_control: Option<MissionControlState>,
     pub detached_sessions: Vec<DetachedSessionInfo>,
     #[cfg(unix)]
@@ -241,6 +242,7 @@ impl EddaApp {
             history: None,
             palette: None,
             diff_modal: None,
+            mission_windows: crate::config::EddaConfig::mission_windows(),
             mission_control: None,
             detached_sessions: Vec::new(),
             #[cfg(unix)]

@@ -2,7 +2,7 @@
 
 mod actions;
 mod activity;
-mod icons;
+pub(crate) mod icons;
 mod progress;
 mod tab_strip;
 
@@ -13,6 +13,9 @@ use crate::theme::Theme;
 use crate::ui::ds::TITLEBAR_HEIGHT;
 
 use actions::render_status_and_actions;
+pub(crate) use tab_strip::drag_space;
+#[cfg(not(target_os = "macos"))]
+pub(crate) use actions::window_controls;
 use tab_strip::render_tab_strip_and_spacer;
 
 pub fn render(app: &mut EddaApp, width: f32, t: Theme, cx: &mut Context<EddaApp>) -> Div {

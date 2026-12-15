@@ -78,10 +78,11 @@ fn render_card_progress_bar(prog: ProgressStatus, t: Theme) -> Div {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_pane_card(
-    card: &MissionCard,
+    card: &mut MissionCard,
     global_idx: usize,
     total: usize,
     browsing: bool,
+    gallery: bool,
     is_selected: bool,
     is_live: bool,
     is_pinned: bool,
@@ -102,7 +103,7 @@ pub(super) fn render_pane_card(
     let amber = t.warning_hsla();
     let red = t.error_hsla();
 
-    let compact = density == GridDensity::Compact;
+    let compact = !gallery && density == GridDensity::Compact;
     let needs_attention =
         card.proposal.is_some() || matches!(card.status, PaneLiveStatus::NeedsInput { .. });
     let is_failed = matches!(card.status, PaneLiveStatus::Failed { .. });
@@ -121,10 +122,12 @@ pub(super) fn render_pane_card(
         backdrop::transparent()
     };
 
-    let border_col = if is_live {
+    let border_col = if is_live && !gallery {
         green
+    } else if gallery {
+        t.fg_hsla().opacity(if is_selected { 0.18 } else { 0.10 })
     } else if is_selected {
-        t.accent_hsla()
+        t.fg_hsla().opacity(0.48)
     } else if is_pinned {
         t.accent_hsla().opacity(0.65)
     } else if needs_attention {
@@ -135,7 +138,7 @@ pub(super) fn render_pane_card(
         t.border_hsla().opacity(0.75)
     };
 
-    let card_shadows = if is_live {
+    let card_shadows = if is_live && !gallery {
         vec![
             BoxShadow {
                 color: green.opacity(0.32),
@@ -152,10 +155,27 @@ pub(super) fn render_pane_card(
                 inset: false,
             },
         ]
+    } else if gallery && is_selected {
+        vec![
+            BoxShadow {
+                color: shadow::scrim(0.68),
+                offset: point(px(0.), px(14.)),
+                blur_radius: px(42.),
+                spread_radius: px(-10.),
+                inset: false,
+            },
+            BoxShadow {
+                color: shadow::scrim(0.20),
+                offset: point(px(0.), px(4.)),
+                blur_radius: px(12.),
+                spread_radius: px(0.),
+                inset: false,
+            },
+        ]
     } else if is_selected {
         vec![
             BoxShadow {
-                color: t.accent_hsla().opacity(0.28),
+                color: shadow::scrim(0.18),
                 offset: point(px(0.0), px(0.0)),
                 blur_radius: px(14.0),
                 spread_radius: px(1.0),
@@ -185,6 +205,7 @@ pub(super) fn render_pane_card(
         card,
         global_idx,
         card_num,
+        gallery,
         is_selected,
         is_live,
         is_pinned,
@@ -271,6 +292,14 @@ pub(super) fn render_pane_card(
             }),
         );
 
+    if gallery {
+        preview_box = preview_box
+            .border_0()
+            .rounded_none()
+            .bg(backdrop::transparent())
+            .px(px(23.))
+            .py(px(19.));
+    }
     if card.preview.is_empty() {
         if is_live {
             preview_box = preview_box.child(
@@ -286,9 +315,10 @@ pub(super) fn render_pane_card(
         }
     } else {
         preview_box = preview_box.child(render_preview_canvas(
-            card.preview.clone(),
+            std::mem::take(&mut card.preview),
             capacity,
             if is_live { card.cursor } else { None },
+            gallery,
             mono_font.clone(),
             ligatures,
             compact,
@@ -350,6 +380,9 @@ pub(super) fn render_pane_card(
         })
         .child(preview_box);
 
+    if gallery {
+        body = body.px(px(0.)).pb(px(0.));
+    }
     if let Some(footer_el) = footer {
         body = body.child(footer_el);
     }
@@ -361,15 +394,21 @@ pub(super) fn render_pane_card(
         .min_h(px(0.0))
         .rounded(ds::radius::xl())
         .overflow_hidden()
-        .bg(t.tab_active_hsla())
+        .bg(if gallery {
+            terminal_bg
+        } else {
+            t.tab_active_hsla()
+        })
         .border_1()
         .border_color(border_col)
         .shadow(card_shadows)
         .hover(move |s| {
-            s.border_color(if is_live {
+            s.border_color(if is_live && !gallery {
                 green
+            } else if gallery && is_selected {
+                border_col
             } else if is_selected {
-                t.accent_hsla()
+                t.fg_hsla().opacity(0.6)
             } else if needs_attention {
                 amber.opacity(0.85)
             } else if is_failed {

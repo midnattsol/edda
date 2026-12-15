@@ -247,10 +247,12 @@ pub(super) fn render_card_footer(
 
 /// Renders all preview lines of a Mission Control card in a single GPUI `canvas`, replacing
 /// hundreds of per-span `div()` flexbox nodes with direct `shape_line` + GPU painting.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_preview_canvas(
     lines: Vec<TermLine>,
     capacity: std::rc::Rc<std::cell::Cell<usize>>,
     cursor: Option<(usize, usize)>,
+    gallery: bool,
     font_family: SharedString,
     ligatures: bool,
     compact: bool,
@@ -259,7 +261,13 @@ pub(super) fn render_preview_canvas(
     use crate::ui::terminal_view::build_line_text_and_runs;
     use gpui::{Bounds, FontFeatures, IntoElement, Pixels, TextAlign, canvas, font, point};
 
-    let (font_size_px, line_h) = if compact { (10.5, 15.) } else { (11.5, 16.5) };
+    let (font_size_px, line_h) = if gallery {
+        (14., 22.)
+    } else if compact {
+        (10.5, 15.)
+    } else {
+        (11.5, 16.5)
+    };
     canvas(
         move |bounds: Bounds<Pixels>, window, _| {
             let rows = ((f32::from(bounds.size.height) / line_h) as usize).max(1);

@@ -282,50 +282,56 @@ impl EddaApp {
         #[cfg(unix)]
         {
             cx.spawn(async move |this, cx| {
-                let detached = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let Ok(panes) = crate::daemon::client::list_daemon_panes() else {
-                            return Vec::new();
-                        };
-                        let raw: Vec<_> = panes
-                            .into_iter()
-                            .filter(|p| p.alive && p.attached_clients == 0)
-                            .collect();
-                        if raw.is_empty() {
-                            return Vec::new();
-                        }
-                        let tree = crate::platform::ProcessTreeSnapshot::capture();
-                        let mut out = Vec::with_capacity(raw.len());
-                        for p in raw {
-                            let cwd = p
-                                .shell_pid
-                                .and_then(crate::platform::process_cwd)
-                                .map(|path| path.to_string_lossy().into_owned());
-                            let memory_bytes =
-                                p.shell_pid.map_or(0, |pid| tree.subtree_memory_bytes(pid));
-                            let process_name = p.shell_pid.and_then(|pid| {
-                                let child_names = tree.direct_child_names(pid);
-                                if let Some(first) = child_names.into_iter().next() {
-                                    Some(first.to_owned())
-                                } else {
-                                    crate::platform::process_name(pid)
-                                }
-                            });
-                            out.push(super::DetachedSessionInfo {
-                                daemon_pane_id: p.id,
-                                shell_pid: p.shell_pid,
-                                cwd,
-                                process_name,
-                                detached_secs: p.detached_secs.unwrap_or(0),
-                                memory_bytes,
-                            });
-                        }
-                        // Most recently detached first, tie-breaking deterministically by daemon_pane_id.
-                        crate::ui::mission_control::sort_detached_sessions(&mut out);
-                        out
-                    })
-                    .await;
+                // The launcher needs only the live daemon inventory. Do not gate it on
+                // a system-wide process scan or publish partially populated filter results.
+                let mut detached = cx.background_executor().spawn(async move {
+                    let mut sessions: Vec<_> = crate::daemon::client::list_daemon_panes()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|p| p.alive && p.attached_clients == 0)
+                        .map(|p| super::DetachedSessionInfo {
+                            daemon_pane_id: p.id,
+                            shell_pid: p.shell_pid,
+                            detached_secs: p.detached_secs.unwrap_or(0),
+                            process_name: None,
+                            cwd: None,
+                            memory_bytes: 0,
+                        })
+                        .collect();
+                    crate::ui::mission_control::sort_detached_sessions(&mut sessions);
+                    sessions
+                }).await;
+                let need_details = this.update(cx, |app, cx| {
+                    if app.detached_refresh_gen != req_gen {
+                        return false;
+                    }
+                    if detached.is_empty() {
+                        app.detached_sessions.clear();
+                        cx.notify();
+                        return false;
+                    }
+                    if app.mission_control.is_none() && app.tabs.is_empty() {
+                        app.detached_sessions.clone_from(&detached);
+                        cx.notify();
+                    }
+                    true
+                }).unwrap_or(false);
+                if !need_details {
+                    return;
+                }
+                let detached = cx.background_executor().spawn(async move {
+                    let tree = crate::platform::ProcessTreeSnapshot::capture();
+                    for session in &mut detached {
+                        let Some(pid) = session.shell_pid else { continue };
+                        session.cwd = crate::platform::process_cwd(pid)
+                            .map(|path| path.to_string_lossy().into_owned());
+                        session.memory_bytes = tree.subtree_memory_bytes(pid);
+                        session.process_name = tree.direct_child_names(pid).first()
+                            .map(|name| (*name).to_owned())
+                            .or_else(|| tree.process_name(pid).map(str::to_owned));
+                    }
+                    detached
+                }).await;
                 let _ = this.update(cx, |app, cx| {
                     if app.detached_refresh_gen != req_gen {
                         return;

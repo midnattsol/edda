@@ -233,7 +233,7 @@ impl Render for EddaApp {
                     this.finish_tui_mouse_up(event);
                 }),
             )
-            .child(crate::ui::titlebar::render(self, viewport.width.into(), t, cx))
+            .children(self.mission_control.is_none().then(|| crate::ui::titlebar::render(self, viewport.width.into(), t, cx)))
             .child(
                 div()
                     .flex_1()

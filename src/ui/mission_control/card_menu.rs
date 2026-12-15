@@ -8,7 +8,6 @@ use gpui::{
 use crate::app::EddaApp;
 use crate::theme::Theme;
 use crate::ui::ds;
-use crate::ui::ds::TITLEBAR_HEIGHT;
 
 use super::state::{MissionCardMenu, MissionControlState, next_grant_scope};
 use super::widgets::kbd_chip;
@@ -39,9 +38,9 @@ pub(super) fn render_card_context_menu(
     let menu_w = 248.0f32;
     let menu_h = if has_groups { 324.0f32 } else { 292.0f32 };
     let max_x = (f32::from(vp.width) - menu_w - 12.0).max(12.0);
-    let max_y = (f32::from(vp.height) - TITLEBAR_HEIGHT - menu_h - 12.0).max(8.0);
+    let max_y = (f32::from(vp.height) - menu_h - 12.0).max(8.0);
     let x = f32::from(menu.position.x).clamp(12.0, max_x);
-    let y = (f32::from(menu.position.y) - TITLEBAR_HEIGHT).clamp(8.0, max_y);
+    let y = f32::from(menu.position.y).clamp(8.0, max_y);
 
     let rows = ds::surface::MenuRows::default();
     let divider = || rows.separator(t);
@@ -76,7 +75,7 @@ pub(super) fn render_card_context_menu(
         .top(px(y))
         .w(px(menu_w))
         .max_h(px(
-            (f32::from(vp.height) - TITLEBAR_HEIGHT - y - 8.).max(40.)
+            (f32::from(vp.height) - y - 8.).max(40.)
         ))
         .overflow_y_scroll()
         .track_scroll(&state.menu_scroll)

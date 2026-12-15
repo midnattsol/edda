@@ -13,6 +13,24 @@ use crate::ui::text_input::TextInputOutcome;
 use super::EddaApp;
 
 impl EddaApp {
+    pub(crate) fn focus_gallery_selection(&mut self) {
+        let Some(mc) = self.mission_control.as_ref() else {
+            return;
+        };
+        if !mc.gallery
+            || mc.filter_focused
+            || mc.broadcast_mode
+            || mc.replying_pane.is_some()
+            || mc.status_filter == StatusFilter::Detached
+        {
+            return;
+        }
+        let (cards, _) = collect_mission_cards_with_counts(self, mc, self.theme());
+        if let Some(mc) = &mut self.mission_control {
+            mc.select_gallery(mc.selected, cards.get(mc.selected).map(|card| card.pane_id));
+        }
+    }
+
     pub(super) fn handle_mission_control_key(
         &mut self,
         event: &KeyDownEvent,
@@ -32,10 +50,63 @@ impl EddaApp {
             return true;
         }
 
+        // Gallery navigation owns this chord even when the centre PTY has focus.
+        let mods = &event.keystroke.modifiers;
+        if mods.alt
+            && !mods.control
+            && !mods.platform
+            && !mods.shift
+            && matches!(key, "left" | "right")
+            && let Some(mc) = self.mission_control.as_ref()
+            && mc.gallery
+            && !mc.filter_focused
+            && !mc.broadcast_mode
+            && mc.replying_pane.is_none()
+            && !mc.more_open
+            && !mc.show_shortcuts
+        {
+            let forward = key == "right";
+            let (total, pane) = if mc.status_filter == StatusFilter::Detached {
+                (
+                    crate::ui::mission_control::filter_detached_sessions(
+                        &self.detached_sessions,
+                        &mc.filter.text,
+                    )
+                    .len(),
+                    None,
+                )
+            } else if mc.gallery_order.is_empty() {
+                // A shortcut can arrive before the first frame after opening or filtering.
+                let (cards, _) = collect_mission_cards_with_counts(self, mc, self.theme());
+                let next = mc.gallery_neighbor(cards.len(), forward);
+                (cards.len(), cards.get(next).map(|card| card.pane_id))
+            } else {
+                let total = mc.gallery_order.len();
+                let next = mc.gallery_neighbor(total, forward);
+                (total, Some(mc.gallery_order[next]))
+            };
+            if let Some(mc) = self.mission_control.as_mut()
+                && total > 0
+            {
+                mc.select_gallery(mc.gallery_neighbor(total, forward), pane);
+                mc.clamp_selection(total);
+                self.terminal_keys.clear();
+                cx.notify();
+            }
+            return true;
+        }
+
         // Live interactive PTY passthrough inside Mission Control.
         let live_pane = self
             .mission_control
             .as_ref()
+            .filter(|mc| {
+                !mc.more_open
+                    && !mc.filter_focused
+                    && !mc.broadcast_mode
+                    && mc.replying_pane.is_none()
+                    && !mc.show_shortcuts
+            })
             .and_then(|mc| mc.interactive_pane)
             .filter(|pid| self.panes.contains_key(pid));
         if let Some(pane_id) = live_pane {
@@ -72,7 +143,9 @@ impl EddaApp {
             let (kitty_flags, app_cursor) = self
                 .panes
                 .get(&pane_id)
-                .map_or((KittyKeyboardFlags::NONE, false), |p| (p.kitty_keyboard_flags(), p.app_cursor_mode()));
+                .map_or((KittyKeyboardFlags::NONE, false), |p| {
+                    (p.kitty_keyboard_flags(), p.app_cursor_mode())
+                });
             if let Some(bytes) = key_event_to_bytes_for_mode(event, kitty_flags, app_cursor) {
                 if self.panes.get(&pane_id).is_some_and(PtySession::is_exited) {
                     if let Some(mc) = self.mission_control.as_mut() {
@@ -80,10 +153,15 @@ impl EddaApp {
                     }
                     self.close_pane(pane_id, window, cx);
                 } else if let Some(session) = self.panes.get(&pane_id)
-                    && self.terminal_keys.press(key, event.is_held, (pane_id, super::BroadcastMode::Off, true))
+                    && self.terminal_keys.press(
+                        key,
+                        event.is_held,
+                        (pane_id, super::BroadcastMode::Off, true),
+                    )
                 {
                     if let Some(mc) = self.mission_control.as_mut() {
-                        mc.last_edit = (key != "enter").then(|| (pane_id, std::time::Instant::now()));
+                        mc.last_edit =
+                            (key != "enter").then(|| (pane_id, std::time::Instant::now()));
                     }
                     session.write_input(&bytes);
                 }
@@ -150,7 +228,22 @@ impl EddaApp {
                 }
                 return true;
             }
-            if mc.filter_focused && !mc.broadcast_mode
+            if mc.status_filter == StatusFilter::Detached
+                && !mc.filter_focused
+                && !event.keystroke.modifiers.control
+                && !event.keystroke.modifiers.platform
+                && !event.keystroke.modifiers.alt
+                && !matches!(key, "/" | "?")
+                && event
+                    .keystroke
+                    .key_char
+                    .as_deref()
+                    .is_some_and(|c| c.chars().any(|ch| !ch.is_control() && !ch.is_whitespace()))
+            {
+                mc.filter_focused = true;
+            }
+            if mc.filter_focused
+                && !mc.broadcast_mode
                 && !matches!(key, "enter" | "escape" | "tab" | "up" | "down")
                 && !matches_shortcut(event, &self.config.keybindings.mission_control)
             {
@@ -228,7 +321,10 @@ impl EddaApp {
                     }
                     if sent > 0 {
                         let s = crate::i18n::strings(self.language());
-                        self.show_toast(format!("{} {sent} {}", s.mc_toast_broadcast_sent, s.mc_pane_unit), cx);
+                        self.show_toast(
+                            format!("{} {sent} {}", s.mc_toast_broadcast_sent, s.mc_pane_unit),
+                            cx,
+                        );
                     }
                     return true;
                 }
@@ -251,6 +347,9 @@ impl EddaApp {
                 }
                 if mc.filter_focused {
                     mc.filter_focused = false;
+                    if mc.filter.clear() {
+                        mc.reset_view();
+                    }
                     cx.notify();
                     return true;
                 }
@@ -289,46 +388,28 @@ impl EddaApp {
             .collect();
             let det_len = det_ids.len();
             match key {
-                "up" => {
+                "up" | "down" | "tab" | "left" | "right" | "home" | "end" | "pageup"
+                | "pagedown" => {
                     if det_len > 0
                         && let Some(mc) = self.mission_control.as_mut()
                     {
-                        mc.selected = mc.selected.min(det_len - 1).saturating_sub(1);
-                        mc.detached_scroll.scroll_to_item(mc.selected);
-                        cx.notify();
-                    }
-                    return true;
-                }
-                "left" if !filter_focused => {
-                    if det_len > 0
-                        && let Some(mc) = self.mission_control.as_mut()
-                    {
-                        mc.selected = mc.selected.min(det_len - 1).saturating_sub(1);
-                        mc.detached_scroll.scroll_to_item(mc.selected);
-                        cx.notify();
-                    }
-                    return true;
-                }
-                "down" | "tab" => {
-                    if det_len > 0
-                        && let Some(mc) = self.mission_control.as_mut()
-                    {
-                        if key == "tab" && event.keystroke.modifiers.shift {
-                            mc.selected = mc.selected.min(det_len - 1).saturating_sub(1);
-                        } else {
-                            mc.selected = (mc.selected + 1).min(det_len - 1);
-                        }
-                        mc.detached_scroll.scroll_to_item(mc.selected);
-                        cx.notify();
-                    }
-                    return true;
-                }
-                "right" if !filter_focused => {
-                    if det_len > 0
-                        && let Some(mc) = self.mission_control.as_mut()
-                    {
-                        mc.selected = (mc.selected + 1).min(det_len - 1);
-                        mc.detached_scroll.scroll_to_item(mc.selected);
+                        let last = det_len - 1;
+                        let current = mc.selected.min(last);
+                        let (cols, rows) = mc.grid(det_len);
+                        let page = cols * rows;
+                        let step = if mc.gallery { 1 } else { cols };
+                        mc.selected = match key {
+                            "home" => 0,
+                            "end" => last,
+                            "pageup" => current.saturating_sub(page),
+                            "pagedown" => (current + page).min(last),
+                            "up" => current.saturating_sub(step),
+                            "down" => (current + step).min(last),
+                            "left" => current.saturating_sub(1),
+                            "tab" if event.keystroke.modifiers.shift => current.saturating_sub(1),
+                            _ => (current + 1).min(last),
+                        };
+                        mc.clamp_selection(det_len);
                         cx.notify();
                     }
                     return true;
@@ -359,10 +440,10 @@ impl EddaApp {
             }
         }
 
-        let cols = self
-            .mission_control
-            .as_ref()
-            .map_or(1, |mc| mc.grid(total).0) as isize;
+        let cols =
+            self.mission_control
+                .as_ref()
+                .map_or(1, |mc| if mc.gallery { 1 } else { mc.grid(total).0 }) as isize;
         if !is_detached_view {
             match key {
                 "pageup" | "pagedown" if !filter_focused => {
@@ -391,7 +472,11 @@ impl EddaApp {
                     return true;
                 }
                 "tab" => {
-                    let delta = if event.keystroke.modifiers.shift { -1 } else { 1 };
+                    let delta = if event.keystroke.modifiers.shift {
+                        -1
+                    } else {
+                        1
+                    };
                     if let Some(mc) = self.mission_control.as_mut()
                         && mc.move_selection(delta, total)
                     {
@@ -416,10 +501,7 @@ impl EddaApp {
                     return true;
                 }
                 "enter" => {
-                    let sel = self
-                        .mission_control
-                        .as_ref()
-                        .map_or(0, |mc| mc.selected);
+                    let sel = self.mission_control.as_ref().map_or(0, |mc| mc.selected);
                     if let Some(card) = cards.get(sel) {
                         let tab_idx = card.tab_idx;
                         let pane_id = card.pane_id;
@@ -595,42 +677,32 @@ impl EddaApp {
                     return true;
                 }
                 "w" => {
-                    if !is_detached_view
-                        && let Some(card) = cards.get(sel)
-                    {
+                    if !is_detached_view && let Some(card) = cards.get(sel) {
                         self.close_pane(card.pane_id, window, cx);
                     }
                     return true;
                 }
                 "l" => {
-                    if !is_detached_view
-                        && let Some(card) = cards.get(sel)
-                    {
+                    if !is_detached_view && let Some(card) = cards.get(sel) {
                         self.copy_pane_for_llm(card.pane_id, cx);
                     }
                     return true;
                 }
                 "d" => {
-                    if !is_detached_view
-                        && let Some(card) = cards.get(sel)
-                    {
+                    if !is_detached_view && let Some(card) = cards.get(sel) {
                         self.toggle_pane_diff_baseline(card.pane_id, cx);
                     }
                     return true;
                 }
                 "m" => {
-                    if !is_detached_view
-                        && let Some(card) = cards.get(sel)
-                    {
+                    if !is_detached_view && let Some(card) = cards.get(sel) {
                         let next = next_grant_scope(card.grant_scope);
                         self.set_pane_grant(card.pane_id, next, None, cx);
                     }
                     return true;
                 }
                 "y" => {
-                    if !is_detached_view
-                        && let Some(card) = cards.get(sel)
-                    {
+                    if !is_detached_view && let Some(card) = cards.get(sel) {
                         if card.proposal.is_some() {
                             self.approve_pane_proposal(card.pane_id, cx);
                         } else if let Some(session) = self.panes.get(&card.pane_id) {
@@ -667,5 +739,4 @@ impl EddaApp {
 
         true
     }
-
 }
