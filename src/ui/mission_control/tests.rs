@@ -406,3 +406,87 @@ fn resize_preserves_selection_in_two_column_grid_and_detached_list() {
     mc.set_viewport(480., 320., 0);
     assert_eq!(mc.selected, 2);
 }
+
+#[test]
+fn preview_history_is_independent_and_returns_to_live_output() {
+    let session = spawn_test_virtual();
+    for i in 0..30 {
+        session.feed_output(format!("line {i}\r\n").as_bytes());
+    }
+    let snap = session.snapshot();
+    let mut mc = MissionControlState::default();
+    let pane = PaneId(1);
+    assert!(mc.scroll_preview(pane, &session, &snap, 4, 3));
+    let end = mc.history[&pane].lines.last().unwrap().plain_text();
+    assert_eq!(end, "line 27");
+    session.feed_output(b"line 30\r\n");
+    let latest = session.snapshot();
+    assert_eq!(latest.display_offset, snap.display_offset);
+    assert_eq!(mc.history[&pane].lines.last().unwrap().plain_text(), end);
+    assert!(mc.scroll_preview(pane, &session, &latest, 4, 1000));
+    assert_eq!(mc.history[&pane].lines[0].plain_text(), "line 0");
+    assert!(!mc.scroll_preview(pane, &session, &latest, 4, 1));
+    assert!(mc.scroll_preview(pane, &session, &latest, 4, -1000));
+    assert!(!mc.history.contains_key(&pane));
+    assert_eq!(session.snapshot().display_offset, snap.display_offset);
+}
+
+#[test]
+fn trackpad_motion_accumulates_per_target_and_direction() {
+    use gpui::{ScrollDelta, point, px};
+    let mut wheel = Wheel::default();
+    let pane = Some(PaneId(1));
+    let pixels = |y| ScrollDelta::Pixels(point(px(0.), px(y)));
+    for _ in 0..7 {
+        assert_eq!(wheel.steps(pane, pixels(2.), false), 0);
+    }
+    assert_eq!(wheel.steps(pane, pixels(2.), false), 1);
+    assert_eq!(wheel.steps(pane, pixels(-15.), false), 0);
+    assert_eq!(wheel.steps(pane, pixels(2.), false), 0);
+    assert_eq!(wheel.steps(Some(PaneId(2)), pixels(14.), false), 0);
+    assert_eq!(wheel.steps(None, pixels(-95.), false), 0);
+    assert_eq!(wheel.steps(None, pixels(-1.), false), -1);
+    assert_eq!(wheel.steps(pane, ScrollDelta::Lines(point(1., 0.)), true), 3);
+}
+
+#[test]
+fn scrolling_keeps_keyboard_actions_on_a_visible_card() {
+    let mut mc = MissionControlState::default();
+    mc.set_viewport(1180., 760., 13);
+    mc.selected = 2;
+    assert!(mc.scroll_rows(2, 13));
+    assert_eq!(mc.selected, 8);
+    assert!(mc.scroll_rows(10, 13));
+    assert!(mc.visible_range(13).contains(&mc.selected));
+    assert!(mc.scroll_rows(-10, 13));
+    assert!(mc.visible_range(13).contains(&mc.selected));
+}
+
+#[test]
+fn live_preview_keeps_cursor_visible_with_output_below_and_wide_text() {
+    use super::card_footer::cursor_byte_end;
+    assert_eq!(preview_start(20, 6, Some((3, 5))), 3);
+    assert_eq!(preview_start(20, 6, Some((19, 5))), 14);
+    assert_eq!(preview_start(20, 6, None), 14);
+    assert_eq!(cursor_byte_end("ñ界a", 3), "ñ界a".len());
+    assert_eq!(cursor_byte_end("e\u{301}x", 0), "e\u{301}".len());
+}
+
+#[test]
+fn closing_a_pane_preserves_unrelated_input_and_does_not_redirect_keys() {
+    let mut mc = MissionControlState::default();
+    let (a, b) = (PaneId(1), PaneId(2));
+    mc.enter_live(b);
+    mc.remove_pane(a);
+    assert_eq!(mc.interactive_pane, Some(b));
+    mc.remove_pane(b);
+    assert_eq!(mc.interactive_pane, None);
+    mc.filter_focused = true;
+    mc.filter.text = "editing".into();
+    mc.remove_pane(a);
+    assert!(mc.filter_focused);
+    assert_eq!(mc.filter.text, "editing");
+    mc.start_broadcast(vec![a, b]);
+    mc.remove_pane(a);
+    assert!(mc.targets_changed(&[b]));
+}

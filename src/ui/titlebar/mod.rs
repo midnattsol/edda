@@ -1,6 +1,7 @@
 //! Custom frameless window titlebar combining the tab strip, status pills, and window controls.
 
 mod actions;
+mod activity;
 mod icons;
 mod progress;
 mod tab_strip;

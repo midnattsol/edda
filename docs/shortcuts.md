@@ -71,6 +71,8 @@ Open Mission Control with `Ctrl+Shift+M` (`Cmd+Shift+M` on macOS) to monitor and
 
 ### Mission Control Controls
 
+Closing the last tab or pane leaves the window open in Mission Control. This also happens when the last shell exits with `close_on_exit = true` (the default). Click **New pane** or press `Enter` to start a shell. If sessions are running in the background, click **Detached** to recover them. Use the window close button to close the window.
+
 On smaller windows, open **More** to reach the secondary controls. The grid adjusts to the available space.
 
 Before sending with `Ctrl+B`, check the recipient count and hover over it for a list of panes. Scrolling leaves the recipients unchanged. If the matching panes change while you type, the first `Enter` displays a warning. Review the new recipients before pressing `Enter` again. Press `Esc` to cancel.
@@ -80,6 +82,9 @@ In **Detached**, bulk actions apply only to the current search results. Terminat
 | Shortcut / Control | Action |
 |---|---|
 | `Arrows` / `Tab` / `Shift+Tab` | Navigate cards |
+| Wheel / trackpad | Scroll the grid when cards extend off screen. When all cards fit or the card is interactive, scroll the preview under the pointer. |
+| `Shift` + wheel / trackpad over a preview | Browse that pane’s history independently of the terminal. Click **↓ Latest** to resume following output. |
+| `Page Up` / `Page Down` | Move a page through the grid |
 | `Enter` / Double-click | Open selected pane full-screen (or **Reattach** selected session in `Detached` view) |
 | `Backspace` / `Delete` | Ask to terminate the selected session in `Detached` (`Alt+7`) view |
 | `1`–`9` | Jump directly to card 1–9 |

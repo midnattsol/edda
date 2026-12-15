@@ -228,6 +228,7 @@ impl EddaApp {
                 focused_pane: pane_id,
                 zoomed: false,
                 is_working: false,
+                title_activity: Default::default(),
                 needs_attention: false,
                 progress: None,
                 custom_title: None,
@@ -314,6 +315,17 @@ impl EddaApp {
         let tabs = &self.tabs;
         self.tab_groups
             .retain(|g| tabs.iter().any(|t| t.group_id == Some(g.id)));
+        if let Some(mc) = self.mission_control.as_mut()
+            && let Some(gid) = mc.group_filter
+            && !self.tab_groups.iter().any(|g| g.id == gid)
+        {
+            mc.group_filter = None;
+        }
+        if let Some((RenameTarget::Tab(id), _)) = &self.renaming
+            && Tab::index_by_id(&self.tabs, *id).is_none()
+        {
+            self.renaming = None;
+        }
         if let Some((RenameTarget::Group(gid), _)) = &self.renaming
             && !self.tab_groups.iter().any(|g| g.id == *gid)
         {
@@ -354,13 +366,14 @@ impl EddaApp {
         let Some(tab) = self.tabs.get(idx) else {
             return;
         };
+        let tab_id = tab.id;
         let current = tab
             .custom_title
             .clone()
             .or_else(|| self.snapshots.get(&tab.focused_pane).map(|s| s.title.clone()))
             .unwrap_or_default();
         self.close_overlays(cx);
-        self.renaming = Some((RenameTarget::Tab(idx), TextInput::new(current, true)));
+        self.renaming = Some((RenameTarget::Tab(tab_id), TextInput::new(current, true)));
         cx.notify();
     }
 
@@ -370,8 +383,8 @@ impl EddaApp {
         };
         let trimmed = input.text.trim().to_owned();
         match target {
-            RenameTarget::Tab(idx) => {
-                if let Some(tab) = self.tabs.get_mut(idx) {
+            RenameTarget::Tab(id) => {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
                     tab.custom_title = (!trimmed.is_empty()).then_some(trimmed);
                 }
             }

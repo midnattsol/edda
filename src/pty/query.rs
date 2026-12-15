@@ -22,6 +22,18 @@ const MAX_SYNC_SCAN_HISTORY: usize = 100_000;
 const MAX_SEARCH_MATCHES: usize = 20_000;
 
 impl PtySession {
+    /// Read a small absolute range without moving the terminal's own viewport.
+    pub(crate) fn preview_before(&self, end: i64, rows: usize) -> Option<Vec<TermLine>> {
+        let term = self.term.try_lock().ok()?;
+        let oldest = term.lines_evicted() as i64;
+        let base = oldest + term.history_size() as i64;
+        let end = end.clamp(oldest, base + term.screen_lines() as i64);
+        let start = (end - rows as i64).max(oldest);
+        Some((start..end).map(|row| {
+            extract_line(&term, Line((row - base) as i32), term.columns())
+        }).collect())
+    }
+
     /// Read just the requested tail for hidden cards, without extracting a
     /// styled snapshot or waiting on the parser.
     pub(crate) fn dirty_screen_tail(&self, limit: usize) -> Option<Vec<String>> {

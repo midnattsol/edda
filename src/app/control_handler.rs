@@ -352,7 +352,6 @@ impl EddaApp {
                 {
                     g.collapsed = false;
                 }
-                self.commit_rename(cx);
                 let tab_id = self.alloc_id();
                 let insert_at = group_id
                     .and_then(|gid| self.tabs.iter().rposition(|t| t.group_id == Some(gid)))
@@ -366,6 +365,7 @@ impl EddaApp {
                         focused_pane: pane_id,
                         zoomed: false,
                         is_working: false,
+                        title_activity: Default::default(),
                         needs_attention: false,
                         progress: None,
                         custom_title: None,
@@ -373,9 +373,10 @@ impl EddaApp {
                         group_id,
                     },
                 );
-                self.active_tab = insert_at;
-                self.selection = None;
-                self.close_overlays(cx);
+                // An agent opening a terminal must not redirect the user's typing.
+                if self.tabs.len() > 1 && insert_at <= self.active_tab {
+                    self.active_tab += 1;
+                }
                 if let Some(cmd_str) = cmd
                     && !cmd_str.trim().is_empty()
                     && let Some(session) = self.panes.get(&pane_id)
@@ -444,7 +445,6 @@ impl EddaApp {
                     .get_mut(tab_idx)
                     .is_some_and(|tab| {
                         if tab.root.split(target, split_axis, split_id, new_pane) {
-                            tab.focused_pane = new_pane;
                             tab.zoomed = false;
                             true
                         } else {

@@ -162,6 +162,7 @@ impl EddaApp {
                 focused_pane: focused,
                 zoomed: saved_tab.zoomed,
                 is_working: false,
+                title_activity: Default::default(),
                 needs_attention: false,
                 progress: None,
                 custom_title: saved_tab.custom_title.clone(),
@@ -383,6 +384,7 @@ impl EddaApp {
                 .filter(|(id, _)| self.reattaching.insert(*id))
                 .collect();
             if targets.is_empty() { return; }
+            let request_gen = self.mc_telemetry_gen;
             cx.spawn_in(window, async move |this, cx| {
                 // Bound concurrent socket handshakes and preserve the selected order.
                 for batch in targets.chunks(4) {
@@ -426,11 +428,25 @@ impl EddaApp {
                                 needs_attention: false,
                                 progress: None,
                                 is_working: false,
+                                title_activity: Default::default(),
                             });
-                            app.active_tab = app.tabs.len() - 1;
-                            app.mission_control = None;
+                            // A delayed handshake must not steal focus after the
+                            // user switches windows, starts editing or leaves this view.
+                            if window.is_window_active()
+                                && app.mc_telemetry_gen == request_gen
+                                && app.pending_close.is_none()
+                                && app.mission_control.as_ref().is_some_and(|mc| {
+                                    mc.status_filter == crate::ui::mission_control::StatusFilter::Detached
+                                        && !mc.filter_focused && mc.card_menu.is_none()
+                                        && !mc.broadcast_mode && mc.interactive_pane.is_none()
+                                        && mc.replying_pane.is_none()
+                                })
+                            {
+                                app.active_tab = app.tabs.len() - 1;
+                                app.mission_control = None;
+                                window.focus(&app.focus, cx);
+                            }
                             app.commit_layout_change(window, cx);
-                            window.focus(&app.focus, cx);
                         }).is_err() { return; }
                     }
                 }

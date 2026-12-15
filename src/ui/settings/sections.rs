@@ -9,7 +9,7 @@ use crate::ui::ds;
 use crate::ui::ds::{status_dot, text};
 
 use super::controls::{
-    dropdown_control, dropdown_option, plain_label, row_shell, seg_btn, seg_group, toggle_btn,
+    dropdown_control, dropdown_option, plain_label, row_shell, seg_btn, seg_group, checkbox,
 };
 use super::{SettingsDropdown, SettingsOverlayState};
 
@@ -70,7 +70,7 @@ pub(super) fn render_appearance(
         "settings-theme-menu",
         state,
         SettingsDropdown::Theme,
-        theme_swatch_label(current_theme, 8.0, FontWeight::MEDIUM, t.fg_hsla()),
+        plain_label(current_theme.label, FontWeight::MEDIUM, t.fg_hsla()),
         theme_items,
         t,
         cx,
@@ -140,7 +140,7 @@ pub(super) fn render_appearance(
         cx,
     );
 
-    let ligatures_toggle = toggle_btn(
+    let ligatures_toggle = checkbox(
         3,
         "settings-ligatures",
         app.config.font.ligatures,
@@ -254,7 +254,7 @@ pub(super) fn render_appearance(
         cx,
     );
 
-    let blur_toggle = toggle_btn(
+    let blur_toggle = checkbox(
         7,
         "settings-blur",
         app.config.window.blur,

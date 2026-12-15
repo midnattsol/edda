@@ -211,6 +211,7 @@ impl EddaApp {
         let active_tab = self.active_tab;
         for (tab_idx, tab) in self.tabs.iter_mut().enumerate() {
             let mut tab_working = false;
+            let mut title_activity = crate::pty::TitleActivity::Idle;
             let was_attention = tab.needs_attention;
             let mut tab_attention = tab.needs_attention;
             let mut tab_progress: Option<ProgressStatus> = None;
@@ -219,14 +220,20 @@ impl EddaApp {
             tab.root.for_each_leaf(&mut |pane_id| {
                 if let Some(session) = panes.get(&pane_id) {
                     input_failed |= session.take_input_failure();
-                    tab_progress = merge_progress(tab_progress, session.progress());
+                    let progress = session.progress();
+                    tab_progress = merge_progress(tab_progress, progress);
+                    let activity = session.activity_state();
+                    title_activity = title_activity.max(session.title_activity(
+                        tab_idx == active_tab, activity, progress,
+                        self.snapshots.get(&pane_id).map(|s| s.as_ref()),
+                    ));
                     if let Some(clip) = session.take_osc52_clipboard() {
                         osc52_payload = Some(clip);
                     }
                     if session.take_bell() && tab_idx != active_tab {
                         tab_attention = true;
                     }
-                    match session.activity_state() {
+                    match activity {
                         PaneActivity::Working => {
                             tab_working = true;
                             any_working = true;
@@ -263,13 +270,16 @@ impl EddaApp {
                     .unwrap_or_else(|| "Edda".to_owned());
                 pending_notifications.push((label, max_work_secs));
             }
-            if tab.is_working != tab_working
+            any_working |= tab_idx != active_tab && title_activity == crate::pty::TitleActivity::Working;
+            if tab.title_activity != title_activity
+                || tab.is_working != tab_working
                 || tab.needs_attention != tab_attention
                 || tab.progress != tab_progress
             {
                 if tab.is_working != tab_working {
                     working_changed = true;
                 }
+                tab.title_activity = title_activity;
                 tab.is_working = tab_working;
                 tab.needs_attention = tab_attention;
                 tab.progress = tab_progress;

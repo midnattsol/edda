@@ -22,7 +22,6 @@ use crate::app::EddaApp;
 use crate::theme::Theme;
 use crate::ui::ds;
 use crate::ui::ds::TITLEBAR_HEIGHT;
-use crate::ui::scroll_delta_steps;
 
 #[cfg(unix)]
 pub use state::sort_detached_sessions;
@@ -37,6 +36,51 @@ use card_menu::render_card_context_menu;
 use chrome::{render_footer_and_drawer, render_new_pane_ghost_card};
 use state::{GridDensity, adjust_lightness};
 use toolbar::render_header_bar;
+
+/// Keep the last panel's launcher available even when another overlay closes.
+pub(crate) fn render_empty(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> gpui::Div {
+    div()
+        .flex_1()
+        .min_h_0()
+        .bg(adjust_lightness(t.bar_hsla(), -0.04))
+        .p(ds::space::xl())
+        .flex()
+        .flex_col()
+        .gap(ds::space::lg())
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(ds::space::md())
+                .child(
+                    div()
+                        .text_size(ds::text::xl())
+                        .font_weight(FontWeight::BOLD)
+                        .child("Mission Control"),
+                )
+                .children((!app.detached_sessions.is_empty()).then(|| {
+                    toolbar::detached_button(app, false, t, cx)
+                })),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .flex()
+                        .size_full()
+                        .max_w(px(440.))
+                        .max_h(px(280.))
+                        .child(render_new_pane_ghost_card(
+                            None, "Enter", app.font_family.clone(), app.language(), t, cx,
+                        )),
+                ),
+        )
+}
 
 pub fn render_mission_control(
     app: &mut EddaApp,
@@ -375,6 +419,10 @@ pub fn render_mission_control(
                 grid = grid.child(list_col);
             }
         }
+    } else if app.tabs.is_empty() && show_ghost_new {
+        grid = grid.child(render_new_pane_ghost_card(
+            None, "Ctrl+N", mono_font.clone(), lang, t, cx,
+        ));
     } else if cards.is_empty() {
         grid = grid.child(
             div()
@@ -410,6 +458,8 @@ pub fn render_mission_control(
                 row_el = row_el.child(render_pane_card(
                     card,
                     global_idx,
+                    total,
+                    state.history.contains_key(&card.pane_id),
                     is_selected,
                     is_live,
                     is_pinned,
@@ -430,6 +480,7 @@ pub fn render_mission_control(
                     ghost_placed = true;
                     row_el = row_el.child(render_new_pane_ghost_card(
                         group_for_new,
+                        "Ctrl+N",
                         mono_font.clone(),
                         lang,
                         t,
@@ -506,10 +557,12 @@ pub fn render_mission_control(
         )
         .on_scroll(cx.listener(move |this, event: &ScrollEvent, _, cx| {
             cx.stop_propagation();
-            let delta = scroll_delta_steps(event.delta);
-            if delta != 0
-                && let Some(mc) = this.mission_control.as_mut()
-                && mc.scroll_rows(delta, total)
+            if let Some(mc) = this.mission_control.as_mut()
+                && mc.status_filter != StatusFilter::Detached
+                && mc.card_menu.is_none() && !mc.more_open
+                && mc.interactive_pane.is_none() && mc.replying_pane.is_none()
+                && let delta = mc.wheel.steps(None, event.delta, false)
+                && delta != 0 && mc.scroll_rows(-delta, total)
             {
                 cx.notify();
             }

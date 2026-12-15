@@ -1,8 +1,9 @@
-//! Shared row, segmented control, and switch primitives for the Settings screen.
+//! Shared row, segmented control, and checkbox primitives for the Settings screen.
 
 use gpui::{
-    AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, deferred, div, px,
+    Animation, AnimationExt, AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled, deferred, div,
+    px,
 };
 
 use crate::app::EddaApp;
@@ -53,7 +54,7 @@ pub(super) fn row_shell(
     row
 }
 
-pub(super) use crate::ui::ds::controls::{seg_btn, seg_group, toggle_btn};
+pub(super) use crate::ui::ds::controls::{checkbox, seg_btn, seg_group};
 pub(super) fn plain_label(
     label: impl Into<SharedString>,
     weight: FontWeight,
@@ -95,9 +96,10 @@ pub(super) fn dropdown_control(
             }),
         ));
     if open {
+        const MENU_WIDTH: f32 = 224.;
         let mut menu = ds::popover_shell(menu_id, t)
-            .w(px(224.))
-            .max_h(px(240.))
+            .w(px(MENU_WIDTH))
+            .max_h(px(256.))
             .overflow_y_scroll()
             .track_scroll(&state.option_scroll)
             .p(space::xs())
@@ -115,11 +117,11 @@ pub(super) fn dropdown_control(
                     .rounded(radius::sm())
                     .cursor_pointer()
                     .bg(if highlighted {
-                        t.accent_hsla().opacity(0.2)
+                        t.fg_hsla().opacity(0.09)
                     } else {
                         backdrop::transparent()
                     })
-                    .hover(move |s| s.bg(t.tab_hover_hsla()))
+                    .hover(move |s| s.bg(t.fg_hsla().opacity(0.12)))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
@@ -133,9 +135,16 @@ pub(super) fn dropdown_control(
         root = root.child(
             deferred(
                 gpui::anchored()
-                    .offset(gpui::point(px(0.), px(34.)))
+                    .offset(gpui::point(
+                        px(ds::controls::DROPDOWN_WIDTH - MENU_WIDTH),
+                        px(4.),
+                    ))
                     .snap_to_window_with_margin(space::md())
-                    .child(menu),
+                    .child(menu.with_animation(
+                        menu_id,
+                        Animation::new(std::time::Duration::from_millis(140)),
+                        |menu, progress| menu.opacity(1. - (1. - progress).powi(3)),
+                    )),
             )
             .with_priority(1),
         );
@@ -150,11 +159,6 @@ pub(super) fn dropdown_option(active: bool, content: AnyElement, t: Theme) -> An
         .items_center()
         .justify_between()
         .child(div().min_w_0().overflow_hidden().child(content))
-        .child(
-            div()
-                .text_size(text::xs())
-                .text_color(t.accent_hsla())
-                .child(if active { "✓" } else { "" }),
-        )
+        .child(ds::controls::check_mark(t.accent_hsla()).opacity(if active { 1. } else { 0. }))
         .into_any_element()
 }

@@ -7,6 +7,8 @@ use gpui::{
     hsla, point, px, relative,
 };
 
+use super::activity;
+use crate::pty::TitleActivity;
 use super::icons::{self, icon};
 use crate::app::{EddaApp, RenameTarget, TabGroupId, tab_group_color};
 use crate::theme::Theme;
@@ -110,6 +112,8 @@ pub(super) fn render_tab_strip_and_spacer(
         .gap(px(TAB_GAP))
         .overflow_x_scroll()
         .track_scroll(&app.tab_scroll);
+    let (phase, delay) = activity::sweep(app.sweep_start.elapsed());
+    let mut animate = false;
     let mut child_index = 0;
     let mut active_item = None;
 
@@ -118,7 +122,7 @@ pub(super) fn render_tab_strip_and_spacer(
     for (idx, tab) in app.tabs.iter().enumerate() {
         let group_info = tab.group_id.and_then(|gid| app.tab_group(gid));
 
-        // Emit Chrome-style group header pill once at the start of each contiguous group.
+        // A single disclosure control precedes each contiguous group.
         if let Some(group) = group_info
             && prev_group != Some(group.id)
         {
@@ -131,52 +135,29 @@ pub(super) fn render_tab_strip_and_spacer(
                 .map(|(_, input)| input);
             let is_renaming_group = renaming_group_input.is_some();
             let mut count = 0usize;
-            let mut any_attention = false;
-            let mut any_working = false;
+            let mut group_status = TitleActivity::Idle;
             for tb in app.tabs[idx..]
                 .iter()
                 .take_while(|tb| tb.group_id == Some(gid))
             {
                 count += 1;
-                if tb.needs_attention {
-                    any_attention = true;
-                }
-                if tb.is_working {
-                    any_working = true;
-                }
+                group_status = group_status.max(activity::status(tb));
             }
-            let pill_label = &group.name;
-
-            let pill_bg = if is_renaming_group {
-                t.bg_hsla().opacity(app.window_opacity())
-            } else {
-                g_color
-            };
-            let pill_fg = if is_renaming_group {
-                t.fg_hsla()
-            } else {
-                t.bar_hsla()
-            };
-            let is_compact_swatch = !is_renaming_group && pill_label.is_empty() && !group.collapsed;
-
-            let mut pill = div()
-                .id(("edda-tab-group-pill", gid))
+            let mut control = div()
+                .id(("edda-tab-group-control", gid))
+                .h(px(26.))
+                .min_w(px(26.))
+                .px(ds::space::xs())
+                .rounded(ds::radius::md())
                 .flex()
                 .items_center()
                 .justify_center()
                 .gap(ds::space::xs())
                 .cursor_pointer()
-                .bg(pill_bg)
-                .hover(move |s| {
-                    if is_renaming_group {
-                        s
-                    } else {
-                        s.bg(g_color.opacity(0.88))
-                    }
-                })
+                .hover(move |s| s.bg(g_color.opacity(0.12)))
                 .text_size(ds::text::sm())
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(pill_fg)
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.fg_hsla())
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -204,66 +185,39 @@ pub(super) fn render_tab_strip_and_spacer(
                     }),
                 );
 
-            if is_compact_swatch {
-                pill = pill.w(px(14.0)).h(px(14.0)).rounded(ds::radius::sm());
-            } else {
-                pill = pill
-                    .h(px(20.0))
-                    .px(ds::space::md())
-                    .rounded(ds::radius::md());
-            }
-
-            if is_renaming_group {
-                pill = pill.min_w(px(48.0)).border_1().border_color(g_color);
-            }
-            if group.collapsed && (any_attention || any_working) {
-                let alert_color: gpui::Hsla = if any_attention {
-                    t.warning_hsla()
-                } else {
-                    t.success_hsla()
-                };
-                pill = pill.child(
-                    div()
-                        .w(px(6.0))
-                        .h(px(6.0))
-                        .rounded_full()
-                        .bg(alert_color)
-                        .border_1()
-                        .border_color(t.bar_hsla()),
-                );
-            }
             if let Some(input) = renaming_group_input {
-                pill = pill.child(input.render(t));
-            } else if !pill_label.is_empty() {
-                pill = pill.child(SharedString::from(pill_label.clone()));
-            }
-            if group.collapsed && !is_renaming_group {
-                if group.name.is_empty() {
-                    pill = pill.child(SharedString::from(count.to_string()));
+                control = control
+                    .min_w(px(64.))
+                    .bg(t.bg_hsla())
+                    .border_1()
+                    .border_color(g_color)
+                    .child(input.render(t));
+            } else {
+                let arrow = if group.collapsed {
+                    icons::GROUP_CLOSED
                 } else {
-                    pill = pill.child(
+                    icons::GROUP_OPEN
+                };
+                control = control.child(icon(arrow, 17., g_color));
+                if !group.name.is_empty() {
+                    control = control.child(
                         div()
-                            .px(ds::space::xs())
-                            .h(px(14.0))
-                            .rounded(ds::radius::sm())
-                            .bg(t.bar_hsla().opacity(0.22))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(ds::text::xxs())
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(t.bar_hsla())
-                            .child(SharedString::from(count.to_string())),
+                            .max_w(px(156.))
+                            .truncate()
+                            .child(SharedString::from(group.name.clone())),
                     );
+                }
+                if group.collapsed {
+                    let color = activity::color(group_status, t).unwrap_or(t.muted_hsla());
+                    control = control.child(div().text_color(color).child(count.to_string()));
                 }
             }
 
-            let mut pill_slot = div()
+            let slot = div()
                 .id(("edda-tab-group", gid))
-                .relative()
                 .h_full()
-                .pl(ds::space::md())
-                .pr(ds::space::sm())
+                .pt(px(TAB_TOP - 2.))
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .drag_over::<TabDrag>(move |style, _, _, _| style.bg(g_color.opacity(0.18)))
@@ -272,21 +226,9 @@ pub(super) fn render_tab_strip_and_spacer(
                         this.assign_tab_to_group(source, Some(gid), cx);
                     }
                 }))
-                .child(pill);
+                .child(control);
 
-            if !group.collapsed {
-                pill_slot = pill_slot.child(
-                    div()
-                        .absolute()
-                        .bottom_0()
-                        .left(px(8.0))
-                        .right_0()
-                        .h(px(2.0))
-                        .bg(g_color),
-                );
-            }
-
-            tab_strip = tab_strip.child(pill_slot);
+            tab_strip = tab_strip.child(slot);
             child_index += 1;
         }
         prev_group = tab.group_id;
@@ -305,7 +247,7 @@ pub(super) fn render_tab_strip_and_spacer(
         let renaming_tab_input = app
             .renaming
             .as_ref()
-            .filter(|(target, _)| *target == RenameTarget::Tab(idx))
+            .filter(|(target, _)| *target == RenameTarget::Tab(tab.id))
             .map(|(_, input)| input);
         let is_renaming = renaming_tab_input.is_some();
 
@@ -395,7 +337,6 @@ pub(super) fn render_tab_strip_and_spacer(
                 }),
             );
 
-        let group_bar_color = group_info.map(|g| tab_group_color(g.color_idx, t));
         let intensity = if active {
             1.0_f32
         } else if app.hovered_tab == Some(id) {
@@ -405,15 +346,22 @@ pub(super) fn render_tab_strip_and_spacer(
         };
         tab_el = tab_el.font_weight(FontWeight::MEDIUM);
 
-        if let Some(g_color) = group_bar_color {
+        // Bridge the gaps between members in the unused space above the tabs.
+        // Leave the active tab joined to the pane and the group line clear of the label.
+        if let Some(group) = group_info {
+            let first = idx == 0 || app.tabs[idx - 1].group_id != Some(group.id);
+            let last = app
+                .tabs
+                .get(idx + 1)
+                .is_none_or(|next| next.group_id != Some(group.id));
             tab_el = tab_el.child(
                 div()
                     .absolute()
-                    .left(px(5.))
-                    .top(px(13.))
-                    .bottom(px(13.))
-                    .w(px(2.))
-                    .bg(g_color),
+                    .left(px(if first { TAB_RADIUS } else { -TAB_GAP }))
+                    .right(px(if last { TAB_RADIUS } else { 0. }))
+                    .top(px(2. - TAB_TOP))
+                    .h(px(2.))
+                    .bg(tab_group_color(group.color_idx, t).opacity(0.84)),
             );
         }
 
@@ -435,12 +383,20 @@ pub(super) fn render_tab_strip_and_spacer(
             if let Some(input) = renaming_tab_input {
                 el.child(input.render(t))
             } else {
+                let status = if active { TitleActivity::Idle } else { activity::status(tab) };
+                let visible_work = status == TitleActivity::Working
+                    && app.tab_scroll.bounds_for_item(child_index - 1).is_none_or(|bounds| {
+                        let viewport = app.tab_scroll.bounds();
+                        let offset = app.tab_scroll.offset().x;
+                        bounds.right() + offset > viewport.left() && bounds.left() + offset < viewport.right()
+                    });
+                animate |= visible_work;
                 let mut title = el
                     .flex()
                     .items_center()
                     .justify_center()
                     .gap(px(5.))
-                    .child(div().min_w_0().truncate().child(title));
+                    .child(activity::label(title, status, if visible_work { phase } else { None }, t));
                 if pane_count > 1 {
                     title = title.child(
                         div()
@@ -465,18 +421,6 @@ pub(super) fn render_tab_strip_and_spacer(
         if marked {
             leading_indicator =
                 leading_indicator.child(icon(icons::KEEP_ALIVE, 15., t.accent_hsla()));
-        }
-        if !active && (tab.needs_attention || tab.is_working) {
-            let color = if tab.needs_attention {
-                t.warning_hsla()
-            } else {
-                t.success_hsla()
-            };
-            let mut dot = div().size(px(7.)).rounded_full().bg(color);
-            if marked {
-                dot = dot.absolute().top(px(-1.)).right(px(-1.)).size(px(5.));
-            }
-            leading_indicator = leading_indicator.relative().child(dot);
         }
 
         // Left & right half drop zones show a crisp Zed/VS Code insertion bar between tabs.
@@ -552,6 +496,9 @@ pub(super) fn render_tab_strip_and_spacer(
         );
     }
 
+    if animate {
+        app.schedule_tab_sweep(delay, cx);
+    }
     let tab_count = app.tabs.len();
     // Only follow a change of focus or geometry. Manual horizontal scrolling
     // must survive terminal output, hover changes and cursor blink frames.

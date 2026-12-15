@@ -80,6 +80,8 @@ fn render_card_progress_bar(prog: ProgressStatus, t: Theme) -> Div {
 pub(super) fn render_pane_card(
     card: &MissionCard,
     global_idx: usize,
+    total: usize,
+    browsing: bool,
     is_selected: bool,
     is_live: bool,
     is_pinned: bool,
@@ -195,7 +197,12 @@ pub(super) fn render_pane_card(
         cx,
     );
     let line_h = if compact { 14.0 } else { 15.5 };
+    let capacity = std::rc::Rc::new(std::cell::Cell::new(
+        card.preview.len().max(density.preview_lines()),
+    ));
+    let visible_rows = capacity.clone();
     let mut preview_box = div()
+        .relative()
         .id(("mc-card-term", pane_id.0))
         .flex_1()
         .min_h_0()
@@ -226,6 +233,26 @@ pub(super) fn render_pane_card(
             ds::text::sm()
         })
         .line_height(px(line_h))
+        .on_scroll(cx.listener(move |this, event: &gpui::ScrollEvent, _, cx| {
+            let Some(mc) = this.mission_control.as_mut() else {
+                return;
+            };
+            let (cols, rows) = mc.grid(total);
+            if total > cols * rows && !is_live && !event.modifiers.shift {
+                return; // Let the grid handle the gesture.
+            }
+            cx.stop_propagation();
+            let delta = mc
+                .wheel
+                .steps(Some(pane_id), event.delta, event.modifiers.shift);
+            if delta != 0
+                && let Some(session) = this.panes.get(&pane_id)
+                && let Some(snap) = this.snapshots.get(&pane_id)
+                && mc.scroll_preview(pane_id, session, snap, visible_rows.get(), delta)
+            {
+                cx.notify();
+            }
+        }))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
@@ -258,19 +285,57 @@ pub(super) fn render_pane_card(
                 preview_box.child(div().text_color(t.muted_hsla()).child(s.mc_empty_pane));
         }
     } else {
-        let font_size_px = if compact { 10.5 } else { 11.5 };
         preview_box = preview_box.child(render_preview_canvas(
             card.preview.clone(),
+            capacity,
             if is_live { card.cursor } else { None },
             mono_font.clone(),
             ligatures,
-            font_size_px,
-            line_h + 1.0,
+            compact,
             t,
         ));
     }
 
-    let footer = render_card_footer(card, is_replying, reply_input, terminal_bg, lang, t, cx);
+    if browsing {
+        preview_box = preview_box.child(
+            div()
+                .id(("mc-resume", pane_id.0))
+                .absolute()
+                .bottom(ds::space::xs())
+                .right(ds::space::xs())
+                .rounded(ds::radius::md())
+                .px(ds::space::md())
+                .bg(t.border_hsla())
+                .text_color(t.fg_hsla())
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(mc) = this.mission_control.as_mut() {
+                            mc.history.remove(&pane_id);
+                            cx.notify();
+                        }
+                    }),
+                )
+                .child(if lang == Language::Es {
+                    "↓ Al final"
+                } else {
+                    "↓ Latest"
+                }),
+        );
+    }
+
+    let footer = render_card_footer(
+        card,
+        is_live,
+        is_replying,
+        reply_input,
+        terminal_bg,
+        lang,
+        t,
+        cx,
+    );
     let mut body = div()
         .flex_1()
         .min_h(px(0.0))

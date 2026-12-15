@@ -80,6 +80,8 @@ pub struct EddaApp {
     pub tab_groups: Vec<TabGroup>,
     pub active_tab: usize,
     pub tab_scroll: gpui::ScrollHandle,
+    pub(crate) sweep_start: Instant,
+    sweep_pending: bool,
     pub hovered_tab: Option<u64>,
     pub last_visible_tab: Option<(u64, usize, u32)>,
     pub panes: HashMap<PaneId, PtySession>,
@@ -117,6 +119,7 @@ pub struct EddaApp {
     config_dirty: bool,
     pending_dropped_images: Vec<Arc<gpui::RenderImage>>,
     window_active: bool,
+    terminal_keys: shortcuts::TerminalKeys,
     pub context_menu: Option<ContextMenuState>,
     pub search: Option<SearchState>,
     pub live_filter: Option<LiveFilterState>,
@@ -181,6 +184,8 @@ impl EddaApp {
             tab_groups: Vec::new(),
             active_tab: 0,
             tab_scroll: gpui::ScrollHandle::new(),
+            sweep_start: Instant::now(),
+            sweep_pending: false,
             hovered_tab: None,
             last_visible_tab: None,
             panes: HashMap::new(),
@@ -218,6 +223,7 @@ impl EddaApp {
             config_dirty: false,
             pending_dropped_images: Vec::new(),
             window_active: true,
+            terminal_keys: Default::default(),
             context_menu: None,
             search: None,
             live_filter: None,
@@ -328,6 +334,33 @@ impl EddaApp {
         app
     }
 
+    pub(crate) fn schedule_tab_sweep(&mut self, delay: Duration, cx: &mut Context<Self>) {
+        if self.sweep_pending || !self.window_active {
+            return;
+        }
+        self.sweep_pending = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |app, cx| {
+                app.sweep_pending = false;
+                if app.window_active {
+                    cx.notify();
+                }
+            });
+        }).detach();
+    }
+
+    pub(crate) fn watch_keyboard_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.observe_window_activation(window, |app, window, cx| {
+            app.window_active = window.is_window_active();
+            cx.notify();
+            if !window.is_window_active() {
+                app.terminal_keys.clear();
+                app.clicked_tab_id = None;
+            }
+        }).detach();
+    }
+
     pub fn focus_handle(&self) -> FocusHandle {
         self.focus.clone()
     }
@@ -364,6 +397,9 @@ impl EddaApp {
 
     pub(super) fn bump_layout_version(&mut self) {
         self.layout_version = self.layout_version.wrapping_add(1);
+        if self.broadcast != BroadcastMode::Off {
+            self.terminal_keys.clear();
+        }
     }
 
     pub fn active_pane_id(&self) -> Option<PaneId> {
@@ -582,7 +618,7 @@ impl EddaApp {
     }
 
     pub(super) fn paste_text_to_pane(&self, pane_id: PaneId, text: &str) {
-        if self.is_pane_broadcast_target(pane_id) {
+        if self.mission_control.is_none() && self.is_pane_broadcast_target(pane_id) {
             self.write_paste_to_active_targets(text);
         } else if let Some(session) = self.panes.get(&pane_id) {
             session.write_paste(text);

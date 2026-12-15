@@ -10,6 +10,7 @@ const OSC_BUF_CAP: usize = 4096;
 #[derive(Default)]
 pub(super) struct Osc133State {
     pub(super) command_running: bool,
+    pub(super) pending_exit: Option<i32>,
     pub(super) command_started_at: Option<Instant>,
     pub(super) last_exit_code: Option<i32>,
 }
@@ -138,6 +139,7 @@ impl OscStreamScanner {
                 }
                 Some("C") => {
                     osc133.command_running = true;
+                    osc133.pending_exit = None;
                     osc133.command_started_at = Some(now);
                 }
                 Some("D") => {
@@ -145,6 +147,7 @@ impl OscStreamScanner {
                     osc133.command_running = false;
                     osc133.last_exit_code = parts.next().and_then(|c| c.parse::<i32>().ok());
                     if was_running {
+                        osc133.pending_exit = osc133.last_exit_code;
                         *progress = None;
                     }
                 }

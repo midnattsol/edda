@@ -58,6 +58,7 @@ impl EddaApp {
                     focused_pane: focused,
                     zoomed: false,
                     is_working: false,
+                    title_activity: Default::default(),
                     needs_attention: false,
                     progress: None,
                     custom_title: ws_tab.title.clone(),

@@ -212,6 +212,18 @@ impl EddaApp {
         .detach();
     }
 
+    pub(super) fn retarget_live_filter(&mut self, cx: &mut Context<Self>) {
+        let old = self.live_filter.take();
+        self.clear_live_filter();
+        if let (Some(old), Some(id)) = (old, self.active_pane_id()) {
+            let mut next = LiveFilterState::new(id);
+            next.input = old.input;
+            next.use_regex = old.use_regex;
+            self.live_filter = Some(next);
+            self.refresh_live_filter(cx);
+        }
+    }
+
     pub fn open_live_filter(&mut self, cx: &mut Context<Self>) {
         let Some(pane_id) = self.active_pane_id() else { return; };
         self.commit_rename(cx);
@@ -367,7 +379,7 @@ impl EddaApp {
                 TextInputOutcome::Ignored => {}
             }
         }
-        false
+        true
     }
 
     pub fn open_search(&mut self, cx: &mut Context<Self>) {
@@ -558,7 +570,7 @@ impl EddaApp {
                 cx.notify();
                 true
             }
-            TextInputOutcome::Ignored => false,
+            TextInputOutcome::Ignored => true,
         }
     }
 

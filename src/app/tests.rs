@@ -21,6 +21,7 @@ use crate::pty::{ProgressStatus, TermCursorShape, TermSnapshot};
             focused_pane: PaneId(id),
             zoomed: false,
             is_working: false,
+            title_activity: Default::default(),
             needs_attention: false,
             progress: None,
             custom_title: None,

@@ -30,6 +30,8 @@ pub const KEEP_ALIVE: &[u8] = outline!(
 // Concave corners where the selected tab meets the terminal.
 pub const TAB_LEFT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 7 7"><path d="M0 7Q7 7 7 0V7Z"/></svg>"#;
 pub const TAB_RIGHT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 7 7"><path d="M0 0Q0 7 7 7H0Z"/></svg>"#;
+pub const GROUP_OPEN: &[u8] = outline!("M5 8l5 5 5-5");
+pub const GROUP_CLOSED: &[u8] = outline!("M8 5l5 5-5 5");
 pub const ADD: &[u8] = outline!("M10 3.5v13M3.5 10h13");
 pub const CLOSE: &[u8] = outline!("M4 4l12 12M4 16L16 4");
 pub const MIN: &[u8] = outline!("M3 10h14");

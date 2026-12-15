@@ -56,6 +56,11 @@ impl EddaApp {
                 cx.notify();
                 return true;
             }
+            if let Some(mc) = self.mission_control.as_mut()
+                && mc.history.remove(&pane_id).is_some()
+            {
+                cx.notify();
+            }
             if matches_shortcut(event, &self.config.keybindings.paste) {
                 self.paste_clipboard(pane_id, cx);
                 return true;
@@ -74,7 +79,12 @@ impl EddaApp {
                         mc.exit_live();
                     }
                     self.close_pane(pane_id, window, cx);
-                } else if let Some(session) = self.panes.get(&pane_id) {
+                } else if let Some(session) = self.panes.get(&pane_id)
+                    && self.terminal_keys.press(key, event.is_held, (pane_id, super::BroadcastMode::Off, true))
+                {
+                    if let Some(mc) = self.mission_control.as_mut() {
+                        mc.last_edit = (key != "enter").then(|| (pane_id, std::time::Instant::now()));
+                    }
                     session.write_input(&bytes);
                 }
                 cx.notify();
@@ -128,6 +138,31 @@ impl EddaApp {
                     }
                     return true;
                 }
+            }
+        }
+
+        // Editors own their keys before grid shortcuts (including Ctrl+Y/K/W).
+        // Avoid collecting and sorting every pane just to edit a string.
+        if let Some(mc) = self.mission_control.as_mut() {
+            if mc.broadcast_mode && !matches!(key, "enter" | "escape") {
+                if mc.broadcast_input.handle_key(event, cx).is_handled() {
+                    cx.notify();
+                }
+                return true;
+            }
+            if mc.filter_focused && !mc.broadcast_mode
+                && !matches!(key, "enter" | "escape" | "tab" | "up" | "down")
+                && !matches_shortcut(event, &self.config.keybindings.mission_control)
+            {
+                match mc.filter.handle_key(event, cx) {
+                    TextInputOutcome::TextChanged => {
+                        mc.reset_view();
+                        cx.notify();
+                    }
+                    TextInputOutcome::Updated => cx.notify(),
+                    TextInputOutcome::Ignored => {}
+                }
+                return true;
             }
         }
 
@@ -197,17 +232,7 @@ impl EddaApp {
                     }
                     return true;
                 }
-                _ => {
-                    if let Some(mc) = self.mission_control.as_mut() {
-                        match mc.broadcast_input.handle_key(event, cx) {
-                            TextInputOutcome::TextChanged | TextInputOutcome::Updated => {
-                                cx.notify();
-                            }
-                            TextInputOutcome::Ignored => {}
-                        }
-                    }
-                    return true;
-                }
+                _ => return true,
             }
         }
 
@@ -340,6 +365,15 @@ impl EddaApp {
             .map_or(1, |mc| mc.grid(total).0) as isize;
         if !is_detached_view {
             match key {
+                "pageup" | "pagedown" if !filter_focused => {
+                    if let Some(mc) = self.mission_control.as_mut() {
+                        let rows = mc.grid(total).1 as isize;
+                        if mc.scroll_rows(if key == "pageup" { -rows } else { rows }, total) {
+                            cx.notify();
+                        }
+                    }
+                    return true;
+                }
                 "left" if !filter_focused => {
                     if let Some(mc) = self.mission_control.as_mut()
                         && mc.move_selection(-1, total)
@@ -631,20 +665,6 @@ impl EddaApp {
             }
         }
 
-        if filter_focused
-            && let Some(mc) = self.mission_control.as_mut()
-        {
-            match mc.filter.handle_key(event, cx) {
-                TextInputOutcome::TextChanged => {
-                    mc.reset_view();
-                    cx.notify();
-                }
-                TextInputOutcome::Updated => {
-                    cx.notify();
-                }
-                TextInputOutcome::Ignored => {}
-            }
-        }
         true
     }
 

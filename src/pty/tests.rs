@@ -627,3 +627,50 @@ fn interactive_shell_round_trips_input_through_native_pty() {
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+
+#[test]
+fn mission_control_distinguishes_shell_echo_from_running_commands() {
+    let session = small_terminal();
+    let now = Instant::now();
+    {
+        let mut timing = session.timing.lock().unwrap();
+        timing.record_output(now - Duration::from_millis(MIN_WORKING_BURST_MS), 1);
+        timing.record_output(now, 1);
+    }
+    let status = |edit| session.live_status_after_edit(None, false, edit);
+    assert!(matches!(status(Some(now)), PaneLiveStatus::Idle));
+    assert!(matches!(status(None), PaneLiveStatus::Working { .. }));
+    session.feed_output(b"\x1b]133;C\x07");
+    assert!(matches!(status(Some(now)), PaneLiveStatus::Working { .. }));
+}
+
+#[test]
+fn title_uses_confirmed_exit_until_acknowledged() {
+    let session = small_terminal();
+    let status = |active| session.title_activity(active, PaneActivity::Idle, None, None);
+    session.feed_output(b"\x1b]133;D;0\x07");
+    assert_eq!(status(false), TitleActivity::Idle);
+    session.feed_output(b"\x1b]133;C\x07");
+    assert_eq!(status(false), TitleActivity::Working);
+    session.feed_output(b"\x1b]133;D;1\x07\x1b]133;A\x07");
+    assert_eq!(status(false), TitleActivity::Failed);
+    session.acknowledge_attention();
+    assert_eq!(status(false), TitleActivity::Idle);
+    assert_eq!(session.last_exit_code(), Some(1));
+    session.feed_output(b"\x1b]133;C\x07\x1b]133;D;0\x07");
+    assert_eq!(status(false), TitleActivity::Done);
+    assert_eq!(status(true), TitleActivity::Idle);
+    assert_eq!(status(false), TitleActivity::Idle);
+}
+
+#[test]
+fn quiet_prompt_stops_sweep_until_output_resumes() {
+    let session = small_terminal();
+    let status = || session.title_activity(false, PaneActivity::Idle, None, None);
+    session.feed_output(b"\x1b]133;C\x07Password:");
+    session.timing.lock().unwrap().last_activity_at =
+        Some(Instant::now() - Duration::from_secs(4));
+    assert_eq!(status(), TitleActivity::Waiting);
+    session.feed_output(b"\r\nworking");
+    assert_eq!(status(), TitleActivity::Working);
+}

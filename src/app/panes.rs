@@ -32,9 +32,6 @@ impl EddaApp {
         self.pane_grants.revoke(&pane_id.0.to_string());
         self.pane_diff_baselines.remove(&pane_id);
         self.pane_ssh.remove(&pane_id);
-        if self.live_filter.as_ref().is_some_and(|f| f.pane_id == pane_id) {
-            self.clear_live_filter();
-        }
         if let Some(session) = self.panes.remove(&pane_id) {
             self.pending_dropped_images
                 .extend(session.drain_all_textures());
@@ -42,7 +39,9 @@ impl EddaApp {
         self.snapshots.remove(&pane_id);
         self.pane_rects.remove(&pane_id);
         if self.scrollbar_drag.is_some_and(|sb| sb.pane_id == pane_id) { self.scrollbar_drag = None; }
-        if let Some(mc) = self.mission_control.as_mut() { mc.pane_telemetry.remove(&pane_id); }
+        if let Some(mc) = self.mission_control.as_mut() {
+            mc.remove_pane(pane_id);
+        }
         self.painted_layouts.borrow_mut().remove(&pane_id);
         self.render_caches.borrow_mut().remove(&pane_id);
     }
@@ -66,17 +65,28 @@ impl EddaApp {
                 crate::session::clear_restored_session(&restored);
             }
             self.flush_pending_config_save();
-            window.remove_window();
+
+            // The empty Mission Control view is the window body until a new
+            // tab opens. Drop live input, filters and menus for the old panes.
+            self.active_tab = 0;
+            self.broadcast = super::BroadcastMode::Off;
+            self.renaming = None;
+            self.prune_empty_tab_groups();
+            self.close_overlays(cx);
+            self.refresh_detached_sessions(cx);
+            window.focus(&self.focus, cx);
+            self.commit_layout_change(window, cx);
             return;
         }
         if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
         }
-        self.renaming = None;
         self.prune_empty_tab_groups();
 
         if removed_active {
-            self.close_overlays(cx);
+            // A shell may exit while the user is typing in another view.
+            // Close stale context menus, but keep the current input owner.
+            self.context_menu = None;
             if self.is_tab_collapsed(self.active_tab) {
                 if let Some(vis) = (0..self.tabs.len()).find(|&i| !self.is_tab_collapsed(i)) {
                     self.active_tab = vis;
@@ -88,6 +98,9 @@ impl EddaApp {
             }
             if let Some(tab) = self.tabs.get_mut(self.active_tab) {
                 tab.needs_attention = false;
+                if tab.title_activity != crate::pty::TitleActivity::Working {
+                    tab.title_activity = Default::default();
+                }
                 let panes = &self.panes;
                 tab.root.for_each_leaf(&mut |id| {
                     if let Some(session) = panes.get(&id) {
@@ -96,6 +109,9 @@ impl EddaApp {
                 });
             }
             self.refresh_visible_snapshots();
+            if self.search.is_some() {
+                self.refresh_search(cx);
+            }
         }
         self.commit_layout_change(window, cx);
     }
@@ -178,6 +194,7 @@ impl EddaApp {
             focused_pane: pane_id,
             zoomed: false,
             is_working: false,
+            title_activity: Default::default(),
             needs_attention: false,
             progress: None,
             custom_title: None,
@@ -240,6 +257,9 @@ impl EddaApp {
             self.active_tab = idx;
             if let Some(tab) = self.tabs.get_mut(idx) {
                 tab.needs_attention = false;
+                if tab.title_activity != crate::pty::TitleActivity::Working {
+                    tab.title_activity = Default::default();
+                }
                 let gid = tab.group_id;
                 tab.root.for_each_leaf(&mut |id| {
                     if let Some(session) = self.panes.get(&id) {
@@ -477,6 +497,7 @@ impl EddaApp {
                 focused_pane: next_focus,
                 zoomed: old_tab.zoomed && has_splits,
                 is_working: old_tab.is_working,
+                title_activity: old_tab.title_activity,
                 needs_attention: old_tab.needs_attention,
                 progress: old_tab.progress,
                 custom_title: old_tab.custom_title,
@@ -495,6 +516,7 @@ impl EddaApp {
                 focused_pane: pane_id,
                 zoomed: false,
                 is_working: false,
+                title_activity: Default::default(),
                 needs_attention: false,
                 progress: None,
                 custom_title: None,
@@ -542,6 +564,7 @@ impl EddaApp {
                     focused_pane: next_focus,
                     zoomed: old_tab.zoomed && has_splits,
                     is_working: old_tab.is_working,
+                    title_activity: old_tab.title_activity,
                     needs_attention: old_tab.needs_attention,
                     progress: old_tab.progress,
                     custom_title: old_tab.custom_title,

@@ -340,6 +340,9 @@ impl EddaApp {
                 .iter()
                 .rposition(|t| t.group_id == Some(group_id))
                 .map_or(self.tabs.len(), |i| i + 1);
+            let in_gateway = self.active_pane_id().is_some_and(|id| {
+                id == gateway_id || self.tmux_pane_map.get(&id).is_some_and(|(gw, _)| *gw == gateway_id)
+            });
             self.tabs.insert(
                 insert_at,
                 Tab {
@@ -349,6 +352,7 @@ impl EddaApp {
                     focused_pane: first_leaf,
                     zoomed: false,
                     is_working: false,
+                    title_activity: Default::default(),
                     needs_attention: false,
                     progress: None,
                     custom_title: Some(title.unwrap_or_else(|| format!("tmux @{window_id}"))),
@@ -359,7 +363,7 @@ impl EddaApp {
             if let Some(gw) = self.tmux_gateways.get_mut(&gateway_id) {
                 gw.window_to_tab_id.insert(window_id, tab_id);
             }
-            if select_if_new {
+            if select_if_new && in_gateway && !self.has_active_overlay() {
                 self.active_tab = insert_at;
             } else if insert_at <= self.active_tab {
                 self.active_tab += 1;
@@ -438,6 +442,7 @@ impl EddaApp {
             return;
         };
         let tab_ids: HashSet<u64> = gw.window_to_tab_id.values().copied().collect();
+        let active_id = self.tabs.get(self.active_tab).map(|tab| tab.id);
         self.tabs.retain(|t| !tab_ids.contains(&t.id));
         for edda_pid in gw.tmux_pane_to_edda.values().copied() {
             self.cleanup_pane(edda_pid);
@@ -446,7 +451,9 @@ impl EddaApp {
         if !self.tabs.iter().any(|t| t.group_id == Some(gw.group_id)) {
             self.tab_groups.retain(|g| g.id != gw.group_id);
         }
-        if let Some(gw_tab_idx) = self.tabs.iter().position(|t| t.root.contains(gateway_id)) {
+        if let Some(idx) = active_id.and_then(|id| Tab::index_by_id(&self.tabs, id)) {
+            self.active_tab = idx;
+        } else if let Some(gw_tab_idx) = self.tabs.iter().position(|t| t.root.contains(gateway_id)) {
             self.active_tab = gw_tab_idx;
         } else if self.active_tab >= self.tabs.len() && !self.tabs.is_empty() {
             self.active_tab = self.tabs.len() - 1;

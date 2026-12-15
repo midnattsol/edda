@@ -164,7 +164,10 @@ pub(super) fn attach(
     macro_rules! command {
         ($name:ident) => {
             cx.listener(|app, _: &$name, window, cx| {
-                app.perform_shortcut(ShortcutAction::$name, window, cx);
+                // Menu dispatch can outlive the frame that registered it.
+                if window.is_window_active() && !app.has_active_overlay() {
+                    app.perform_shortcut(ShortcutAction::$name, window, cx);
+                }
             })
         };
     }

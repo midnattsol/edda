@@ -7,7 +7,7 @@ use crate::config::{CursorBlinkConfig, SessionPersistence};
 use crate::i18n::Language;
 use crate::theme::Theme;
 
-use super::controls::{dropdown_control, dropdown_option, plain_label, row_shell, toggle_btn};
+use super::controls::{dropdown_control, dropdown_option, plain_label, row_shell, checkbox};
 use super::{SettingsDropdown, SettingsOverlayState};
 
 fn blink_label(mode: CursorBlinkConfig, is_en: bool) -> &'static str {
@@ -306,7 +306,7 @@ pub(super) fn render_terminal(
         } else {
             "Inyecta hooks OSC 133 + OSC 7 en nuevos paneles"
         }),
-        toggle_btn(
+        checkbox(
             offset + 2,
             "settings-shell-int",
             app.config.terminal.shell_integration,
@@ -327,7 +327,7 @@ pub(super) fn render_terminal(
             "Restaurar sesión al abrir"
         },
         None,
-        toggle_btn(
+        checkbox(
             offset + 3,
             "settings-restore-sess",
             app.config.window.restore_session,
@@ -369,7 +369,7 @@ pub(super) fn render_terminal(
             "Confirmar al cerrar procesos activos"
         },
         None,
-        toggle_btn(
+        checkbox(
             offset + 5,
             "settings-confirm-close",
             app.config.window.confirm_close_running,
@@ -390,7 +390,7 @@ pub(super) fn render_terminal(
             "Cerrar panel al salir del shell"
         },
         None,
-        toggle_btn(
+        checkbox(
             offset + 6,
             "settings-close-exit",
             app.config.window.close_on_exit,

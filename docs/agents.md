@@ -18,6 +18,8 @@ Inside Edda, `ctl` and `mcp` use the window socket in `EDDA_SOCKET`. An explicit
 
 When the OS identifies the local `edda ctl` executable and its parent, auto-shared panes belong to the invoking process. Run subsequent `ctl` commands from the same shell or script. Persistent MCP clients retain their own process identity.
 
+Tabs and splits created through `ctl` or MCP preserve the current keyboard focus. Use the pane ID returned by the operation to address the new terminal.
+
 With `"shared"` (default), only panes explicitly shared from Mission Control (`Ctrl+M`) or the pane context menu (or spawned via `ctl`/`mcp` without `--private`) are accessible.
 
 ## Built-in AI Workflow Features

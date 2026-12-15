@@ -1,6 +1,6 @@
 //! Mission Control state, filtering, sorting, card collection, and preview extraction.
 
-use gpui::{Hsla, Pixels, Point};
+use gpui::{Hsla, Pixels, Point, ScrollDelta};
 
 use crate::app::{EddaApp, PaneProposal, TabGroupId};
 use crate::pane::PaneId;
@@ -126,8 +126,47 @@ pub struct MissionCardMenu {
 }
 
 #[derive(Default)]
+pub(super) struct Wheel {
+    target: Option<PaneId>,
+    remainder: f32,
+}
+
+impl Wheel {
+    pub(super) fn steps(&mut self, target: Option<PaneId>, delta: ScrollDelta, shift: bool) -> isize {
+        let (x, y, pixels) = match delta {
+            ScrollDelta::Lines(p) => (p.x, p.y, false),
+            ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y), true),
+        };
+        let distance = if shift && y == 0. { x } else { y };
+        if distance == 0. {
+            return 0;
+        }
+        if self.target != target || self.remainder.signum() != distance.signum() {
+            self.remainder = 0.;
+        }
+        self.target = target;
+        if !pixels {
+            self.remainder = 0.;
+            return distance.signum() as isize * if target.is_some() { 3 } else { 1 };
+        }
+        let stride = if target.is_some() { 16. } else { 96. };
+        self.remainder += distance;
+        let steps = (self.remainder / stride).trunc();
+        self.remainder -= steps * stride;
+        steps as isize
+    }
+}
+
+pub(crate) struct PreviewHistory {
+    end: i64,
+    pub(super) lines: Vec<TermLine>,
+}
+
+#[derive(Default)]
 pub struct MissionControlState {
     pub preview_panes: Vec<PaneId>,
+    pub(crate) history: std::collections::HashMap<PaneId, PreviewHistory>,
+    pub(super) wheel: Wheel,
     pub filter: TextInput,
     pub filter_focused: bool,
     pub reply_input: TextInput,
@@ -141,6 +180,7 @@ pub struct MissionControlState {
     pub detached_scroll: gpui::ScrollHandle,
     pub broadcast_input: TextInput,
     pub interactive_pane: Option<PaneId>,
+    pub(crate) last_edit: Option<(PaneId, std::time::Instant)>,
     pub pinned_panes: Vec<PaneId>,
     pub focus_mode: bool,
     pub card_menu: Option<MissionCardMenu>,
@@ -238,6 +278,23 @@ impl MissionControlState {
         }
     }
 
+    pub(crate) fn remove_pane(&mut self, pane: PaneId) {
+        self.pane_telemetry.remove(&pane);
+        self.history.remove(&pane);
+        self.preview_panes.retain(|id| *id != pane);
+        self.pinned_panes.retain(|id| *id != pane);
+        self.focus_mode &= !self.pinned_panes.is_empty();
+        self.card_menu = None;
+        if self.interactive_pane == Some(pane) {
+            self.exit_live();
+        }
+        if self.replying_pane == Some(pane) {
+            self.replying_pane = None;
+            self.reply_input.clear();
+        }
+        // Keep broadcast_targets intact so Enter detects changed recipients.
+    }
+
     pub fn enter_live(&mut self, pane_id: PaneId) {
         self.interactive_pane = Some(pane_id);
         self.filter_focused = false;
@@ -283,19 +340,44 @@ impl MissionControlState {
         changed
     }
 
+    pub(super) fn scroll_preview(
+        &mut self,
+        pane: PaneId,
+        session: &PtySession,
+        snap: &TermSnapshot,
+        rows: usize,
+        delta: isize,
+    ) -> bool {
+        let cursor = snap.cursor_visible.then_some((snap.cursor_row, snap.cursor_col));
+        let live_end = snap.viewport_top_abs + preview_end(&snap.lines, cursor) as i64;
+        let oldest = snap.viewport_top_abs + snap.display_offset as i64 - snap.history_size as i64;
+        let first_end = (oldest + rows as i64).min(live_end);
+        let current = self.history.get(&pane).map_or(live_end, |h| h.end);
+        let end = current.clamp(first_end, live_end).saturating_sub(delta as i64)
+            .clamp(first_end, live_end);
+        if end == live_end {
+            return self.history.remove(&pane).is_some();
+        }
+        if end == current { return false; }
+        let Some(lines) = session.preview_before(end, rows) else { return false };
+        self.history.insert(pane, PreviewHistory { end, lines });
+        true
+    }
+
     pub fn scroll_rows(&mut self, delta: isize, total: usize) -> bool {
         let (cols, vis_rows) = self.grid(total);
         let total_rows = total.div_ceil(cols);
         let max_scroll = total_rows.saturating_sub(vis_rows);
-        let next = if delta < 0 {
-            self.scroll_row.saturating_sub(delta.unsigned_abs())
-        } else {
-            self.scroll_row
-                .saturating_add(delta as usize)
-                .min(max_scroll)
-        };
+        let next = self.scroll_row.min(max_scroll).saturating_add_signed(delta).min(max_scroll);
         if next != self.scroll_row {
             self.scroll_row = next;
+            // Keep Enter and other keyboard actions on a visible card.
+            let visible = self.visible_range(total);
+            if !visible.contains(&self.selected) && !visible.is_empty() {
+                let col = self.selected % cols;
+                let row = (self.selected / cols).clamp(next, next + vis_rows - 1);
+                self.selected = (row * cols + col).min(visible.end - 1);
+            }
             true
         } else {
             false
@@ -552,7 +634,8 @@ pub fn collect_mission_cards_with_counts(
             };
 
             let status = session.map_or(PaneLiveStatus::Idle, |s| {
-                s.live_status(snap, tab.needs_attention)
+                let edit = state.last_edit.filter(|(id, _)| *id == pane_id).map(|(_, at)| at);
+                s.live_status_after_edit(snap, tab.needs_attention, edit)
             });
             let progress = resolve_card_progress(session, snap);
             let is_tmux = session.is_some_and(|s| s.is_virtual());
@@ -601,7 +684,8 @@ pub fn collect_mission_cards_with_counts(
                             (None, None) => return false,
                         };
                         let end = end_idx + 1;
-                        let start = end.saturating_sub(max_lines);
+                        let start = preview_start(end, max_lines, cursor);
+    let end = end.min(start.saturating_add(max_lines));
                         s.lines[start..end]
                             .iter()
                             .any(|l| l.plain_text().to_ascii_lowercase().contains(&q))
@@ -677,6 +761,11 @@ pub(super) fn populate_card_previews(
 ) {
     let max_lines = preview_max_lines(app, state);
     for card in cards {
+        if let Some(history) = state.history.get(&card.pane_id) {
+            card.preview = history.lines.clone();
+            card.cursor = None;
+            continue;
+        }
         let snap = app.snapshots.get(&card.pane_id).map(|s| s.as_ref());
         let (preview, cursor) = extract_preview_lines_with_cursor(
             snap.map(|s| s.lines.as_slice()).unwrap_or(&[]),
@@ -689,23 +778,32 @@ pub(super) fn populate_card_previews(
     }
 }
 
+fn preview_end(lines: &[TermLine], cursor: Option<(usize, usize)>) -> usize {
+    let last_non_empty = lines
+        .iter()
+        .rposition(|l| l.spans.iter().any(|s| !s.text.trim().is_empty()));
+    let cursor_row = cursor.map(|(r, _)| r).filter(|&r| r < lines.len());
+    (match (last_non_empty, cursor_row) {
+        (Some(a), Some(b)) => a.max(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return 0,
+    }) + 1
+}
+
+pub(super) fn preview_start(end: usize, rows: usize, cursor: Option<(usize, usize)>) -> usize {
+    let tail = end.saturating_sub(rows);
+    cursor.map_or(tail, |(row, _)| tail.min(row))
+}
+
 pub(super) fn extract_preview_lines_with_cursor(
     lines: &[TermLine],
     cursor: Option<(usize, usize)>,
     max_lines: usize,
 ) -> (Vec<TermLine>, Option<(usize, usize)>) {
-    let last_non_empty = lines
-        .iter()
-        .rposition(|l| l.spans.iter().any(|s| !s.text.trim().is_empty()));
-    let cursor_row = cursor.map(|(r, _)| r).filter(|&r| r < lines.len());
-    let end_idx = match (last_non_empty, cursor_row) {
-        (Some(a), Some(b)) => a.max(b),
-        (Some(a), None) => a,
-        (None, Some(b)) => b,
-        (None, None) => return (Vec::new(), None),
-    };
-    let end = end_idx + 1;
-    let start = end.saturating_sub(max_lines);
+    let end = preview_end(lines, cursor);
+    let start = preview_start(end, max_lines, cursor);
+    let end = end.min(start.saturating_add(max_lines));
     let rel_cursor = cursor.and_then(|(r, c)| {
         if r >= start && r < end {
             Some((r - start, c))

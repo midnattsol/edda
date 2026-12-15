@@ -264,7 +264,11 @@ fn open_window_with_args(cx: &mut App, origin: WindowLaunch) {
             ..Default::default()
         },
         move |window, cx| {
-            let app = cx.new(|cx| EddaApp::new(config, launch, restore_on_open, cx));
+            let app = cx.new(|cx| {
+                let app = EddaApp::new(config, launch, restore_on_open, cx);
+                app.watch_keyboard_focus(window, cx);
+                app
+            });
             let app_for_close = app.clone();
             window.on_window_should_close(cx, move |window, cx| {
                 app_for_close.update(cx, |this, cx| this.prepare_window_close(window, cx))
@@ -276,7 +280,8 @@ fn open_window_with_args(cx: &mut App, origin: WindowLaunch) {
     )
     .expect("failed to open Edda window");
 
-    cx.activate(true);
+    // Respect a switch to another application while the window was opening.
+    cx.activate(false);
 }
 
 fn main() {

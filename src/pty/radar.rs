@@ -81,6 +81,7 @@ pub(super) struct SyncTiming {
     pub(super) work_started_at: Option<Instant>,
     pub(super) last_activity_at: Option<Instant>,
     pub(super) substantial_work: bool,
+    prompt_pending: Option<bool>,
     pub(super) cached_has_child: Option<(Instant, bool)>,
     pub(super) cached_cwd: Option<(Instant, Option<std::path::PathBuf>)>,
 }
@@ -111,6 +112,7 @@ impl SyncTiming {
             self.substantial_work = true;
         }
         self.last_activity_at = Some(now);
+        self.prompt_pending = None;
         restart_burst
     }
 
@@ -348,6 +350,15 @@ impl super::session::PtySession {
         snap: Option<&super::TermSnapshot>,
         needs_attention: bool,
     ) -> super::PaneLiveStatus {
+        self.live_status_after_edit(snap, needs_attention, None)
+    }
+
+    pub(crate) fn live_status_after_edit(
+        &self,
+        snap: Option<&super::TermSnapshot>,
+        needs_attention: bool,
+        last_edit: Option<Instant>,
+    ) -> super::PaneLiveStatus {
         let now = Instant::now();
         let (osc_running, osc_started, last_exit) = self
             .osc133
@@ -355,7 +366,16 @@ impl super::session::PtySession {
             .map(|s| (s.command_running, s.command_started_at, s.last_exit_code))
             .unwrap_or((false, None, None));
 
-        let activity = self.activity_state();
+        // Shell line editing echoes PTY bytes just like a burst of command output.
+        // Keep confirmed jobs visible and resume normal detection on submit.
+        let editing = last_edit.is_some_and(|at| {
+            now.saturating_duration_since(at) < Duration::from_millis(WORKING_WINDOW_MS + 150)
+        });
+        let activity = if editing && !osc_running && !self.direct_command && !self.has_running_child_cached() {
+            super::PaneActivity::Idle
+        } else {
+            self.activity_state()
+        };
         if activity == super::PaneActivity::Working {
             let elapsed_secs = osc_started
                 .or_else(|| self.timing.lock().ok().and_then(|t| t.work_started_at))
@@ -405,8 +425,67 @@ impl super::session::PtySession {
             .and_then(|s| (!s.command_running).then_some(s.last_exit_code).flatten())
     }
 
+    /// Sample on radar updates only. Never inspect a PTY on an animation frame.
+    pub(crate) fn title_activity(
+        &self,
+        active: bool,
+        activity: super::PaneActivity,
+        progress: Option<super::ProgressStatus>,
+        snap: Option<&super::TermSnapshot>,
+    ) -> super::TitleActivity {
+        use super::{PaneActivity, ProgressStatus, TitleActivity::*};
+        let Ok(mut osc) = self.osc133.lock() else { return Idle };
+        if active {
+            osc.pending_exit = None;
+        }
+        let running = osc.command_running;
+        let integrated = osc.command_started_at.is_some();
+        let exit = osc.pending_exit;
+        drop(osc);
+        match progress {
+            Some(ProgressStatus::Error(_)) => return Failed,
+            Some(ProgressStatus::Pause(_)) => return Waiting,
+            Some(_) => return Working,
+            None => {}
+        }
+        if !running && integrated {
+            return match exit {
+                Some(0) => Done,
+                Some(_) => Failed,
+                None => Idle,
+            };
+        }
+        if activity == PaneActivity::Working {
+            return Working;
+        }
+        if !active && running {
+            // Inspect the tail once per quiet period. New bytes invalidate the result.
+            let (cached, last) = self.timing.lock().map(|t| (t.prompt_pending, t.last_activity_at))
+                .unwrap_or_default();
+            if last.is_some_and(|at| at.elapsed() >= Duration::from_millis(super::WORKING_WINDOW_MS))
+                && cached.unwrap_or_else(|| {
+                    let waiting = match self.dirty_screen_tail(16) {
+                        Some(lines) => lines.iter().filter(|s| !s.trim().is_empty()).take(4)
+                            .any(|line| prompt_hint(&line.to_ascii_lowercase()).is_some()),
+                        None => snap.is_some_and(|s| detect_needs_input(&s.lines).is_some()),
+                    };
+                    if let Ok(mut t) = self.timing.lock() && t.last_activity_at == last {
+                        t.prompt_pending = Some(waiting);
+                    }
+                    waiting
+                })
+            {
+                return Waiting;
+            }
+        }
+        if running { Working } else { Idle }
+    }
+
     /// Resets the "needs attention" latch once the user focuses this pane/tab.
     pub fn acknowledge_attention(&self) {
+        if let Ok(mut osc) = self.osc133.lock() {
+            osc.pending_exit = None;
+        }
         if let Ok(mut t) = self.timing.lock() {
             t.acknowledge();
         }

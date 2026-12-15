@@ -1,18 +1,36 @@
-//! Keyboard-accessible switches, segmented buttons and dropdowns.
+//! Keyboard-accessible checkboxes, segmented buttons and dropdowns.
 use super::{backdrop, radius, space, text};
 use crate::theme::Theme;
-use gpui::prelude::FluentBuilder;
+use gpui::{AnimationExt, SpringAnimation, SpringConfig, Transformation, radians, svg};
 use gpui::{
     AnyElement, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, px,
 };
+const CONTROL_SPRING: SpringConfig = SpringConfig::new(2304., 96., 1.);
+const CHECK: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3.3 8.3l3.1 3.1 6.3-7"/></svg>"#;
+const CHEVRON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6l4 4 4-4"/></svg>"#;
+
+fn transition(on: bool) -> SpringAnimation<f32> {
+    SpringAnimation::new(CONTROL_SPRING)
+        .to(if on { 1.0 } else { 0.0 })
+        .with_epsilon(0.005)
+}
+
+pub(crate) fn check_mark(color: gpui::Hsla) -> gpui::Svg {
+    svg()
+        .data(CHECK)
+        .size(px(14.))
+        .flex_shrink_0()
+        .text_color(color)
+}
+
 pub(crate) fn seg_group(t: Theme) -> Div {
     div()
         .p(space::xxs())
         .rounded(radius::md())
-        .bg(t.bar_hsla())
+        .bg(t.fg_hsla().opacity(0.045))
         .border_1()
-        .border_color(t.border_hsla().opacity(0.75))
+        .border_color(t.fg_hsla().opacity(0.09))
         .flex()
         .items_center()
         .gap(space::xxs())
@@ -56,7 +74,13 @@ pub(crate) fn seg_btn(
         } else {
             t.fg_hsla().opacity(0.70)
         })
-        .hover(move |s| if active { s } else { s.text_color(t.fg_hsla()) })
+        .hover(move |s| {
+            if active {
+                s
+            } else {
+                s.text_color(t.fg_hsla()).bg(t.fg_hsla().opacity(0.07))
+            }
+        })
         .tab_index(row)
         .focus(move |s| {
             s.border_color(t.accent_hsla())
@@ -66,47 +90,44 @@ pub(crate) fn seg_btn(
         .child(label.into())
 }
 
-pub(crate) fn toggle_btn(
+pub(crate) fn checkbox(
     row: isize,
     id: &'static str,
     enabled: bool,
     t: Theme,
     on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
-    let accent = t.accent_hsla();
+    let fill = t.accent_hsla().blend(t.fg_hsla().opacity(0.48));
+    let outline = t.fg_hsla().opacity(0.55);
+    // Keep an ample click target and a separate keyboard focus ring.
     div()
         .id(id)
-        .w(px(40.0))
-        .h(px(22.0))
-        .px(px(3.0))
-        .rounded(radius::pill())
-        .bg(if enabled {
-            accent.opacity(0.85)
-        } else {
-            t.bar_hsla()
-        })
+        .size(px(32.))
+        .flex_shrink_0()
+        .rounded(radius::md())
         .border_1()
-        .border_color(if enabled { accent } else { t.border_hsla() })
+        .border_color(backdrop::transparent())
         .cursor_pointer()
         .flex()
         .items_center()
-        .justify_end()
-        .when(!enabled, |d| d.justify_start())
+        .justify_center()
         .tab_index(row)
-        .focus(move |s| {
-            s.border_color(t.accent_hsla())
-                .bg(t.accent_hsla().opacity(0.35))
-        })
+        .hover(move |s| s.bg(t.fg_hsla().opacity(0.055)))
+        .focus(move |s| s.border_color(t.accent_hsla()))
         .on_click(on_click)
         .child(
             div()
-                .w(px(14.0))
-                .h(px(14.0))
-                .rounded(radius::pill())
-                .bg(if enabled {
-                    t.bar_hsla()
-                } else {
-                    t.muted_hsla()
+                .size(px(16.))
+                .rounded(px(5.))
+                .border_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .with_spring("check", transition(enabled), move |el, level| {
+                    let level = level.clamp(0., 1.);
+                    el.bg(fill.opacity(level))
+                        .border_color(outline.blend(fill.opacity(level)))
+                        .child(check_mark(t.bg_hsla()).opacity(level))
                 }),
         )
         .into_any_element()
@@ -129,15 +150,11 @@ pub fn dropdown(
         .h(px(30.))
         .px(space::md())
         .rounded(radius::md())
-        .bg(t.bar_hsla())
+        .bg(t.fg_hsla().opacity(0.045))
         .border_1()
-        .border_color(if is_open {
-            t.accent_hsla()
-        } else {
-            t.border_hsla()
-        })
-        .hover(move |s| s.border_color(t.muted_hsla()))
-        .focus(move |s| s.border_color(t.accent_hsla()).bg(t.tab_hover_hsla()))
+        .border_color(t.fg_hsla().opacity(0.09))
+        .hover(move |s| s.bg(t.fg_hsla().opacity(0.08)))
+        .focus(move |s| s.border_color(t.accent_hsla()))
         .cursor_pointer()
         .flex()
         .items_center()
@@ -150,14 +167,18 @@ pub fn dropdown(
                 .min_w_0()
                 .overflow_hidden()
                 .flex()
-                .justify_center()
                 .child(content),
         )
         .child(
-            div()
-                .text_size(text::xs())
+            svg()
+                .data(CHEVRON)
+                .size(px(14.))
                 .text_color(t.muted_hsla())
-                .child(if is_open { "▴" } else { "▾" }),
+                .with_spring("chevron", transition(is_open), move |icon, level| {
+                    icon.with_transformation(Transformation::rotate(radians(
+                        level * std::f32::consts::PI,
+                    )))
+                }),
         )
 }
 

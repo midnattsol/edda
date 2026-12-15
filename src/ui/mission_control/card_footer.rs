@@ -17,6 +17,7 @@ use super::state::MissionCard;
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_card_footer(
     card: &MissionCard,
+    is_live: bool,
     is_replying: bool,
     reply_input: &TextInput,
     terminal_bg: Hsla,
@@ -220,7 +221,8 @@ pub(super) fn render_card_footer(
                 .child(quick_btn("mc-enter", "↵", b"\r", t.fg_hsla(), true))
                 .child(quick_btn("mc-ctrlc", "^C", b"\x03", red, false)),
         )
-    } else if matches!(card.status, PaneLiveStatus::Working { .. }) {
+    // PTY echo can look like work. Live cards already forward Ctrl+C directly.
+    } else if !is_live && matches!(card.status, PaneLiveStatus::Working { .. }) {
         Some(
             div()
                 .flex_shrink_0()
@@ -247,24 +249,28 @@ pub(super) fn render_card_footer(
 /// hundreds of per-span `div()` flexbox nodes with direct `shape_line` + GPU painting.
 pub(super) fn render_preview_canvas(
     lines: Vec<TermLine>,
+    capacity: std::rc::Rc<std::cell::Cell<usize>>,
     cursor: Option<(usize, usize)>,
     font_family: SharedString,
     ligatures: bool,
-    font_size_px: f32,
-    line_h: f32,
+    compact: bool,
     t: Theme,
 ) -> gpui::AnyElement {
     use crate::ui::terminal_view::build_line_text_and_runs;
     use gpui::{Bounds, FontFeatures, IntoElement, Pixels, TextAlign, canvas, font, point};
 
+    let (font_size_px, line_h) = if compact { (10.5, 15.) } else { (11.5, 16.5) };
     canvas(
-        move |_bounds: Bounds<Pixels>, window, _| {
+        move |bounds: Bounds<Pixels>, window, _| {
+            let rows = ((f32::from(bounds.size.height) / line_h) as usize).max(1);
+            capacity.set(rows.min(capacity.get()));
+            let skip = super::state::preview_start(lines.len(), rows, cursor);
             let mut base_font = font(font_family.clone());
             if !ligatures {
                 base_font.features = FontFeatures::disable_ligatures();
             }
             let mut shaped = Vec::with_capacity(lines.len());
-            for (row_idx, line) in lines.iter().enumerate() {
+            for (row_idx, line) in lines.iter().enumerate().skip(skip).take(rows) {
                 let cursor_col = cursor.and_then(|(cr, cc)| (cr == row_idx).then_some(cc));
                 if line.spans.is_empty() && cursor_col.is_none() {
                     shaped.push(None);
@@ -275,12 +281,20 @@ pub(super) fn render_preview_canvas(
                 if text.is_empty() {
                     shaped.push(None);
                 } else {
-                    shaped.push(Some(window.text_system().shape_line(
+                    let line = window.text_system().shape_line(
                         SharedString::from(text),
                         px(font_size_px),
                         &runs,
                         None,
-                    )));
+                    );
+                    let mut offset = px(0.);
+                    if let Some(col) = cursor_col
+                        && line.width > bounds.size.width
+                    {
+                        let end = cursor_byte_end(&line.text, col);
+                        offset = (line.x_for_index(end) + px(2.) - bounds.size.width).max(px(0.));
+                    }
+                    shaped.push(Some((line, offset)));
                 }
             }
             shaped
@@ -288,11 +302,11 @@ pub(super) fn render_preview_canvas(
         move |bounds: Bounds<Pixels>, shaped_lines, window, cx| {
             let line_h_px = px(line_h);
             for (row_idx, line_opt) in shaped_lines.into_iter().enumerate() {
-                let Some(shaped) = line_opt else {
+                let Some((shaped, offset)) = line_opt else {
                     continue;
                 };
                 let origin = point(
-                    bounds.origin.x,
+                    bounds.origin.x - offset,
                     bounds.origin.y + px(row_idx as f32 * line_h),
                 );
                 let _ =
@@ -306,4 +320,17 @@ pub(super) fn render_preview_canvas(
     .min_h(px(0.0))
     .overflow_hidden()
     .into_any_element()
+}
+
+pub(super) fn cursor_byte_end(text: &str, cursor_col: usize) -> usize {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+    let mut col = 0;
+    for (byte, cluster) in text.grapheme_indices(true) {
+        col += cluster.width();
+        if col > cursor_col {
+            return byte + cluster.len();
+        }
+    }
+    text.len()
 }

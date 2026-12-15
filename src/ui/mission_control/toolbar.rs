@@ -16,6 +16,41 @@ use super::state::{
 };
 use super::widgets::{filter_pill, status_badge, toolbar_toggle};
 
+pub(super) fn detached_button(
+    app: &EddaApp,
+    active: bool,
+    t: Theme,
+    cx: &mut Context<EddaApp>,
+) -> impl gpui::IntoElement {
+    let count = app.detached_sessions.len();
+    let label = if app.language() == crate::i18n::Language::En {
+        format!("⟲ {count} detached")
+    } else {
+        format!("⟲ {count} en 2º plano")
+    };
+    filter_pill(
+        "mc-sf-detached",
+        label,
+        None,
+        t.accent_hsla(),
+        active,
+        cx.listener(|this, _, _, cx| {
+            cx.stop_propagation();
+            if this.mission_control.is_none() {
+                // Opening the full overview also refreshes the session list.
+                this.toggle_mission_control(cx);
+            } else {
+                this.refresh_detached_sessions(cx);
+            }
+            if let Some(mc) = this.mission_control.as_mut() {
+                mc.status_filter.toggle(StatusFilter::Detached);
+                mc.reset_view();
+            }
+            cx.notify();
+        }),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_header_bar(
     app: &EddaApp,
@@ -236,26 +271,8 @@ pub(super) fn render_header_bar(
         ));
     }
     if !app.detached_sessions.is_empty() || state.status_filter == StatusFilter::Detached {
-        let detached_lbl = if app.language() == crate::i18n::Language::En {
-            format!("⟲ {} detached", app.detached_sessions.len())
-        } else {
-            format!("⟲ {} en 2º plano", app.detached_sessions.len())
-        };
-        summary_pills = summary_pills.child(filter_pill(
-            "mc-sf-detached",
-            detached_lbl,
-            None,
-            t.accent_hsla(),
-            state.status_filter == StatusFilter::Detached,
-            cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                if let Some(mc) = this.mission_control.as_mut() {
-                    mc.status_filter.toggle(StatusFilter::Detached);
-                    mc.reset_view();
-                }
-                this.refresh_detached_sessions(cx);
-                cx.notify();
-            }),
+        summary_pills = summary_pills.child(detached_button(
+            app, state.status_filter == StatusFilter::Detached, t, cx,
         ));
     }
     let subscribers = app.control_subscriber_count();

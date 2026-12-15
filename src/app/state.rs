@@ -17,7 +17,7 @@ pub struct TabGroup {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenameTarget {
-    Tab(usize),
+    Tab(u64),
     Group(TabGroupId),
 }
 
@@ -34,6 +34,7 @@ pub struct Tab {
     pub focused_pane: PaneId,
     pub zoomed: bool,
     pub is_working: bool,
+    pub(crate) title_activity: crate::pty::TitleActivity,
     pub needs_attention: bool,
     pub progress: Option<ProgressStatus>,
     pub custom_title: Option<String>,

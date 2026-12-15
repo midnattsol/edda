@@ -11,6 +11,17 @@ mod osc133;
 mod osc7;
 mod query;
 mod radar;
+
+/// Ordered by display priority when panes share a tab or a folded group.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum TitleActivity {
+    #[default]
+    Idle,
+    Done,
+    Working,
+    Waiting,
+    Failed,
+}
 mod session;
 mod shell_integration;
 #[cfg(not(target_os = "linux"))]

@@ -28,6 +28,9 @@ impl Render for EddaApp {
         }
         self.window_active = window.is_window_active();
         self.prune_exited_panes(window, cx);
+        if self.live_filter.as_ref().is_some_and(|f| !self.panes.contains_key(&f.pane_id)) {
+            self.retarget_live_filter(cx);
+        }
         if !self.window_active && self.cursor_blink_task_active {
             self.ensure_cursor_blink_task(cx);
         } else if self.has_active_overlay() {
@@ -76,6 +79,8 @@ impl Render for EddaApp {
                     cx,
                 )
             }
+        } else if self.tabs.is_empty() {
+            crate::ui::mission_control::render_empty(self, t, cx).into_any_element()
         } else {
             div().flex_1().bg(t.bg_hsla().opacity(op)).into_any_element()
         };

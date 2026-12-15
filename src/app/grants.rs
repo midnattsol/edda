@@ -147,6 +147,7 @@ impl EddaApp {
     }
 
     pub fn set_pane_group(&mut self, pane_id: PaneId, group: Option<u8>) {
+        self.terminal_keys.clear();
         match group {
             Some(g) => {
                 self.pane_groups.insert(pane_id, g.clamp(1, 4));

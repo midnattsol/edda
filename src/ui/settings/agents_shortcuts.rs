@@ -10,7 +10,7 @@ use crate::ui::ds;
 use crate::ui::ds::text;
 use crate::ui::format_shortcut;
 
-use super::controls::{dropdown_control, dropdown_option, plain_label, row_shell, toggle_btn};
+use super::controls::{dropdown_control, dropdown_option, plain_label, row_shell, checkbox};
 use super::{SettingsDropdown, SettingsOverlayState};
 
 fn scope_label(scope: ControlScope, is_en: bool) -> &'static str {
@@ -129,7 +129,7 @@ pub(super) fn render_agents(
             } else {
                 "Habilita edda ctl y edda mcp sobre socket local"
             }),
-            toggle_btn(
+            checkbox(
                 0,
                 "settings-ctrl-enabled",
                 app.config.control.enabled,
@@ -150,7 +150,7 @@ pub(super) fn render_agents(
                 "Permitir abrir pestañas y paneles"
             },
             None,
-            toggle_btn(
+            checkbox(
                 1,
                 "settings-allow-spawn",
                 app.config.control.allow_spawn,

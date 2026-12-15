@@ -175,14 +175,19 @@ pub(super) fn render_footer_and_drawer(
                 mono_font.clone(),
                 t,
             ));
-        if total_rows > vis_rows {
+        let overflow = total_rows > vis_rows;
+        if overflow {
             left_hints = left_hints.child(shortcut_hint(
-                s.mc_sc_wheel,
-                s.mc_sc_scroll_desc,
-                mono_font.clone(),
-                t,
+                s.mc_sc_wheel, s.mc_sc_scroll_desc, mono_font.clone(), t,
             ));
         }
+        left_hints = left_hints.child(shortcut_hint(
+            if overflow {
+                if en { "Shift+Wheel" } else { "Shift+Rueda" }
+            } else { s.mc_sc_wheel },
+            if en { "history" } else { "historial" },
+            mono_font.clone(), t,
+        ));
     }
 
     let shortcuts_open = state.show_shortcuts;
@@ -252,6 +257,7 @@ pub(super) fn render_footer_and_drawer(
 
 pub(super) fn render_new_pane_ghost_card(
     group_for_new: Option<TabGroupId>,
+    shortcut: &'static str,
     mono_font: SharedString,
     lang: Language,
     t: Theme,
@@ -312,5 +318,5 @@ pub(super) fn render_new_pane_ghost_card(
                 .text_color(t.muted_hsla())
                 .child(s.mc_ghost_new_pane),
         )
-        .child(kbd_chip("Ctrl+N", mono_font, t))
+        .child(kbd_chip(shortcut, mono_font, t))
 }

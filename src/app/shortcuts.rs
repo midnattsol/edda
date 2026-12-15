@@ -7,27 +7,77 @@ use crate::keys::{KittyKeyboardFlags, key_event_to_bytes_for_mode, key_up_event_
 use crate::pane::{Direction, SplitAxis};
 use crate::pty::PtySession;
 
-use super::EddaApp;
+use super::{BroadcastMode, EddaApp};
+use crate::pane::PaneId;
+use smallvec::SmallVec;
+
+// A release or repeat belongs only to a key the same terminal actually received.
+// Inline storage covers ordinary keys and simultaneous presses without allocation.
+#[derive(Default)]
+pub(super) struct TerminalKeys {
+    target: Option<(PaneId, BroadcastMode, bool)>,
+    down: SmallVec<[SmallVec<[u8; 16]>; 4]>,
+}
+
+impl TerminalKeys {
+    pub(super) fn clear(&mut self) {
+        self.down.clear();
+        self.target = None;
+    }
+
+    fn remove(&mut self, key: &str) -> bool {
+        if let Some(i) = self.down.iter().position(|k| k.as_slice() == key.as_bytes()) {
+            self.down.swap_remove(i);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn press(&mut self, key: &str, held: bool, target: (PaneId, BroadcastMode, bool)) -> bool {
+        if self.target != Some(target) {
+            self.clear();
+            self.target = Some(target);
+        }
+        if held {
+            return self.down.iter().any(|k| k.as_slice() == key.as_bytes());
+        }
+        self.down.push(SmallVec::from_slice(key.as_bytes()));
+        true
+    }
+}
 
 impl EddaApp {
     pub(super) fn handle_key_up(
         &mut self,
         event: &KeyUpEvent,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) {
-        if self.has_active_overlay() {
+        if !self.terminal_keys.remove(&event.keystroke.key) || !window.is_window_active() {
             return;
         }
-        let Some(id) = self.active_pane_id() else {
+        let Some((id, mode, live)) = self.terminal_keys.target else { return };
+        if live {
+            if !self.mission_control.as_ref().is_some_and(|mc| {
+                mc.interactive_pane == Some(id) && mc.card_menu.is_none() && !mc.more_open
+            })
+                || self.pending_close.is_some() || self.context_menu.is_some()
+            {
+                return;
+            }
+        } else if self.has_active_overlay() || self.active_pane_id() != Some(id) || self.broadcast != mode {
             return;
-        };
+        }
         let Some(session) = self.panes.get(&id) else {
             return;
         };
         let flags = session.kitty_keyboard_flags();
         if let Some(bytes) = key_up_event_to_bytes(event, flags) {
-            self.write_to_active_targets(&bytes);
+            if live {
+                session.write_input(&bytes);
+            } else {
+                self.write_to_active_targets(&bytes);
+            }
         }
     }
 
@@ -37,6 +87,14 @@ impl EddaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Check the window at dispatch time, before any overlay can forward
+        // a key to a live PTY. The last painted frame may predate a focus change.
+        if !window.is_window_active() {
+            return;
+        }
+        if !event.is_held {
+            self.terminal_keys.remove(&event.keystroke.key);
+        }
         let clicked_tab_id = self.clicked_tab_id.take();
         if self.pending_close.is_some() {
             match event.keystroke.key.as_str() {
@@ -224,6 +282,15 @@ impl EddaApp {
         let shift = ks.modifiers.shift;
         let alt = ks.modifiers.alt;
 
+        if self.tabs.is_empty() && !self.has_active_overlay()
+            && !shift && !alt && !event.is_held
+            && ((ks.key == "enter" && !ctrl && !ks.modifiers.platform)
+                || (ks.key == "n" && ctrl && !ks.modifiers.platform))
+        {
+            self.new_tab(window, cx);
+            return;
+        }
+
         // Reopen last closed tab (Ctrl+Shift+U on Linux/Windows, Cmd+Shift+U on macOS)
         let primary_mod = if cfg!(target_os = "macos") {
             ks.modifiers.platform && !ctrl
@@ -384,7 +451,7 @@ impl EddaApp {
                     } else {
                         self.close_pane(id, window, cx);
                     }
-                } else {
+                } else if self.terminal_keys.press(&ks.key, event.is_held, (id, self.broadcast, false)) {
                     self.write_to_active_targets(&bytes);
                     self.reset_cursor_blink(cx);
                 }
@@ -519,4 +586,38 @@ fn resolve_shortcut(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    #[test]
+    fn held_keys_cannot_cross_terminal_or_broadcast_boundaries() {
+        let mut keys = TerminalKeys::default();
+        let initial = (PaneId(1), BroadcastMode::Off, false);
+        for other in [
+            (PaneId(2), BroadcastMode::Off, false),
+            (PaneId(1), BroadcastMode::All, false),
+            (PaneId(1), BroadcastMode::Off, true),
+        ] {
+            assert!(keys.press("a", false, initial));
+            assert!(keys.press("a", true, initial));
+            assert!(!keys.press("a", true, other));
+            assert!(!keys.remove("a"));
+        }
+    }
+
+    #[test]
+    fn release_requires_a_matching_press_since_activation() {
+        let mut keys = TerminalKeys::default();
+        let target = (PaneId(1), BroadcastMode::Off, false);
+        assert!(keys.press("enter", false, target));
+        assert!(keys.press("b", false, target));
+        assert!(keys.remove("enter"));
+        assert!(!keys.remove("enter"));
+        keys.clear();
+        assert!(!keys.remove("b"));
+        assert!(!keys.press("b", true, target));
+    }
 }
