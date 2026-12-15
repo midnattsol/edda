@@ -168,8 +168,7 @@ pub(super) fn render_status_and_actions(
     let splits = div()
         .flex()
         .items_center()
-        .rounded(px(9.))
-        .bg(t.fg_hsla().opacity(0.045))
+        .gap(ds::space::xs())
         .child(icon_btn(
             "edda-split-h",
             hint(s.ctx_split_right, &kb.split_right),
@@ -180,7 +179,6 @@ pub(super) fn render_status_and_actions(
                 window.focus(&this.focus, cx);
             }),
         ))
-        .child(div().w(px(1.)).h(px(14.)).bg(t.fg_hsla().opacity(0.13)))
         .child(icon_btn(
             "edda-split-v",
             hint(s.ctx_split_down, &kb.split_down),
@@ -303,6 +301,12 @@ fn win_btn(
             }
         })
         .window_control_area(area)
-        .on_click(on_click)
+        .on_click(move |event, window, cx| {
+            // GPUI handles native Windows caption buttons on WM_NCLBUTTONUP.
+            // Fullscreen uses client-area events instead.
+            if !cfg!(windows) || window.is_fullscreen() {
+                on_click(event, window, cx);
+            }
+        })
         .child(icon)
 }

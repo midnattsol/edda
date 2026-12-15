@@ -6,9 +6,9 @@ Press `Ctrl+,` (`Cmd+,` on macOS) or choose **Settings** from the Command Palett
 
 Use `↑` and `↓` to switch sections, `Tab` and `Shift+Tab` to move between controls, and `Page Up` or `Page Down` to scroll. Press `Enter` or `Space` to activate a control. In a dropdown, browse with the arrow keys, `Home`, or `End`. Confirm with `Enter` or cancel with `Esc`. A second `Esc` closes Settings.
 
-In a context menu, use the arrows or `Tab` to focus an action, `Enter` to activate it, and `Esc` to dismiss the menu.
+In a context menu, use the arrows or `Tab` to focus an action, `Enter` to activate it, and `Esc` to go back from a submenu or dismiss the menu.
 
-- **Appearance**: Theme (`Catppuccin Mocha`, `Graphite`, `Kanagawa Wave`, `Tokyo Night`, `Nord`, `Rosé Pine`, `Vesper`), UI language (`es` / `en`), font family, font ligatures, font size, line height, window opacity (`70%`–`100%`), and background blur.
+- **Appearance**: Theme (`Carbon` by default, `Catppuccin Mocha`, `Graphite`, `Kanagawa Wave`, `Tokyo Night`, `Nord`, `Rosé Pine`, `Vesper`), UI language (`es` / `en`), font family, font ligatures, font size, line height, window opacity (`70%`–`100%`), and background blur.
 - **Terminal**: Default shell (including auto-detected WSL distros on Windows), cursor blink (`Auto` / `On` / `Off`), scrollback lines (`1000`–`25000` or `Unlimited`), automatic shell integration, session restore on launch, persistent PTY sessions (daemon), close confirmation, close pane on shell exit, and long-command notifications.
 - **AI & Agents**: Local `tieline/1` IPC / MCP server toggle, spawn permission, and read/write access scopes (`Off` / `Shared` / `All`).
 - **Shortcuts**: Quick reference of active keybindings.
@@ -26,8 +26,8 @@ Edda creates its configuration automatically on first launch and supports live r
 
 ```toml
 # Built-in themes (all enforce WCAG AA >= 4.5:1 text contrast):
-# catppuccin-mocha, ghostty (Graphite), kanagawa-wave, tokyo-night, nord, rose-pine, vesper
-theme = "catppuccin-mocha"
+# carbon, catppuccin-mocha, ghostty (Graphite), kanagawa-wave, tokyo-night, nord, rose-pine, vesper
+theme = "carbon"
 
 # UI language: "es" (default) or "en"
 language = "es"

@@ -22,9 +22,7 @@ pub fn render(app: &mut EddaApp, width: f32, t: Theme, cx: &mut Context<EddaApp>
     let mut bar = div()
         .h(px(TITLEBAR_HEIGHT))
         .w_full()
-        .bg(t.bar_hsla().opacity(op))
-        .border_b_1()
-        .border_color(t.fg_hsla().opacity(0.09))
+        .bg(t.bar_hsla().blend(t.bg_hsla().opacity(0.3)).opacity(op))
         .flex_shrink_0()
         .flex()
         .items_center();

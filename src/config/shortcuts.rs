@@ -4,6 +4,21 @@ use gpui::KeyDownEvent;
 
 /// Checks whether a GPUI [`KeyDownEvent`] matches a shortcut string like `"ctrl+shift+o"` or `"alt+left"`.
 pub fn matches_shortcut(event: &KeyDownEvent, spec: &str) -> bool {
+    // Windows marks AltGr input explicitly. AppKit supplies the Option character
+    // separately from the unmodified key, without setting prefer_character_input.
+    let key = &event.keystroke;
+    if key.modifiers.alt
+        && !key.modifiers.platform
+        && (event.prefer_character_input
+            || (key.key.chars().count() == 1
+                && key.key_char.as_deref().is_some_and(|text| {
+                    !text.is_empty()
+                        && !text.chars().any(char::is_control)
+                        && !text.eq_ignore_ascii_case(&key.key)
+                })))
+    {
+        return false;
+    }
     let spec = spec.trim();
     if spec.is_empty() {
         return false;
@@ -86,6 +101,26 @@ mod tests {
     }
 
     #[test]
+    fn composed_text_takes_priority_over_alt_shortcuts() {
+        for (control, spec) in [(true, "ctrl+alt+2"), (false, "option+2")] {
+            let mut event = mk(
+                "2",
+                Modifiers {
+                    control,
+                    alt: true,
+                    ..Default::default()
+                },
+            );
+            assert!(matches_shortcut(&event, spec));
+            event.prefer_character_input = true;
+            assert!(!matches_shortcut(&event, spec));
+            event.prefer_character_input = false;
+            event.keystroke.key_char = Some("@".into());
+            assert!(!matches_shortcut(&event, spec));
+        }
+    }
+
+    #[test]
     fn matches_configured_and_aliased_shortcuts() {
         let cfg = EddaConfig::default();
 
@@ -114,7 +149,10 @@ mod tests {
                 }
             },
         );
-        assert!(matches_shortcut(&new_window_ev, &cfg.keybindings.new_window));
+        assert!(matches_shortcut(
+            &new_window_ev,
+            &cfg.keybindings.new_window
+        ));
 
         let ctrl_shift_n = mk(
             "n",

@@ -13,6 +13,8 @@ mod query;
 mod radar;
 mod session;
 mod shell_integration;
+#[cfg(not(target_os = "linux"))]
+pub(crate) use shell_integration::is_shell_helper;
 mod spawn;
 mod writer;
 #[cfg(unix)]

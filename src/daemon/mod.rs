@@ -1,6 +1,7 @@
 //! Persistent PTY session daemon (`edda daemon`) so shells, builds, SSH sessions, and AI agents
 //! survive closing or upgrading Edda windows.
 
+#[cfg(unix)]
 pub mod protocol;
 #[cfg(unix)]
 pub mod client;
@@ -9,11 +10,13 @@ pub mod server;
 #[cfg(all(unix, test))]
 mod tests;
 
+#[cfg(unix)]
 use std::path::PathBuf;
 #[cfg(unix)]
 use std::time::Duration;
 
 /// Default TTL (days) before an unattached daemon PTY is automatically reaped.
+#[cfg(unix)]
 pub const DEFAULT_DETACHED_TTL_DAYS: u64 = 30;
 
 /// Returns the local Unix socket path for the persistent PTY daemon (`~/.cache/edda/daemon.sock`).

@@ -30,12 +30,28 @@ pub struct ContextMenuState {
     pub position: Point<Pixels>,
     pub scroll: gpui::ScrollHandle,
     pub link: Option<crate::pty::DetectedLink>,
+    page: Option<pane_menu::Page>,
     pub send_to_open: bool,
     pub hovered_send_target: Option<PaneId>,
     pub send_targets: Vec<SendTarget>,
 }
 
 impl ContextMenuState {
+    fn show_page(&mut self, page: Option<pane_menu::Page>) {
+        self.page = page;
+        self.send_to_open = false;
+        self.hovered_send_target = None;
+        self.scroll = gpui::ScrollHandle::new();
+    }
+
+    pub fn go_back(&mut self) -> bool {
+        if self.page.is_none() {
+            return false;
+        }
+        self.show_page(None);
+        true
+    }
+
     pub fn new(
         target: ContextMenuTarget,
         position: Point<Pixels>,
@@ -46,6 +62,7 @@ impl ContextMenuState {
             position,
             scroll: gpui::ScrollHandle::new(),
             link: None,
+            page: None,
             send_to_open: false,
             hovered_send_target: None,
             send_targets,
@@ -70,7 +87,14 @@ pub(super) fn menu_item(
     let mut row =
         ds::menu_row(index, id, enabled, danger, t).child(div().min_w_0().truncate().child(label));
     if !shortcut.is_empty() {
-        row = row.child(ds::shortcut_badge(shortcut, mono_font, enabled, t));
+        row = row.child(
+            div()
+                .flex_shrink_0()
+                .font_family(mono_font)
+                .text_size(ds::text::xs())
+                .opacity(0.75)
+                .child(shortcut),
+        );
     }
 
     if enabled {
@@ -132,13 +156,13 @@ pub fn render(
                 rows += 2; // zoom + move pane
             }
             if show_broadcast {
-                rows += 2; // broadcast toggle + group pills
+                rows += 2; // broadcast toggle + group menu
             }
             if !menu.send_targets.is_empty() {
                 rows += 1; // Send to ▸
             }
             if app.config.control.enabled {
-                rows += 1; // inline AI access pills
+                rows += 1; // AI access menu
             }
             (276.0f32, 14.0 + rows as f32 * 29.0 + 3.0 * 9.0)
         }
@@ -245,4 +269,25 @@ pub fn render(
     }
 
     backdrop
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn submenu_clears_send_preview_and_escape_returns_to_main_menu_once() {
+        let mut menu = ContextMenuState::new(
+            ContextMenuTarget::Pane(PaneId(1)),
+            Point::default(),
+            Vec::new(),
+        );
+        menu.send_to_open = true;
+        menu.hovered_send_target = Some(PaneId(2));
+        menu.show_page(Some(pane_menu::Page::Split));
+        assert!(!menu.send_to_open);
+        assert!(menu.hovered_send_target.is_none());
+        assert!(menu.go_back());
+        assert!(!menu.go_back());
+    }
 }

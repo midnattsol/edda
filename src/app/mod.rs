@@ -6,6 +6,8 @@ mod diff;
 mod grants;
 mod hover;
 mod layout;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod mac_menu;
 mod mission_control_input;
 mod overlays;
 mod panes;
@@ -481,6 +483,8 @@ impl EddaApp {
         let cfg = EddaConfig::load_or_create();
         self.theme_idx = Theme::index_by_name(&cfg.theme);
         self.language = cfg.language;
+        #[cfg(target_os = "macos")]
+        mac_menu::refresh(self.language, cx);
         self.available_fonts.clear();
         self.font_family = layout::terminal_font(&cfg.font.family, cx);
         self.font_size = cfg.font.size;

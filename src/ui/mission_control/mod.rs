@@ -24,9 +24,11 @@ use crate::ui::ds;
 use crate::ui::ds::TITLEBAR_HEIGHT;
 use crate::ui::scroll_delta_steps;
 
+#[cfg(unix)]
+pub use state::sort_detached_sessions;
 pub use state::{
     MissionControlState, StatusFilter, collect_mission_cards_with_counts, filter_detached_sessions,
-    next_grant_scope, sort_detached_sessions,
+    next_grant_scope,
 };
 
 use bars::render_secondary_bars;

@@ -111,6 +111,8 @@ impl EddaApp {
         if self.language != lang {
             self.language = lang;
             self.config.language = lang;
+            #[cfg(target_os = "macos")]
+            super::mac_menu::refresh(lang, cx);
             self.save_config_debounced(cx);
             cx.notify();
         }
@@ -509,7 +511,7 @@ impl EddaApp {
         if !path.exists() {
             self.config.save();
         }
-        crate::platform::open_url(&path.to_string_lossy());
+        cx.open_with_system(&path);
         let msg = match self.language {
             Language::En => format!("Opened {}", path.display()),
             Language::Es => format!("Abriendo {}", path.display()),

@@ -91,6 +91,11 @@ impl Render for EddaApp {
             .flex_col()
             .overflow_hidden();
 
+        #[cfg(any(target_os = "macos", test))]
+        {
+            root = super::mac_menu::attach(root, self, cx);
+        }
+
         if op >= 1.0 {
             root = root.bg(t.bg_hsla());
         }

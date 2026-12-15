@@ -17,9 +17,9 @@ pub const MIN_FONT_SIZE: f32 = 8.0;
 pub const MAX_FONT_SIZE: f32 = 40.0;
 pub const MIN_LINE_HEIGHT: f32 = 0.9;
 pub const MAX_LINE_HEIGHT: f32 = 2.0;
-const MIN_WINDOW_WIDTH: f32 = 480.0;
+pub(crate) const MIN_WINDOW_WIDTH: f32 = 480.0;
 const MAX_WINDOW_WIDTH: f32 = 4096.0;
-const MIN_WINDOW_HEIGHT: f32 = 320.0;
+pub(crate) const MIN_WINDOW_HEIGHT: f32 = 320.0;
 const MAX_WINDOW_HEIGHT: f32 = 2160.0;
 pub const MIN_WINDOW_OPACITY: f32 = 0.2;
 pub const MAX_WINDOW_OPACITY: f32 = 1.0;
@@ -82,7 +82,7 @@ pub fn effective_cursor_blinking(cfg: CursorBlinkConfig, term_blinking: bool) ->
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EddaConfig {
-    /// Theme preset: ghostty, catppuccin-mocha, kanagawa-wave, tokyo-night, nord, rose-pine, vesper.
+    /// Theme preset: carbon, ghostty, catppuccin-mocha, kanagawa-wave, tokyo-night, nord, rose-pine, vesper.
     pub theme: String,
     /// UI language: `"es"` (default) or `"en"`.
     pub language: Language,
@@ -335,7 +335,7 @@ impl Default for KeybindingsConfig {
 impl Default for EddaConfig {
     fn default() -> Self {
         Self {
-            theme: "catppuccin-mocha".to_owned(),
+            theme: crate::theme::DEFAULT_THEME.to_owned(),
             language: Language::default(),
             font: FontConfig::default(),
             window: WindowConfig::default(),
@@ -433,7 +433,7 @@ impl EddaConfig {
         format!(
             "# Edda terminal configuration (~/.config/edda/config.toml)\n\
              # Reload live with Ctrl+Shift+,\n\
-             # Themes: ghostty, catppuccin-mocha, kanagawa-wave, tokyo-night, nord, rose-pine, vesper\n\
+             # Themes: carbon, ghostty, catppuccin-mocha, kanagawa-wave, tokyo-night, nord, rose-pine, vesper\n\
              # Language: \"es\" or \"en\"\n\
              # Named workspaces: [workspaces.<name>] with root and [[workspaces.<name>.tabs]]\n\n\
              {body}"
@@ -529,6 +529,7 @@ mod tests {
     #[test]
     fn parses_default_toml_clamps_values_and_keeps_security_defaults() {
         let parsed: EddaConfig = toml::from_str(&EddaConfig::default().to_commented_toml()).expect("valid toml");
+        assert_eq!(parsed.theme, "carbon");
         assert_eq!(parsed.font.family, "MesloLGS NF");
         assert!(parsed.font.ligatures);
         assert_eq!(parsed.language, Language::Es);

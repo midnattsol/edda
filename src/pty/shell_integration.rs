@@ -37,6 +37,13 @@ pub fn detect_shell_kind(program: &str) -> Option<ShellKind> {
     }
 }
 
+/// Transient shell helpers should never replace the directory in a tab title.
+pub(crate) fn is_shell_helper(name: &str) -> bool {
+    let name = name.trim_start_matches('-');
+    detect_shell_kind(name).is_some()
+        || matches!(name.to_ascii_lowercase().as_str(), "sh" | "dash" | "cmd" | "cmd.exe" | "conhost.exe")
+}
+
 /// Returns the minimal shell integration script for `shell` emitting `OSC 133` and `OSC 7`.
 #[cfg(test)]
 pub fn generate_script(shell: ShellKind) -> &'static str {
@@ -338,6 +345,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tab_titles_ignore_shell_helpers() {
+        for name in ["-zsh", "sh", "PowerShell.EXE", "pwsh.exe", "cmd.exe", "conhost.exe"] {
+            assert!(is_shell_helper(name));
+        }
+        assert!(!is_shell_helper("codex.exe"));
+    }
+
+    #[test]
     fn detects_shells_and_generates_osc_scripts() {
         assert_eq!(detect_shell_kind("/bin/zsh"), Some(ShellKind::Zsh));
         assert_eq!(detect_shell_kind("/usr/bin/bash"), Some(ShellKind::Bash));
@@ -377,6 +392,7 @@ mod tests {
         assert!(generate_script(ShellKind::Pwsh).contains("EscapeDataString"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn bash_and_zsh_scripts_pass_syntax_and_osc7_encoding() {
         let tmp = std::env::temp_dir().join(format!("edda-si-syntax-{}", std::process::id()));

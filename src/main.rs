@@ -222,6 +222,10 @@ pub fn open_window(cx: &mut App) {
 
 fn open_window_with_args(cx: &mut App, origin: WindowLaunch) {
     let config = EddaConfig::load_or_create();
+    #[cfg(any(target_os = "macos", test))]
+    if matches!(origin, WindowLaunch::Startup(_)) {
+        app::mac_menu::install(config.language, cx);
+    }
     let restore_on_open = origin.should_restore(&config);
     let launch = match origin {
         WindowLaunch::Startup(args) => args,
@@ -242,6 +246,9 @@ fn open_window_with_args(cx: &mut App, origin: WindowLaunch) {
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(config::MIN_WINDOW_WIDTH), px(config::MIN_WINDOW_HEIGHT))),
+            // Only our empty spacer starts a window drag. AppKit must leave tabs alone.
+            app_owns_titlebar_drag: cfg!(target_os = "macos"),
             window_decorations: Some(WindowDecorations::Client),
             titlebar: Some(TitlebarOptions {
                 title: Some("Edda".into()),

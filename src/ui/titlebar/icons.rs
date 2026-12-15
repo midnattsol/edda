@@ -27,6 +27,9 @@ pub const ROWS: &[u8] = outline!("M4 3h12q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V5q0-2 2-
 pub const KEEP_ALIVE: &[u8] = outline!(
     "M10 10C7.5 6.5 6.5 5.5 4.8 5.5a4.5 4.5 0 0 0 0 9C8.5 14.5 11.5 5.5 15.2 5.5a4.5 4.5 0 0 1 0 9C13.5 14.5 12.5 13.5 10 10Z"
 );
+// Concave corners where the selected tab meets the terminal.
+pub const TAB_LEFT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 7 7"><path d="M0 7Q7 7 7 0V7Z"/></svg>"#;
+pub const TAB_RIGHT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 7 7"><path d="M0 0Q0 7 7 7H0Z"/></svg>"#;
 pub const ADD: &[u8] = outline!("M10 3.5v13M3.5 10h13");
 pub const CLOSE: &[u8] = outline!("M4 4l12 12M4 16L16 4");
 pub const MIN: &[u8] = outline!("M3 10h14");

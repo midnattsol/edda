@@ -120,7 +120,7 @@ impl EddaApp {
         cx: &mut Context<Self>,
     ) {
         match link {
-            DetectedLink::Url { url, .. } => crate::platform::open_url(&url),
+            DetectedLink::Url { url, .. } => cx.open_url(&url),
             DetectedLink::FileLine { path, line, col, .. } => {
                 let session = self.panes.get(&pane_id);
                 let base_cwd = session

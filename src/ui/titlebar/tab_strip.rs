@@ -1,10 +1,10 @@
 //! Custom titlebar tab strip, Chrome-style tab groups, drag-and-drop, and inline rename.
 
 use gpui::{
-    AnimationExt, AppContext, Context, Div, FontWeight, InteractiveElement, IntoElement,
+    AnimationExt, AppContext, BoxShadow, Context, Div, FontWeight, InteractiveElement, IntoElement,
     MouseButton, MouseDownEvent, ParentElement, Render, SharedString, SpringAnimation,
-    SpringConfig, Stateful, StatefulInteractiveElement, Styled, Window, WindowControlArea, div, px,
-    relative,
+    SpringConfig, Stateful, StatefulInteractiveElement, Styled, Window, WindowControlArea, div,
+    hsla, point, px, relative,
 };
 
 use super::icons::{self, icon};
@@ -13,7 +13,19 @@ use crate::theme::Theme;
 use crate::ui::context_menu::ContextMenuTarget;
 use crate::ui::ds;
 
-struct TabDrag(usize);
+struct TabDrag(u64);
+
+impl TabDrag {
+    fn index(&self, app: &EddaApp) -> Option<usize> {
+        app.tabs.iter().position(|tab| tab.id == self.0)
+    }
+}
+
+// Keep each lower corner inside the gap so the next tab cannot paint over it.
+const TAB_GAP: f32 = 4.;
+const TAB_TOP: f32 = 7.;
+const TAB_RADIUS: f32 = 10.;
+const TAB_TEXT: f32 = 14.;
 
 // Critically damped, reaching 99.5% in about 140 ms, even on a 120 Hz screen.
 const TAB_SPRING: SpringConfig = SpringConfig::new(2809., 106., 1.);
@@ -21,26 +33,36 @@ const TAB_EPSILON: f32 = 0.005;
 
 fn tab_surface(tab: Stateful<Div>, t: Theme, intensity: f32) -> Stateful<Div> {
     let level = intensity.clamp(0., 1.);
-    if level == 0. {
-        return tab.text_color(t.muted_hsla());
+    // Keep hover on the title. Only selection lifts the surface.
+    let lift = ((level - 0.36) / 0.64).clamp(0., 1.);
+    let mut tab = tab;
+    if lift > 0. {
+        let color = t.bg_hsla().opacity(lift);
+        let shadow = BoxShadow {
+            color: hsla(0., 0., 0., 0.24 * lift),
+            offset: point(px(0.), px(1.)),
+            blur_radius: px(6.),
+            spread_radius: px(0.),
+            inset: false,
+        };
+        tab = tab
+            .shadow(vec![shadow])
+            .child(
+                icon(icons::TAB_LEFT, TAB_GAP, color)
+                    .absolute()
+                    .bottom_0()
+                    .left(px(-TAB_GAP)),
+            )
+            .child(
+                icon(icons::TAB_RIGHT, TAB_GAP, color)
+                    .absolute()
+                    .bottom_0()
+                    .right(px(-TAB_GAP)),
+            );
     }
-    let mut tab = tab
-        .text_color(t.muted_hsla().blend(t.fg_hsla().opacity(level)))
-        .bg(t.bg_hsla().opacity(level));
-    // Hover brightens the title. Only selection gets an underline.
-    let selected = ((level - 0.36) / 0.64).clamp(0., 1.);
-    if selected > 0. {
-        tab = tab.child(
-            div()
-                .absolute()
-                .bottom_0()
-                .left(px(16.))
-                .right(px(16.))
-                .h(px(2.))
-                .bg(t.accent_hsla().opacity(selected)),
-        );
-    }
-    tab
+    tab.text_color(t.muted_hsla().blend(t.fg_hsla().opacity(level)))
+        .rounded_t(px(TAB_RADIUS))
+        .bg(t.bg_hsla().blend(t.bar_hsla().opacity(0.32 * (1. - lift))))
 }
 
 struct TabDragPreview {
@@ -54,9 +76,9 @@ impl Render for TabDragPreview {
             .px(ds::space::lg())
             .py(ds::space::xs())
             .bg(self.theme.bg_hsla())
-            .border_b_2()
-            .border_color(self.theme.accent_hsla())
-            .text_size(px(14.))
+            .rounded_t(px(TAB_RADIUS))
+            .shadow(ds::shadow::popover())
+            .text_size(px(TAB_TEXT))
             .font_weight(FontWeight::MEDIUM)
             .text_color(self.theme.fg_hsla())
             .child(self.label.clone())
@@ -75,6 +97,8 @@ pub(super) fn render_tab_strip_and_spacer(
         .h_full()
         .flex()
         .items_center()
+        .px(px(8.))
+        .gap(px(TAB_GAP))
         .overflow_x_scroll()
         .track_scroll(&app.tab_scroll);
     let mut child_index = 0;
@@ -235,7 +259,9 @@ pub(super) fn render_tab_strip_and_spacer(
                 .items_center()
                 .drag_over::<TabDrag>(move |style, _, _, _| style.bg(g_color.opacity(0.18)))
                 .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
-                    this.assign_tab_to_group(drag.0, Some(gid), cx);
+                    if let Some(source) = drag.index(this) {
+                        this.assign_tab_to_group(source, Some(gid), cx);
+                    }
                 }))
                 .child(pill);
 
@@ -284,13 +310,12 @@ pub(super) fn render_tab_strip_and_spacer(
                     .map(|s| s.title.as_str())
             })
             .unwrap_or("shell");
-        let label: SharedString = if pane_count > 1 {
+        let drag_label: SharedString = if pane_count > 1 {
             SharedString::from(format!("{base_title} · {pane_count}"))
         } else {
             SharedString::from(base_title.to_owned())
         };
 
-        let drag_label = label.clone();
         let mut tab_el = div()
             .id(("edda-tab", tab.id))
             .group("titlebar-tab")
@@ -304,19 +329,21 @@ pub(super) fn render_tab_strip_and_spacer(
                 }
                 cx.notify();
             }))
-            .h_full()
+            .mt(px(TAB_TOP))
+            .h(px(ds::TITLEBAR_HEIGHT - TAB_TOP))
+            .pb(px(2.))
             .relative()
-            .min_w(px(if width < 600. { 124. } else { 142. }))
-            .max_w(px(248.0))
-            .px(px(7.0))
+            .w(px((width * 0.16).clamp(124., 164.)))
+            .flex_shrink_0()
+            .px(px(4.0))
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(5.))
+            .gap(px(2.))
             .cursor_pointer()
-            .text_size(px(14.0))
+            .text_size(px(TAB_TEXT))
             .line_height(px(20.0))
-            .on_drag(TabDrag(idx), move |_, _, _, cx| {
+            .on_drag(TabDrag(id), move |_, _, _, cx| {
                 let lbl = drag_label.clone();
                 cx.new(move |_| TabDragPreview {
                     label: lbl,
@@ -362,11 +389,7 @@ pub(super) fn render_tab_strip_and_spacer(
         } else {
             0.
         };
-        tab_el = tab_el.font_weight(if active {
-            FontWeight::SEMIBOLD
-        } else {
-            FontWeight::MEDIUM
-        });
+        tab_el = tab_el.font_weight(FontWeight::MEDIUM);
 
         if let Some(g_color) = group_bar_color {
             tab_el = tab_el.child(
@@ -377,16 +400,6 @@ pub(super) fn render_tab_strip_and_spacer(
                     .bottom(px(13.))
                     .w(px(2.))
                     .bg(g_color),
-            );
-        } else if !active && idx > 0 && idx - 1 != app.active_tab {
-            tab_el = tab_el.child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top(px(14.))
-                    .bottom(px(14.))
-                    .w(px(1.))
-                    .bg(t.fg_hsla().opacity(0.13)),
             );
         }
 
@@ -408,7 +421,22 @@ pub(super) fn render_tab_strip_and_spacer(
             if let Some(input) = renaming_tab_input {
                 el.child(input.render(t))
             } else {
-                el.child(label)
+                let mut title = el.flex().items_center().justify_center().gap(px(5.)).child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(SharedString::from(base_title.to_owned())),
+                );
+                if pane_count > 1 {
+                    title = title.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(12.))
+                            .text_color(t.muted_hsla())
+                            .child(format!("· {pane_count}")),
+                    );
+                }
+                title
             }
         };
 
@@ -421,7 +449,8 @@ pub(super) fn render_tab_strip_and_spacer(
         let marked = tab.keep_alive
             && app.config.window.persist_sessions == crate::config::SessionPersistence::Selected;
         if marked {
-            leading_indicator = leading_indicator.child(icon(icons::KEEP_ALIVE, 15., t.accent_hsla()));
+            leading_indicator =
+                leading_indicator.child(icon(icons::KEEP_ALIVE, 15., t.accent_hsla()));
         }
         if !active && (tab.needs_attention || tab.is_working) {
             let color = if tab.needs_attention {
@@ -448,7 +477,9 @@ pub(super) fn render_tab_strip_and_spacer(
                 style.border_l_2().border_color(t.accent_hsla())
             })
             .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
-                this.insert_tab_at(drag.0, idx, cx);
+                if let Some(source) = drag.index(this) {
+                    this.insert_tab_at(source, idx, cx);
+                }
             }));
 
         let right_drop = div()
@@ -462,7 +493,9 @@ pub(super) fn render_tab_strip_and_spacer(
                 style.border_r_2().border_color(t.accent_hsla())
             })
             .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
-                this.insert_tab_at(drag.0, idx + 1, cx);
+                if let Some(source) = drag.index(this) {
+                    this.insert_tab_at(source, idx + 1, cx);
+                }
             }));
 
         let mut tab_el = tab_el
@@ -475,13 +508,13 @@ pub(super) fn render_tab_strip_and_spacer(
                     .id(("edda-tab-close", tab.id))
                     .w(px(20.0))
                     .h(px(20.0))
-                    .rounded(ds::radius::sm())
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .opacity(if active { 0.65 } else { 0. })
-                    .group_hover("titlebar-tab", |s| s.opacity(1.))
-                    .hover(move |s| s.bg(t.fg_hsla().opacity(0.12)))
+                    .opacity(0.)
+                    .group_hover("titlebar-tab", |s| s.opacity(0.58))
+                    .hover(|s| s.opacity(1.))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
@@ -524,7 +557,9 @@ pub(super) fn render_tab_strip_and_spacer(
             style.border_l_2().border_color(t.accent_hsla())
         })
         .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
-            this.insert_tab_at(drag.0, tab_count, cx);
+            if let Some(source) = drag.index(this) {
+                this.insert_tab_at(source, tab_count, cx);
+            }
         }))
         .child(
             div()
@@ -560,9 +595,16 @@ pub(super) fn render_tab_strip_and_spacer(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, event: &MouseDownEvent, window, _| {
+                // Windows handles HTCAPTION clicks and double clicks in DefWindowProc.
+                if cfg!(windows) {
+                    return;
+                }
                 if event.click_count == 2 {
                     this.titlebar_drag_origin = None;
                     window.zoom_window();
+                } else if cfg!(target_os = "macos") {
+                    // AppKit expects the original mouse-down event, before mouseMoved.
+                    window.start_window_move();
                 } else {
                     this.titlebar_drag_origin = Some(event.position);
                 }

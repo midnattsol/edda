@@ -42,5 +42,9 @@ opt-level = 1
 opt-level = 3
 debug-assertions = false
 
+# Use GPUI’s runtime HLSL compiler in development, including cross-checks.
+[profile.dev.package.gpui-pre-windows]
+debug-assertions = true
+
 [patch.crates-io]
 gpui-pre-linux = { path = "patches/gpui-pre-linux" }

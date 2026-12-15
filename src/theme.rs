@@ -45,6 +45,8 @@ pub struct Theme {
     pub ansi: [u32; 16],
 }
 
+pub const DEFAULT_THEME: &str = "carbon";
+
 pub const THEMES: &[Theme] = &[
     Theme {
         id: "catppuccin-mocha",
@@ -179,6 +181,25 @@ pub const THEMES: &[Theme] = &[
             0x505050, 0xFF8080, 0x99FFE4, 0xFFC799, 0xB8B8B8, 0xFFC799, 0x99FFE4, 0xFFFFFF,
         ],
     },
+    Theme {
+        id: DEFAULT_THEME,
+        label: "Carbon",
+        bg: 0x2C2B29,
+        bar: 0x252422,
+        tab_active: 0x383735,
+        tab_hover: 0x3B3936,
+        border: 0x464542,
+        fg: 0xEAE7E1,
+        muted: 0xB2AEA8,
+        accent: 0x9FB7C7,
+        danger: 0xF2A89B,
+        cursor: 0xEAE7E1,
+        selection_bg: 0x48535A,
+        ansi: [
+            0x504E4A, 0xE68E83, 0xA8BF94, 0xDEBD85, 0x8FAFCB, 0xC5A3C5, 0x86BFB8, 0xD6D2CB,
+            0x817D76, 0xF2A89B, 0xC2D8A8, 0xEDD1A2, 0xAFCBE4, 0xDBBDDB, 0xA2D8CE, 0xF7F4EE,
+        ],
+    },
 ];
 
 impl Theme {
@@ -186,7 +207,7 @@ impl Theme {
         THEMES
             .iter()
             .position(|t| t.id.eq_ignore_ascii_case(name) || t.label.eq_ignore_ascii_case(name))
-            .unwrap_or(0)
+            .unwrap_or_else(|| THEMES.iter().position(|t| t.id == DEFAULT_THEME).unwrap())
     }
 
     pub fn bg_hsla(&self) -> Hsla {
@@ -552,8 +573,13 @@ mod tests {
     }
 
     #[test]
+    fn carbon_is_the_default_theme() {
+        assert_eq!(THEMES[Theme::index_by_name("Carbon")].id, "carbon");
+        assert_eq!(THEMES[Theme::index_by_name("unknown")].id, DEFAULT_THEME);
+    }
+
+    #[test]
     fn ansi_default_bg_lut_matches_uncached_resolution_for_all_themes() {
-        assert_eq!(THEMES.len(), 7);
         for theme in THEMES {
             let lut = ansi_default_bg_lut(theme.id).expect("LUT must exist for every theme");
             for idx in 0..=u8::MAX {

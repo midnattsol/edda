@@ -61,7 +61,9 @@ impl EddaApp {
         {
             match event.keystroke.key.as_str() {
                 "escape" => {
-                    self.context_menu = None;
+                    if !self.context_menu.as_mut().is_some_and(|menu| menu.go_back()) {
+                        self.context_menu = None;
+                    }
                     if let Some(mc) = self.mission_control.as_mut() {
                         mc.card_menu = None;
                     }
@@ -213,67 +215,7 @@ impl EddaApp {
         }
 
         if let Some(action) = resolve_shortcut(event, &self.config.keybindings) {
-            match action {
-                ShortcutAction::NewWindow => cx.defer(crate::open_window),
-                ShortcutAction::NewTab => self.new_tab(window, cx),
-                ShortcutAction::ClosePane => {
-                    if let Some(id) = self.active_pane_id() {
-                        self.close_pane(id, window, cx);
-                    }
-                }
-                ShortcutAction::SplitRight => {
-                    self.split_active(SplitAxis::Horizontal, window, cx);
-                }
-                ShortcutAction::SplitDown => {
-                    self.split_active(SplitAxis::Vertical, window, cx);
-                }
-                ShortcutAction::ToggleZoom => self.toggle_zoom(window, cx),
-                ShortcutAction::ToggleBroadcast => self.toggle_broadcast(cx),
-                ShortcutAction::JumpAttention => self.jump_to_next_attention(window, cx),
-                ShortcutAction::CopyForLlm => self.copy_for_llm(cx),
-                ShortcutAction::FocusLeft => {
-                    self.focus_direction(Direction::Left, cx);
-                    cx.notify();
-                }
-                ShortcutAction::FocusRight => {
-                    self.focus_direction(Direction::Right, cx);
-                    cx.notify();
-                }
-                ShortcutAction::FocusUp => {
-                    self.focus_direction(Direction::Up, cx);
-                    cx.notify();
-                }
-                ShortcutAction::FocusDown => {
-                    self.focus_direction(Direction::Down, cx);
-                    cx.notify();
-                }
-                ShortcutAction::NextTab => self.select_tab_relative(1, window, cx),
-                ShortcutAction::PrevTab => self.select_tab_relative(-1, window, cx),
-                ShortcutAction::Copy => {
-                    if self.copy_selection_to_clipboard(cx) {
-                        cx.notify();
-                    } else if let Some(id) = self.active_pane_id()
-                        && let Some(session) = self.panes.get(&id)
-                    {
-                        let text = session.visible_plain_text();
-                        if !text.is_empty() {
-                            cx.write_to_clipboard(ClipboardItem::new_string(text));
-                        }
-                    }
-                }
-                ShortcutAction::Paste => {
-                    if let Some(id) = self.active_pane_id() {
-                        self.paste_clipboard(id, cx);
-                    }
-                }
-                ShortcutAction::PasteRedacted => {
-                    if let Some(id) = self.active_pane_id() {
-                        self.paste_redacted(id, cx);
-                    }
-                }
-                ShortcutAction::ReloadConfig => self.reload_config(window, cx),
-                ShortcutAction::CycleTheme => self.cycle_theme(cx),
-            }
+            self.perform_shortcut(action, window, cx);
             return;
         }
 
@@ -403,7 +345,11 @@ impl EddaApp {
             match ks.key.as_str() {
                 "insert" => {
                     if let Some(id) = self.active_pane_id() {
-                        self.paste_primary(id, cx);
+                        if cfg!(any(target_os = "windows", target_os = "macos")) {
+                            self.paste_clipboard(id, cx);
+                        } else {
+                            self.paste_primary(id, cx);
+                        }
                     }
                     return;
                 }
@@ -445,10 +391,80 @@ impl EddaApp {
             }
         }
     }
+
+    pub(super) fn perform_shortcut(
+        &mut self,
+        action: ShortcutAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ShortcutAction::NewWindow => cx.defer(crate::open_window),
+            ShortcutAction::NewTab => self.new_tab(window, cx),
+            ShortcutAction::ClosePane => {
+                if let Some(id) = self.active_pane_id() {
+                    self.close_pane(id, window, cx);
+                }
+            }
+            ShortcutAction::SplitRight => {
+                self.split_active(SplitAxis::Horizontal, window, cx);
+            }
+            ShortcutAction::SplitDown => {
+                self.split_active(SplitAxis::Vertical, window, cx);
+            }
+            ShortcutAction::ToggleZoom => self.toggle_zoom(window, cx),
+            ShortcutAction::ToggleBroadcast => self.toggle_broadcast(cx),
+            ShortcutAction::JumpAttention => self.jump_to_next_attention(window, cx),
+            ShortcutAction::CopyForLlm => self.copy_for_llm(cx),
+            ShortcutAction::FocusLeft => {
+                self.focus_direction(Direction::Left, cx);
+                cx.notify();
+            }
+            ShortcutAction::FocusRight => {
+                self.focus_direction(Direction::Right, cx);
+                cx.notify();
+            }
+            ShortcutAction::FocusUp => {
+                self.focus_direction(Direction::Up, cx);
+                cx.notify();
+            }
+            ShortcutAction::FocusDown => {
+                self.focus_direction(Direction::Down, cx);
+                cx.notify();
+            }
+            ShortcutAction::NextTab => self.select_tab_relative(1, window, cx),
+            ShortcutAction::PrevTab => self.select_tab_relative(-1, window, cx),
+            ShortcutAction::Copy => {
+                if self.copy_selection_to_clipboard(cx) {
+                    cx.notify();
+                } else if let Some(id) = self.active_pane_id()
+                    && let Some(session) = self.panes.get(&id)
+                {
+                    let text = session.visible_plain_text();
+                    if !text.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                }
+            }
+            ShortcutAction::Paste => {
+                if let Some(id) = self.active_pane_id() {
+                    self.paste_clipboard(id, cx);
+                }
+            }
+            ShortcutAction::PasteRedacted => {
+                if let Some(id) = self.active_pane_id() {
+                    self.paste_redacted(id, cx);
+                }
+            }
+            ShortcutAction::ReloadConfig => self.reload_config(window, cx),
+            ShortcutAction::CycleTheme => self.cycle_theme(cx),
+        }
+    }
+
 }
 
 #[derive(Debug, Clone, Copy)]
-enum ShortcutAction {
+pub(super) enum ShortcutAction {
     NewWindow,
     NewTab,
     ClosePane,

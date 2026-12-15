@@ -300,18 +300,6 @@ pub fn spawn_command(program: &str, args: &[String], cwd: &Path) -> Result<(), S
         .map_err(|e| format!("failed to spawn {program}: {e}"))
 }
 
-/// Opens an external URL in the system default browser.
-pub fn open_url(url: &str) {
-    #[cfg(target_os = "linux")]
-    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
-    #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(url).spawn();
-    #[cfg(target_os = "windows")]
-    let _ = std::process::Command::new("cmd")
-        .args(["/C", "start", "", url])
-        .spawn();
-}
-
 /// Sends a best-effort native desktop notification without blocking the UI thread.
 pub fn send_desktop_notification(title: &str, body: &str) {
     let title = title.to_owned();

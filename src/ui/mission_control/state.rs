@@ -454,6 +454,7 @@ pub(super) fn format_detached_age(secs: u64, en: bool) -> String {
 
 /// Sorts detached daemon sessions deterministically: most recently detached first,
 /// breaking ties by `daemon_pane_id`.
+#[cfg(any(unix, test))]
 pub fn sort_detached_sessions(sessions: &mut [crate::app::DetachedSessionInfo]) {
     sessions.sort_by_key(|d| (d.detached_secs, d.daemon_pane_id));
 }

@@ -569,3 +569,61 @@ fn retained_local_pane_reaps_shell_and_rejects_input() {
     assert!(!session.has_running_job());
     assert!(session.try_write_input(b"lost").is_err());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tab_title_ignores_background_jobs_and_tracks_foreground_command() {
+    let (wake, _) = async_channel::bounded(1);
+    let shell = if std::path::Path::new("/usr/bin/zsh").exists() {
+        "/usr/bin/zsh"
+    } else {
+        "/bin/sh"
+    };
+    let session = PtySession::spawn_with_shell_integration(
+        &std::env::temp_dir(), 80, 24, 8, 16, 100, None,
+        Some((shell, &["-f".into(), "-i".into()])), &[], wake, false, None,
+    ).unwrap();
+    let pid = session.shell_pid.unwrap();
+    let wait = |condition: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !condition() {
+            assert!(Instant::now() < deadline, "timed out waiting for shell job control");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    session.write_input(b"sleep 6 &\r");
+    wait(&|| crate::platform::has_child_process(pid));
+    assert!(linux_foreground_child(pid).is_none());
+    session.write_input(b"sleep 5\r");
+    wait(&|| linux_foreground_child(pid).is_some_and(|(name, _)| name == "sleep"));
+    session.write_input(b"\x03");
+    wait(&|| linux_foreground_child(pid).is_none());
+    assert!(crate::platform::has_child_process(pid));
+}
+
+#[test]
+fn interactive_shell_round_trips_input_through_native_pty() {
+    // Expansion makes it impossible for local echo alone to pass this check.
+    #[cfg(windows)]
+    let (shell, args, input) = ("cmd.exe", vec!["/D".into(), "/Q".into()], "echo EDDA_%EDDA_TEST_VALUE%\r");
+    #[cfg(target_os = "macos")]
+    let (shell, args, input) = ("/bin/zsh", vec!["-f".into(), "-i".into()], "echo EDDA_$EDDA_TEST_VALUE\r");
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let (shell, args, input) = ("/bin/sh", vec!["-i".into()], "echo EDDA_$EDDA_TEST_VALUE\r");
+    let (wake, _rx) = async_channel::bounded(1);
+    let session = PtySession::spawn_with_shell_integration(
+        &std::env::temp_dir(), 100, 24, 8, 16, 100, None,
+        Some((shell, &args)), &[("EDDA_TEST_VALUE", "PTY_OK")], wake, false, None,
+    ).unwrap();
+    session.write_input(input.as_bytes());
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let text = session.recent_plain_text(24);
+        if text.contains("EDDA_PTY_OK") {
+            session.write_input(b"exit\r");
+            break;
+        }
+        assert!(Instant::now() < deadline, "no reply from {shell}: {text:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}

@@ -245,6 +245,7 @@ impl EddaApp {
                                                     None,
                                                     &tree,
                                                 )
+                                                .filter(|(name, agent)| *agent || !crate::pty::is_shell_helper(name))
                                                 .map(|(name, _)| name)
                                             })
                                             .flatten()

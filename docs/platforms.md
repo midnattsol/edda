@@ -60,6 +60,37 @@ Then build and install locally:
 
 ---
 
+## Desktop regression checks
+
+Run `cargo test --locked` on each host. The interactive PTY test sends input to
+`zsh` on macOS, `cmd.exe` on Windows and `sh` on Linux. It checks the expanded
+output so that a terminal echo alone cannot pass the test.
+
+Check the following in a graphical session with the default shortcuts.
+
+1. Open three tabs and rename the last one. Drag it before the first, then
+   back to the end using the drop area over `+`. Check the title, focus and
+   terminal contents after each drop. Repeat with an inactive tab.
+2. Drag the empty title bar to move the window. Double-click it to zoom or
+   restore. Confirm that dragging a tab leaves the window in place.
+3. On macOS, switch between Edda and another app. Check the
+   [system menu bar](https://developer.apple.com/design/human-interface-guidelines/the-menu-bar),
+   switch Edda's language and use Window to choose between two windows.
+   Open Settings and verify that Edit → Paste cannot send text to a shell.
+   With close confirmation enabled, run `sleep 60`, press `⌘Q` and cancel.
+   Check the traffic lights in windowed mode and toggle full screen with `⌃⌘F`.
+4. On Windows, test minimize, maximize, restore and close at 100% and 150%
+   scaling. On Windows 11 with Snap Layouts enabled, hover over maximize.
+   Check that a click performs the action once. Try Shift+Insert after copying
+   new text from another application.
+5. On a Spanish keyboard, type `@` with Option+2 on macOS or AltGr+2 on
+   Windows. Verify that only the character reaches the shell. Open a link
+   with multiple query parameters and check that the full URL arrives.
+
+The empty area uses [AppKit window dragging](https://developer.apple.com/documentation/appkit/nswindow/performdrag%28with%3A%29)
+on macOS and [native window hit testing](https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-nchittest)
+on Windows. These checks require the host window manager.
+
 ## Benchmarks (`edda bench`)
 
 Run the built-in release micro-benchmarks:

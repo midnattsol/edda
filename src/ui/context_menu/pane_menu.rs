@@ -1,11 +1,11 @@
-//! Terminal pane context menu items (compact, contextual, with inline split & AI pills).
+//! Terminal pane context menu items.
 
 use gpui::{
     Context, Div, FontWeight, InteractiveElement, ParentElement, SharedString, Stateful,
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
 
-use crate::app::{BroadcastMode, EddaApp, group_color};
+use crate::app::{BroadcastMode, EddaApp};
 use crate::i18n::{Language, UiStrings, strings};
 use crate::pane::{PaneId, PaneNode, SplitAxis};
 use crate::theme::Theme;
@@ -14,6 +14,70 @@ use crate::ui::ds::{radius, text};
 use crate::ui::format_shortcut;
 
 use super::{ContextMenuState, menu_item};
+use tieline::CapabilityScope;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Page {
+    Split,
+    Group,
+    Access,
+}
+
+fn navigation_row(
+    index: isize,
+    label: &'static str,
+    value: String,
+    page: Option<Page>,
+    t: Theme,
+    cx: &mut Context<EddaApp>,
+) -> Stateful<Div> {
+    let id = match page {
+        Some(Page::Split) => "ctx-split",
+        Some(Page::Group) => "ctx-group",
+        Some(Page::Access) => "ctx-access",
+        None => "ctx-back",
+    };
+    ds::menu_row(index, id, true, false, t)
+        .child(if page.is_none() {
+            format!("‹  {label}")
+        } else {
+            label.to_owned()
+        })
+        .when(page.is_some(), |row| {
+            row.child(
+                div()
+                    .text_size(text::base())
+                    .opacity(0.75)
+                    .child(format!("{value}  ›")),
+            )
+        })
+        .on_hover(cx.listener(|this, &hovered, _, cx| {
+            if hovered
+                && let Some(menu) = this.context_menu.as_mut()
+                && menu.send_to_open
+            {
+                menu.send_to_open = false;
+                menu.hovered_send_target = None;
+                cx.notify();
+            }
+        }))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            cx.stop_propagation();
+            if let Some(menu) = this.context_menu.as_mut() {
+                menu.show_page(page);
+                window.focus(&this.focus, cx);
+                cx.notify();
+            }
+        }))
+}
+
+fn access_label(scope: CapabilityScope, s: &UiStrings) -> &'static str {
+    match scope {
+        CapabilityScope::None => s.ctx_access_off,
+        CapabilityScope::ReadOnly => s.ctx_access_ro,
+        CapabilityScope::ReadWrite => s.ctx_access_rw,
+    }
+}
 
 macro_rules! item {
     ($rows:expr, $cx:expr, $mono:expr, $t:expr; $id:expr, $label:expr, $sc:expr, $en:expr, $danger:expr, $auto:expr, $act:expr $(,)?) => {
@@ -55,9 +119,85 @@ pub(super) fn populate_pane_menu(
     let kb = &app.config.keybindings;
     let s = strings(app.language());
 
+    if let Some(page) = menu.page {
+        let title = match page {
+            Page::Split => s.ctx_split_label,
+            Page::Group => s.ctx_broadcast_label,
+            Page::Access => s.ctx_ai_access,
+        };
+        popup = popup
+            .child(navigation_row(
+                rows.next(),
+                title,
+                String::new(),
+                None,
+                t,
+                cx,
+            ))
+            .child(rows.separator(t));
+        match page {
+            Page::Split => {
+                for (id, label, key, axis) in [
+                    (
+                        "ctx-split-h",
+                        s.ctx_split_right_short,
+                        &kb.split_right,
+                        SplitAxis::Horizontal,
+                    ),
+                    (
+                        "ctx-split-v",
+                        s.ctx_split_down_short,
+                        &kb.split_down,
+                        SplitAxis::Vertical,
+                    ),
+                ] {
+                    popup = popup.child(item!(rows, cx, mono_font, t;
+                        id, label, format_shortcut(key), true, false, true,
+                        Box::new(move |this, window, cx| this.split_active(axis, window, cx)),
+                    ));
+                }
+            }
+            Page::Group if show_broadcast => {
+                for (id, label, group) in [
+                    ("ctx-grp-none", s.ctx_no_group, None),
+                    ("ctx-grp-1", "G1", Some(1)),
+                    ("ctx-grp-2", "G2", Some(2)),
+                    ("ctx-grp-3", "G3", Some(3)),
+                    ("ctx-grp-4", "G4", Some(4)),
+                ] {
+                    let mark = if group == current_group { "✓" } else { "" };
+                    popup = popup.child(item!(rows, cx, mono_font, t;
+                        id, label, mark.to_owned(), true, false, true,
+                        Box::new(move |this, _, _| this.set_pane_group(pane_id, group)),
+                    ));
+                }
+            }
+            Page::Access if app.config.control.enabled => {
+                let current = app.pane_grant_scope(pane_id);
+                for (id, scope, ttl) in [
+                    ("ctx-ai-off", CapabilityScope::None, None),
+                    ("ctx-ai-ro", CapabilityScope::ReadOnly, Some(15 * 60)),
+                    ("ctx-ai-rw", CapabilityScope::ReadWrite, None),
+                ] {
+                    let mark = if scope == current { "✓" } else { "" };
+                    popup = popup.child(item!(rows, cx, mono_font, t;
+                        id, access_label(scope, s), mark.to_owned(), true, false, true,
+                        Box::new(move |this, _, cx| this.set_pane_grant(pane_id, scope, ttl, cx)),
+                    ));
+                }
+            }
+            _ => {}
+        }
+        return popup;
+    }
+
     if let Some(link) = menu.link.clone() {
         let is_en = app.language() == Language::En;
-        let shortcut = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" };
+        let shortcut = if cfg!(target_os = "macos") {
+            "⌘"
+        } else {
+            "Ctrl"
+        };
         let target = link.clone();
         popup = popup.child(item!(rows, cx, mono_font, t;
             "ctx-open-link",
@@ -234,8 +374,15 @@ pub(super) fn populate_pane_menu(
             }),
         ))
         .child(rows.separator(t))
-        // 3. Layout & Agents (compact inline controls + contextual items)
-        .child(render_split_row(rows.next(), s, t, cx));
+        // 3. Layout & agents
+        .child(navigation_row(
+            rows.next(),
+            s.ctx_split_label,
+            String::new(),
+            Some(Page::Split),
+            t,
+            cx,
+        ));
 
     if has_splits || is_zoomed {
         popup = popup.child(item!(rows, cx, mono_font, t;
@@ -293,23 +440,22 @@ pub(super) fn populate_pane_menu(
                     this.toggle_broadcast(cx);
                 }),
             ))
-            .child(render_broadcast_group_row(
+            .child(navigation_row(
                 rows.next(),
-                pane_id,
-                current_group,
                 s.ctx_broadcast_label,
+                current_group.map_or_else(|| s.ctx_no_group.to_owned(), |g| format!("G{g}")),
+                Some(Page::Group),
                 t,
                 cx,
             ));
     }
 
     if app.config.control.enabled {
-        let grant_scope = app.pane_grant_scope(pane_id);
-        popup = popup.child(render_ai_access_row(
+        popup = popup.child(navigation_row(
             rows.next(),
-            pane_id,
-            grant_scope,
             s.ctx_ai_access,
+            access_label(app.pane_grant_scope(pane_id), s).to_owned(),
+            Some(Page::Access),
             t,
             cx,
         ));
@@ -329,269 +475,4 @@ pub(super) fn populate_pane_menu(
                 this.close_pane(pane_id, window, cx);
             }),
         ))
-}
-
-fn render_split_row(index: isize, s: &UiStrings, t: Theme, cx: &mut Context<EddaApp>) -> Div {
-    let pill = |id: &'static str, text_lbl: &'static str, axis: SplitAxis| {
-        div()
-            .id(id)
-            .h(px(22.0))
-            .px(ds::space::md())
-            .rounded(radius::md())
-            .bg(t.bar_hsla().opacity(0.65))
-            .border_1()
-            .border_color(t.border_hsla().opacity(0.7))
-            .flex()
-            .items_center()
-            .cursor_pointer()
-            .tab_index(index)
-            .focus(move |s| s.bg(t.accent_hsla().opacity(0.35)))
-            .text_size(text::xs())
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(t.fg_hsla())
-            .hover(move |s| {
-                s.bg(t.border_hsla())
-                    .border_color(t.accent_hsla().opacity(0.6))
-            })
-            .on_click(cx.listener(move |this, _, window, cx| {
-                cx.stop_propagation();
-                this.context_menu = None;
-                this.split_active(axis, window, cx);
-                window.focus(&this.focus, cx);
-            }))
-            .child(text_lbl)
-    };
-
-    div()
-        .flex_shrink_0()
-        .h(px(28.0))
-        .px(ds::space::md())
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(ds::space::sm())
-        .child(
-            div()
-                .text_size(text::md())
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.fg_hsla())
-                .child(s.ctx_split_label),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(ds::space::xs())
-                .child(pill(
-                    "ctx-split-h",
-                    s.ctx_split_right_short,
-                    SplitAxis::Horizontal,
-                ))
-                .child(pill(
-                    "ctx-split-v",
-                    s.ctx_split_down_short,
-                    SplitAxis::Vertical,
-                )),
-        )
-}
-
-fn render_broadcast_group_row(
-    index: isize,
-    pane_id: PaneId,
-    current_group: Option<u8>,
-    label: &'static str,
-    t: Theme,
-    cx: &mut Context<EddaApp>,
-) -> Div {
-    let mut pills = div().flex().items_center().gap(ds::space::xs());
-    let none_active = current_group.is_none();
-    pills = pills.child(
-        div()
-            .id("ctx-grp-none")
-            .h(px(22.0))
-            .px(ds::space::md())
-            .rounded(radius::md())
-            .bg(if none_active {
-                t.border_hsla()
-            } else {
-                t.bar_hsla().opacity(0.6)
-            })
-            .flex()
-            .items_center()
-            .cursor_pointer()
-            .tab_index(index)
-            .focus(move |s| s.bg(t.accent_hsla().opacity(0.35)))
-            .text_size(text::xs())
-            .text_color(if none_active {
-                t.fg_hsla()
-            } else {
-                t.muted_hsla()
-            })
-            .hover(move |s| s.bg(t.border_hsla()).text_color(t.fg_hsla()))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                cx.stop_propagation();
-                this.context_menu = None;
-                this.set_pane_group(pane_id, None);
-                window.focus(&this.focus, cx);
-                cx.notify();
-            }))
-            .child("—"),
-    );
-
-    for g in 1u8..=4 {
-        let g_col = group_color(g, t);
-        let active = current_group == Some(g);
-        pills = pills.child(
-            div()
-                .id(("ctx-grp", u64::from(g)))
-                .h(px(22.0))
-                .px(ds::space::md())
-                .rounded(radius::md())
-                .bg(g_col.opacity(if active { 0.32 } else { 0.12 }))
-                .border_1()
-                .border_color(if active { g_col } else { g_col.opacity(0.35) })
-                .flex()
-                .items_center()
-                .cursor_pointer()
-                .tab_index(index)
-                .focus(move |s| s.bg(t.accent_hsla().opacity(0.35)))
-                .text_size(text::xs())
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(g_col)
-                .hover(move |s| s.bg(g_col.opacity(0.35)))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.context_menu = None;
-                    this.set_pane_group(pane_id, Some(g));
-                    window.focus(&this.focus, cx);
-                    cx.notify();
-                }))
-                .child(SharedString::from(format!("G{g}"))),
-        );
-    }
-
-    div()
-        .flex_shrink_0()
-        .h(px(28.0))
-        .px(ds::space::md())
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(ds::space::sm())
-        .child(
-            div()
-                .text_size(text::base())
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.muted_hsla())
-                .child(label),
-        )
-        .child(pills)
-}
-
-fn render_ai_access_row(
-    index: isize,
-    pane_id: PaneId,
-    current: tieline::CapabilityScope,
-    label: &'static str,
-    t: Theme,
-    cx: &mut Context<EddaApp>,
-) -> Div {
-    let cyan = t.info_hsla();
-    let accent = t.accent_hsla();
-
-    let scope_pill = |id: &'static str,
-                      lbl: &'static str,
-                      target: tieline::CapabilityScope,
-                      ttl: Option<u64>,
-                      color: Option<gpui::Hsla>| {
-        let active = current == target;
-        let bg = match (color, active) {
-            (Some(c), true) => c.opacity(0.30),
-            (Some(c), false) => c.opacity(0.10),
-            (None, true) => t.border_hsla(),
-            (None, false) => t.bar_hsla().opacity(0.6),
-        };
-        let border = match (color, active) {
-            (Some(c), true) => c,
-            (Some(c), false) => c.opacity(0.35),
-            (None, true) => t.border_hsla(),
-            (None, false) => t.border_hsla().opacity(0.5),
-        };
-        let fg = match (color, active) {
-            (Some(c), _) => c,
-            (None, true) => t.fg_hsla(),
-            (None, false) => t.muted_hsla(),
-        };
-        div()
-            .id(id)
-            .h(px(22.0))
-            .px(ds::space::md())
-            .rounded(radius::md())
-            .bg(bg)
-            .border_1()
-            .border_color(border)
-            .flex()
-            .items_center()
-            .cursor_pointer()
-            .tab_index(index)
-            .focus(move |s| s.bg(t.accent_hsla().opacity(0.35)))
-            .text_size(text::xs())
-            .font_weight(if active {
-                FontWeight::SEMIBOLD
-            } else {
-                FontWeight::MEDIUM
-            })
-            .text_color(fg)
-            .hover(move |s| s.bg(color.map_or_else(|| t.border_hsla(), |c| c.opacity(0.35))))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                cx.stop_propagation();
-                this.context_menu = None;
-                this.set_pane_grant(pane_id, target, ttl, cx);
-                window.focus(&this.focus, cx);
-            }))
-            .child(lbl)
-    };
-
-    div()
-        .flex_shrink_0()
-        .h(px(28.0))
-        .px(ds::space::md())
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(ds::space::sm())
-        .child(
-            div()
-                .text_size(text::base())
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.muted_hsla())
-                .child(label),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(ds::space::xs())
-                .child(scope_pill(
-                    "ctx-ai-off",
-                    "Off",
-                    tieline::CapabilityScope::None,
-                    None,
-                    None,
-                ))
-                .child(scope_pill(
-                    "ctx-ai-ro",
-                    "RO",
-                    tieline::CapabilityScope::ReadOnly,
-                    Some(15 * 60),
-                    Some(cyan),
-                ))
-                .child(scope_pill(
-                    "ctx-ai-rw",
-                    "RW",
-                    tieline::CapabilityScope::ReadWrite,
-                    None,
-                    Some(accent),
-                )),
-        )
 }

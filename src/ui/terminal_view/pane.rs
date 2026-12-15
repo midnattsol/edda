@@ -423,7 +423,7 @@ pub(super) fn render_terminal_pane(
             div()
                 .absolute()
                 .inset_0()
-                .bg(t.bar_hsla().opacity(0.32)),
+                .bg(t.bar_hsla().opacity(0.07)),
         );
     } else if is_broadcast_target {
         let broadcast_color = match app.broadcast {

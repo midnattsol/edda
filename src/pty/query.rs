@@ -661,33 +661,30 @@ fn remote_path_basename(raw: &str) -> Option<&str> {
     (!name.is_empty()).then_some(name)
 }
 
-/// O(1) Linux fast path to inspect the deepest foreground child process of a shell PID without
-/// scanning the entire `/proc` tree via `sysinfo`. Returns `(comm, cmdline)` when a child exists.
+/// Find the foreground job from the controlling terminal's process group.
+/// Prompt helpers and background jobs can outlive the command that started them.
+#[cfg(target_os = "linux")]
+fn foreground_job(stat: &str) -> Option<u32> {
+    // /proc/PID/stat fields after "(comm)" start at 3. The name can contain ')'.
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    let shell_group = fields.nth(2)?.parse::<u32>().ok()?; // pgrp (5)
+    let foreground = fields.nth(2)?.parse::<u32>().ok()?; // tpgid (8), -1 without a tty
+    (foreground != 0 && foreground != shell_group).then_some(foreground)
+}
+
+/// Read the job leader so helper processes cannot replace the application's title.
 #[cfg(target_os = "linux")]
 pub fn linux_foreground_child(shell_pid: u32) -> Option<(String, String)> {
-    let mut cur = shell_pid;
-    for _ in 0..8 {
-        let raw = std::fs::read_to_string(format!("/proc/{cur}/task/{cur}/children")).ok()?;
-        let Some(next) = raw
-            .split_whitespace()
-            .rev()
-            .find_map(|tok| tok.parse::<u32>().ok())
-        else {
-            break;
-        };
-        cur = next;
-    }
-    if cur == shell_pid {
-        return None;
-    }
-    let comm = std::fs::read_to_string(format!("/proc/{cur}/comm"))
+    let stat = std::fs::read_to_string(format!("/proc/{shell_pid}/stat")).ok()?;
+    let leader = foreground_job(&stat)?;
+    let comm = std::fs::read_to_string(format!("/proc/{leader}/comm"))
         .ok()?
         .trim()
         .to_owned();
-    if comm.is_empty() {
+    if comm.is_empty() || super::shell_integration::is_shell_helper(&comm) {
         return None;
     }
-    let cmdline = std::fs::read(format!("/proc/{cur}/cmdline"))
+    let cmdline = std::fs::read(format!("/proc/{leader}/cmdline"))
         .ok()
         .map(|bytes| {
             String::from_utf8_lossy(&bytes)
@@ -699,4 +696,21 @@ pub fn linux_foreground_child(shell_pid: u32) -> Option<(String, String)> {
     Some((comm, cmdline))
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod foreground_tests {
+    use super::foreground_job;
 
+    #[test]
+    fn idle_shell_and_detached_tty_keep_directory_title() {
+        assert_eq!(foreground_job("120 (zsh) S 1 120 120 34818 120 0"), None);
+        assert_eq!(foreground_job("120 (zsh) S 1 120 120 0 -1 0"), None);
+    }
+
+    #[test]
+    fn foreground_group_is_independent_of_shell_name_and_pid() {
+        assert_eq!(
+            foreground_job("122 (my ) shell) S 1 120 120 34818 421 0"),
+            Some(421)
+        );
+    }
+}
