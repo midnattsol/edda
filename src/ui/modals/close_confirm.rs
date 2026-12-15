@@ -23,7 +23,7 @@ pub fn render_close_confirm(
     let en = lang == Language::En;
     let detached = matches!(pending, PendingClose::Detached(_));
     let title = match pending {
-        PendingClose::Window => {
+        PendingClose::Window(_) => {
             if en {
                 "Close window and stop active processes?"
             } else {
@@ -59,7 +59,7 @@ pub fn render_close_confirm(
                 "Sesiones que se terminarán ({count}): {ids}{more}. Se perderá el trabajo sin guardar. Esc para cancelar."
             )
         }
-    } else if matches!(pending, PendingClose::Window) {
+    } else if matches!(pending, PendingClose::Window(_)) {
         if en {
             "Unsaved work in these processes will be lost. Press Enter to close or Esc to cancel."
         } else {

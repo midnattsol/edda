@@ -227,8 +227,11 @@ impl EddaApp {
 
     /// Lists all open target panes (excluding `exclude`) with human-readable tab/split/folder
     /// context and 4-layer AI agent detection. Detected agents come first (same tab first).
-    pub fn list_send_targets(&self, exclude: PaneId) -> Vec<SendTarget> {
-        let tree = crate::platform::ProcessTreeSnapshot::capture();
+    pub(super) fn list_send_targets(
+        &self,
+        exclude: PaneId,
+        tree: &crate::platform::ProcessTreeSnapshot,
+    ) -> Vec<SendTarget> {
         let lang = self.language;
         let mut out = Vec::new();
         for (tab_idx, tab) in self.tabs.iter().enumerate() {
@@ -243,7 +246,7 @@ impl EddaApp {
                     continue;
                 };
                 let agent_name = self
-                    .detect_pane_process(pid, tab.custom_title.as_deref(), &tree)
+                    .detect_pane_process(pid, tab.custom_title.as_deref(), tree)
                     .and_then(|(name, is_agent)| is_agent.then_some(name));
 
                 let split_hint = split_position_hint(&tab.root, pid, lang);
@@ -364,7 +367,9 @@ impl EddaApp {
         let Some(src) = self.active_pane_id() else {
             return;
         };
-        if let Some(tgt) = self.list_send_targets(src).into_iter().find(|t| t.agent_name.is_some()) {
+        if let Some(tgt) = self.list_send_targets(src, &crate::platform::ProcessTreeSnapshot::capture())
+            .into_iter().find(|t| t.agent_name.is_some())
+        {
             let label = tgt.display_label();
             self.send_context_to_pane(src, tgt.pane_id, &label, window, cx);
         } else {
@@ -395,11 +400,11 @@ impl EddaApp {
     pub fn active_process_names_for_pending(&self, pending: &super::PendingClose) -> Vec<String> {
         let mut pane_ids = Vec::new();
         match pending {
-            super::PendingClose::Window => pane_ids = self.jobs_ending_on_close(),
+            super::PendingClose::Window(jobs) => pane_ids.extend_from_slice(jobs),
             super::PendingClose::Detached(_) => return Vec::new(),
             super::PendingClose::Pane(id) => pane_ids.push(*id),
-            super::PendingClose::Tab(idx) => {
-                if let Some(tab) = self.tabs.get(*idx) {
+            super::PendingClose::Tab(id) => {
+                if let Some(tab) = self.tabs.iter().find(|tab| tab.id == *id) {
                     tab.root.for_each_leaf(&mut |id| pane_ids.push(id));
                 }
             }

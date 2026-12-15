@@ -13,11 +13,18 @@ use crate::theme::Theme;
 use crate::ui::context_menu::ContextMenuTarget;
 use crate::ui::ds;
 
-struct TabDrag(u64);
+struct TabDrag {
+    owner: gpui::EntityId,
+    id: u64,
+}
 
 impl TabDrag {
-    fn index(&self, app: &EddaApp) -> Option<usize> {
-        app.tabs.iter().position(|tab| tab.id == self.0)
+    fn index(&self, app: &EddaApp, cx: &Context<EddaApp>) -> Option<usize> {
+        // Tab IDs are allocated independently by each window.
+        if self.owner != cx.entity_id() {
+            return None;
+        }
+        crate::app::Tab::index_by_id(&app.tabs, self.id)
     }
 }
 
@@ -39,9 +46,9 @@ fn tab_surface(tab: Stateful<Div>, t: Theme, intensity: f32) -> Stateful<Div> {
     if lift > 0. {
         let color = t.bg_hsla().opacity(lift);
         let shadow = BoxShadow {
-            color: hsla(0., 0., 0., 0.24 * lift),
+            color: hsla(0., 0., 0., 0.36 * lift),
             offset: point(px(0.), px(1.)),
-            blur_radius: px(6.),
+            blur_radius: px(8.),
             spread_radius: px(0.),
             inset: false,
         };
@@ -60,9 +67,11 @@ fn tab_surface(tab: Stateful<Div>, t: Theme, intensity: f32) -> Stateful<Div> {
                     .right(px(-TAB_GAP)),
             );
     }
-    tab.text_color(t.muted_hsla().blend(t.fg_hsla().opacity(level)))
+    let shade = hsla(0., 0., 0., 0.34 * (1. - lift));
+    let muted = t.muted_hsla().blend(t.bg_hsla().opacity(0.20));
+    tab.text_color(muted.blend(t.fg_hsla().opacity(level)))
         .rounded_t(px(TAB_RADIUS))
-        .bg(t.bg_hsla().blend(t.bar_hsla().opacity(0.32 * (1. - lift))))
+        .bg(t.bg_hsla().blend(shade))
 }
 
 struct TabDragPreview {
@@ -259,7 +268,7 @@ pub(super) fn render_tab_strip_and_spacer(
                 .items_center()
                 .drag_over::<TabDrag>(move |style, _, _, _| style.bg(g_color.opacity(0.18)))
                 .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
-                    if let Some(source) = drag.index(this) {
+                    if let Some(source) = drag.index(this, cx) {
                         this.assign_tab_to_group(source, Some(gid), cx);
                     }
                 }))
@@ -310,10 +319,11 @@ pub(super) fn render_tab_strip_and_spacer(
                     .map(|s| s.title.as_str())
             })
             .unwrap_or("shell");
-        let drag_label: SharedString = if pane_count > 1 {
-            SharedString::from(format!("{base_title} · {pane_count}"))
-        } else {
-            SharedString::from(base_title.to_owned())
+        let title = SharedString::from(base_title.to_owned());
+        let drag_title = title.clone();
+        let drag = TabDrag {
+            owner: cx.entity_id(),
+            id,
         };
 
         let mut tab_el = div()
@@ -343,8 +353,12 @@ pub(super) fn render_tab_strip_and_spacer(
             .cursor_pointer()
             .text_size(px(TAB_TEXT))
             .line_height(px(20.0))
-            .on_drag(TabDrag(id), move |_, _, _, cx| {
-                let lbl = drag_label.clone();
+            .on_drag(drag, move |_, _, _, cx| {
+                let lbl = if pane_count > 1 {
+                    SharedString::from(format!("{drag_title} · {pane_count}"))
+                } else {
+                    drag_title.clone()
+                };
                 cx.new(move |_| TabDragPreview {
                     label: lbl,
                     theme: t,
@@ -421,12 +435,12 @@ pub(super) fn render_tab_strip_and_spacer(
             if let Some(input) = renaming_tab_input {
                 el.child(input.render(t))
             } else {
-                let mut title = el.flex().items_center().justify_center().gap(px(5.)).child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .child(SharedString::from(base_title.to_owned())),
-                );
+                let mut title = el
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(5.))
+                    .child(div().min_w_0().truncate().child(title));
                 if pane_count > 1 {
                     title = title.child(
                         div()
@@ -477,7 +491,7 @@ pub(super) fn render_tab_strip_and_spacer(
                 style.border_l_2().border_color(t.accent_hsla())
             })
             .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
-                if let Some(source) = drag.index(this) {
+                if let Some(source) = drag.index(this, cx) {
                     this.insert_tab_at(source, idx, cx);
                 }
             }));
@@ -493,7 +507,7 @@ pub(super) fn render_tab_strip_and_spacer(
                 style.border_r_2().border_color(t.accent_hsla())
             })
             .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
-                if let Some(source) = drag.index(this) {
+                if let Some(source) = drag.index(this, cx) {
                     this.insert_tab_at(source, idx + 1, cx);
                 }
             }));
@@ -557,7 +571,7 @@ pub(super) fn render_tab_strip_and_spacer(
             style.border_l_2().border_color(t.accent_hsla())
         })
         .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
-            if let Some(source) = drag.index(this) {
+            if let Some(source) = drag.index(this, cx) {
                 this.insert_tab_at(source, tab_count, cx);
             }
         }))

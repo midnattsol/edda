@@ -34,6 +34,37 @@ pub(super) fn measure_cell_width(family: &str, size_px: f32, cx: &App) -> f32 {
     if width > 3.0 && width < 60.0 { width } else { size_px * 0.6 }
 }
 
+/// Each window owns its throttle. A job can finish during a slow OS scan.
+#[derive(Default)]
+pub(super) struct ProcessScan {
+    last: Option<Instant>,
+    running: bool,
+    pending: bool,
+}
+
+impl ProcessScan {
+    fn start(&mut self, now: Instant, working_changed: bool) -> bool {
+        self.pending |= working_changed;
+        if self.running
+            || (!self.pending
+                && self.last.is_some_and(|last| {
+                    now.duration_since(last) < std::time::Duration::from_millis(1500)
+                }))
+        {
+            return false;
+        }
+        self.pending = false;
+        self.running = true;
+        self.last = Some(now);
+        true
+    }
+
+    fn finish(&mut self) -> bool {
+        self.running = false;
+        self.pending
+    }
+}
+
 impl EddaApp {
     pub(super) fn refresh_visible_snapshots(&mut self) {
         let Some(tab) = self.tabs.get(self.active_tab) else {
@@ -53,6 +84,100 @@ impl EddaApp {
         } else {
             tab.root.for_each_leaf(&mut refresh_one);
         }
+    }
+
+    fn scan_process_titles(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "linux")]
+        let targets: Vec<(usize, PaneId, Option<u32>)> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, tab)| tab.custom_title.is_none())
+            .map(|(idx, tab)| {
+                let pid = self
+                    .panes
+                    .get(&tab.focused_pane)
+                    .and_then(|s| s.shell_pid());
+                (idx, tab.focused_pane, pid)
+            })
+            .collect();
+        cx.spawn(async move |this, cx| {
+            let results = cx
+                .background_executor()
+                .spawn(async move {
+                    #[cfg(target_os = "linux")]
+                    {
+                        targets
+                            .into_iter()
+                            .map(|(idx, pane_id, pid_opt)| {
+                                let next = pid_opt.and_then(|pid| {
+                                    let (comm, cmdline) = crate::pty::linux_foreground_child(pid)?;
+                                    Some(
+                                        crate::app::agent_tools::looks_like_agent_label(&cmdline)
+                                            .map(str::to_owned)
+                                            .unwrap_or(comm),
+                                    )
+                                });
+                                (idx, pane_id, next)
+                            })
+                            .collect::<Vec<_>>()
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        crate::platform::ProcessTreeSnapshot::capture()
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.proc_scan.finish() {
+                    // Ignore a stale result and refresh once for all intervening changes.
+                    let _ = app.wake_tx.try_send(());
+                    return;
+                }
+                let mut changed = false;
+                #[cfg(target_os = "linux")]
+                for (idx, pane_id, next) in results {
+                    if let Some(tab) = app.tabs.get_mut(idx)
+                        && tab.custom_title.is_none()
+                        && tab.focused_pane == pane_id
+                        && tab.active_process != next
+                    {
+                        tab.active_process = next;
+                        changed = true;
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let tree = results;
+                    let updates: Vec<Option<String>> = app
+                        .tabs
+                        .iter()
+                        .map(|tab| {
+                            tab.custom_title
+                                .is_none()
+                                .then(|| {
+                                    app.detect_pane_process(tab.focused_pane, None, &tree)
+                                        .filter(|(name, agent)| {
+                                            *agent || !crate::pty::is_shell_helper(name)
+                                        })
+                                        .map(|(name, _)| name)
+                                })
+                                .flatten()
+                        })
+                        .collect();
+                    for (tab, next) in app.tabs.iter_mut().zip(updates) {
+                        if tab.active_process != next {
+                            tab.active_process = next;
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Publish only the visible terminal panes or Mission Control cards.
@@ -152,120 +277,11 @@ impl EddaApp {
             }
         }
 
-        // Foreground process title update: offloaded to background executor so OS process scans
-        // (`sysinfo` / `/proc`) never stall the GPUI main thread.
-        if (published || working_changed)
-            && !self.proc_scan_in_flight
-            && self.tabs.iter().any(|tb| tb.custom_title.is_none())
+        if (published || working_changed || self.proc_scan.pending)
+            && self.tabs.iter().any(|tab| tab.custom_title.is_none())
+            && self.proc_scan.start(Instant::now(), working_changed)
         {
-            static LAST_SCAN: std::sync::Mutex<Option<std::time::Instant>> =
-                std::sync::Mutex::new(None);
-            let now = std::time::Instant::now();
-            let should_scan = LAST_SCAN.lock().is_ok_and(|mut guard| {
-                let due = working_changed
-                    || guard.is_none_or(|prev| now.duration_since(prev).as_millis() >= 1_500);
-                if due {
-                    *guard = Some(now);
-                }
-                due
-            });
-            if should_scan {
-                let targets: Vec<(usize, PaneId, Option<u32>)> = self
-                    .tabs
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, tab)| tab.custom_title.is_none())
-                    .map(|(idx, tab)| {
-                        let pid = self
-                            .panes
-                            .get(&tab.focused_pane)
-                            .and_then(|s| s.shell_pid());
-                        (idx, tab.focused_pane, pid)
-                    })
-                    .collect();
-                if !targets.is_empty() {
-                    self.proc_scan_in_flight = true;
-                    cx.spawn(async move |this, cx| {
-                        let results = cx
-                            .background_executor()
-                            .spawn(async move {
-                                #[cfg(target_os = "linux")]
-                                {
-                                    targets
-                                        .into_iter()
-                                        .map(|(idx, pane_id, pid_opt)| {
-                                            let next = pid_opt.and_then(|pid| {
-                                                let (comm, cmdline) =
-                                                    crate::pty::linux_foreground_child(pid)?;
-                                                Some(
-                                                    crate::app::agent_tools::looks_like_agent_label(
-                                                        &cmdline,
-                                                    )
-                                                    .map(str::to_owned)
-                                                    .unwrap_or(comm),
-                                                )
-                                            });
-                                            (idx, pane_id, next)
-                                        })
-                                        .collect::<Vec<_>>()
-                                }
-                                #[cfg(not(target_os = "linux"))]
-                                {
-                                    let _ = targets;
-                                    crate::platform::ProcessTreeSnapshot::capture()
-                                }
-                            })
-                            .await;
-                        let _ = this.update(cx, |app, cx| {
-                            app.proc_scan_in_flight = false;
-                            let mut changed = false;
-                            #[cfg(target_os = "linux")]
-                            for (idx, pane_id, next) in results {
-                                if let Some(tab) = app.tabs.get_mut(idx)
-                                    && tab.custom_title.is_none()
-                                    && tab.focused_pane == pane_id
-                                    && tab.active_process != next
-                                {
-                                    tab.active_process = next;
-                                    changed = true;
-                                }
-                            }
-                            #[cfg(not(target_os = "linux"))]
-                            {
-                                let tree = results;
-                                let updates: Vec<Option<String>> = app
-                                    .tabs
-                                    .iter()
-                                    .map(|tab| {
-                                        tab.custom_title
-                                            .is_none()
-                                            .then(|| {
-                                                app.detect_pane_process(
-                                                    tab.focused_pane,
-                                                    None,
-                                                    &tree,
-                                                )
-                                                .filter(|(name, agent)| *agent || !crate::pty::is_shell_helper(name))
-                                                .map(|(name, _)| name)
-                                            })
-                                            .flatten()
-                                    })
-                                    .collect();
-                                for (tab, next) in app.tabs.iter_mut().zip(updates) {
-                                    if tab.active_process != next {
-                                        tab.active_process = next;
-                                        changed = true;
-                                    }
-                                }
-                            }
-                            if changed {
-                                cx.notify();
-                            }
-                        });
-                    })
-                    .detach();
-                }
-            }
+            self.scan_process_titles(cx);
         }
 
         if input_failed {
@@ -697,7 +713,23 @@ pub(super) fn merge_progress(
 
 #[cfg(test)]
 mod tests {
-    use super::choose_font;
+    use super::{choose_font, Instant, ProcessScan};
+
+    #[test]
+    fn title_scans_coalesce_job_changes_without_throttling_other_windows() {
+        let now = Instant::now();
+        let mut first = ProcessScan::default();
+        let mut second = ProcessScan::default();
+        assert!(first.start(now, false));
+        assert!(second.start(now, false));
+        assert!(!first.start(now, true));
+        assert!(!first.start(now, true));
+        assert!(first.finish());
+        assert!(first.start(now, false));
+        assert!(!first.finish());
+        assert!(!first.start(now, false));
+        assert!(first.start(now + std::time::Duration::from_secs(2), false));
+    }
 
     #[test]
     fn missing_font_uses_an_installed_monospace_family() {

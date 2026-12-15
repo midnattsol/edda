@@ -250,6 +250,27 @@ pub(super) fn find_line_query_matches(
         return;
     }
 
+    // For ordinary ASCII logs every byte is one cell, even across style spans.
+    if line.spans.iter().all(|span| span.text.is_ascii()) {
+        let mut text = line.plain_text();
+        let mut push = |start_col, end_col| {
+            if start_col < end_col {
+                out.push(SearchMatch { abs_row: 0, start_col, end_col });
+            }
+        };
+        if let Some(re) = regex {
+            for m in re.find_iter(&text) {
+                push(m.start(), m.end());
+            }
+        } else {
+            text.make_ascii_lowercase();
+            for (start, hit) in text.match_indices(query_lower) {
+                push(start, start + hit.len());
+            }
+        }
+        return;
+    }
+
     let cap: usize = line.spans.iter().map(|s| s.text.len()).sum();
     let mut text = String::with_capacity(cap);
     let mut byte_to_col: Vec<(usize, usize, usize)> = Vec::with_capacity(cap);
@@ -330,6 +351,21 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    #[ignore = "microbenchmark for 1000 filtered viewports"]
+    fn filter_viewport_cost() {
+        let line = line_from_parts(&["ERROR", &" message".repeat(18), " error"]);
+        let mut matches = Vec::new();
+        let start = std::time::Instant::now();
+        for _ in 0..1000 {
+            for _ in 0..50 {
+                find_line_query_matches(std::hint::black_box(&line), "error", None, &mut matches);
+                assert_eq!(matches.len(), 2);
+            }
+        }
+        eprintln!("50 filtered rows: {:?} per frame", start.elapsed() / 1000);
     }
 
     #[test]

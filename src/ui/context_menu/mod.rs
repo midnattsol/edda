@@ -24,48 +24,45 @@ pub enum ContextMenuTarget {
     TabGroup(TabGroupId),
 }
 
-#[derive(Debug, Clone)]
 pub struct ContextMenuState {
     pub target: ContextMenuTarget,
     pub position: Point<Pixels>,
     pub scroll: gpui::ScrollHandle,
     pub link: Option<crate::pty::DetectedLink>,
-    page: Option<pane_menu::Page>,
-    pub send_to_open: bool,
+    submenu: Option<(pane_menu::Page, usize)>,
+    hover_task: Option<(&'static str, gpui::Task<()>)>,
     pub hovered_send_target: Option<PaneId>,
     pub send_targets: Vec<SendTarget>,
+    pub(crate) send_request: Option<std::sync::Arc<()>>,
 }
 
 impl ContextMenuState {
-    fn show_page(&mut self, page: Option<pane_menu::Page>) {
-        self.page = page;
-        self.send_to_open = false;
+    fn page(&self) -> Option<pane_menu::Page> {
+        self.submenu.map(|(page, _)| page)
+    }
+
+    fn show_page(&mut self, page: pane_menu::Page, index: usize) {
+        self.submenu = Some((page, index));
         self.hovered_send_target = None;
-        self.scroll = gpui::ScrollHandle::new();
     }
 
     pub fn go_back(&mut self) -> bool {
-        if self.page.is_none() {
-            return false;
-        }
-        self.show_page(None);
-        true
+        self.hover_task = None;
+        self.hovered_send_target = None;
+        self.submenu.take().is_some()
     }
 
-    pub fn new(
-        target: ContextMenuTarget,
-        position: Point<Pixels>,
-        send_targets: Vec<SendTarget>,
-    ) -> Self {
+    pub fn new(target: ContextMenuTarget, position: Point<Pixels>) -> Self {
         Self {
             target,
             position,
             scroll: gpui::ScrollHandle::new(),
             link: None,
-            page: None,
-            send_to_open: false,
+            submenu: None,
+            hover_task: None,
             hovered_send_target: None,
-            send_targets,
+            send_targets: Vec::new(),
+            send_request: None,
         }
     }
 }
@@ -83,7 +80,7 @@ pub(super) fn menu_item(
     t: Theme,
     cx: &mut Context<EddaApp>,
     on_click: MenuAction,
-) -> impl IntoElement + use<> {
+) -> Stateful<Div> {
     let mut row =
         ds::menu_row(index, id, enabled, danger, t).child(div().min_w_0().truncate().child(label));
     if !shortcut.is_empty() {
@@ -98,26 +95,15 @@ pub(super) fn menu_item(
     }
 
     if enabled {
-        row = row
-            .on_hover(cx.listener(|this, &hovered, _, cx| {
-                if hovered
-                    && let Some(m) = this.context_menu.as_mut()
-                    && (m.send_to_open || m.hovered_send_target.is_some())
-                {
-                    m.send_to_open = false;
-                    m.hovered_send_target = None;
-                    cx.notify();
-                }
-            }))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                cx.stop_propagation();
-                this.context_menu = None;
-                on_click(this, window, cx);
-                window.focus(&this.focus, cx);
-                if auto_notify {
-                    cx.notify();
-                }
-            }));
+        row = row.on_click(cx.listener(move |this, _, window, cx| {
+            cx.stop_propagation();
+            this.context_menu = None;
+            on_click(this, window, cx);
+            window.focus(&this.focus, cx);
+            if auto_notify {
+                cx.notify();
+            }
+        }));
     }
     row
 }
@@ -158,7 +144,7 @@ pub fn render(
             if show_broadcast {
                 rows += 2; // broadcast toggle + group menu
             }
-            if !menu.send_targets.is_empty() {
+            if app.panes.len() > 1 {
                 rows += 1; // Send to ▸
             }
             if app.config.control.enabled {
@@ -239,36 +225,78 @@ pub fn render(
         .on_scroll(|_, _, cx| cx.stop_propagation())
         .child(popup);
 
-    if let ContextMenuTarget::Pane(source_pane) = menu.target
-        && menu.send_to_open
-        && !menu.send_targets.is_empty()
+    if let ContextMenuTarget::Pane(source) = menu.target
+        && let Some((page, index)) = menu.submenu
+        && let Some(anchor) = menu.scroll.bounds_for_item(index)
     {
-        let sub_w = 248.0f32;
-        let sub_x = if x + menu_w + 6.0 + sub_w <= f32::from(vp.width) - 10.0 {
-            x + menu_w + 6.0
-        } else {
-            (x - sub_w - 6.0).max(10.0)
+        use pane_menu::Page;
+        let height = match page {
+            Page::Send => (menu.send_targets.len() as f32 * 40. + 48.).min(360.),
+            Page::Split => 71.,
+            Page::Group => 158.,
+            Page::Access => 100.,
         };
-        // Align roughly with the 5th row ("Send to ▸" right below Copy for LLM)
-        let est_h = (menu.send_targets.len() as f32 * 40.0 + 48.0).min(360.0);
-        let sub_y = (y + 116.0).clamp(
-            TITLEBAR_HEIGHT + 6.0,
-            (f32::from(vp.height) - est_h - 10.0).max(TITLEBAR_HEIGHT + 6.0),
+        let row_y = f32::from(anchor.origin.y + menu.scroll.offset().y);
+        let (sub_x, sub_y, sub_w) = submenu_bounds(
+            x,
+            menu_w,
+            row_y,
+            height,
+            f32::from(vp.width),
+            f32::from(vp.height),
         );
-        backdrop = backdrop.child(send_submenu::render_send_to_submenu(
-            app,
-            source_pane,
-            &menu.send_targets,
-            sub_x,
-            sub_y,
-            sub_w,
-            (f32::from(vp.height) - sub_y - 8.).clamp(40., 360.),
-            t,
-            cx,
-        ));
+        let max_height = (f32::from(vp.height) - sub_y - 8.).clamp(40., 360.);
+        if page == Page::Send {
+            if !menu.send_targets.is_empty() {
+                backdrop = backdrop.child(send_submenu::render_send_to_submenu(
+                    app,
+                    source,
+                    &menu.send_targets,
+                    sub_x,
+                    sub_y,
+                    sub_w,
+                    max_height,
+                    t,
+                    cx,
+                ));
+            }
+        } else {
+            let child = popover_shell("edda-pane-submenu", t)
+                .absolute()
+                .left(px(sub_x))
+                .top(px(sub_y))
+                .w(px(sub_w))
+                .max_h(px(max_height))
+                .overflow_y_scroll()
+                .p(space::sm())
+                .gap(space::hairline());
+            backdrop = backdrop.child(pane_menu::populate_submenu(child, app, page, source, t, cx));
+        }
     }
 
     backdrop
+}
+
+fn submenu_bounds(
+    x: f32,
+    width: f32,
+    row_y: f32,
+    height: f32,
+    vw: f32,
+    vh: f32,
+) -> (f32, f32, f32) {
+    let gap = space::SM;
+    let right = vw - x - width - gap - 10.;
+    let left = x - gap - 10.;
+    let w = left.max(right).clamp(176., 248.);
+    let sub_x = if right >= w || right >= left {
+        (x + width + gap).min(vw - 10. - w)
+    } else {
+        (x - gap - w).max(10.)
+    };
+    let top = TITLEBAR_HEIGHT + gap;
+    let sub_y = (row_y - gap - 1.).clamp(top, (vh - height - 8.).max(top));
+    (sub_x, sub_y, w)
 }
 
 #[cfg(test)]
@@ -276,16 +304,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn submenu_tracks_row_and_flips_at_the_right_edge() {
+        let right = submenu_bounds(250., 276., 416., 71., 1180., 760.);
+        assert_eq!(right, (532., 409., 248.));
+        let left = submenu_bounds(835., 276., 416., 71., 1180., 760.);
+        assert_eq!(left, (581., 409., 248.));
+        let (x, y, w) = submenu_bounds(194., 276., 290., 158., 480., 320.);
+        assert!(x >= 10. && x + w <= 194.);
+        assert!(y + 158. <= 312.);
+    }
+
+    #[test]
     fn submenu_clears_send_preview_and_escape_returns_to_main_menu_once() {
-        let mut menu = ContextMenuState::new(
-            ContextMenuTarget::Pane(PaneId(1)),
-            Point::default(),
-            Vec::new(),
-        );
-        menu.send_to_open = true;
+        let mut menu = ContextMenuState::new(ContextMenuTarget::Pane(PaneId(1)), Point::default());
+        menu.show_page(pane_menu::Page::Send, 4);
         menu.hovered_send_target = Some(PaneId(2));
-        menu.show_page(Some(pane_menu::Page::Split));
-        assert!(!menu.send_to_open);
+        menu.show_page(pane_menu::Page::Split, 9);
+        assert_eq!(menu.page(), Some(pane_menu::Page::Split));
         assert!(menu.hovered_send_target.is_none());
         assert!(menu.go_back());
         assert!(!menu.go_back());

@@ -11,7 +11,7 @@ use crate::pane::{PaneId, PaneNode, SplitAxis, SplitId};
 use crate::pty::{PaneActivity, PtySession};
 use crate::theme::TAB_GROUP_COLOR_COUNT;
 
-use super::{EddaApp, PaneProposal, PendingClose, Tab, TabGroup};
+use super::{EddaApp, PaneProposal, Tab, TabGroup};
 
 impl EddaApp {
     pub(super) fn start_control_server(&mut self, cx: &mut Context<Self>) {
@@ -357,11 +357,6 @@ impl EddaApp {
                 let insert_at = group_id
                     .and_then(|gid| self.tabs.iter().rposition(|t| t.group_id == Some(gid)))
                     .map_or(self.tabs.len(), |last| last + 1);
-                if let Some((PendingClose::Tab(ref mut idx), _)) = self.pending_close
-                    && *idx >= insert_at
-                {
-                    *idx += 1;
-                }
                 self.tabs.insert(
                     insert_at,
                     Tab {

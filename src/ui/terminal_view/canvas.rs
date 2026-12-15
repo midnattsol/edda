@@ -347,7 +347,8 @@ pub fn build_line_text_and_runs(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_live_filter_canvas(
     pane_id: PaneId,
-    lines: Vec<TermLine>,
+    lines: Rc<Vec<TermLine>>,
+    visible: std::ops::Range<usize>,
     query_lower: String,
     compiled_regex: Option<regex::Regex>,
     font_family: SharedString,
@@ -386,6 +387,7 @@ pub(super) fn render_live_filter_canvas(
                 cache.prev_pool.clear();
             }
 
+            let lines = &lines[visible];
             let max_pool = (lines.len() * 2).max(128);
             if cache.row_pool.len() > max_pool {
                 cache.prev_pool = std::mem::take(&mut cache.row_pool);
@@ -394,7 +396,7 @@ pub(super) fn render_live_filter_canvas(
             let mut prepared: Vec<PreparedRow> = Vec::with_capacity(lines.len());
             let mut row_matches: Vec<SearchMatch> = Vec::new();
 
-            for line in &lines {
+            for line in lines {
                 if line.spans.is_empty() {
                     prepared.push((None, Rc::clone(&empty_decors)));
                     continue;

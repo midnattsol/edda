@@ -3,7 +3,6 @@
 use gpui::{Context, Window};
 
 use crate::pane::PaneNode;
-use crate::pty::PtySession;
 use crate::theme::TAB_GROUP_COLOR_COUNT;
 use crate::ui::text_input::TextInput;
 
@@ -260,6 +259,7 @@ impl EddaApp {
         cx: &mut Context<Self>,
     ) {
         if self.config.window.confirm_close_running {
+            let mut check = crate::platform::close_child_check();
             let mut has_active = false;
             for tab in self.tabs.iter().filter(|t| t.group_id == Some(group_id)) {
                 tab.root.for_each_leaf(&mut |id| {
@@ -267,7 +267,7 @@ impl EddaApp {
                         && self
                             .panes
                             .get(&id)
-                            .is_some_and(PtySession::has_running_job)
+                            .is_some_and(|s| s.has_running_job_with(&mut check))
                     {
                         has_active = true;
                     }

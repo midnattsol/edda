@@ -2,7 +2,8 @@
 
 use gpui::{
     AnyView, App, AppContext, Context, Div, ElementId, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Pixels, Render, SharedString, Stateful, Styled, Window, div, px,
+    MouseButton, ParentElement, Pixels, Render, SharedString, Stateful, StatefulInteractiveElement,
+    Styled, Window, div, px,
 };
 
 use crate::theme::Theme;
@@ -157,6 +158,57 @@ pub fn menu_row(
         .text_color(if danger { t.danger_hsla() } else { t.fg_hsla() })
         .hover(move |s| s.bg(bg).text_color(fg))
         .focus(move |s| s.bg(t.accent_hsla()).text_color(t.bar_hsla()))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MenuTrigger {
+    Enter,
+    Leave,
+    Activate,
+}
+
+/// A cascading menu trigger. Pointer entry and keyboard/click activation
+/// open the same submenu. Only its child rows perform actions.
+#[allow(clippy::too_many_arguments)]
+pub fn submenu_row<V: 'static>(
+    index: isize,
+    id: &'static str,
+    label: &'static str,
+    value: String,
+    open: bool,
+    t: Theme,
+    cx: &mut Context<V>,
+    trigger: impl Fn(&mut V, MenuTrigger, &mut Context<V>) + Copy + 'static,
+) -> Stateful<Div> {
+    let mut row = menu_row(index, id, true, false, t);
+    if open {
+        row = row.bg(t.border_hsla());
+    }
+    row.child(div().min_w_0().truncate().child(label))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(space::md())
+                .flex_shrink_0()
+                .child(div().text_size(text::base()).opacity(0.75).child(value))
+                .child(div().text_size(text::lg()).opacity(0.8).child("›")),
+        )
+        .on_hover(cx.listener(move |view, &inside, _, cx| {
+            trigger(
+                view,
+                if inside {
+                    MenuTrigger::Enter
+                } else {
+                    MenuTrigger::Leave
+                },
+                cx,
+            );
+        }))
+        .on_click(cx.listener(move |view, _, _, cx| {
+            cx.stop_propagation();
+            trigger(view, MenuTrigger::Activate, cx);
+        }))
 }
 
 /// Horizontal 1px divider line for menus and modals.

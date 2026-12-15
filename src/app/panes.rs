@@ -405,7 +405,7 @@ impl EddaApp {
             && self
                 .panes
                 .get(&pane_id)
-                .is_some_and(PtySession::has_running_job)
+                .is_some_and(|s| s.has_running_job_with(crate::platform::close_child_check()))
         {
             self.set_pending_close(PendingClose::Pane(pane_id));
             cx.notify();
@@ -567,19 +567,20 @@ impl EddaApp {
             return;
         }
         if self.config.window.confirm_close_running {
+            let mut check = crate::platform::close_child_check();
             let mut has_active = false;
             self.tabs[tab_idx].root.for_each_leaf(&mut |id| {
                 if !has_active
                     && self
                         .panes
                         .get(&id)
-                        .is_some_and(PtySession::has_running_job)
+                        .is_some_and(|s| s.has_running_job_with(&mut check))
                 {
                     has_active = true;
                 }
             });
             if has_active {
-                self.set_pending_close(PendingClose::Tab(tab_idx));
+                self.set_pending_close(PendingClose::Tab(self.tabs[tab_idx].id));
                 cx.notify();
                 return;
             }
@@ -603,14 +604,15 @@ impl EddaApp {
         self.finalize_after_tab_removal(removed_active, window, cx);
     }
 
-    pub(super) fn jobs_ending_on_close(&self) -> Vec<PaneId> {
+    fn jobs_ending_on_close(&self) -> Vec<PaneId> {
+        let mut check = crate::platform::close_child_check();
         let mut jobs = Vec::new();
         for tab in &self.tabs {
             let keep = self.config.window.persist_sessions.keeps(tab.keep_alive);
             tab.root.for_each_leaf(&mut |id| {
                 if let Some(session) = self.panes.get(&id)
                     && !(keep && session.daemon_pane_id().is_some())
-                    && session.has_running_job()
+                    && session.has_running_job_with(&mut check)
                 {
                     jobs.push(id);
                 }
@@ -629,10 +631,11 @@ impl EddaApp {
             return false;
         }
         if self.config.window.confirm_close_running
-            && !self.jobs_ending_on_close().is_empty()
+            && let jobs = self.jobs_ending_on_close()
+            && !jobs.is_empty()
         {
             window.focus(&self.focus, cx);
-            self.set_pending_close(PendingClose::Window);
+            self.set_pending_close(PendingClose::Window(jobs));
             cx.notify();
             return false;
         }
@@ -655,13 +658,17 @@ impl EddaApp {
             return;
         };
         match pending {
-            PendingClose::Window => {
+            PendingClose::Window(_) => {
                 self.save_before_close(window);
                 window.remove_window();
             }
             PendingClose::Detached(targets) => self.terminate_detached(targets, cx),
             PendingClose::Pane(id) => self.force_close_pane(id, window, cx),
-            PendingClose::Tab(idx) => self.force_close_tab(idx, window, cx),
+            PendingClose::Tab(id) => {
+                if let Some(idx) = Tab::index_by_id(&self.tabs, id) {
+                    self.force_close_tab(idx, window, cx);
+                }
+            }
             PendingClose::Group(gid) => self.force_close_tab_group(gid, window, cx),
         }
     }

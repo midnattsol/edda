@@ -167,11 +167,7 @@ impl EddaApp {
         self.last_hover_cell = None;
         self.palette_load_gen = self.palette_load_gen.wrapping_add(1);
         self.history_load_gen = self.history_load_gen.wrapping_add(1);
-        let send_targets = match target {
-            ContextMenuTarget::Pane(pid) => self.list_send_targets(pid),
-            _ => Vec::new(),
-        };
-        let mut menu = ContextMenuState::new(target, position, send_targets);
+        let mut menu = ContextMenuState::new(target, position);
         // Keep the original target even if the TUI scrolls while the menu is open.
         if let ContextMenuTarget::Pane(pid) = target
             && !self.live_filter.as_ref().is_some_and(|f| f.pane_id == pid && !f.input.text.trim().is_empty())
@@ -181,6 +177,39 @@ impl EddaApp {
         }
         self.context_menu = Some(menu);
         cx.notify();
+    }
+
+    pub(crate) fn load_send_targets(&mut self, cx: &mut Context<Self>) {
+        let Some(menu) = self.context_menu.as_mut() else {
+            return;
+        };
+        let ContextMenuTarget::Pane(source) = menu.target else {
+            return;
+        };
+        if !menu.send_targets.is_empty() || menu.send_request.is_some() {
+            return;
+        }
+
+        // Only inspect processes on demand. Dropping this menu invalidates its request.
+        let token = Arc::downgrade(menu.send_request.insert(Arc::new(())));
+        cx.spawn(async move |this, cx| {
+            let tree = cx
+                .background_executor()
+                .spawn(async { crate::platform::ProcessTreeSnapshot::capture() })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if token.strong_count() == 0 {
+                    return;
+                }
+                let targets = app.list_send_targets(source, &tree);
+                if let Some(menu) = app.context_menu.as_mut() {
+                    menu.send_request = None;
+                    menu.send_targets = targets;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn open_live_filter(&mut self, cx: &mut Context<Self>) {
@@ -225,7 +254,7 @@ impl EddaApp {
         }
         let q = state.input.text.trim().to_owned();
         if q.is_empty() || state.regex_error {
-            state.matched_lines.clear();
+            state.matched_lines = Default::default();
             state.total_lines = 0;
             cx.notify();
             return;
@@ -265,9 +294,11 @@ impl EddaApp {
                 if let Some(st) = app.live_filter.as_mut()
                     && st.pane_id == pane_id
                 {
-                    let changed = reset_scroll || st.total_lines != total || st.matched_lines != lines;
+                    let changed = reset_scroll || st.total_lines != total || *st.matched_lines != lines;
                     st.cache = cache;
-                    st.matched_lines = lines;
+                    if changed {
+                        st.matched_lines = lines.into();
+                    }
                     st.total_lines = total;
                     if !reset_scroll {
                         let viewport_rows = app
@@ -394,10 +425,8 @@ impl EddaApp {
         let Some(state) = self.search.as_mut() else {
             return;
         };
-        let re = state.compile_regex();
+        let re = state.begin_search();
         if state.regex_error || state.input.text.trim().is_empty() {
-            state.matches.clear();
-            state.current = 0;
             cx.notify();
             return;
         }

@@ -483,7 +483,11 @@ impl PtySession {
 
     /// An explicit command is itself the job, even when it has no children.
     pub fn has_running_job(&self) -> bool {
-        !self.is_exited() && (self.direct_command || self.has_running_child())
+        self.has_running_job_with(crate::platform::has_child_process)
+    }
+
+    pub(crate) fn has_running_job_with(&self, check: impl FnMut(u32) -> bool) -> bool {
+        !self.is_exited() && (self.direct_command || self.shell_pid.is_some_and(check))
     }
 
     /// Returns the OS PID of this pane's root shell while it is still running.

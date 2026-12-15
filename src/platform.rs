@@ -399,6 +399,34 @@ pub fn process_cwd(pid: u32) -> Option<PathBuf> {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+fn parent_pids() -> std::collections::HashSet<u32> {
+    let mut sys = sysinfo::System::new();
+    sys.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::All,
+        true,
+        sysinfo::ProcessRefreshKind::nothing(),
+    );
+    sys.processes()
+        .values()
+        .filter_map(|p| p.parent().map(sysinfo::Pid::as_u32))
+        .collect()
+}
+
+/// Close decisions must see jobs started since the last cached activity check.
+/// Share one fresh process list across all panes involved in this close.
+pub(crate) fn close_child_check() -> impl FnMut(u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        has_child_process
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut parents = None;
+        move |pid| parents.get_or_insert_with(parent_pids).contains(&pid)
+    }
+}
+
 /// Returns `true` if process `pid` currently has at least one direct child process.
 pub fn has_child_process(pid: u32) -> bool {
     #[cfg(target_os = "linux")]
@@ -416,10 +444,7 @@ pub fn has_child_process(pid: u32) -> bool {
         if let Ok(mut guard) = CACHE.lock() {
             let stale = guard.as_ref().is_none_or(|(at, _)| now.duration_since(*at).as_millis() >= 500);
             if stale {
-                let mut sys = sysinfo::System::new();
-                sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, sysinfo::ProcessRefreshKind::nothing());
-                let parents = sys.processes().values().filter_map(|p| p.parent().map(sysinfo::Pid::as_u32)).collect();
-                *guard = Some((now, parents));
+                *guard = Some((now, parent_pids()));
             }
             return guard.as_ref().is_some_and(|(_, parents)| parents.contains(&pid));
         }

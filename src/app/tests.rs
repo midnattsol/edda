@@ -30,6 +30,17 @@ use crate::pty::{ProgressStatus, TermCursorShape, TermSnapshot};
     }
 
     #[test]
+    fn pending_close_tracks_the_original_tab_or_becomes_a_noop() {
+        let mut tabs = vec![dummy_tab(10, None), dummy_tab(20, None)];
+        let id = tabs[1].id;
+        tabs.swap(0, 1);
+        assert_eq!(Tab::index_by_id(&tabs, id), Some(0));
+        tabs.remove(0);
+        tabs.push(dummy_tab(30, None));
+        assert_eq!(Tab::index_by_id(&tabs, id), None);
+    }
+
+    #[test]
     fn compute_line_diff_detects_added_removed_and_same_lines() {
         let before = vec![
             "Mem:  100  50".to_owned(),

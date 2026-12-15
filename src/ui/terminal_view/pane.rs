@@ -91,7 +91,8 @@ pub(super) fn render_terminal_pane(
             };
             render_live_filter_canvas(
                 pane_id,
-                filter.visible_slice(viewport_rows).to_vec(),
+                filter.matched_lines.clone(),
+                filter.visible_range(viewport_rows),
                 query_lower,
                 filter.compiled_regex.clone(),
                 font_family,

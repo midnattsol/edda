@@ -21,6 +21,12 @@ pub enum RenameTarget {
     Group(TabGroupId),
 }
 
+impl Tab {
+    pub(crate) fn index_by_id(tabs: &[Self], id: u64) -> Option<usize> {
+        tabs.iter().position(|tab| tab.id == id)
+    }
+}
+
 pub struct Tab {
     pub keep_alive: bool,
     pub id: u64,
@@ -130,10 +136,10 @@ pub struct PaneProposal {
 
 #[derive(Debug, Clone)]
 pub enum PendingClose {
-    Window,
+    Window(Vec<PaneId>),
     Detached(Vec<(u64, Option<u32>)>),
     Pane(PaneId),
-    Tab(usize),
+    Tab(u64),
     Group(TabGroupId),
 }
 

@@ -1,5 +1,7 @@
 //! Floating scrollback search bar (`Ctrl+Shift+F`) and Live Filter bar (`Ctrl+Shift+G`).
 
+use std::rc::Rc;
+
 use gpui::{
     Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
     SharedString, Stateful, Styled, div, px,
@@ -27,7 +29,10 @@ pub struct SearchState {
 }
 
 impl SearchState {
-    pub fn compile_regex(&mut self) -> Option<regex::Regex> {
+    pub fn begin_search(&mut self) -> Option<regex::Regex> {
+        // Navigation must never use positions from a previous pane or query.
+        self.matches.clear();
+        self.current = 0;
         self.regex_error = false;
         let q = self.input.text.trim();
         if !self.use_regex || q.is_empty() {
@@ -55,7 +60,7 @@ pub struct LiveFilterState {
     pub compiled_regex: Option<regex::Regex>,
     pub regex_error: bool,
     pub(crate) cache: crate::pty::FilterCache,
-    pub matched_lines: Vec<TermLine>,
+    pub matched_lines: Rc<Vec<TermLine>>,
     pub total_lines: usize,
     /// Lines scrolled up from the bottom of `matched_lines` (`0` = pinned to latest matches).
     pub scroll_offset: usize,
@@ -70,7 +75,7 @@ impl LiveFilterState {
             compiled_regex: None,
             regex_error: false,
             cache: Default::default(),
-            matched_lines: Vec::new(),
+            matched_lines: Rc::default(),
             total_lines: 0,
             scroll_offset: 0,
         }
@@ -108,18 +113,17 @@ impl LiveFilterState {
         }
     }
 
-    /// Returns the slice of `matched_lines` visible for a pane of `viewport_rows` height.
-    pub fn visible_slice(&self, viewport_rows: usize) -> &[TermLine] {
+    pub fn visible_range(&self, viewport_rows: usize) -> std::ops::Range<usize> {
         let total = self.matched_lines.len();
         let rows = viewport_rows.max(1);
         if total <= rows {
-            return &self.matched_lines;
+            return 0..total;
         }
         let max_offset = total - rows;
         let offset = self.scroll_offset.min(max_offset);
         let end = total - offset;
         let start = end.saturating_sub(rows);
-        &self.matched_lines[start..end]
+        start..end
     }
 }
 
@@ -424,12 +428,23 @@ mod tests {
     }
 
     #[test]
+    fn new_search_discards_old_navigation_before_results_arrive() {
+        let mut state = SearchState::default();
+        state.input.text = "next".into();
+        state.matches.push(SearchMatch { abs_row: 42, start_col: 1, end_col: 3 });
+        state.current = 1;
+        assert!(state.begin_search().is_none());
+        assert!(state.matches.is_empty());
+        assert_eq!(state.current, 0);
+    }
+
+    #[test]
     fn live_filter_scroll_and_visible_slice_clamp() {
         let mut st = LiveFilterState::new(PaneId(1));
-        st.matched_lines = (0..10).map(|i| make_line(&format!("line {i}"))).collect();
+        st.matched_lines = Rc::new((0..10).map(|i| make_line(&format!("line {i}"))).collect());
 
         // Pinned to bottom: last 4 lines (6, 7, 8, 9).
-        let vis = st.visible_slice(4);
+        let vis = &st.matched_lines[st.visible_range(4)];
         assert_eq!(vis.len(), 4);
         assert_eq!(vis[0].plain_text(), "line 6");
         assert_eq!(vis[3].plain_text(), "line 9");
@@ -437,14 +452,14 @@ mod tests {
         // Scroll up by 3 -> lines 3, 4, 5, 6.
         assert!(st.scroll(3, 4));
         assert_eq!(st.scroll_offset, 3);
-        let vis = st.visible_slice(4);
+        let vis = &st.matched_lines[st.visible_range(4)];
         assert_eq!(vis[0].plain_text(), "line 3");
         assert_eq!(vis[3].plain_text(), "line 6");
 
         // Scroll past top clamps to max_offset (10 - 4 = 6).
         assert!(st.scroll(50, 4));
         assert_eq!(st.scroll_offset, 6);
-        assert_eq!(st.visible_slice(4)[0].plain_text(), "line 0");
+        assert_eq!(st.matched_lines[st.visible_range(4)][0].plain_text(), "line 0");
         assert!(!st.scroll(1, 4));
 
         // Scroll back to bottom clamps to 0.
