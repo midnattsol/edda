@@ -1,7 +1,7 @@
 //! Mission Control top header toolbar, tab-group filter strip, and broadcast bar.
 
 use gpui::{
-    Context, Div, FontWeight, Hsla, InteractiveElement, MouseButton, ParentElement, SharedString,
+    Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, px,
 };
 
@@ -23,32 +23,54 @@ pub(super) fn detached_button(
     cx: &mut Context<EddaApp>,
 ) -> impl gpui::IntoElement {
     let count = app.detached_sessions.len();
-    let label = if app.language() == crate::i18n::Language::En {
-        format!("⟲ {count} detached")
+    let en = app.language() == crate::i18n::Language::En;
+    let on_click = cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
+        cx.stop_propagation();
+        if this.mission_control.is_none() {
+            // Opening the full overview also refreshes the session list.
+            this.toggle_mission_control(cx);
+        } else {
+            this.refresh_detached_sessions(cx);
+        }
+        if let Some(mc) = this.mission_control.as_mut() {
+            mc.status_filter.toggle(StatusFilter::Detached);
+            mc.reset_view();
+        }
+        cx.notify();
+    });
+    if app.mission_control.is_none() {
+        let action = match (en, count) {
+            (true, 1) => "Resume session",
+            (true, _) => "Resume sessions",
+            (false, 1) => "Recuperar sesión",
+            (false, _) => "Recuperar sesiones",
+        };
+        return div()
+            .id("mc-resume-sessions")
+            .h(px(30.))
+            .flex_shrink_0()
+            .px(ds::space::md())
+            .rounded(ds::radius::md())
+            .flex()
+            .items_center()
+            .gap(ds::space::sm())
+            .text_size(ds::text::sm())
+            .text_color(t.muted_hsla())
+            .hover(move |s| s.bg(t.fg_hsla().opacity(0.06)).text_color(t.fg_hsla()))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, on_click)
+            .child(format!("{action} ({count})"))
+            .child(ds::controls::chevron().text_color(t.muted_hsla()).with_transformation(gpui::Transformation::rotate(
+                gpui::radians(-std::f32::consts::FRAC_PI_2),
+            )))
+            .into_any_element();
+    }
+    let label = if en {
+        format!("{count} detached")
     } else {
-        format!("⟲ {count} en 2º plano")
+        format!("{count} en segundo plano")
     };
-    filter_pill(
-        "mc-sf-detached",
-        label,
-        None,
-        t.accent_hsla(),
-        active,
-        cx.listener(|this, _, _, cx| {
-            cx.stop_propagation();
-            if this.mission_control.is_none() {
-                // Opening the full overview also refreshes the session list.
-                this.toggle_mission_control(cx);
-            } else {
-                this.refresh_detached_sessions(cx);
-            }
-            if let Some(mc) = this.mission_control.as_mut() {
-                mc.status_filter.toggle(StatusFilter::Detached);
-                mc.reset_view();
-            }
-            cx.notify();
-        }),
-    )
+    toolbar_toggle("mc-sf-detached", label, active, t, on_click).into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]

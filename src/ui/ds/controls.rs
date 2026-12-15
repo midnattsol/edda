@@ -16,6 +16,10 @@ fn transition(on: bool) -> SpringAnimation<f32> {
         .with_epsilon(0.005)
 }
 
+pub(crate) fn chevron() -> gpui::Svg {
+    svg().data(CHEVRON).size(px(14.)).flex_shrink_0()
+}
+
 pub(crate) fn check_mark(color: gpui::Hsla) -> gpui::Svg {
     svg()
         .data(CHECK)
@@ -170,9 +174,7 @@ pub fn dropdown(
                 .child(content),
         )
         .child(
-            svg()
-                .data(CHEVRON)
-                .size(px(14.))
+            chevron()
                 .text_color(t.muted_hsla())
                 .with_spring("chevron", transition(is_open), move |icon, level| {
                     icon.with_transformation(Transformation::rotate(radians(

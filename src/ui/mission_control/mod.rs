@@ -39,6 +39,8 @@ use toolbar::render_header_bar;
 
 /// Keep the last panel's launcher available even when another overlay closes.
 pub(crate) fn render_empty(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -> gpui::Div {
+    let has_sessions = !app.detached_sessions.is_empty();
+    let extra = if has_sessions { 30. + ds::space::LG } else { 0. };
     div()
         .flex_1()
         .min_h_0()
@@ -49,18 +51,9 @@ pub(crate) fn render_empty(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -
         .gap(ds::space::lg())
         .child(
             div()
-                .flex()
-                .items_center()
-                .gap(ds::space::md())
-                .child(
-                    div()
-                        .text_size(ds::text::xl())
-                        .font_weight(FontWeight::BOLD)
-                        .child("Mission Control"),
-                )
-                .children((!app.detached_sessions.is_empty()).then(|| {
-                    toolbar::detached_button(app, false, t, cx)
-                })),
+                .text_size(ds::text::xl())
+                .font_weight(FontWeight::BOLD)
+                .child("Mission Control"),
         )
         .child(
             div()
@@ -72,12 +65,23 @@ pub(crate) fn render_empty(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -
                 .child(
                     div()
                         .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(ds::space::lg())
                         .size_full()
                         .max_w(px(440.))
-                        .max_h(px(280.))
-                        .child(render_new_pane_ghost_card(
-                            None, "Enter", app.font_family.clone(), app.language(), t, cx,
-                        )),
+                        .max_h(px(280. + extra))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex_1()
+                                .min_h_0()
+                                .flex()
+                                .child(render_new_pane_ghost_card(
+                                    None, "Enter", app.font_family.clone(), app.language(), t, cx,
+                                )),
+                        )
+                        .children(has_sessions.then(|| toolbar::detached_button(app, false, t, cx))),
                 ),
         )
 }
