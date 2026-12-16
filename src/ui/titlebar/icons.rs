@@ -17,6 +17,20 @@ pub const KEEP_ALIVE: &[u8] = outline!(
 // Concave corners where the selected tab meets the terminal.
 pub const TAB_LEFT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 7 7"><path d="M0 7Q7 7 7 0V7Z"/></svg>"#;
 pub const TAB_RIGHT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 7 7"><path d="M0 0Q0 7 7 7H0Z"/></svg>"#;
+// The outside edge follows the tab shoulder and flares into the gap at its foot.
+// Mirror the same tapered profile so both ends meet the top stroke identically.
+macro_rules! group_edge {
+    ($transform:literal) => {
+        concat!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36"><path transform=""#,
+            $transform,
+            r#"" d="M36 0H14C8 0 3 4.9 3 11L3.4 30Q3.4 34 0 35.5Q4.6 35 4.6 30L5 11C5 6 9 2 14 2H36Z"/></svg>"#
+        ).as_bytes()
+    };
+}
+
+pub const GROUP_LEFT: &[u8] = group_edge!("translate(0 0)");
+pub const GROUP_RIGHT: &[u8] = group_edge!("translate(36 0) scale(-1 1)");
 pub const GROUP_OPEN: &[u8] = outline!("M5 8l5 5 5-5");
 pub const GROUP_CLOSED: &[u8] = outline!("M8 5l5 5-5 5");
 pub const SEARCH: &[u8] =

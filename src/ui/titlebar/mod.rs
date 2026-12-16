@@ -20,7 +20,7 @@ use tab_strip::render_tab_strip_and_spacer;
 
 pub fn render(app: &mut EddaApp, width: f32, t: Theme, cx: &mut Context<EddaApp>) -> Div {
     let op = app.window_opacity();
-    let (tabs_row, new_tab_btn, drag_spacer) = render_tab_strip_and_spacer(app, width, t, cx);
+    let (tabs_row, drag_spacer) = render_tab_strip_and_spacer(app, width, t, cx);
     let status_pills = render_status_pills(app, width, t, cx);
 
     let mut bar = div()
@@ -38,7 +38,6 @@ pub fn render(app: &mut EddaApp, width: f32, t: Theme, cx: &mut Context<EddaApp>
 
     bar = bar
         .child(tabs_row)
-        .child(new_tab_btn)
         .child(drag_spacer)
         .child(status_pills);
 

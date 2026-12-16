@@ -1,15 +1,15 @@
 //! Custom titlebar tab strip, Chrome-style tab groups, drag-and-drop, and inline rename.
 
 use gpui::{
-    AnimationExt, AppContext, Context, Div, FontWeight, InteractiveElement, IntoElement,
+    AnimationExt, AppContext, Bounds, Context, Div, FontWeight, InteractiveElement, IntoElement,
     MouseButton, MouseDownEvent, ParentElement, Render, SharedString, SpringAnimation,
-    SpringConfig, Stateful, StatefulInteractiveElement, Styled, Window, WindowControlArea, div, px,
-    relative,
+    SpringConfig, Stateful, StatefulInteractiveElement, Styled, TransformationMatrix, Window,
+    WindowControlArea, canvas, div, fill, point, px, size,
 };
 
 use super::activity;
 use super::icons::{self, icon};
-use crate::app::{EddaApp, RenameTarget, TabDrop, TabGroupId, tab_group_color};
+use crate::app::{EddaApp, RenameTarget, Tab, TabDrop, TabGroupId, tab_group_color};
 use crate::pty::TitleActivity;
 use crate::theme::Theme;
 use crate::ui::context_menu::ContextMenuTarget;
@@ -104,17 +104,121 @@ impl Render for TabDragPreview {
     }
 }
 
+// Project a move onto the existing slots. Never move a disclosure under
+// the pointer or shift hidden members of a collapsed group during a drag.
+#[derive(Clone, Copy)]
+struct DropPreview {
+    from: usize,
+    to: usize,
+    group: Option<TabGroupId>,
+}
+
+impl DropPreview {
+    fn new(app: &EddaApp) -> Option<Self> {
+        let (id, target) = app.tab_drop_hint?;
+        let from = Tab::index_by_id(&app.tabs, id)?;
+        let (to, group) = target.destination(&app.tabs, from)?;
+        let preview = Self { from, to, group };
+        let start = from.min(to);
+        let end = from.max(to);
+        // Crossing a disclosure would change the hit areas. In that case
+        // keep the group highlight and wait for release to move the tabs.
+        for i in start..=end {
+            if app.is_tab_collapsed(i)
+                || (i > start
+                    && app.tabs[i].group_id.is_some()
+                    && app.tabs[i].group_id != app.tabs[i - 1].group_id)
+            {
+                return None;
+            }
+        }
+        Some(preview)
+    }
+
+    fn source(self, slot: usize) -> usize {
+        if slot == self.to {
+            self.from
+        } else if (self.from..self.to).contains(&slot) {
+            slot + 1
+        } else if self.to < slot && slot <= self.from {
+            slot - 1
+        } else {
+            slot
+        }
+    }
+}
+
+// Paint once per group, above all tab surfaces but inside the strip's scroll mask.
+// Animate in tab units so resizing the window never stretches the corner artwork.
+const GROUP_SPRING: SpringConfig = SpringConfig::new(900., 60., 1.);
+
+fn group_outline(
+    gid: TabGroupId,
+    first: usize,
+    members: usize,
+    color: gpui::Hsla,
+    scroll: gpui::ScrollHandle,
+) -> impl IntoElement {
+    div().absolute().inset_0().with_spring(
+        ("group-outline", gid),
+        SpringAnimation::new(GROUP_SPRING)
+            .to(members as f32)
+            .with_epsilon(0.001),
+        move |layer, count| {
+            layer.child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, cx| {
+                        let Some(tab) = scroll.bounds_for_item(first) else {
+                            return;
+                        };
+                        let edge = px(ds::TITLEBAR_HEIGHT - TAB_TOP + 1.);
+                        let start = tab.left() + scroll.offset().x - px(TAB_GAP);
+                        let top = tab.top() - px(1.);
+                        let width = (tab.size.width + px(TAB_GAP)) * count.max(1.) + px(TAB_GAP);
+                        let accent = color.opacity(0.75 * count.clamp(0., 1.));
+                        window.paint_quad(fill(
+                            Bounds::new(point(start + edge, top), size(width - edge * 2., px(2.))),
+                            accent,
+                        ));
+                        for (left, data, name) in [
+                            (start, icons::GROUP_LEFT, "group-left"),
+                            (start + width - edge, icons::GROUP_RIGHT, "group-right"),
+                        ] {
+                            let _ = window.paint_svg(
+                                Bounds::new(point(left, top), size(edge, edge)),
+                                name.into(),
+                                Some(data),
+                                TransformationMatrix::unit(),
+                                accent,
+                                cx,
+                            );
+                        }
+                    },
+                )
+                .size_full(),
+            )
+        },
+    )
+}
+
 pub(super) fn render_tab_strip_and_spacer(
     app: &mut EddaApp,
     width: f32,
     t: Theme,
     cx: &mut Context<EddaApp>,
-) -> (Stateful<Div>, Stateful<Div>, Div) {
+) -> (Stateful<Div>, Stateful<Div>) {
     let tab_width = (width * 0.16).clamp(124., 164.);
     if !cx.has_active_drag() {
-        app.tab_drop_group = None;
+        app.tab_drop_hint = None;
     }
-    let drop_group = app.tab_drop_group;
+    let drop_group = app.tab_drop_hint.and_then(|(id, target)| {
+        let from = Tab::index_by_id(&app.tabs, id)?;
+        target.destination(&app.tabs, from)?.1
+    });
+    let preview = DropPreview::new(app);
+    let source = |slot| preview.map_or(slot, |p| p.source(slot));
+    let mut outlines = Vec::new();
     let mut tab_strip = div()
         .id("edda-tab-strip")
         .min_w_0()
@@ -125,7 +229,13 @@ pub(super) fn render_tab_strip_and_spacer(
         .gap(px(TAB_GAP))
         .overflow_x_scroll()
         .track_scroll(&app.tab_scroll)
-        .on_drop(cx.listener(drop_in_gap));
+        .on_drop(cx.listener(|app, drag: &TabDrag, window, cx| {
+            if let Some(from) = drag.index(app, cx)
+                && let Some(target) = strip_target(app, window.mouse_position().x)
+            {
+                app.drop_tab(from, target, cx);
+            }
+        }));
     let (phase, delay) = activity::sweep(app.sweep_start.elapsed());
     let mut animate = false;
     let mut child_index = 0;
@@ -227,13 +337,20 @@ pub(super) fn render_tab_strip_and_spacer(
                 }
             }
 
-            // A group includes its disclosure and all visible tabs. The slot's actual
-            // bounds account for horizontal scrolling and variable group names.
-            let members_width = if group.collapsed {
-                0.
-            } else {
-                count as f32 * (tab_width + TAB_GAP)
-            };
+            if !group.collapsed {
+                let mut members = count;
+                if let Some(p) = preview {
+                    members -= usize::from(app.tabs[p.from].group_id == Some(gid));
+                    members += usize::from(p.group == Some(gid));
+                }
+                outlines.push(group_outline(
+                    gid,
+                    child_index + 1,
+                    members,
+                    g_color,
+                    app.tab_scroll.clone(),
+                ));
+            }
             let slot = div()
                 .id(("edda-tab-group", gid))
                 .h_full()
@@ -241,20 +358,6 @@ pub(super) fn render_tab_strip_and_spacer(
                 .flex_shrink_0()
                 .flex()
                 .items_center()
-                .on_drag_move(cx.listener(
-                    move |this, event: &gpui::DragMoveEvent<TabDrag>, _, cx| {
-                        let mut region = event.bounds;
-                        region.size.width += px(members_width);
-                        let pos = &event.event.position;
-                        let inside = event.drag(cx).owner == cx.entity_id()
-                            && this.tab_scroll.bounds().contains(pos)
-                            && region.contains(pos);
-                        if inside != (this.tab_drop_group == Some(gid)) {
-                            this.tab_drop_group = inside.then_some(gid);
-                            cx.notify();
-                        }
-                    },
-                ))
                 .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
                     if let Some(source) = drag.index(this, cx) {
                         this.assign_tab_to_group(source, Some(gid), cx);
@@ -262,8 +365,10 @@ pub(super) fn render_tab_strip_and_spacer(
                 }))
                 .child(control.with_spring(
                     ("group-drop", gid),
-                    ds::controls::transition(drop_group == Some(gid)),
-                    move |control, level| control.bg(g_color.opacity(0.18 * level.clamp(0., 1.))),
+                    ds::controls::transition(
+                        drop_group == Some(gid) && (group.collapsed || preview.is_none()),
+                    ),
+                    move |control, level| control.bg(g_color.opacity(0.10 * level.clamp(0., 1.))),
                 ));
 
             tab_strip = tab_strip.child(slot);
@@ -275,12 +380,15 @@ pub(super) fn render_tab_strip_and_spacer(
             continue;
         }
 
-        let id = tab.id;
-        let active = idx == app.active_tab;
-        if active {
+        let original_id = tab.id;
+        if idx == app.active_tab {
             active_item = Some((tab.id, child_index, width.to_bits()));
         }
         child_index += 1;
+        let tab = &app.tabs[source(idx)];
+        let id = tab.id;
+        let active = source(idx) == app.active_tab;
+        let ghost = app.tab_drop_hint.is_some_and(|(dragged, _)| dragged == id);
         let pane_count = tab.root.leaf_count();
         let renaming_tab_input = app
             .renaming
@@ -303,7 +411,7 @@ pub(super) fn render_tab_strip_and_spacer(
         let drag_title = title.clone();
         let drag = TabDrag {
             owner: cx.entity_id(),
-            id,
+            id: original_id,
         };
 
         let mut tab_el = div()
@@ -385,18 +493,21 @@ pub(super) fn render_tab_strip_and_spacer(
         };
         tab_el = tab_el.font_weight(FontWeight::MEDIUM);
 
-        let group_color = group_info.map(|g| tab_group_color(g.color_idx, t));
-        if let (Some(group), Some(color)) = (group_info, group_color) {
+        // A collapsed group has no visible members to expand into.
+        if preview.is_none()
+            && let Some(group) = group_info
+        {
+            let color = tab_group_color(group.color_idx, t);
             let targeted = drop_group == Some(group.id);
             tab_el = tab_el.child(
                 div()
                     .absolute()
                     .inset_0()
-                    .rounded_t(px(TAB_RADIUS))
+                    .rounded(px(TAB_RADIUS))
                     .with_spring(
                         ("tab-group-drop", id),
                         ds::controls::transition(targeted),
-                        move |surface, level| surface.bg(color.opacity(0.18 * level.clamp(0., 1.))),
+                        move |surface, level| surface.bg(color.opacity(0.10 * level.clamp(0., 1.))),
                     ),
             );
         }
@@ -461,53 +572,17 @@ pub(super) fn render_tab_strip_and_spacer(
         let marked = tab.keep_alive
             && app.config.window.persist_sessions == crate::config::SessionPersistence::Selected;
         if marked {
-            leading_indicator = leading_indicator.child(icon(
-                icons::KEEP_ALIVE,
-                15.,
-                group_color.unwrap_or_else(|| t.accent_hsla()),
-            ));
-        } else if let Some(color) = group_color {
-            leading_indicator = leading_indicator.child(ds::status_dot(color.opacity(0.82), 5.));
+            leading_indicator =
+                leading_indicator.child(icon(icons::KEEP_ALIVE, 15., t.accent_hsla()));
         }
 
-        let drop_color = group_color.unwrap_or_else(|| t.accent_hsla());
-        let left_drop = div()
-            .id(("edda-tab-drop-l", tab.id))
-            .absolute()
-            .top(px(-TAB_TOP))
-            .bottom_0()
-            .left_0()
-            .w(relative(0.5))
-            .drag_over::<TabDrag>(move |style, _, _, _| {
-                style.border_l_2().border_color(drop_color.opacity(0.65))
-            })
-            .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
-                if let Some(source) = drag.index(this, cx) {
-                    this.drop_tab(source, TabDrop::Before(idx), cx);
-                }
-            }));
-
-        let right_drop = div()
-            .id(("edda-tab-drop-r", tab.id))
-            .absolute()
-            .top(px(-TAB_TOP))
-            .bottom_0()
-            .right_0()
-            .w(relative(0.5))
-            .drag_over::<TabDrag>(move |style, _, _, _| {
-                style.border_r_2().border_color(drop_color.opacity(0.65))
-            })
-            .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
-                if let Some(source) = drag.index(this, cx) {
-                    this.drop_tab(source, TabDrop::After(idx), cx);
-                }
-            }));
-
         let mut tab_el = tab_el
-            .child(left_drop)
-            .child(right_drop)
             .child(leading_indicator)
-            .child(label_el)
+            .child(label_el.with_spring(
+                ("tab-preview", id),
+                ds::controls::transition(ghost),
+                |label, level| label.opacity(1. - 0.62 * level.clamp(0., 1.)),
+            ))
             .child(
                 div()
                     .id(("edda-tab-close", tab.id))
@@ -543,6 +618,7 @@ pub(super) fn render_tab_strip_and_spacer(
         );
     }
 
+    tab_strip = tab_strip.children(outlines);
     if animate {
         app.schedule_tab_sweep(delay, cx);
     }
@@ -560,10 +636,7 @@ pub(super) fn render_tab_strip_and_spacer(
         .px(ds::space::sm())
         .flex()
         .items_center()
-        .drag_over::<TabDrag>(move |style, _, _, _| {
-            style.border_l_2().border_color(t.accent_hsla())
-        })
-        .on_drop(cx.listener(drop_at_end))
+        .flex_shrink_0()
         .child(
             div()
                 .id("edda-new-tab")
@@ -590,25 +663,64 @@ pub(super) fn render_tab_strip_and_spacer(
                 .child(icon(icons::ADD, 17., t.fg_hsla().opacity(0.86))),
         );
 
-    let spacer = drag_space(cx)
-        .drag_over::<TabDrag>(move |style, _, _, _| style.bg(t.accent_hsla().opacity(0.12)))
-        .on_drop(cx.listener(drop_at_end));
-    (tab_strip, new_tab_btn, spacer)
+    // The plus and empty titlebar share one destination, just after the last tab.
+    let end = div()
+        .id("edda-tab-end")
+        .relative()
+        .flex()
+        .flex_1()
+        .min_w(px(30.) + ds::space::sm() * 2. + px(16.))
+        .h_full()
+        .child(new_tab_btn)
+        .child(drag_space(cx))
+        // GPUI delivers drag moves during capture, including over sibling tabs.
+        // Resolve both zones here so there is only one preview update per move.
+        .on_drag_move(
+            cx.listener(|app, event: &gpui::DragMoveEvent<TabDrag>, _, cx| {
+                let pos = event.event.position;
+                let drag = event.drag(cx);
+                let target = if drag.owner != cx.entity_id() {
+                    None
+                } else if event.bounds.contains(&pos) {
+                    Some(TabDrop::End)
+                } else if app.tab_scroll.bounds().contains(&pos) {
+                    strip_target(app, pos.x)
+                } else {
+                    None
+                };
+                let hint = target.map(|target| (drag.id, target));
+                if hint != app.tab_drop_hint {
+                    app.tab_drop_hint = hint;
+                    cx.notify();
+                }
+            }),
+        )
+        .on_drop(cx.listener(|app, drag: &TabDrag, _, cx| {
+            if let Some(source) = drag.index(app, cx) {
+                app.drop_tab(source, TabDrop::End, cx);
+            }
+        }));
+    (tab_strip, end)
 }
 
-// Child handlers consume drops on tabs and disclosures. Resolve the remaining
-// gutters against the actual scrolled layout, including collapsed groups.
-fn drop_in_gap(app: &mut EddaApp, drag: &TabDrag, window: &mut Window, cx: &mut Context<EddaApp>) {
-    let Some(source) = drag.index(app, cx) else { return };
-    let x = window.mouse_position().x - app.tab_scroll.offset().x;
+// Preview and release use the same fixed hit areas, even while labels move.
+fn strip_target(app: &EddaApp, x: gpui::Pixels) -> Option<TabDrop> {
+    let x = x - app.tab_scroll.offset().x;
     let mut child = 0;
     let mut previous = None;
     for (index, tab) in app.tabs.iter().enumerate() {
         let group = tab.group_id.and_then(|id| app.tab_group(id));
         if group.is_some() && tab.group_id != previous {
-            let Some(slot) = app.tab_scroll.bounds_for_item(child) else { return };
+            let slot = app.tab_scroll.bounds_for_item(child)?;
             if x < slot.left() {
-                return app.drop_tab(source, TabDrop::Gap(index), cx);
+                return Some(TabDrop::Gap(index));
+            }
+            if x < slot.right() {
+                let count = app.tabs[index..]
+                    .iter()
+                    .take_while(|t| t.group_id == tab.group_id)
+                    .count();
+                return Some(TabDrop::After(index + count - 1));
             }
             child += 1;
         }
@@ -616,21 +728,19 @@ fn drop_in_gap(app: &mut EddaApp, drag: &TabDrag, window: &mut Window, cx: &mut 
         if group.is_some_and(|g| g.collapsed) {
             continue;
         }
-        let Some(bounds) = app.tab_scroll.bounds_for_item(child) else { return };
-        if x < bounds.left() {
-            // The first gutter after a disclosure is inside its group.
-            let target = if group.is_some() { TabDrop::Before(index) } else { TabDrop::Gap(index) };
-            return app.drop_tab(source, target, cx);
+        let bounds = app.tab_scroll.bounds_for_item(child)?;
+        if x < bounds.left() && group.is_none() {
+            return Some(TabDrop::Gap(index));
+        }
+        if x < bounds.center().x {
+            return Some(TabDrop::Before(index));
+        }
+        if x < bounds.right() {
+            return Some(TabDrop::After(index));
         }
         child += 1;
     }
-    app.drop_tab(source, TabDrop::End, cx);
-}
-
-fn drop_at_end(app: &mut EddaApp, drag: &TabDrag, _: &mut Window, cx: &mut Context<EddaApp>) {
-    if let Some(source) = drag.index(app, cx) {
-        app.drop_tab(source, TabDrop::End, cx);
-    }
+    Some(TabDrop::Gap(app.tabs.len()))
 }
 
 pub(crate) fn drag_space(cx: &mut Context<EddaApp>) -> Div {
@@ -664,6 +774,44 @@ pub(crate) fn drag_space(cx: &mut Context<EddaApp>) -> Div {
 mod tests {
     use super::{TAB_EPSILON, TAB_SPRING};
     use gpui::SpringState;
+
+    #[test]
+    fn preview_slots_match_the_order_after_release() {
+        for from in 0..5 {
+            for to in 0..5 {
+                let preview = super::DropPreview {
+                    from,
+                    to,
+                    group: None,
+                };
+                let mut expected = vec![0, 1, 2, 3, 4];
+                let moved = expected.remove(from);
+                expected.insert(to, moved);
+                assert_eq!(
+                    (0..5).map(|i| preview.source(i)).collect::<Vec<_>>(),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn outline_reverses_mid_drag_without_overshooting() {
+        for fps in [60, 120, 144] {
+            let mut state = SpringState {
+                position: 1.,
+                velocity: 0.,
+            };
+            for (target, ms) in [(2., 80), (1., 350)] {
+                for _ in 0..(fps * ms / 1000) {
+                    state = super::GROUP_SPRING.step(state, target, 1. / fps as f32);
+                    assert!((1.0..=2.0).contains(&state.position));
+                }
+                assert!(state.position > 1. && state.position < 2.);
+            }
+            assert!(state.position - 1. < 0.001);
+        }
+    }
 
     #[test]
     fn tab_transition_settles_without_overshoot() {

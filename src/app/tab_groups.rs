@@ -10,6 +10,7 @@ use crate::ui::text_input::TextInput;
 
 use super::{EddaApp, PendingClose, RenameTarget, Tab, TabGroup, TabGroupId, TmuxGatewayState, TmuxPendingCmd};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TabDrop {
     Before(usize),
     After(usize),
@@ -347,6 +348,30 @@ impl EddaApp {
 
 }
 
+impl TabDrop {
+    /// Resolve both the preview and the final move against the original tab order.
+    pub(crate) fn destination(self, tabs: &[Tab], from: usize) -> Option<(usize, Option<TabGroupId>)> {
+        tabs.get(from)?;
+        let (gap, group) = match self {
+            TabDrop::Before(index) | TabDrop::After(index) => {
+                let tab = tabs.get(index)?;
+                (index + usize::from(matches!(self, TabDrop::After(_))), tab.group_id)
+            }
+            // The space between two members is part of their group. At a
+            // boundary the same gesture moves the tab outside both groups.
+            TabDrop::Gap(index) if index <= tabs.len() => {
+                let left = index.checked_sub(1).and_then(|i| tabs[i].group_id);
+                let right = tabs.get(index).and_then(|tab| tab.group_id);
+                (index, left.filter(|_| left == right))
+            }
+            TabDrop::Gap(_) => return None,
+            TabDrop::End => (tabs.len(), None),
+        };
+        let to = gap - usize::from(from < gap);
+        Some((to, group))
+    }
+}
+
 /// A tab owns both halves of its drop area, even at a group boundary.
 /// Dropping in the trailing space places the tab outside all groups.
 pub(super) fn reposition_tab(
@@ -358,22 +383,7 @@ pub(super) fn reposition_tab(
     if from >= tabs.len() || *active >= tabs.len() {
         return false;
     }
-    let (gap, group) = match target {
-        TabDrop::Before(index) | TabDrop::After(index) => {
-            let Some(tab) = tabs.get(index) else { return false };
-            (index + usize::from(matches!(target, TabDrop::After(_))), tab.group_id)
-        }
-        // The space between two members is part of their group. At a
-        // boundary the same gesture moves the tab outside both groups.
-        TabDrop::Gap(index) if index <= tabs.len() => {
-            let left = index.checked_sub(1).and_then(|i| tabs[i].group_id);
-            let right = tabs.get(index).and_then(|tab| tab.group_id);
-            (index, left.filter(|_| left == right))
-        }
-        TabDrop::Gap(_) => return false,
-        TabDrop::End => (tabs.len(), None),
-    };
-    let to = gap - usize::from(from < gap);
+    let Some((to, group)) = target.destination(tabs, from) else { return false };
     if from == to && tabs[from].group_id == group {
         return false;
     }
