@@ -476,6 +476,22 @@ impl PtySession {
             }
         }
 
+        let snap = self.snapshot_locked(&guard);
+        // An erase can precede the replacement by more than the normal quiet
+        // window. Keep the last frame, but bound the delay for a real clear.
+        if !exited
+            && t.redraw_pending
+            && t.last_publish_at.is_some()
+            && t.first_dirty_at.is_some_and(|first| {
+                now.saturating_duration_since(first) < Duration::from_millis(REDRAW_GRACE_MS)
+            })
+            && snap.display_offset == 0
+            && snap.images.is_empty()
+            && snap.lines.iter().all(|line| line.spans.is_empty())
+        {
+            return None;
+        }
+
         t.hold_until = None;
         t.first_dirty_at = None;
         t.last_write_at = None;
@@ -484,7 +500,6 @@ impl PtySession {
         t.last_publish_at = Some(now);
         drop(t);
         self.dirty.store(false, Ordering::Release);
-        let snap = self.snapshot_locked(&guard);
         drop(guard);
         Some(self.finish_snapshot(snap))
     }

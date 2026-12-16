@@ -10,6 +10,12 @@ use crate::ui::text_input::TextInput;
 
 use super::{EddaApp, PendingClose, RenameTarget, Tab, TabGroup, TabGroupId, TmuxGatewayState, TmuxPendingCmd};
 
+pub(crate) enum TabDrop {
+    Before(usize),
+    After(usize),
+    End,
+}
+
 impl EddaApp {
     pub fn move_active_tab(&mut self, delta: isize, cx: &mut Context<Self>) {
         if move_tab_with_groups(&mut self.tabs, &mut self.active_tab, delta) {
@@ -18,42 +24,12 @@ impl EddaApp {
         }
     }
 
-    /// Inserts tab `from` at gap index `insert_before` (`0..=tabs.len()`), Zed/VS Code style.
-    /// Automatically adopts or leaves a Chrome-style tab group based on the drop target.
-    pub fn insert_tab_at(&mut self, from: usize, insert_before: usize, cx: &mut Context<Self>) {
-        let len = self.tabs.len();
-        if from >= len || insert_before > len || from == insert_before || from + 1 == insert_before {
-            return;
+    pub fn drop_tab(&mut self, from: usize, target: TabDrop, cx: &mut Context<Self>) {
+        if reposition_tab(&mut self.tabs, &mut self.active_tab, from, target) {
+            self.renaming = None;
+            self.prune_empty_tab_groups();
+            cx.notify();
         }
-        let active_id = self.tabs.get(self.active_tab).map(|t| t.id);
-        let mut tab = self.tabs.remove(from);
-        let target = if from < insert_before {
-            insert_before - 1
-        } else {
-            insert_before
-        };
-
-        // Determine target group from neighboring tabs at the insertion point:
-        // dropping strictly inside a group adopts it; dropping at a boundary between ungrouped tabs leaves it.
-        let prev_group = target.checked_sub(1).and_then(|i| self.tabs.get(i)?.group_id);
-        let next_group = self.tabs.get(target).and_then(|t| t.group_id);
-        tab.group_id = match (prev_group, next_group) {
-            (Some(a), Some(b)) if a == b => Some(a),
-            (Some(a), _) if tab.group_id == Some(a) => Some(a),
-            (_, Some(b)) if tab.group_id == Some(b) => Some(b),
-            _ => None,
-        };
-
-        self.tabs.insert(target, tab);
-        if let Some(aid) = active_id
-            && let Some(pos) = self.tabs.iter().position(|t| t.id == aid)
-        {
-            self.active_tab = pos;
-        }
-        self.renaming = None;
-        self.prune_empty_tab_groups();
-        self.normalize_tab_group_contiguity();
-        cx.notify();
     }
 
     pub fn tab_group(&self, id: TabGroupId) -> Option<&TabGroup> {
@@ -333,35 +309,6 @@ impl EddaApp {
         }
     }
 
-    /// Ensures every group's tabs remain contiguous after keyboard tab swaps.
-    pub(super) fn normalize_tab_group_contiguity(&mut self) {
-        let active_id = self.tabs.get(self.active_tab).map(|t| t.id);
-        let group_ids: Vec<TabGroupId> = self.tab_groups.iter().map(|g| g.id).collect();
-        for gid in group_ids {
-            let first = self.tabs.iter().position(|t| t.group_id == Some(gid));
-            let Some(first) = first else {
-                continue;
-            };
-            let mut insert_at = first + 1;
-            let mut i = first + 1;
-            while i < self.tabs.len() {
-                if self.tabs[i].group_id == Some(gid) {
-                    if i != insert_at {
-                        let tab = self.tabs.remove(i);
-                        self.tabs.insert(insert_at, tab);
-                    }
-                    insert_at += 1;
-                }
-                i += 1;
-            }
-        }
-        if let Some(aid) = active_id
-            && let Some(pos) = self.tabs.iter().position(|t| t.id == aid)
-        {
-            self.active_tab = pos;
-        }
-    }
-
     pub fn start_tab_rename(&mut self, idx: usize, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(idx) else {
             return;
@@ -397,6 +344,39 @@ impl EddaApp {
         cx.notify();
     }
 
+}
+
+/// A tab owns both halves of its drop area, even at a group boundary.
+/// Dropping in the trailing space places the tab outside all groups.
+pub(super) fn reposition_tab(
+    tabs: &mut [Tab],
+    active: &mut usize,
+    from: usize,
+    target: TabDrop,
+) -> bool {
+    if from >= tabs.len() || *active >= tabs.len() {
+        return false;
+    }
+    let (gap, group) = match target {
+        TabDrop::Before(index) | TabDrop::After(index) => {
+            let Some(tab) = tabs.get(index) else { return false };
+            (index + usize::from(matches!(target, TabDrop::After(_))), tab.group_id)
+        }
+        TabDrop::End => (tabs.len(), None),
+    };
+    let to = gap - usize::from(from < gap);
+    if from == to && tabs[from].group_id == group {
+        return false;
+    }
+    let active_id = tabs[*active].id;
+    tabs[from].group_id = group;
+    if from < to {
+        tabs[from..=to].rotate_left(1);
+    } else {
+        tabs[to..=from].rotate_right(1);
+    }
+    *active = Tab::index_by_id(tabs, active_id).unwrap();
+    true
 }
 
 pub(super) fn move_tab_with_groups(tabs: &mut Vec<Tab>, active_tab: &mut usize, delta: isize) -> bool {

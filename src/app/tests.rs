@@ -12,7 +12,7 @@ use super::layout::merge_progress;
 use super::panes::{can_detach_pane_to_tab, reconcile_active_tab_after_close, remove_tab_for_close};
 use super::render::{shell_escape_path, should_sync_cursor_blink_task, tui_drag_button, tui_drag_dedup, tui_drag_mod_bits};
 use super::settings::clamp_window_opacity;
-use super::tab_groups::{close_tab_group_state, move_tab_with_groups, next_tab_index};
+use super::tab_groups::{close_tab_group_state, move_tab_with_groups, next_tab_index, reposition_tab};
 use super::tmux_gateway::teardown_tmux_gateway_state;
 use crate::config::{CursorBlinkConfig, EddaConfig};
 use crate::pane::PaneNode;
@@ -67,6 +67,30 @@ use crate::pty::{ProgressStatus, TermCursorShape, TermSnapshot};
                 DiffRow::Added("Extra:  1".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn dropping_on_either_side_of_a_gap_changes_membership_without_moving() {
+        let mut tabs = vec![dummy_tab(1, Some(10)), dummy_tab(2, None), dummy_tab(3, None)];
+        let mut active = 1;
+        assert!(reposition_tab(&mut tabs, &mut active, 1, TabDrop::After(0)));
+        assert_eq!(tabs[1].group_id, Some(10));
+        assert!(reposition_tab(&mut tabs, &mut active, 1, TabDrop::Before(2)));
+        assert_eq!(tabs[1].group_id, None);
+        assert_eq!(tabs[active].id, 2);
+    }
+
+    #[test]
+    fn dropping_at_end_leaves_the_group_even_for_the_last_tab() {
+        let mut tabs = vec![dummy_tab(1, None), dummy_tab(2, Some(10)), dummy_tab(3, Some(10))];
+        let mut active = 1;
+        assert!(reposition_tab(&mut tabs, &mut active, 0, TabDrop::After(2)));
+        assert_eq!(tabs[active].id, 2);
+        assert_eq!(tabs[2].id, 1);
+        assert_eq!(tabs[2].group_id, Some(10));
+        assert!(reposition_tab(&mut tabs, &mut active, 2, TabDrop::End));
+        assert_eq!(tabs[2].group_id, None);
+        assert!(!reposition_tab(&mut tabs, &mut active, 2, TabDrop::End));
     }
 
     #[test]

@@ -31,6 +31,21 @@ pub fn key_event_to_bytes(event: &KeyDownEvent) -> Option<Vec<u8>> {
     key_event_to_bytes_with_kitty(event, KittyKeyboardFlags::NONE)
 }
 
+// GPUI resolves macOS dead keys using a synthetic Space. Some layouts
+// include that space (or Option+Space) in the same event as the tilde.
+fn printable_text(event: &KeyDownEvent) -> Option<&str> {
+    match event.keystroke.key_char.as_deref() {
+        Some("~ " | "~\u{a0}") => Some("~"),
+        text => text,
+    }
+}
+
+// Command suppresses key_char in GPUI on macOS.
+fn command_tilde(ks: &gpui::Keystroke) -> bool {
+    let m = ks.modifiers;
+    m.platform && !m.control && !m.alt && !m.shift && !m.function && ks.key == "ñ"
+}
+
 /// Converts a GPUI [`KeyDownEvent`] into VT/ANSI or Kitty Keyboard Protocol (`CSI u`) bytes.
 #[allow(dead_code)]
 pub fn key_event_to_bytes_with_kitty(
@@ -47,6 +62,9 @@ pub fn key_event_to_bytes_for_mode(
     flags: KittyKeyboardFlags,
     app_cursor: bool,
 ) -> Option<Vec<u8>> {
+    if cfg!(target_os = "macos") && command_tilde(&event.keystroke) {
+        return Some(vec![b'~']);
+    }
     if !flags.is_empty()
         && let Some(seq) = encode_kitty_key(event, flags, app_cursor)
     {
@@ -58,7 +76,9 @@ pub fn key_event_to_bytes_for_mode(
 /// Converts a GPUI [`KeyUpEvent`] into a Kitty Keyboard Protocol release (`:3`) escape sequence
 /// when `REPORT_EVENT_TYPES` is active on the terminal.
 pub fn key_up_event_to_bytes(event: &KeyUpEvent, flags: KittyKeyboardFlags) -> Option<Vec<u8>> {
-    if !flags.contains(KittyKeyboardFlags::REPORT_EVENT_TYPES) {
+    if !flags.contains(KittyKeyboardFlags::REPORT_EVENT_TYPES)
+        || (cfg!(target_os = "macos") && command_tilde(&event.keystroke))
+    {
         return None;
     }
     let ks = &event.keystroke;
@@ -268,7 +288,7 @@ fn encode_kitty_key(
         let is_altgr_char = alt
             && !platform
             && !report_all
-            && ks.key_char.as_deref().is_some_and(|t| {
+            && printable_text(event).is_some_and(|t| {
                 !t.is_empty()
                     && t.chars().all(|c| !c.is_control())
                     && !t.eq_ignore_ascii_case(&ks.key)
@@ -276,8 +296,7 @@ fn encode_kitty_key(
 
         if !is_altgr_char && (report_all || (disambiguate && has_non_shift_mod)) {
             let assoc = if report_text {
-                ks.key_char
-                    .as_deref()
+                printable_text(event)
                     .filter(|t| !t.is_empty() && !t.chars().any(char::is_control))
             } else {
                 None
@@ -355,7 +374,7 @@ fn encode_legacy_key(event: &KeyDownEvent, app_cursor: bool) -> Option<Vec<u8>> 
         _ => {}
     }
 
-    if let Some(text) = &ks.key_char
+    if let Some(text) = printable_text(event)
         && !text.is_empty()
         && !text.chars().any(char::is_control)
         && !platform
@@ -425,6 +444,30 @@ mod tests {
             is_held: false,
             prefer_character_input: false,
         }
+    }
+
+    #[test]
+    fn composed_tilde_drops_only_the_synthetic_space() {
+        let alt = Modifiers { alt: true, ..Default::default() };
+        for text in ["~", "~ ", "~\u{a0}"] {
+            let event = mk("ñ", Some(text), alt);
+            assert_eq!(key_event_to_bytes(&event), Some(vec![b'~']));
+            let flags = KittyKeyboardFlags(KittyKeyboardFlags::DISAMBIGUATE_ESC_CODES);
+            assert_eq!(key_event_to_bytes_with_kitty(&event, flags), Some(vec![b'~']));
+        }
+        let plain = Modifiers::default();
+        assert_eq!(key_event_to_bytes(&mk("space", Some(" "), plain)), Some(vec![b' ']));
+        assert_eq!(key_event_to_bytes(&mk("ñ", Some("ñ"), plain)), Some("ñ".as_bytes().to_vec()));
+    }
+
+    #[test]
+    fn command_tilde_matches_only_the_unshifted_shortcut() {
+        let cmd = Modifiers { platform: true, ..Default::default() };
+        let event = mk("ñ", None, cmd);
+        assert!(command_tilde(&event.keystroke));
+        assert_eq!(key_event_to_bytes(&event), cfg!(target_os = "macos").then_some(vec![b'~']));
+        assert!(!command_tilde(&mk("ñ", None, Modifiers { shift: true, ..cmd }).keystroke));
+        assert!(!command_tilde(&mk("n", None, cmd).keystroke));
     }
 
     #[test]

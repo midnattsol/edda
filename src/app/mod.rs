@@ -53,6 +53,7 @@ use crate::ui::text_input::TextInput;
 pub use agent_tools::{AgentAuditEntry, SendTarget};
 pub(crate) use hover::is_primary_cmd_modifier;
 pub use crate::theme::{TAB_GROUP_COLOR_COUNT, group_color, tab_group_color};
+pub(crate) use tab_groups::TabDrop;
 pub use state::{
     BroadcastMode, ClosedTabRecord, DIFF_MODAL_VISIBLE_ROWS, DetachedSessionInfo, DiffModalState,
     DiffRow, HoveredLink, LaunchArgs, PanePaintedLayout, PaneProposal, PendingClose, RenameTarget,

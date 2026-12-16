@@ -10,7 +10,7 @@ use gpui::{
 use super::activity;
 use crate::pty::TitleActivity;
 use super::icons::{self, icon};
-use crate::app::{EddaApp, RenameTarget, TabGroupId, tab_group_color};
+use crate::app::{EddaApp, RenameTarget, TabDrop, TabGroupId, tab_group_color};
 use crate::theme::Theme;
 use crate::ui::context_menu::ContextMenuTarget;
 use crate::ui::ds;
@@ -423,7 +423,9 @@ pub(super) fn render_tab_strip_and_spacer(
                 leading_indicator.child(icon(icons::KEEP_ALIVE, 15., t.accent_hsla()));
         }
 
-        // Left & right half drop zones show a crisp Zed/VS Code insertion bar between tabs.
+        let drop_color = group_info
+            .map(|group| tab_group_color(group.color_idx, t))
+            .unwrap_or_else(|| t.accent_hsla());
         let left_drop = div()
             .id(("edda-tab-drop-l", tab.id))
             .absolute()
@@ -432,11 +434,11 @@ pub(super) fn render_tab_strip_and_spacer(
             .left_0()
             .w(relative(0.5))
             .drag_over::<TabDrag>(move |style, _, _, _| {
-                style.border_l_2().border_color(t.accent_hsla())
+                style.border_l_2().border_color(drop_color)
             })
             .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
                 if let Some(source) = drag.index(this, cx) {
-                    this.insert_tab_at(source, idx, cx);
+                    this.drop_tab(source, TabDrop::Before(idx), cx);
                 }
             }));
 
@@ -448,11 +450,11 @@ pub(super) fn render_tab_strip_and_spacer(
             .right_0()
             .w(relative(0.5))
             .drag_over::<TabDrag>(move |style, _, _, _| {
-                style.border_r_2().border_color(t.accent_hsla())
+                style.border_r_2().border_color(drop_color)
             })
             .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
                 if let Some(source) = drag.index(this, cx) {
-                    this.insert_tab_at(source, idx + 1, cx);
+                    this.drop_tab(source, TabDrop::After(idx), cx);
                 }
             }));
 
@@ -499,7 +501,6 @@ pub(super) fn render_tab_strip_and_spacer(
     if animate {
         app.schedule_tab_sweep(delay, cx);
     }
-    let tab_count = app.tabs.len();
     // Only follow a change of focus or geometry. Manual horizontal scrolling
     // must survive terminal output, hover changes and cursor blink frames.
     if active_item != app.last_visible_tab {
@@ -517,11 +518,7 @@ pub(super) fn render_tab_strip_and_spacer(
         .drag_over::<TabDrag>(move |style, _, _, _| {
             style.border_l_2().border_color(t.accent_hsla())
         })
-        .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
-            if let Some(source) = drag.index(this, cx) {
-                this.insert_tab_at(source, tab_count, cx);
-            }
-        }))
+        .on_drop(cx.listener(drop_at_end))
         .child(
             div()
                 .id("edda-new-tab")
@@ -548,7 +545,16 @@ pub(super) fn render_tab_strip_and_spacer(
                 .child(icon(icons::ADD, 17., t.fg_hsla().opacity(0.86))),
         );
 
-    (tab_strip, new_tab_btn, drag_space(cx))
+    let spacer = drag_space(cx)
+        .drag_over::<TabDrag>(move |style, _, _, _| style.bg(t.accent_hsla().opacity(0.12)))
+        .on_drop(cx.listener(drop_at_end));
+    (tab_strip, new_tab_btn, spacer)
+}
+
+fn drop_at_end(app: &mut EddaApp, drag: &TabDrag, _: &mut Window, cx: &mut Context<EddaApp>) {
+    if let Some(source) = drag.index(app, cx) {
+        app.drop_tab(source, TabDrop::End, cx);
+    }
 }
 
 pub(crate) fn drag_space(cx: &mut Context<EddaApp>) -> Div {

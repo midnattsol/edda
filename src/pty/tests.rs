@@ -435,6 +435,32 @@ fn redraw_after_idle_does_not_publish_a_standalone_clear() {
 }
 
 #[test]
+fn split_redraw_keeps_previous_frame_past_the_normal_quiet_window() {
+    let session = small_terminal();
+    session.feed_output(b"previous");
+    assert!(session.take_ready_snapshot().is_some());
+    session.feed_output(b"\x1b[H\x1b[J");
+    let clear_at = Instant::now() - Duration::from_millis(BURST_SETTLE_MS + 2);
+    {
+        let mut timing = session.timing.lock().unwrap();
+        timing.first_dirty_at = Some(clear_at);
+        timing.last_write_at = Some(clear_at);
+    }
+    assert!(session.take_ready_snapshot().is_none(), "blank frame between writes");
+    assert!(session.is_dirty());
+    session.feed_output(b"replacement");
+    session.timing.lock().unwrap().last_write_at = Some(clear_at);
+    assert_eq!(session.take_ready_snapshot().unwrap().lines[0].plain_text(), "replacement");
+
+    // A real clear must eventually appear even without another write.
+    session.feed_output(b"\x1b[2J");
+    session.timing.lock().unwrap().first_dirty_at =
+        Some(Instant::now() - Duration::from_millis(REDRAW_GRACE_MS));
+    let blank = session.take_ready_snapshot().unwrap();
+    assert!(blank.lines.iter().all(|line| line.spans.is_empty()));
+}
+
+#[test]
 fn scrolling_does_not_publish_partial_synchronized_output() {
     let session = small_terminal();
     session.feed_output(b"\x1b[?2026h\x1b[2J");
