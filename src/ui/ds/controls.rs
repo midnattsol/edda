@@ -10,7 +10,7 @@ const CONTROL_SPRING: SpringConfig = SpringConfig::new(2304., 96., 1.);
 const CHECK: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3.3 8.3l3.1 3.1 6.3-7"/></svg>"#;
 const CHEVRON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6l4 4 4-4"/></svg>"#;
 
-fn transition(on: bool) -> SpringAnimation<f32> {
+pub(crate) fn transition(on: bool) -> SpringAnimation<f32> {
     SpringAnimation::new(CONTROL_SPRING)
         .to(if on { 1.0 } else { 0.0 })
         .with_epsilon(0.005)
@@ -54,7 +54,7 @@ pub(crate) fn seg_btn(
         .px(space::md())
         .rounded(radius::sm())
         .bg(if active {
-            t.tab_active_hsla()
+            t.panel_hsla()
         } else {
             backdrop::transparent()
         })
@@ -116,7 +116,7 @@ pub(crate) fn checkbox(
         .items_center()
         .justify_center()
         .tab_index(row)
-        .hover(move |s| s.bg(t.fg_hsla().opacity(0.055)))
+        .hover(move |s| s.bg(t.row_hover_hsla()))
         .focus(move |s| s.border_color(t.accent_hsla()))
         .on_click(on_click)
         .child(
@@ -173,31 +173,77 @@ pub fn dropdown(
                 .flex()
                 .child(content),
         )
-        .child(
-            chevron()
-                .text_color(t.muted_hsla())
-                .with_spring("chevron", transition(is_open), move |icon, level| {
-                    icon.with_transformation(Transformation::rotate(radians(
-                        level * std::f32::consts::PI,
-                    )))
-                }),
-        )
+        .child(chevron().text_color(t.muted_hsla()).with_spring(
+            "chevron",
+            transition(is_open),
+            move |icon, level| {
+                icon.with_transformation(Transformation::rotate(radians(
+                    level * std::f32::consts::PI,
+                )))
+            },
+        ))
 }
 
-/// Common focused input surface for command, history and SSH dialogs.
-pub fn text_field(t: Theme) -> Div {
-    div()
-        .h(px(36.))
+pub(crate) fn row_shell(
+    label: &'static str,
+    hint: Option<&'static str>,
+    control: AnyElement,
+    is_last: bool,
+    t: Theme,
+) -> Div {
+    let mut left = div().min_w_0().flex().flex_col().gap(space::xxs()).child(
+        div()
+            .text_size(text::lg())
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(t.fg_hsla())
+            .child(label),
+    );
+    if let Some(sub) = hint {
+        left = left.child(
+            div()
+                .text_size(text::xs())
+                .text_color(t.fg_hsla().opacity(0.65))
+                .child(sub),
+        );
+    }
+    let mut row = div()
         .flex_shrink_0()
-        .px(space::md())
-        .rounded(radius::md())
-        .bg(t.bar_hsla())
-        .border_1()
-        .border_color(t.accent_hsla().opacity(0.75))
+        .min_h(px(52.0))
+        .py(space::md())
         .flex()
         .items_center()
-        .gap(space::md())
-        .overflow_hidden()
-        .text_size(text::lg())
-        .text_color(t.fg_hsla())
+        .justify_between()
+        .flex_wrap()
+        .gap_x(space::md())
+        .gap_y(space::xs())
+        .child(left)
+        .child(control);
+    if !is_last {
+        row = row.border_b_1().border_color(t.border_hsla().opacity(0.45));
+    }
+    row
+}
+
+pub(crate) fn dropdown_option(active: bool, content: AnyElement, t: Theme) -> AnyElement {
+    div()
+        .flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .child(div().min_w_0().overflow_hidden().child(content))
+        .child(check_mark(t.accent_hsla()).opacity(if active { 1. } else { 0. }))
+        .into_any_element()
+}
+
+pub(crate) fn plain_label(
+    label: impl Into<SharedString>,
+    weight: FontWeight,
+    fg: gpui::Hsla,
+) -> AnyElement {
+    div()
+        .text_size(text::base())
+        .font_weight(weight)
+        .text_color(fg)
+        .child(label.into())
+        .into_any_element()
 }

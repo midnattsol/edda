@@ -13,7 +13,7 @@ use crate::ui::ds;
 use crate::ui::ds::{backdrop, tooltip};
 
 use super::state::{MissionCard, next_grant_scope};
-use super::widgets::status_badge;
+use crate::ui::ds::toolbar::status_badge;
 
 pub(super) fn progress_badge_label(progress: ProgressStatus) -> String {
     match progress {
@@ -369,7 +369,7 @@ pub(super) fn render_card_header(
                 .text_size(ds::text::xxs())
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(t.fg_hsla().opacity(0.82))
-                .child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(green))
+                .child(ds::status_dot(green, 5.))
                 .child(s.mc_card_current),
         );
     }
@@ -382,69 +382,37 @@ pub(super) fn render_card_header(
             ProgressStatus::Pause(_) => t.warning_hsla(),
             ProgressStatus::Set(_) | ProgressStatus::Indeterminate => t.accent_hsla(),
         };
-        right_header = right_header.child(
-            div()
-                .px(ds::space::sm())
-                .py(ds::space::xxs())
-                .rounded(ds::radius::md())
-                .bg(pcol.opacity(0.16))
-                .border_1()
-                .border_color(pcol.opacity(0.45))
-                .text_size(ds::text::xxs())
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(pcol)
-                .child(SharedString::from(progress_badge_label(prog))),
-        );
+        right_header = right_header.child(ds::tinted_badge(progress_badge_label(prog), pcol));
     }
     if let Some((grant_label, grant_color)) = active_grant {
         right_header = right_header.child(
-            div()
+            ds::tinted_badge(grant_label, grant_color)
                 .id(("mc-grant", pane_id.0))
                 .tooltip(tooltip(grant_tip, t))
-                .px(ds::space::sm())
-                .py(ds::space::xxs())
-                .rounded(ds::radius::md())
-                .bg(grant_color.opacity(0.18))
-                .border_1()
-                .border_color(grant_color.opacity(0.50))
                 .hover(move |s| s.bg(grant_color.opacity(0.28)))
                 .cursor_pointer()
-                .text_size(ds::text::xxs())
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(grant_color)
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.set_pane_grant(pane_id, next_grant_scope(current_scope), None, cx);
                     }),
-                )
-                .child(SharedString::from(grant_label)),
+                ),
         );
     }
     if card.has_diff_baseline {
         right_header = right_header.child(
-            div()
+            ds::tinted_badge("± Diff", amber)
                 .id(("mc-diff-badge", pane_id.0))
-                .px(ds::space::sm())
-                .py(ds::space::xxs())
-                .rounded(ds::radius::md())
-                .bg(amber.opacity(0.16))
-                .border_1()
-                .border_color(amber.opacity(0.45))
-                .hover(move |s| s.bg(amber.opacity(0.26)))
+                .hover(move |s| s.bg(amber.opacity(0.28)))
                 .cursor_pointer()
-                .text_size(ds::text::xxs())
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(amber)
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.toggle_pane_diff_baseline(pane_id, cx);
                     }),
-                )
-                .child("± Diff"),
+                ),
         );
     }
     right_header = right_header.child(pin_btn).child(expand_btn);

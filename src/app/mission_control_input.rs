@@ -24,6 +24,19 @@ impl EddaApp {
         }
 
         let key = event.keystroke.key.as_str();
+        if let Some(mc) = &mut self.mission_control
+            && std::mem::take(&mut mc.show_shortcuts)
+        {
+            // A key dismissing help must never leak into a live terminal.
+            let live = mc.interactive_pane.is_some();
+            cx.notify();
+            if live
+                || matches!(key, "escape" | "?")
+                || event.keystroke.key_char.as_deref() == Some("?")
+            {
+                return true;
+            }
+        }
         if key == "escape"
             && let Some(mc) = &mut self.mission_control
             && std::mem::take(&mut mc.more_open)
@@ -41,7 +54,6 @@ impl EddaApp {
                     && !mc.filter_focused
                     && !mc.broadcast_mode
                     && mc.replying_pane.is_none()
-                    && !mc.show_shortcuts
             })
             .and_then(|mc| mc.interactive_pane)
             .filter(|pid| self.panes.contains_key(pid));
@@ -89,10 +101,10 @@ impl EddaApp {
                     }
                     self.close_pane(pane_id, window, cx);
                 } else if let Some(session) = self.panes.get(&pane_id)
-                    && self.terminal_keys.press(
-                        key,
-                        event.is_held,
+                    && self.terminal_keys.press_event(
+                        event,
                         (pane_id, super::BroadcastMode::Off, true),
+                        &bytes,
                     )
                 {
                     if let Some(mc) = self.mission_control.as_mut() {

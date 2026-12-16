@@ -1,7 +1,7 @@
 //! Individual terminal pane viewport, prepaint HiDPI metrics, badges, and mouse forwarding.
 
 use gpui::{
-    AnyElement, Context, CursorStyle, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    AnyElement, Context, CursorStyle, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement, ScrollDelta, ScrollEvent, SharedString, Styled,
     StyledImage, div, img, px,
 };
@@ -12,6 +12,7 @@ use crate::pane::PaneId;
 use crate::pty::SearchMatch;
 use crate::selection::{TextSelection, word_bounds_at};
 use crate::theme::Theme;
+use crate::ui::ds;
 use crate::ui::context_menu::ContextMenuTarget;
 
 use super::canvas::{render_live_filter_canvas, render_terminal_canvas};
@@ -398,11 +399,11 @@ pub(super) fn render_terminal_pane(
                 .right(px(12.0))
                 .px(px(10.0))
                 .py(px(4.0))
-                .rounded(px(6.0))
-                .bg(t.tab_active_hsla())
+                .rounded(ds::radius::md())
+                .bg(t.panel_hsla())
                 .border_1()
                 .border_color(if is_ssh { t.accent_hsla() } else { t.danger_hsla() })
-                .text_size(px(11.0))
+                .text_size(ds::text::xs())
                 .text_color(if is_ssh { t.accent_hsla() } else { t.danger_hsla() })
                 .child(label);
             if is_ssh {
@@ -467,26 +468,16 @@ pub(super) fn render_terminal_pane(
         if has_diff_baseline {
             let diff_color = t.success_hsla();
             badges = badges.child(
-                div()
+                ds::tinted_badge(s.pane_diff_ready, diff_color)
                     .id(("pane-diff-badge", pane_id.0))
-                    .px(px(6.0))
-                    .py(px(1.0))
-                    .rounded(px(4.0))
-                    .bg(diff_color.opacity(0.20))
-                    .border_1()
-                    .border_color(diff_color.opacity(0.75))
                     .cursor_pointer()
-                    .text_size(px(10.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(diff_color)
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.clear_pane_diff_baseline(pane_id, cx);
                         }),
-                    )
-                    .child(s.pane_diff_ready),
+                    ),
             );
         }
         if is_shared {
@@ -494,35 +485,16 @@ pub(super) fn render_terminal_pane(
                 tieline::CapabilityScope::ReadOnly => ("AI RO", t.info_hsla()),
                 _ => ("AI RW", t.accent_hsla()),
             };
-            badges = badges.child(
-                div()
-                    .px(px(6.0))
-                    .py(px(1.0))
-                    .rounded(px(4.0))
-                    .bg(ai_color.opacity(0.20))
-                    .border_1()
-                    .border_color(ai_color.opacity(0.75))
-                    .text_size(px(10.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(ai_color)
-                    .child(ai_label),
-            );
+            badges = badges.child(ds::tinted_badge(ai_label, ai_color));
         }
         if let Some(group) = pane_group {
             let g_color = group_color(group, t);
-            badges = badges.child(
-                div()
-                    .px(px(6.0))
-                    .py(px(1.0))
-                    .rounded(px(4.0))
-                    .bg(g_color.opacity(if is_broadcast_target { 0.28 } else { 0.14 }))
-                    .border_1()
-                    .border_color(g_color.opacity(if is_broadcast_target { 1.0 } else { 0.55 }))
-                    .text_size(px(10.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(g_color)
-                    .child(SharedString::from(format!("G{group}"))),
-            );
+            let badge = ds::tinted_badge(format!("G{group}"), g_color);
+            badges = badges.child(if is_broadcast_target {
+                badge.bg(g_color.opacity(0.28)).border_color(g_color)
+            } else {
+                badge
+            });
         }
         pane = pane.child(badges);
     }
@@ -573,7 +545,7 @@ pub(super) fn render_terminal_pane(
                         .right(px(1.5))
                         .top(px(thumb_top))
                         .h(px(thumb_h))
-                        .rounded(px(3.0))
+                        .rounded(ds::radius::xs())
                         .bg(thumb_bg)
                         .hover(move |s| {
                             if is_dragging {

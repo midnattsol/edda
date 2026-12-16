@@ -52,8 +52,9 @@ See [docs/platforms.md](docs/platforms.md) for Linux system dependencies and uni
 edda                          # Launch Edda
 edda --workspace api          # Launch a named workspace from config.toml
 edda ssh user@host            # Connect via SSH (ControlMaster + optional tmux -CC)
-edda daemon ls                # List live detached sessions in background daemon
-edda daemon stop              # Stop background session daemon cleanly
+edda daemon status            # Compare client and daemon builds and capabilities
+edda daemon ls                # List hosted sessions and attachment status
+edda daemon stop              # Stop the daemon and terminate all hosted sessions
 edda ctl list                 # Inspect open panes via tieline/1
 edda mcp                      # Run stdio MCP server for AI agents
 edda bench                    # Run built-in terminal performance benchmarks

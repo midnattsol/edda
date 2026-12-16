@@ -1,5 +1,7 @@
 //! Global keyboard shortcut resolution and primary `handle_key_down` router.
 
+use std::time::{Duration, Instant};
+
 use gpui::{ClipboardItem, Context, KeyDownEvent, KeyUpEvent, Window};
 
 use crate::config::matches_shortcut;
@@ -16,13 +18,58 @@ use smallvec::SmallVec;
 #[derive(Default)]
 pub(super) struct TerminalKeys {
     target: Option<(PaneId, BroadcastMode, bool)>,
+    tilde_at: Option<Instant>,
     down: SmallVec<[SmallVec<[u8; 16]>; 4]>,
 }
 
 impl TerminalKeys {
     pub(super) fn clear(&mut self) {
+        self.tilde_at = None;
         self.down.clear();
         self.target = None;
+    }
+
+    fn begin_key(&mut self, event: &KeyDownEvent) {
+        let ks = &event.keystroke;
+        if !event.is_held {
+            self.remove(&ks.key);
+        }
+        // Even a key consumed by an overlay or shortcut ends composition.
+        if event.is_held || ks.key != "space" || ks.modifiers != gpui::Modifiers::default() {
+            self.tilde_at = None;
+        }
+    }
+
+    pub(super) fn press_event(
+        &mut self,
+        event: &KeyDownEvent,
+        target: (PaneId, BroadcastMode, bool),
+        bytes: &[u8],
+    ) -> bool {
+        self.press_for_platform(event, target, bytes, cfg!(target_os = "macos"))
+    }
+
+    fn press_for_platform(
+        &mut self,
+        event: &KeyDownEvent,
+        target: (PaneId, BroadcastMode, bool),
+        bytes: &[u8],
+        macos: bool,
+    ) -> bool {
+        // Only a separate, immediate confirmation Space can reach here with
+        // tilde_at set. Skip registration too, so Kitty gets no orphan release.
+        if self.tilde_at.take().is_some_and(|at| at.elapsed() < Duration::from_millis(500))
+            && self.target == Some(target)
+        {
+            return false;
+        }
+        if !self.press(&event.keystroke.key, event.is_held, target) {
+            return false;
+        }
+        if macos && bytes == b"~" && crate::keys::mac_tilde_chord(&event.keystroke) {
+            self.tilde_at = Some(Instant::now());
+        }
+        true
     }
 
     fn remove(&mut self, key: &str) -> bool {
@@ -92,9 +139,7 @@ impl EddaApp {
         if !window.is_window_active() {
             return;
         }
-        if !event.is_held {
-            self.terminal_keys.remove(&event.keystroke.key);
-        }
+        self.terminal_keys.begin_key(event);
         let clicked_tab_id = self.clicked_tab_id.take();
         if self.pending_close.is_some() {
             match event.keystroke.key.as_str() {
@@ -451,7 +496,7 @@ impl EddaApp {
                     } else {
                         self.close_pane(id, window, cx);
                     }
-                } else if self.terminal_keys.press(&ks.key, event.is_held, (id, self.broadcast, false)) {
+                } else if self.terminal_keys.press_event(event, (id, self.broadcast, false), &bytes) {
                     self.write_to_active_targets(&bytes);
                     self.reset_cursor_blink(cx);
                 }
@@ -591,6 +636,52 @@ fn resolve_shortcut(
 #[cfg(test)]
 mod key_tests {
     use super::*;
+
+    #[test]
+    fn mac_tilde_confirmation_is_scoped_to_the_next_key_and_terminal() {
+        use gpui::{Keystroke, Modifiers};
+        let plain = Modifiers::default();
+        let event = |key: &str, text: Option<&str>, modifiers| KeyDownEvent {
+            keystroke: Keystroke {
+                key: key.into(),
+                key_char: text.map(str::to_owned),
+                modifiers,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        };
+        let cmd = event("ñ", None, Modifiers { platform: true, ..plain });
+        let option = event("ñ", Some("~"), Modifiers { alt: true, ..plain });
+        let space = event("space", Some(" "), plain);
+        let slash = event("/", Some("/"), plain);
+        let target = (PaneId(1), BroadcastMode::Off, false);
+        let mut keys = TerminalKeys::default();
+        let send = |keys: &mut TerminalKeys, e: &KeyDownEvent, bytes: &[u8], dest| {
+            keys.begin_key(e);
+            keys.press_for_platform(e, dest, bytes, true)
+        };
+        for chord in [&cmd, &option] {
+            assert!(send(&mut keys, chord, b"~", target));
+            assert!(keys.remove("ñ"));
+            assert!(!send(&mut keys, &space, b" ", target));
+            assert!(!keys.remove("space"));
+            assert!(send(&mut keys, &slash, b"/", target));
+            assert!(send(&mut keys, &space, b" ", target));
+            assert!(send(&mut keys, chord, b"~", target));
+            assert!(send(&mut keys, &slash, b"/", target));
+            assert!(send(&mut keys, &space, b" ", target));
+        }
+        assert!(send(&mut keys, &event("~", Some("~"), plain), b"~", target));
+        assert!(send(&mut keys, &space, b" ", target));
+        assert!(send(&mut keys, &cmd, b"~", target));
+        keys.tilde_at = Some(Instant::now() - Duration::from_secs(1));
+        assert!(send(&mut keys, &space, b" ", target));
+        assert!(send(&mut keys, &cmd, b"~", target));
+        assert!(send(&mut keys, &space, b" ", (PaneId(2), BroadcastMode::Off, false)));
+        keys.begin_key(&option);
+        assert!(keys.press_for_platform(&option, target, b"~", false));
+        assert!(send(&mut keys, &space, b" ", target));
+    }
 
     #[test]
     fn held_keys_cannot_cross_terminal_or_broadcast_boundaries() {

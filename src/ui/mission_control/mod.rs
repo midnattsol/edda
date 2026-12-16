@@ -13,7 +13,6 @@ mod state;
 #[cfg(test)]
 mod tests;
 mod toolbar;
-mod widgets;
 
 use gpui::{
     Context, FontWeight, InteractiveElement, MouseButton, ParentElement, ScrollEvent, Styled,
@@ -60,6 +59,7 @@ pub(crate) fn render_empty(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -
                 .font_weight(FontWeight::BOLD)
                 .child("Mission Control"),
         )
+        .children(daemon_notice(app, t))
         .child(
             div()
                 .flex_1()
@@ -270,10 +270,9 @@ pub fn render_mission_control(
 
     let (shortcuts_drawer, footer_bar) = render_footer_and_drawer(
         state,
-        total_rows,
-        vis_rows,
+        total_rows > vis_rows,
+        app.daemon_status,
         is_live_any,
-        mono_font.clone(),
         lang,
         t,
         cx,
@@ -343,6 +342,10 @@ pub fn render_mission_control(
         }))
         .child(header);
 
+    if let Some(notice) = daemon_notice(app, t) {
+        container = container.child(notice);
+    }
+
     if state.status_filter != StatusFilter::Detached
         && let Some(gbar) = group_bar
     {
@@ -352,13 +355,11 @@ pub fn render_mission_control(
         container = container.child(bar);
     }
 
-    container = container.child(grid);
+    container = container.child(grid).child(footer_bar);
 
     if let Some(drawer) = shortcuts_drawer {
         container = container.child(drawer);
     }
-
-    container = container.child(footer_bar);
 
     if let Some(menu) = state.card_menu {
         container = container.child(render_card_context_menu(
@@ -367,4 +368,16 @@ pub fn render_mission_control(
     }
 
     Some(container)
+}
+
+fn daemon_notice(app: &EddaApp, t: Theme) -> Option<gpui::Div> {
+    let message = app.daemon_status.notice(app.language() == crate::i18n::Language::En)?;
+    Some(
+        div().flex_shrink_0().flex().items_center().gap(ds::space::md())
+            .px(ds::space::md()).py(ds::space::xxs())
+            .text_size(ds::text::xs()).text_color(t.muted_hsla())
+            .child(ds::status_dot(t.warning_hsla(), 5.))
+            .child(message)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+    )
 }

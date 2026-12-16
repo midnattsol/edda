@@ -114,7 +114,7 @@ fn parse_cli_args_from(
                        edda ctl <COMMAND>             Control a running Edda window over local Unix socket\n  \
                        edda mcp                       Run stdio MCP server for AI agents\n  \
                        edda bench                     Run terminal throughput & latency micro-benchmarks\n  \
-                       edda daemon [ls|stop]          Run or manage persistent PTY session daemon\n  \
+                       edda daemon [status|ls|stop]   Run or manage persistent PTY session daemon\n  \
                        edda <plugin> [ARGS...]        Run an external plugin from ~/.config/edda/plugins/\n\n\
                      OPTIONS:\n  \
                        -w, --working-dir <DIR>   Start in the given working directory\n      \

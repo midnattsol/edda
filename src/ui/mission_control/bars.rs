@@ -1,8 +1,8 @@
 //! Mission Control secondary bars: tab-group filter strip and broadcast command bar.
 
 use gpui::{
-    BoxShadow, Context, Div, FontWeight, Hsla, InteractiveElement, MouseButton, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, point, px,
+    Context, Div, FontWeight, Hsla, InteractiveElement, MouseButton, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 
 use crate::app::EddaApp;
@@ -10,7 +10,7 @@ use crate::theme::{Theme, tab_group_color};
 use crate::ui::ds;
 
 use super::state::MissionControlState;
-use super::widgets::filter_pill;
+use crate::ui::ds::toolbar::filter_pill;
 
 pub(super) fn render_secondary_bars(
     app: &EddaApp,
@@ -107,13 +107,7 @@ pub(super) fn render_secondary_bars(
                 .bg(terminal_bg)
                 .border_1()
                 .border_color(t.accent_hsla().opacity(0.85))
-                .shadow(vec![BoxShadow {
-                    color: t.accent_hsla().opacity(0.18),
-                    offset: point(px(0.0), px(0.0)),
-                    blur_radius: px(12.0),
-                    spread_radius: px(0.0),
-                    inset: false,
-                }])
+                .shadow(ds::shadow::focus(t.accent_hsla()))
                 .flex()
                 .items_center()
                 .gap(ds::space::md())

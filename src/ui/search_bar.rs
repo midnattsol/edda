@@ -3,17 +3,17 @@
 use std::rc::Rc;
 
 use gpui::{
-    Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, Stateful, Styled, div, px,
+    Context, Div, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    SharedString, Styled, div, px,
 };
 
-use crate::app::{EddaApp, TITLEBAR_HEIGHT};
+use crate::app::EddaApp;
 use crate::i18n::{Language, strings};
 use crate::pane::PaneId;
 use crate::pty::{SearchMatch, TermLine};
 use crate::theme::Theme;
 use crate::ui::ds;
-use crate::ui::ds::shadow;
+use crate::ui::ds::surface::floating_bar;
 use crate::ui::text_input::TextInput;
 
 type BarAction = Box<dyn Fn(&mut EddaApp, &mut Context<EddaApp>)>;
@@ -127,27 +127,6 @@ impl LiveFilterState {
     }
 }
 
-fn floating_bar(id: &'static str, width: f32, border_color: Hsla, t: Theme) -> Stateful<Div> {
-    div()
-        .id(id)
-        .absolute()
-        .top(px(TITLEBAR_HEIGHT + 10.0))
-        .right(px(14.0))
-        .w(px(width))
-        .h(px(38.0))
-        .px(ds::space::md())
-        .rounded(ds::radius::lg())
-        .bg(t.tab_active_hsla())
-        .border_1()
-        .border_color(border_color)
-        .shadow(shadow::popover())
-        .flex()
-        .items_center()
-        .gap(ds::space::md())
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-}
-
 fn bar_input_box(input: &TextInput, placeholder: &'static str, t: Theme) -> Div {
     div()
         .flex_1()
@@ -227,33 +206,7 @@ pub fn render(
                        active: bool,
                        on_click: BarAction,
                        cx: &mut Context<EddaApp>| {
-        div()
-            .id(id)
-            .h(px(22.0))
-            .px(ds::space::sm())
-            .rounded(ds::radius::md())
-            .bg(if active {
-                t.accent_hsla().opacity(0.22)
-            } else {
-                t.bar_hsla()
-            })
-            .border_1()
-            .border_color(if active {
-                t.accent_hsla()
-            } else {
-                t.border_hsla()
-            })
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .text_size(ds::text::xs())
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(if active {
-                t.accent_hsla()
-            } else {
-                t.muted_hsla()
-            })
+        ds::toolbar::toggle(id, active, t.accent_hsla(), t)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -365,26 +318,7 @@ pub fn render_live_filter(
             t,
         ))
         .child(
-            div()
-                .id("filter-regex-toggle")
-                .h(px(22.0))
-                .px(ds::space::sm())
-                .rounded(ds::radius::md())
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .bg(if regex_on {
-                    accent.opacity(0.24)
-                } else {
-                    t.bar_hsla().opacity(0.55)
-                })
-                .border_1()
-                .border_color(if regex_on { accent } else { t.border_hsla() })
-                .hover(move |s| s.bg(accent.opacity(0.32)))
-                .text_size(ds::text::xs())
-                .font_weight(FontWeight::BOLD)
-                .text_color(if regex_on { accent } else { t.muted_hsla() })
+            ds::toolbar::toggle("filter-regex-toggle", regex_on, accent, t)
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
@@ -431,7 +365,11 @@ mod tests {
     fn new_search_discards_old_navigation_before_results_arrive() {
         let mut state = SearchState::default();
         state.input.text = "next".into();
-        state.matches.push(SearchMatch { abs_row: 42, start_col: 1, end_col: 3 });
+        state.matches.push(SearchMatch {
+            abs_row: 42,
+            start_col: 1,
+            end_col: 3,
+        });
         state.current = 1;
         assert!(state.begin_search().is_none());
         assert!(state.matches.is_empty());
@@ -459,7 +397,10 @@ mod tests {
         // Scroll past top clamps to max_offset (10 - 4 = 6).
         assert!(st.scroll(50, 4));
         assert_eq!(st.scroll_offset, 6);
-        assert_eq!(st.matched_lines[st.visible_range(4)][0].plain_text(), "line 0");
+        assert_eq!(
+            st.matched_lines[st.visible_range(4)][0].plain_text(),
+            "line 0"
+        );
         assert!(!st.scroll(1, 4));
 
         // Scroll back to bottom clamps to 0.

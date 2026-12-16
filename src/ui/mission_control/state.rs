@@ -224,9 +224,7 @@ impl MissionControlState {
         let width = if self.width > 0. { self.width } else { 1180. };
         let height = if self.height > 0. { self.height } else { 760. };
         let max_cols = ((width - 32.) / if compact { 190. } else { 240. }) as usize;
-        let reserved = 205.
-            + if self.broadcast_mode { 48. } else { 0. }
-            + if self.show_shortcuts { 84. } else { 0. };
+        let reserved = 205. + if self.broadcast_mode { 48. } else { 0. };
         let max_rows = ((height - reserved) / if compact { 116. } else { 140. }) as usize;
         (
             adaptive_grid_cols(total, self.density).min(max_cols.max(1)),
@@ -565,7 +563,7 @@ pub(super) fn format_detached_age(secs: u64, en: bool) -> String {
 /// breaking ties by `daemon_pane_id`.
 #[cfg(any(unix, test))]
 pub fn sort_detached_sessions(sessions: &mut [crate::app::DetachedSessionInfo]) {
-    sessions.sort_by_key(|d| (d.detached_secs, d.daemon_pane_id));
+    sessions.sort_by_key(|d| (d.detached_secs.unwrap_or(u64::MAX), d.daemon_pane_id));
 }
 
 /// Filters detached daemon sessions against the Mission Control search query (shared by render and input).

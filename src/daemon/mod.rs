@@ -1,6 +1,45 @@
 //! Persistent PTY session daemon (`edda daemon`) so shells, builds, SSH sessions, and AI agents
 //! survive closing or upgrading Edda windows.
 
+/// Mission Control only enables destructive actions on a verified inventory.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum DaemonStatus {
+    #[default]
+    Offline,
+    Unavailable,
+    Incompatible,
+    UnknownAttachments,
+    Limited,
+    Pending,
+    Current,
+}
+
+impl DaemonStatus {
+    pub fn inventory_unknown(self) -> bool {
+        matches!(self, Self::UnknownAttachments | Self::Incompatible | Self::Unavailable)
+    }
+
+    pub fn can_terminate(self) -> bool {
+        matches!(self, Self::Pending | Self::Current)
+    }
+
+    pub fn notice(self, en: bool) -> Option<&'static str> {
+        Some(match (self, en) {
+            (Self::Offline | Self::Current, _) => return None,
+            (Self::Unavailable, true) => "Cannot reach the session daemon. Reopen Mission Control to retry.",
+            (Self::Unavailable, false) => "No se pudo consultar el servicio de sesiones. Vuelve a abrir Mission Control.",
+            (Self::Incompatible, true) => "Incompatible session service. Existing sessions are still running.",
+            (Self::Incompatible, false) => "Servicio de sesiones incompatible. Las sesiones existentes siguen en ejecución.",
+            (Self::UnknownAttachments, true) => "Update pending. The old service cannot identify background sessions. Your sessions are preserved.",
+            (Self::UnknownAttachments, false) => "Actualización pendiente. El servicio anterior no distingue las sesiones en segundo plano. Tus sesiones se conservan.",
+            (Self::Limited, true) => "Safe termination unavailable. You can resume sessions and close them individually.",
+            (Self::Limited, false) => "El cierre seguro no está disponible. Puedes recuperar las sesiones y cerrarlas por separado.",
+            (Self::Pending, true) => "Update pending. The new daemon will start after the last session ends.",
+            (Self::Pending, false) => "Actualización pendiente. El nuevo servicio se usará cuando termine la última sesión.",
+        })
+    }
+}
+
 #[cfg(unix)]
 pub mod protocol;
 #[cfg(unix)]
@@ -30,11 +69,21 @@ pub fn daemon_socket_path() -> PathBuf {
     PathBuf::from(format!("/tmp/edda-{uid}-daemon.sock"))
 }
 
-/// Entrypoint for `edda daemon [ls | stop | --ttl-days <N>]` CLI subcommand.
+/// Entrypoint for `edda daemon [status | ls | stop | --ttl-days <N>]` CLI subcommand.
 pub fn run_daemon_cli(args: &[String]) -> i32 {
     #[cfg(unix)]
     {
         match args.first().map(String::as_str) {
+            Some("status") => match client::status_report() {
+                Ok(report) => {
+                    println!("{report}");
+                    0
+                }
+                Err(err) => {
+                    eprintln!("edda daemon status: {err}");
+                    1
+                }
+            },
             Some("ls" | "list") => match client::list_daemon_panes() {
                 Ok(panes) if panes.is_empty() => {
                     println!("edda daemon: no active persistent PTYs.");
@@ -46,14 +95,16 @@ pub fn run_daemon_cli(args: &[String]) -> i32 {
                         let pid = p.shell_pid.map_or_else(|| "-".to_owned(), |v| v.to_string());
                         let status = if !p.alive {
                             "exited".to_owned()
-                        } else if p.attached_clients > 0 {
+                        } else if p.attached_clients.is_none() {
+                            "unknown".to_owned()
+                        } else if p.attached_clients != Some(0) {
                             "attached".to_owned()
                         } else if let Some(secs) = p.detached_secs {
                             format!("detached ({})", format_age(secs))
                         } else {
                             "detached".to_owned()
                         };
-                        println!("{:<6} {:<10} {:<10} {}", p.id, pid, p.attached_clients, status);
+                        println!("{:<6} {:<10} {:<10} {}", p.id, pid, p.attached_clients.map_or_else(|| "?".into(), |n| n.to_string()), status);
                     }
                     0
                 }

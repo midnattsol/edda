@@ -497,7 +497,7 @@ fn stalled_subscriber_loses_input_and_gets_eof() {
         let DaemonResp::PaneList { panes } = serde_json::from_slice(&raw).unwrap() else {
             panic!("expected pane list");
         };
-        if panes.iter().any(|p| p.id == id && p.alive && p.attached_clients == 0) {
+        if panes.iter().any(|p| p.id == id && p.alive && p.attached_clients == Some(0)) {
             break;
         }
         assert!(Instant::now() < deadline, "slow subscriber still attached");
@@ -769,4 +769,65 @@ fn kill_does_not_block_other_requests_while_pty_kill_runs() {
     wait_for_ok(&mut c1);
     drop(c1);
     t1.join().unwrap();
+}
+
+fn next_build() -> super::protocol::DaemonInfo {
+    let mut next = super::protocol::DaemonInfo::current();
+    next.build_id = (next.build_id.parse::<u64>().unwrap() + 1).to_string();
+    next
+}
+
+fn retirement_request(sock: &std::path::Path, replacement: super::protocol::DaemonInfo) -> DaemonResp {
+    let mut stream = UnixStream::connect(sock).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    write_json(&mut stream, &ClientReq::RetireWhenIdle { replacement }).unwrap();
+    let Frame::Json(raw) = read_frame(&mut stream).unwrap() else { panic!("no retirement reply") };
+    serde_json::from_slice(&raw).unwrap()
+}
+
+#[test]
+fn update_waits_for_attached_and_background_sessions_to_finish() {
+    use super::{DaemonStatus, client::inventory};
+    let sock = start_test_daemon("upgrade-busy", None);
+    let (mut attached, id, _) = spawn_shell(&sock, "read line");
+    assert!(matches!(retirement_request(&sock, next_build()), DaemonResp::RetirementPending));
+    write_json(&mut attached, &ClientReq::Detach { id }).unwrap();
+    wait_for_ok(&mut attached);
+    drop(attached);
+    // Allow the server's idle check to run while the detached shell is alive.
+    thread::sleep(Duration::from_millis(1150));
+    let (status, panes) = inventory(&sock);
+    assert_eq!(status, DaemonStatus::Current);
+    assert!(panes.iter().any(|p| p.id == id && p.alive && p.attached_clients == Some(0)));
+    let mut session = UnixStream::connect(&sock).unwrap();
+    session.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    write_json(&mut session, &ClientReq::Attach {
+        shared: false, id, cols: 80, rows: 24, width_px: 640, height_px: 384,
+    }).unwrap();
+    let Frame::Json(raw) = read_frame(&mut session).unwrap() else { panic!("no attach reply") };
+    assert!(matches!(serde_json::from_slice(&raw), Ok(DaemonResp::Attached { alive: true, .. })));
+    super::protocol::write_data(&mut session, b"done\n").unwrap();
+    while matches!(read_frame(&mut session).unwrap(), Frame::Data(_)) {}
+    drop(session);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while sock.exists() {
+        assert!(Instant::now() < deadline, "retirement did not finish");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn idle_update_releases_socket_and_rejects_downgrades() {
+    use super::protocol::DaemonInfo;
+    let sock = start_test_daemon("upgrade-idle", None);
+    let current = DaemonInfo::current();
+    assert!(!current.older_than(&current));
+    assert!(!next_build().older_than(&current));
+    let mut older = current.clone();
+    older.app_version = "0.0.0".into();
+    assert!(matches!(retirement_request(&sock, older), DaemonResp::Error { .. }));
+    // A previous connection may still be unwinding on a worker thread.
+    thread::sleep(Duration::from_millis(50));
+    assert!(matches!(retirement_request(&sock, next_build()), DaemonResp::Ok));
+    assert!(!sock.exists());
 }

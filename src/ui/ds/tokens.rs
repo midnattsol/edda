@@ -112,6 +112,9 @@ pub mod text {
     pub const MD: f32 = 12.5;
     pub const LG: f32 = 13.0;
     pub const XL: f32 = 14.0;
+    pub fn title() -> Pixels {
+        px(15.)
+    }
     pub fn heading() -> Pixels {
         px(17.)
     }
@@ -174,13 +177,50 @@ pub mod shadow {
     use super::*;
 
     fn drop_shadow(alpha: f32, y_offset: f32, blur: f32) -> Vec<BoxShadow> {
-        vec![BoxShadow {
+        vec![base(alpha, y_offset, blur)]
+    }
+    fn base(alpha: f32, y_offset: f32, blur: f32) -> BoxShadow {
+        BoxShadow {
             color: hsla(0.0, 0.0, 0.0, alpha),
             offset: point(px(0.0), px(y_offset)),
             blur_radius: px(blur),
             spread_radius: px(0.0),
             inset: false,
+        }
+    }
+
+    pub fn tab(lift: f32) -> Vec<BoxShadow> {
+        drop_shadow(0.36 * lift, 1., 8.)
+    }
+
+    pub fn focus(color: Hsla) -> Vec<BoxShadow> {
+        vec![BoxShadow {
+            color: color.opacity(0.18),
+            ..base(0., 0., 12.)
         }]
+    }
+
+    pub fn card(live: Option<Hsla>, selected: bool) -> Vec<BoxShadow> {
+        if let Some(color) = live {
+            vec![
+                BoxShadow {
+                    color: color.opacity(0.32),
+                    spread_radius: px(1.5),
+                    ..base(0., 0., 16.)
+                },
+                base(0.40, 8., 22.),
+            ]
+        } else if selected {
+            vec![
+                BoxShadow {
+                    spread_radius: px(-10.),
+                    ..base(0.44, 14., 28.)
+                },
+                base(0.20, 4., 12.),
+            ]
+        } else {
+            drop_shadow(0.24, 4., 12.)
+        }
     }
 
     pub fn popover() -> Vec<BoxShadow> {

@@ -15,7 +15,7 @@ use crate::app::EddaApp;
 use crate::config::{ControlScope, CursorBlinkConfig, EddaConfig};
 use crate::i18n::Language;
 use crate::theme::Theme;
-use crate::ui::ds::{TITLEBAR_HEIGHT, backdrop, radius, space, text, tooltip};
+use crate::ui::ds::{TITLEBAR_HEIGHT, button, backdrop, radius, space, text, tooltip};
 
 use agents_shortcuts::{render_agents, render_shortcuts};
 use sections::render_appearance;
@@ -192,22 +192,9 @@ pub fn render_settings_overlay(
                 .flex_col()
                 .gap(if narrow { space::xs() } else { space::xl() })
                 .child(
-                    div()
-                        .id("settings-back")
-                        .w_full()
-                        .h(px(32.0))
-                        .px(space::md())
-                        .rounded(radius::md())
-                        .border_1()
-                        .border_color(backdrop::transparent())
-                        .hover(move |s| s.bg(t.fg_hsla().opacity(0.06)).text_color(t.fg_hsla()))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
+                    button::sidebar_action("settings-back", t)
                         .gap(space::sm())
                         .text_size(text::lg())
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.fg_hsla().opacity(0.9))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
@@ -245,25 +232,12 @@ pub fn render_settings_overlay(
                 .border_t_1()
                 .border_color(t.border_hsla().opacity(0.45))
                 .child(
-                    div()
-                        .id("settings-open-toml")
+                    button::sidebar_action("settings-open-toml", t)
                         .tab_index(isize::MAX)
                         .focus(move |s| s.border_color(t.accent_hsla()))
                         .tooltip(tooltip(config_path_tip, t))
-                        .w_full()
-                        .h(px(32.0))
-                        .px(space::md())
-                        .rounded(radius::md())
-                        .border_1()
-                        .border_color(backdrop::transparent())
-                        .hover(move |s| s.bg(t.fg_hsla().opacity(0.06)).text_color(t.fg_hsla()))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
                         .justify_center()
                         .text_size(text::base())
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.fg_hsla().opacity(0.85))
                         .on_click(cx.listener(|this, _, _, cx| this.open_config_file_in_editor(cx)))
                         .child(if narrow { "config.toml" } else { open_toml_lbl }),
                 )

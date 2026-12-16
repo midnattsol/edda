@@ -1,8 +1,8 @@
 //! Mission Control individual pane card shell and live terminal preview body.
 
 use gpui::{
-    BoxShadow, Context, Div, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, Styled, div, point, px, relative,
+    Context, Div, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    SharedString, Styled, div, px, relative,
 };
 
 use crate::app::EddaApp;
@@ -135,49 +135,7 @@ pub(super) fn render_pane_card(
         t.border_hsla().opacity(0.75)
     };
 
-    let card_shadows = if is_live {
-        vec![
-            BoxShadow {
-                color: green.opacity(0.32),
-                offset: point(px(0.0), px(0.0)),
-                blur_radius: px(16.0),
-                spread_radius: px(1.5),
-                inset: false,
-            },
-            BoxShadow {
-                color: shadow::scrim(0.40),
-                offset: point(px(0.0), px(8.0)),
-                blur_radius: px(22.0),
-                spread_radius: px(0.0),
-                inset: false,
-            },
-        ]
-    } else if is_selected {
-        vec![
-            BoxShadow {
-                color: shadow::scrim(0.44),
-                offset: point(px(0.), px(14.)),
-                blur_radius: px(28.),
-                spread_radius: px(-10.),
-                inset: false,
-            },
-            BoxShadow {
-                color: shadow::scrim(0.20),
-                offset: point(px(0.), px(4.)),
-                blur_radius: px(12.),
-                spread_radius: px(0.),
-                inset: false,
-            },
-        ]
-    } else {
-        vec![BoxShadow {
-            color: shadow::scrim(0.24),
-            offset: point(px(0.0), px(4.0)),
-            blur_radius: px(12.0),
-            spread_radius: px(0.0),
-            inset: false,
-        }]
-    };
+    let card_shadows = shadow::card(is_live.then_some(green), is_selected);
 
     let pane_id = card.pane_id;
     let tab_idx = card.tab_idx;

@@ -54,7 +54,13 @@ pub(super) fn session_cards(
     let count = sessions.len();
     let body = div().flex_1().min_h_0().flex().justify_center();
     if count == 0 {
-        let message = if total > 0 {
+        let message = if app.daemon_status.inventory_unknown() {
+            if en {
+                "Background session status unavailable"
+            } else {
+                "Estado de las sesiones no disponible"
+            }
+        } else if total > 0 {
             i18n::strings(app.language()).mc_empty_filters
         } else if en {
             "No background sessions"
@@ -79,7 +85,9 @@ pub(super) fn session_cards(
             .map(state::shorten_display_cwd)
             .unwrap_or_default();
         let process = session.process_name.as_deref().unwrap_or("…").to_owned();
-        let age = state::format_detached_age(session.detached_secs, en);
+        let age = session
+            .detached_secs
+            .map(|secs| state::format_detached_age(secs, en));
         let memory = if session.memory_bytes > 0 {
             crate::platform::format_memory_bytes(session.memory_bytes)
         } else {
@@ -91,10 +99,10 @@ pub(super) fn session_cards(
             .and_then(|path| path.rsplit(['/', '\\']).find(|p| !p.is_empty()))
             .unwrap_or(&process)
             .to_owned();
-        let meta = if memory.is_empty() {
-            age
-        } else {
-            format!("{age}    ·    {memory}")
+        let meta = match age {
+            Some(age) if !memory.is_empty() => format!("{age}    ·    {memory}"),
+            Some(age) => age,
+            None => memory,
         };
         let info = div()
             .flex()
@@ -108,7 +116,7 @@ pub(super) fn session_cards(
                 div()
                     .truncate()
                     .font_weight(FontWeight::MEDIUM)
-                    .text_size(px(17.))
+                    .text_size(ds::text::heading())
                     .text_color(t.fg_hsla())
                     .child(project),
             )
@@ -142,7 +150,7 @@ pub(super) fn session_cards(
                     }),
                 ),
             )
-            .child(
+            .children(app.daemon_status.can_terminate().then(|| {
                 action(
                     ("mc-detached-kill", id),
                     if en { "Terminate…" } else { "Terminar…" },
@@ -155,8 +163,8 @@ pub(super) fn session_cards(
                         cx.stop_propagation();
                         app.request_terminate_detached(Some(id), cx);
                     }),
-                ),
-            );
+                )
+            }));
         let row = div()
             .id(("mc-session", id))
             .size_full()
@@ -206,6 +214,7 @@ pub(super) fn bulk_actions(
     en: bool,
     count: usize,
     total: usize,
+    can_terminate: bool,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> Div {
@@ -231,7 +240,7 @@ pub(super) fn bulk_actions(
                 }),
             ),
         )
-        .child(
+        .children(can_terminate.then(|| {
             action("mc-detached-kill-all", labels.1, true, t).on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|app, _, _, cx| {
@@ -241,6 +250,6 @@ pub(super) fn bulk_actions(
                     }
                     app.request_terminate_detached(None, cx);
                 }),
-            ),
-        )
+            )
+        }))
 }

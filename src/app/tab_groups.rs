@@ -13,6 +13,7 @@ use super::{EddaApp, PendingClose, RenameTarget, Tab, TabGroup, TabGroupId, Tmux
 pub(crate) enum TabDrop {
     Before(usize),
     After(usize),
+    Gap(usize),
     End,
 }
 
@@ -362,6 +363,14 @@ pub(super) fn reposition_tab(
             let Some(tab) = tabs.get(index) else { return false };
             (index + usize::from(matches!(target, TabDrop::After(_))), tab.group_id)
         }
+        // The space between two members is part of their group. At a
+        // boundary the same gesture moves the tab outside both groups.
+        TabDrop::Gap(index) if index <= tabs.len() => {
+            let left = index.checked_sub(1).and_then(|i| tabs[i].group_id);
+            let right = tabs.get(index).and_then(|tab| tab.group_id);
+            (index, left.filter(|_| left == right))
+        }
+        TabDrop::Gap(_) => return false,
         TabDrop::End => (tabs.len(), None),
     };
     let to = gap - usize::from(from < gap);

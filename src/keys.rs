@@ -46,6 +46,15 @@ fn command_tilde(ks: &gpui::Keystroke) -> bool {
     m.platform && !m.control && !m.alt && !m.shift && !m.function && ks.key == "ñ"
 }
 
+// On Spanish Mac keyboards users may finish the dead key with Space.
+// GPUI has already resolved it to '~' by the time we receive the key.
+pub(crate) fn mac_tilde_chord(ks: &gpui::Keystroke) -> bool {
+    let m = ks.modifiers;
+    command_tilde(ks)
+        || (m.alt && !m.control && !m.platform && !m.function && !m.shift
+            && ks.key == "ñ" && ks.key_char.as_deref() == Some("~"))
+}
+
 /// Converts a GPUI [`KeyDownEvent`] into VT/ANSI or Kitty Keyboard Protocol (`CSI u`) bytes.
 #[allow(dead_code)]
 pub fn key_event_to_bytes_with_kitty(

@@ -19,7 +19,7 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system}
 use crate::pty::PtyWriter;
 
 use super::protocol::{
-    ClientReq, DaemonPaneInfo, DaemonResp, Frame, PROTOCOL_VERSION, read_frame, write_data,
+    ClientReq, DaemonInfo, DaemonPaneInfo, DaemonResp, Frame, PROTOCOL_VERSION, read_frame, write_data,
     write_json,
 };
 
@@ -168,7 +168,7 @@ impl DaemonPty {
     }
 
     fn attached_count(&self) -> usize {
-        self.subscribers.lock().map_or(0, |s| s.len())
+        self.subscribers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len()
     }
 
     fn detached_elapsed(&self) -> Option<Duration> {
@@ -185,6 +185,7 @@ struct ServerState {
     next_sub_id: AtomicU64,
     active_conns: AtomicUsize,
     shutdown: AtomicBool,
+    retire_when_idle: AtomicBool,
     wake_write: OwnedFd,
     spawn_gate: RwLock<()>,
     shutdown_done: (Mutex<Option<Result<(), String>>>, Condvar),
@@ -224,6 +225,7 @@ impl ServerState {
             next_sub_id: AtomicU64::new(1),
             active_conns: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
+            retire_when_idle: AtomicBool::new(false),
             wake_write,
             spawn_gate: RwLock::new(()),
             shutdown_done: (Mutex::new(None), Condvar::new()),
@@ -428,6 +430,20 @@ impl ServerState {
         self.panes.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(id, Arc::clone(&pty));
         Ok(pty)
+    }
+
+    // An inventory snapshot is never permission to stop. Serialize the final
+    // empty check with Spawn, including children still being registered.
+    fn retire_if_empty(&self, allowed_connections: usize) -> bool {
+        let Ok(_gate) = self.spawn_gate.try_write() else { return false };
+        if self.active_conns.load(Ordering::Acquire) > allowed_connections
+            || !self.panes.lock().is_ok_and(|panes| panes.is_empty())
+        {
+            return false;
+        }
+        self.shutdown.store(true, Ordering::Release);
+        self.wake();
+        true
     }
 
     fn has_live_panes(&self) -> bool {
@@ -635,7 +651,10 @@ pub fn run_daemon_server(socket_path: &Path, detached_ttl: Option<Duration>) -> 
         state.prune_dead_and_expired_panes(detached_ttl);
         if state.active_conns.load(Ordering::Acquire) == 0 && !state.has_live_panes() {
             let start = *idle_since.get_or_insert_with(Instant::now);
-            if start.elapsed() >= Duration::from_secs(IDLE_SHUTDOWN_SECS) {
+            if (state.retire_when_idle.load(Ordering::Acquire)
+                || start.elapsed() >= Duration::from_secs(IDLE_SHUTDOWN_SECS))
+                && state.retire_if_empty(0)
+            {
                 break;
             }
         } else {
@@ -717,6 +736,8 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                             &DaemonResp::Pong {
                                 version: PROTOCOL_VERSION,
                                 pid: std::process::id(),
+                                info: Some(DaemonInfo::current()),
+                                retiring: state.retire_when_idle.load(Ordering::Acquire),
                             },
                         );
                     }
@@ -730,7 +751,7 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                                         id: p.id,
                                         shell_pid: p.shell_pid,
                                         alive: p.alive.load(Ordering::Acquire),
-                                        attached_clients: p.attached_count(),
+                                        attached_clients: Some(p.attached_count()),
                                         detached_secs: p.detached_elapsed().map(|d| d.as_secs()),
                                     })
                                     .collect()
@@ -897,6 +918,27 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                         let _ = send_resp(&write_stream, &DaemonResp::Ok);
                         break;
                     }
+                    ClientReq::RetireWhenIdle { replacement } => {
+                        if !DaemonInfo::current().older_than(&replacement) {
+                            let _ = send_resp(&write_stream, &DaemonResp::Error {
+                                message: "replacement is not newer".into(),
+                            });
+                            continue;
+                        }
+                        let _reply_guard = state.begin_shutdown_reply();
+                        state.retire_when_idle.store(true, Ordering::Release);
+                        if !state.retire_if_empty(1) {
+                            let _ = send_resp(&write_stream, &DaemonResp::RetirementPending);
+                            continue;
+                        }
+                        // Acknowledge only after the socket is safe to rebind.
+                        let reply = match state.wait_shutdown_done(Duration::from_millis(1500)) {
+                            Ok(()) => DaemonResp::Ok,
+                            Err(message) => DaemonResp::Error { message },
+                        };
+                        let _ = send_resp(&write_stream, &reply);
+                        break;
+                    }
                     ClientReq::Shutdown => {
                         if let Some(prev) = attached.take() {
                             prev.detach_subscriber(sub_id);
@@ -993,6 +1035,7 @@ mod shutdown_tests {
         let (_read, write) = create_wake_pipe().unwrap();
         let state = ServerState::new(write);
         let permit = state.enter_spawn().unwrap();
+        assert!(!state.retire_if_empty(0));
         state.shutdown.store(true, Ordering::Release);
         assert!(state.spawn_gate.try_write().is_err());
         drop(permit);

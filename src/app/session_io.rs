@@ -284,27 +284,28 @@ impl EddaApp {
             cx.spawn(async move |this, cx| {
                 // The launcher needs only the live daemon inventory. Do not gate it on
                 // a system-wide process scan or publish partially populated filter results.
-                let mut detached = cx.background_executor().spawn(async move {
-                    let mut sessions: Vec<_> = crate::daemon::client::list_daemon_panes()
-                        .unwrap_or_default()
+                let (status, detached) = cx.background_executor().spawn(async move {
+                    let (status, panes) = crate::daemon::client::inventory(&crate::daemon::daemon_socket_path());
+                    let mut sessions: Vec<_> = panes
                         .into_iter()
-                        .filter(|p| p.alive && p.attached_clients == 0)
+                        .filter(|p| p.alive && p.attached_clients == Some(0))
                         .map(|p| super::DetachedSessionInfo {
                             daemon_pane_id: p.id,
                             shell_pid: p.shell_pid,
-                            detached_secs: p.detached_secs.unwrap_or(0),
+                            detached_secs: p.detached_secs,
                             process_name: None,
                             cwd: None,
                             memory_bytes: 0,
                         })
                         .collect();
                     crate::ui::mission_control::sort_detached_sessions(&mut sessions);
-                    sessions
+                    (status, sessions)
                 }).await;
                 let need_details = this.update(cx, |app, cx| {
                     if app.detached_refresh_gen != req_gen {
                         return false;
                     }
+                    app.daemon_status = status;
                     if detached.is_empty() {
                         app.detached_sessions.clear();
                         cx.notify();
@@ -320,6 +321,7 @@ impl EddaApp {
                     return;
                 }
                 let detached = cx.background_executor().spawn(async move {
+                    let mut detached = detached;
                     let tree = crate::platform::ProcessTreeSnapshot::capture();
                     for session in &mut detached {
                         let Some(pid) = session.shell_pid else { continue };
@@ -482,6 +484,12 @@ impl EddaApp {
         single: Option<u64>,
         cx: &mut gpui::Context<Self>,
     ) {
+        if !self.daemon_status.can_terminate() {
+            if let Some(reason) = self.daemon_status.notice(self.language() == crate::i18n::Language::En) {
+                self.show_toast(reason.to_owned(), cx);
+            }
+            return;
+        }
         let mut targets = self.filtered_detached_targets();
         if let Some(id) = single {
             targets.retain(|(pane_id, _)| *pane_id == id);
@@ -502,27 +510,24 @@ impl EddaApp {
         let _ = targets;
         #[cfg(unix)]
         cx.spawn(async move |this, cx| {
-            let failed = cx
+            let (failed, total) = cx
                 .background_executor()
                 .spawn(async move {
-                    targets
-                        .into_iter()
-                        .filter_map(|(id, pid)| {
-                            crate::daemon::client::kill_detached_pane(id, pid)
-                                .err()
-                                .map(|_| format!("#{id}"))
-                        })
-                        .collect::<Vec<_>>()
+                    let total = targets.len();
+                    let failed = targets.into_iter().filter(|&(id, pid)| {
+                        crate::daemon::client::kill_detached_pane(id, pid).is_err()
+                    }).count();
+                    (failed, total)
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if !failed.is_empty() {
+                if failed > 0 {
                     let msg = if app.language() == crate::i18n::Language::En {
-                        "Could not terminate"
+                        format!("Could not terminate {failed} of {total} background sessions.")
                     } else {
-                        "No se pudieron terminar"
+                        format!("No se pudieron terminar {failed} de {total} sesiones en segundo plano.")
                     };
-                    app.show_toast(format!("{msg} {}", failed.join(", ")), cx);
+                    app.show_toast(msg, cx);
                 }
                 app.refresh_detached_sessions(cx);
             });

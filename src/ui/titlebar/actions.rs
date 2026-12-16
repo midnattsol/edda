@@ -1,7 +1,7 @@
 //! Titlebar right-side status pills and window controls.
 
 use gpui::{
-    Context, Div, FontWeight, InteractiveElement, ParentElement, SharedString,
+    Context, Div, InteractiveElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, px,
 };
 
@@ -59,22 +59,8 @@ pub(super) fn render_status_pills(
             format!("✗ Exit {code} · Copiar para IA")
         };
         status_pills = status_pills.child(
-            div()
-                .id("edda-failed-exit-pill")
+            ds::button::status_pill("edda-failed-exit-pill", t.danger_hsla())
                 .tooltip(ds::tooltip(lbl.clone(), t))
-                .h(px(24.0))
-                .px(ds::space::md())
-                .rounded(ds::radius::pill())
-                .bg(t.danger_hsla().opacity(0.14))
-                .border_1()
-                .border_color(t.danger_hsla().opacity(0.65))
-                .hover(move |st| st.bg(t.danger_hsla().opacity(0.24)))
-                .flex()
-                .items_center()
-                .cursor_pointer()
-                .text_size(ds::text::xs())
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(t.danger_hsla())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.copy_pane_for_llm(pid, cx);
                     window.focus(&this.focus, cx);
@@ -102,21 +88,8 @@ pub(super) fn render_status_pills(
             BroadcastMode::Off => unreachable!(),
         };
         status_pills = status_pills.child(
-            div()
-                .id("edda-broadcast-pill")
+            ds::button::status_pill("edda-broadcast-pill", color)
                 .tooltip(ds::tooltip(label.clone(), t))
-                .h(px(24.0))
-                .px(ds::space::md())
-                .rounded(ds::radius::pill())
-                .bg(color.opacity(0.2))
-                .border_1()
-                .border_color(color)
-                .flex()
-                .items_center()
-                .cursor_pointer()
-                .text_size(ds::text::xs())
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(color)
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.disable_broadcast(cx);
                     window.focus(&this.focus, cx);
@@ -135,21 +108,8 @@ pub(super) fn render_status_pills(
 
     if is_zoomed {
         status_pills = status_pills.child(
-            div()
-                .id("edda-zoom-pill")
+            ds::button::status_pill("edda-zoom-pill", t.accent_hsla())
                 .tooltip(ds::tooltip(s.pill_zoom, t))
-                .h(px(24.0))
-                .px(ds::space::md())
-                .rounded(ds::radius::pill())
-                .bg(t.accent_hsla().opacity(0.18))
-                .border_1()
-                .border_color(t.accent_hsla())
-                .flex()
-                .items_center()
-                .cursor_pointer()
-                .text_size(ds::text::xs())
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(t.accent_hsla())
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.toggle_zoom(window, cx);
                     window.focus(&this.focus, cx);

@@ -108,3 +108,39 @@ pub fn compact_button(
         .rounded(radius::md())
         .text_size(text::sm())
 }
+
+/// Clickable status indicator for persistent modes and active alerts.
+pub fn status_pill(id: impl Into<ElementId>, color: Hsla) -> Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .h(px(24.))
+        .px(space::md())
+        .rounded(radius::pill())
+        .bg(color.opacity(0.18))
+        .border_1()
+        .border_color(color.opacity(0.55))
+        .hover(move |st| st.bg(color.opacity(0.26)))
+        .flex()
+        .items_center()
+        .cursor_pointer()
+        .text_size(text::xs())
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(color)
+}
+
+pub fn sidebar_action(id: &'static str, t: Theme) -> Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .w_full()
+        .h(px(32.))
+        .px(space::md())
+        .rounded(radius::md())
+        .border_1()
+        .border_color(super::backdrop::transparent())
+        .hover(move |s| s.bg(t.row_hover_hsla()).text_color(t.fg_hsla()))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(t.fg_hsla().opacity(0.9))
+}

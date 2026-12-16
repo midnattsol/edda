@@ -81,6 +81,20 @@ use crate::pty::{ProgressStatus, TermCursorShape, TermSnapshot};
     }
 
     #[test]
+    fn dropping_in_gutters_respects_group_boundaries() {
+        let mut tabs = vec![dummy_tab(1, Some(10)), dummy_tab(2, Some(10)), dummy_tab(3, Some(20))];
+        let mut active = 1;
+        assert!(reposition_tab(&mut tabs, &mut active, 1, TabDrop::Gap(2)));
+        assert_eq!(tabs[1].group_id, None);
+        assert!(reposition_tab(&mut tabs, &mut active, 1, TabDrop::After(0)));
+        assert!(reposition_tab(&mut tabs, &mut active, 2, TabDrop::Gap(1)));
+        assert!(tabs.iter().all(|tab| tab.group_id == Some(10)));
+        assert!(reposition_tab(&mut tabs, &mut active, 2, TabDrop::Gap(0)));
+        assert_eq!(tabs[0].group_id, None);
+        assert_eq!(tabs[active].id, 2);
+    }
+
+    #[test]
     fn dropping_at_end_leaves_the_group_even_for_the_last_tab() {
         let mut tabs = vec![dummy_tab(1, None), dummy_tab(2, Some(10)), dummy_tab(3, Some(10))];
         let mut active = 1;

@@ -84,6 +84,7 @@ pub struct EddaApp {
     pub(crate) sweep_start: Instant,
     sweep_pending: bool,
     pub hovered_tab: Option<u64>,
+    pub tab_drop_group: Option<TabGroupId>,
     pub last_visible_tab: Option<(u64, usize, u32)>,
     pub panes: HashMap<PaneId, PtySession>,
     pub snapshots: HashMap<PaneId, Arc<TermSnapshot>>,
@@ -142,6 +143,7 @@ pub struct EddaApp {
     pub diff_modal: Option<DiffModalState>,
     pub mission_control: Option<MissionControlState>,
     pub detached_sessions: Vec<DetachedSessionInfo>,
+    pub daemon_status: crate::daemon::DaemonStatus,
     #[cfg(unix)]
     reattaching: std::collections::HashSet<u64>,
     pub settings_overlay: Option<SettingsOverlayState>,
@@ -191,6 +193,7 @@ impl EddaApp {
             sweep_start: Instant::now(),
             sweep_pending: false,
             hovered_tab: None,
+            tab_drop_group: None,
             last_visible_tab: None,
             panes: HashMap::new(),
             snapshots: HashMap::new(),
@@ -249,6 +252,7 @@ impl EddaApp {
             diff_modal: None,
             mission_control: None,
             detached_sessions: Vec::new(),
+            daemon_status: Default::default(),
             #[cfg(unix)]
             reattaching: Default::default(),
             settings_overlay: None,

@@ -11,7 +11,7 @@ use crate::i18n::{Language, strings};
 use crate::pane::SplitAxis;
 use crate::theme::{THEMES, Theme};
 use crate::ui::ds;
-use crate::ui::ds::{backdrop, modal_backdrop, modal_shell, shadow, space, text};
+use crate::ui::ds::{picker, space, text};
 use crate::ui::text_input::TextInput;
 use crate::ui::{format_shortcut, scroll_delta_steps, shortcut_badge};
 
@@ -557,7 +557,7 @@ pub fn render(
     let window_start = (selected + 1).saturating_sub(limit);
     let window_end = (window_start + limit).min(total);
 
-    let mut list = div().flex().flex_col().gap(space::xxs()).overflow_hidden();
+    let mut list = picker::list();
 
     for (vis_idx, &entry_idx) in state.filtered[window_start..window_end].iter().enumerate() {
         let idx = window_start + vis_idx;
@@ -568,27 +568,8 @@ pub fn render(
             (PaletteAction::RunSnippet(snip), true) => Some(snip.text.replace('\n', " ")),
             _ => None,
         };
-        let mut row = div()
-            .id(("edda-pal-item", idx))
-            .px(space::md())
-            .rounded(ds::radius::md())
-            .flex()
-            .items_center()
-            .justify_between()
+        let mut row = picker::row(("edda-pal-item", entry_idx))
             .gap(space::lg())
-            .cursor_pointer()
-            .bg(if is_sel {
-                t.border_hsla()
-            } else {
-                backdrop::transparent()
-            })
-            .border_l_2()
-            .border_color(if is_sel {
-                t.accent_hsla()
-            } else {
-                backdrop::transparent()
-            })
-            .hover(move |s| s.bg(t.border_hsla()))
             .text_size(text::lg())
             .font_weight(FontWeight::MEDIUM)
             .text_color(t.fg_hsla())
@@ -633,7 +614,12 @@ pub fn render(
             ));
         }
 
-        list = list.child(row);
+        list = list.child(picker::selection(
+            row,
+            ("palette-selection", entry_idx),
+            is_sel,
+            t,
+        ));
     }
 
     let footer_text = if total == 0 {
@@ -655,10 +641,7 @@ pub fn render(
         format!("{}/{total} · {}", selected + 1, s.pal_footer_hint)
     };
 
-    let modal = modal_shell("edda-palette", px(480.0), t)
-        .p(space::md())
-        .shadow(shadow::modal_lg())
-        .gap(space::md())
+    let modal = picker::panel("edda-palette", px(480.0), t)
         .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
             cx.stop_propagation();
             let delta = scroll_delta_steps(event.delta);
@@ -669,59 +652,43 @@ pub fn render(
                 cx.notify();
             }
         }))
-        .child(
-            ds::controls::text_field(t)
-                .overflow_hidden()
-                .text_size(text::xl())
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.fg_hsla())
-                .child(state.input.render_styled(
-                    Some(if state.snippets_only {
-                        if app.language() == Language::En {
-                            "Search snippets..."
-                        } else {
-                            "Buscar snippets..."
-                        }
-                    } else {
-                        s.pal_placeholder
-                    }),
-                    false,
-                    t,
-                )),
-        )
+        .child(picker::search(t).child(state.input.render_styled(
+            Some(if state.snippets_only {
+                if app.language() == Language::En {
+                    "Search snippets..."
+                } else {
+                    "Buscar snippets..."
+                }
+            } else {
+                s.pal_placeholder
+            }),
+            false,
+            t,
+        )))
         .child(list)
-        .child(
-            div()
-                .pt(space::sm())
-                .px(space::xs())
-                .border_t_1()
-                .border_color(t.border_hsla())
-                .text_size(text::xs())
-                .text_color(t.muted_hsla())
-                .child(SharedString::from(footer_text)),
-        );
+        .child(picker::footer(footer_text, t));
 
-    modal_backdrop("edda-palette-backdrop", false)
-        .pt(space::palette_top())
-        .justify_center()
-        .items_start()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, window, cx| {
-                this.palette = None;
-                window.focus(&this.focus, cx);
-                cx.notify();
-            }),
-        )
-        .on_mouse_down(
-            MouseButton::Right,
-            cx.listener(|this, _, window, cx| {
-                this.palette = None;
-                window.focus(&this.focus, cx);
-                cx.notify();
-            }),
-        )
-        .child(modal)
+    ds::surface::fade_in(
+        "palette-open",
+        picker::backdrop("edda-palette-backdrop", space::palette_top())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.palette = None;
+                    window.focus(&this.focus, cx);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, window, cx| {
+                    this.palette = None;
+                    window.focus(&this.focus, cx);
+                    cx.notify();
+                }),
+            )
+            .child(modal),
+    )
 }
 
 #[cfg(test)]

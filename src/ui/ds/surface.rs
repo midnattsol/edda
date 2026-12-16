@@ -1,14 +1,22 @@
 //! Shared modal, popover, tooltip, and surface container primitives for Edda's Design System.
 
 use gpui::{
-    AnyView, App, AppContext, Context, Div, ElementId, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Pixels, Render, SharedString, Stateful, StatefulInteractiveElement,
-    Styled, Window, div, px,
+    Animation, AnimationExt, AnyView, App, AppContext, Context, Div, ElementId, FontWeight,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Render, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
 use crate::theme::Theme;
 
-use super::tokens::{backdrop, radius, shadow, space, text};
+use super::tokens::{TITLEBAR_HEIGHT, backdrop, radius, shadow, space, text};
+
+pub fn fade_in(id: &'static str, panel: Stateful<Div>) -> impl IntoElement {
+    panel.with_animation(
+        id,
+        Animation::new(std::time::Duration::from_millis(140)),
+        |panel, progress| panel.opacity(1. - (1. - progress).powi(3)),
+    )
+}
 
 struct DsTooltip {
     text: SharedString,
@@ -68,7 +76,7 @@ pub fn modal_shell(id: impl Into<ElementId>, width: Pixels, t: Theme) -> Statefu
         .w(width)
         .max_w_full()
         .rounded(radius::xl())
-        .bg(t.tab_active_hsla())
+        .bg(t.panel_hsla())
         .border_1()
         .border_color(t.border_hsla())
         .shadow(shadow::modal())
@@ -84,7 +92,7 @@ pub fn popover_shell(id: impl Into<ElementId>, t: Theme) -> Stateful<Div> {
         .id(id)
         .occlude()
         .rounded(radius::lg())
-        .bg(t.tab_active_hsla())
+        .bg(t.panel_hsla())
         .border_1()
         .border_color(t.border_hsla())
         .shadow(shadow::popover())
@@ -224,6 +232,32 @@ pub fn divider(t: Theme) -> Div {
 /// Number of complete rows that fit below the header and above the footer.
 pub fn visible_rows(height: f32, chrome: f32, stride: f32, limit: usize) -> usize {
     (((height - chrome) / stride) as usize).clamp(1, limit)
+}
+
+pub fn floating_bar(
+    id: &'static str,
+    width: f32,
+    border_color: gpui::Hsla,
+    t: Theme,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .absolute()
+        .top(px(TITLEBAR_HEIGHT + 10.0))
+        .right(px(14.0))
+        .w(px(width))
+        .h(px(38.0))
+        .px(space::md())
+        .rounded(radius::lg())
+        .bg(t.panel_hsla())
+        .border_1()
+        .border_color(border_color.opacity(0.35))
+        .shadow(shadow::popover())
+        .flex()
+        .items_center()
+        .gap(space::md())
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
 }
 
 #[cfg(test)]

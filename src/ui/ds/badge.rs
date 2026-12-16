@@ -6,7 +6,19 @@ use crate::theme::Theme;
 
 use super::tokens::{radius, space, text};
 
-/// Shared monospace keycap badge used across context menus, command palette, and overlays.
+/// Low-emphasis metadata on panel and selection backgrounds.
+pub fn subtle_badge(label: impl Into<SharedString>, t: Theme) -> Div {
+    div()
+        .px(space::xs())
+        .py(space::hairline())
+        .rounded(radius::sm())
+        .bg(t.keycap_hsla())
+        .text_size(text::xxs())
+        .text_color(t.muted_hsla())
+        .child(label.into())
+}
+
+/// Shared monospace keycap for pickers and toolbar hints.
 pub fn shortcut_badge(
     shortcut: impl Into<SharedString>,
     mono_font: SharedString,
@@ -14,21 +26,18 @@ pub fn shortcut_badge(
     t: Theme,
 ) -> impl IntoElement {
     let fg = if enabled {
-        t.fg_hsla().opacity(0.82)
+        t.muted_hsla()
     } else {
         t.fg_hsla().opacity(0.25)
     };
-    div()
+    subtle_badge(shortcut, t)
         .px(space::sm())
         .py(space::xxs())
-        .rounded(radius::sm())
-        .bg(t.bar_hsla())
         .flex_shrink_0()
         .font_family(mono_font)
         .text_size(text::xs())
         .font_weight(FontWeight::NORMAL)
         .text_color(fg)
-        .child(shortcut.into())
 }
 
 /// Compact tinted pill badge (used for AI grants, broadcast groups, diff baselines, status tags).

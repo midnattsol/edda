@@ -10,7 +10,7 @@ use crate::theme::Theme;
 use crate::ui::ds;
 
 use super::state::{MissionCardMenu, MissionControlState, next_grant_scope};
-use super::widgets::kbd_chip;
+use crate::ui::ds::toolbar::kbd_chip;
 
 pub(super) fn render_card_context_menu(
     app: &EddaApp,

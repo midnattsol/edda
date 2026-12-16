@@ -187,7 +187,7 @@ pub struct DetachedSessionInfo {
     pub shell_pid: Option<u32>,
     pub cwd: Option<String>,
     pub process_name: Option<String>,
-    pub detached_secs: u64,
+    pub detached_secs: Option<u64>,
     pub memory_bytes: u64,
 }
 

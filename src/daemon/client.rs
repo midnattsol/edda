@@ -9,11 +9,11 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::daemon_socket_path;
 use super::protocol::{
-    ClientReq, DaemonPaneInfo, DaemonResp, Frame, PROTOCOL_VERSION, read_frame, write_data,
-    write_json, write_resize,
+    ClientReq, DaemonInfo, DaemonPaneInfo, DaemonResp, Frame, KILL_DETACHED, PROTOCOL_VERSION,
+    RETIRE_WHEN_IDLE, read_frame, write_data, write_json, write_resize,
 };
+use super::{DaemonStatus, daemon_socket_path};
 
 /// Active connection to a single daemon-hosted PTY.
 pub struct DaemonAttachment {
@@ -90,23 +90,128 @@ pub fn send_daemon_kill(stream: &Arc<Mutex<UnixStream>>, id: u64) {
     }
 }
 
-pub(super) fn ping_daemon(sock: &Path) -> bool {
-    let Ok(mut stream) = UnixStream::connect(sock) else {
-        return false;
+fn exchange(stream: &mut UnixStream, request: &ClientReq) -> Result<DaemonResp, String> {
+    write_json(stream, request).map_err(|e| e.to_string())?;
+    let Frame::Json(raw) = read_frame(stream).map_err(|e| e.to_string())? else {
+        return Err("missing daemon reply".into());
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
-    if write_json(&mut stream, &ClientReq::Ping).is_err() {
-        return false;
+    match serde_json::from_slice(&raw).map_err(|e| e.to_string())? {
+        DaemonResp::Error { message } => Err(message),
+        reply => Ok(reply),
     }
-    matches!(
-        read_frame(&mut stream),
-        Ok(Frame::Json(raw))
-            if matches!(
-                serde_json::from_slice::<DaemonResp>(&raw),
-                Ok(DaemonResp::Pong { version, .. }) if version == PROTOCOL_VERSION
-            )
-    )
+}
+
+/// Read-only diagnostics. Unlike a GUI connection this never requests retirement.
+pub fn status_report() -> Result<String, String> {
+    let mut stream = UnixStream::connect(daemon_socket_path()).map_err(|e| e.to_string())?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .map_err(|e| e.to_string())?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .map_err(|e| e.to_string())?;
+    let DaemonResp::Pong {
+        version,
+        pid,
+        info,
+        retiring,
+    } = exchange(&mut stream, &ClientReq::Ping)?
+    else {
+        return Err("unexpected daemon reply".into());
+    };
+    let local = DaemonInfo::current();
+    let mut report = format!(
+        "Client {} (build {}, protocol {PROTOCOL_VERSION})\nDaemon PID {pid} (protocol {version})",
+        local.app_version, local.build_id
+    );
+    if let Some(info) = info {
+        report.push_str(&format!(
+            "\nVersion {} (build {})\nCapabilities: {}",
+            info.app_version,
+            info.build_id,
+            info.capabilities.join(", ")
+        ));
+        if retiring {
+            report.push_str("\nUpdate pending until all sessions finish.");
+        } else if info.older_than(&local) {
+            report.push_str("\nA newer client is available.");
+        }
+    } else {
+        report.push_str("\nLegacy daemon. Version and capabilities unavailable.");
+    }
+    if version != PROTOCOL_VERSION {
+        report.push_str("\nIncompatible protocol.");
+    } else {
+        let panes = list_on(&mut stream)?;
+        let live = panes.iter().filter(|p| p.alive);
+        let total = live.clone().count();
+        let unknown = live
+            .clone()
+            .filter(|p| p.attached_clients.is_none())
+            .count();
+        let detached = live.filter(|p| p.attached_clients == Some(0)).count();
+        report.push_str(&format!(
+            "\n{total} live, {detached} confirmed detached, {unknown} unknown attachment status"
+        ));
+    }
+    Ok(report)
+}
+
+fn handshake(stream: &mut UnixStream) -> Result<Option<DaemonInfo>, DaemonStatus> {
+    let timeout = Some(Duration::from_millis(300));
+    stream
+        .set_read_timeout(timeout)
+        .map_err(|_| DaemonStatus::Unavailable)?;
+    stream
+        .set_write_timeout(timeout)
+        .map_err(|_| DaemonStatus::Unavailable)?;
+    let reply = exchange(stream, &ClientReq::Ping);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    match reply {
+        Ok(DaemonResp::Pong {
+            version: PROTOCOL_VERSION,
+            info,
+            ..
+        }) => Ok(info),
+        Ok(_) => Err(DaemonStatus::Incompatible),
+        Err(_) => Err(DaemonStatus::Unavailable),
+    }
+}
+
+pub(super) fn ping_daemon(sock: &Path) -> bool {
+    UnixStream::connect(sock).is_ok_and(|mut stream| handshake(&mut stream).is_ok())
+}
+
+// Keep negotiation and subsequent commands on one socket. A replacement
+// listening at the same path must never inherit an earlier capability check.
+fn negotiate(stream: &mut UnixStream) -> Result<DaemonStatus, DaemonStatus> {
+    let Some(info) = handshake(stream)? else {
+        // Legacy v1 daemons already exit on their own after 60 idle seconds.
+        // Never send Shutdown based on a non-atomic List result.
+        return Ok(DaemonStatus::Limited);
+    };
+    let current = DaemonInfo::current();
+    let pending = info.older_than(&current);
+    if pending && info.supports(RETIRE_WHEN_IDLE) {
+        match exchange(
+            stream,
+            &ClientReq::RetireWhenIdle {
+                replacement: current,
+            },
+        ) {
+            Ok(DaemonResp::Ok) => return Ok(DaemonStatus::Offline),
+            Ok(DaemonResp::RetirementPending) => {}
+            _ => return Err(DaemonStatus::Unavailable),
+        }
+    }
+    Ok(if !info.supports(KILL_DETACHED) {
+        DaemonStatus::Limited
+    } else if pending {
+        DaemonStatus::Pending
+    } else {
+        DaemonStatus::Current
+    })
 }
 
 /// Ensures `edda daemon` is running and reachable on `daemon.sock`, spawning it detached if needed.
@@ -151,45 +256,64 @@ pub fn ensure_daemon_running(detached_ttl_days: u64) -> Option<PathBuf> {
     None
 }
 
-/// Lists all live PTYs hosted on the running `edda daemon`.
-pub fn list_daemon_panes() -> Result<Vec<DaemonPaneInfo>, String> {
-    let sock = daemon_socket_path();
-    let mut stream =
-        UnixStream::connect(&sock).map_err(|_| "daemon is not running".to_owned())?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    write_json(&mut stream, &ClientReq::List).map_err(|e| format!("send list failed: {e}"))?;
-    let Frame::Json(raw) =
-        read_frame(&mut stream).map_err(|e| format!("read list reply failed: {e}"))?
-    else {
-        return Err("unexpected daemon reply".to_owned());
-    };
-    match serde_json::from_slice::<DaemonResp>(&raw) {
-        Ok(DaemonResp::PaneList { panes }) => Ok(panes),
-        Ok(DaemonResp::Error { message }) => Err(message),
-        _ => Err("unexpected daemon reply".to_owned()),
+fn list_on(stream: &mut UnixStream) -> Result<Vec<DaemonPaneInfo>, String> {
+    match exchange(stream, &ClientReq::List)? {
+        DaemonResp::PaneList { panes } => Ok(panes),
+        _ => Err("unexpected daemon reply".into()),
     }
 }
 
-/// Kills a single PTY hosted on `edda daemon` by its daemon pane ID.
-pub fn kill_detached_pane(id: u64, shell_pid: Option<u32>) -> Result<(), String> {
-    let sock = daemon_socket_path();
-    let mut stream =
-        UnixStream::connect(&sock).map_err(|_| "daemon is not running".to_owned())?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    write_json(&mut stream, &ClientReq::KillDetached { id, shell_pid })
-        .map_err(|e| format!("send kill failed: {e}"))?;
-    read_control_reply(&mut stream)
+pub fn list_daemon_panes() -> Result<Vec<DaemonPaneInfo>, String> {
+    let mut stream = UnixStream::connect(daemon_socket_path()).map_err(|e| e.to_string())?;
+    handshake(&mut stream).map_err(|e| format!("daemon handshake: {e:?}"))?;
+    list_on(&mut stream)
 }
 
-fn read_control_reply(stream: &mut UnixStream) -> Result<(), String> {
-    let Frame::Json(raw) = read_frame(stream).map_err(|e| e.to_string())? else {
-        return Err("missing daemon reply".into());
+pub fn inventory(sock: &Path) -> (DaemonStatus, Vec<DaemonPaneInfo>) {
+    let mut stream = match UnixStream::connect(sock) {
+        Ok(stream) => stream,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return (DaemonStatus::Offline, vec![]);
+        }
+        Err(_) => return (DaemonStatus::Unavailable, vec![]),
     };
-    match serde_json::from_slice::<DaemonResp>(&raw) {
-        Ok(DaemonResp::Ok) => Ok(()),
-        Ok(DaemonResp::Error { message }) => Err(message),
+    inventory_on(&mut stream)
+}
+
+fn inventory_on(stream: &mut UnixStream) -> (DaemonStatus, Vec<DaemonPaneInfo>) {
+    let status = match negotiate(stream) {
+        Ok(DaemonStatus::Offline) => return (DaemonStatus::Offline, vec![]),
+        Ok(status) => status,
+        Err(status) => return (status, vec![]),
+    };
+    let Ok(panes) = list_on(stream) else {
+        return (DaemonStatus::Unavailable, vec![]);
+    };
+    if panes
+        .iter()
+        .any(|p| p.alive && p.attached_clients.is_none())
+    {
+        return (DaemonStatus::UnknownAttachments, vec![]);
+    }
+    (status, panes)
+}
+
+pub fn kill_detached_pane(id: u64, shell_pid: Option<u32>) -> Result<(), String> {
+    let mut stream = UnixStream::connect(daemon_socket_path()).map_err(|e| e.to_string())?;
+    if !handshake(&mut stream).is_ok_and(|info| info.is_some_and(|i| i.supports(KILL_DETACHED))) {
+        return Err("safe termination unavailable".into());
+    }
+    expect_ok(&mut stream, &ClientReq::KillDetached { id, shell_pid })
+}
+
+fn expect_ok(stream: &mut UnixStream, request: &ClientReq) -> Result<(), String> {
+    match exchange(stream, request)? {
+        DaemonResp::Ok => Ok(()),
         _ => Err("unexpected daemon reply".into()),
     }
 }
@@ -197,20 +321,25 @@ fn read_control_reply(stream: &mut UnixStream) -> Result<(), String> {
 /// Stops the running `edda daemon` and terminates all hosted PTYs cleanly.
 pub fn stop_daemon() -> Result<(), String> {
     let sock = daemon_socket_path();
-    let mut stream =
-        UnixStream::connect(&sock).map_err(|_| "daemon is not running".to_owned())?;
+    let mut stream = UnixStream::connect(&sock).map_err(|_| "daemon is not running".to_owned())?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    write_json(&mut stream, &ClientReq::Shutdown)
-        .map_err(|e| format!("send shutdown failed: {e}"))?;
-    read_control_reply(&mut stream)
+    expect_ok(&mut stream, &ClientReq::Shutdown)
 }
 
 /// A local fallback is safe only while no Spawn frame could have been sent.
 pub fn connect_for_spawn(detached_ttl_days: u64) -> Option<UnixStream> {
-    UnixStream::connect(daemon_socket_path()).ok().or_else(|| {
-        UnixStream::connect(ensure_daemon_running(detached_ttl_days)?).ok()
-    })
+    let sock = daemon_socket_path();
+    // Only retry before submitting Spawn, after a confirmed idle retirement.
+    for _ in 0..2 {
+        let mut stream = UnixStream::connect(&sock)
+            .ok()
+            .or_else(|| UnixStream::connect(ensure_daemon_running(detached_ttl_days)?).ok())?;
+        if negotiate(&mut stream).ok()? != DaemonStatus::Offline {
+            return Some(stream);
+        }
+    }
+    None
 }
 
 /// A lost reply does not imply the child was never started. Never retry here.
@@ -232,15 +361,18 @@ pub fn attach_on_daemon(
     width_px: u16,
     height_px: u16,
 ) -> Result<DaemonAttachment, String> {
-    // Older daemons allow multiple writers. New daemons repeat this check atomically.
-    if list_daemon_panes()?.iter().any(|p| p.id == id && p.attached_clients > 0) {
-        return Err(format!("pane {id} is already attached"));
+    let mut stream = UnixStream::connect(daemon_socket_path()).map_err(|e| e.to_string())?;
+    if negotiate(&mut stream).map_err(|e| format!("daemon handshake: {e:?}"))?
+        == DaemonStatus::Offline
+    {
+        return Err("daemon retired".into());
     }
-    let sock = daemon_socket_path();
-    let mut stream =
-        UnixStream::connect(&sock).map_err(|e| format!("connect daemon failed: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    if !list_on(&mut stream)?
+        .iter()
+        .any(|p| p.id == id && p.alive && p.attached_clients == Some(0))
+    {
+        return Err(format!("pane {id} is not confirmed detached"));
+    }
     write_json(
         &mut stream,
         &ClientReq::Attach {
@@ -313,11 +445,89 @@ mod control_reply_tests {
     #[test]
     fn shutdown_requires_a_positive_acknowledgement() {
         let (mut client, mut server) = UnixStream::pair().unwrap();
-        write_json(&mut server, &DaemonResp::Error { message: "timeout".into() }).unwrap();
-        assert_eq!(read_control_reply(&mut client).unwrap_err(), "timeout");
+        write_json(
+            &mut server,
+            &DaemonResp::Error {
+                message: "timeout".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            expect_ok(&mut client, &ClientReq::Shutdown).unwrap_err(),
+            "timeout"
+        );
         write_json(&mut server, &DaemonResp::Ok).unwrap();
-        assert!(read_control_reply(&mut client).is_ok());
+        assert!(expect_ok(&mut client, &ClientReq::Shutdown).is_ok());
         drop(server);
-        assert!(read_control_reply(&mut client).is_err());
+        assert!(expect_ok(&mut client, &ClientReq::Shutdown).is_err());
+    }
+}
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn stub(pong: serde_json::Value, expect_list: bool) -> (UnixStream, thread::JoinHandle<()>) {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let peer = thread::spawn(move || {
+            server
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let Frame::Json(raw) = read_frame(&mut server).unwrap() else {
+                panic!()
+            };
+            assert!(matches!(serde_json::from_slice(&raw), Ok(ClientReq::Ping)));
+            write_json(&mut server, &pong).unwrap();
+            if expect_list {
+                let Frame::Json(raw) = read_frame(&mut server).unwrap() else {
+                    panic!()
+                };
+                assert!(matches!(serde_json::from_slice(&raw), Ok(ClientReq::List)));
+                write_json(
+                    &mut server,
+                    &json!({
+                        "op":"pane_list", "panes":[{"id":3,"alive":true,"shell_pid":123}]
+                    }),
+                )
+                .unwrap();
+            }
+            // In particular, never send Kill or Shutdown as a fallback.
+            assert_eq!(
+                read_frame(&mut server).unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+        });
+        (client, peer)
+    }
+
+    #[test]
+    fn legacy_inventory_never_treats_unknown_clients_as_zero() {
+        let (mut stream, peer) = stub(json!({"op":"pong","version":1,"pid":42}), true);
+        let (status, panes) = inventory_on(&mut stream);
+        assert_eq!(status, DaemonStatus::UnknownAttachments);
+        assert!(!status.can_terminate());
+        assert!(panes.is_empty());
+        drop(stream);
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn incompatible_protocol_stops_before_list() {
+        let (mut stream, peer) = stub(json!({"op":"pong","version":999,"pid":42}), false);
+        assert_eq!(inventory_on(&mut stream).0, DaemonStatus::Incompatible);
+        drop(stream);
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn newer_daemon_and_unknown_features_are_left_alone() {
+        let mut info = DaemonInfo::current();
+        info.app_version = "999.0.0".into();
+        info.capabilities = vec![RETIRE_WHEN_IDLE.into(), "future_feature".into()];
+        let (mut stream, peer) = stub(json!({"op":"pong","version":1,"pid":42,"info":info}), false);
+        assert_eq!(negotiate(&mut stream), Ok(DaemonStatus::Limited));
+        drop(stream);
+        peer.join().unwrap();
     }
 }

@@ -13,7 +13,7 @@ use crate::history::{HistoryEntry, HistoryMatch, filter_history};
 use crate::i18n::{Language, strings};
 use crate::theme::Theme;
 use crate::ui::ds;
-use crate::ui::ds::{backdrop, modal_backdrop, modal_shell, radius, shadow, space, text};
+use crate::ui::ds::{picker, space, text};
 use crate::ui::scroll_delta_steps;
 use crate::ui::text_input::TextInput;
 
@@ -179,7 +179,7 @@ pub fn render(
 
     let count_badge = format!("{matched_count}/{total_entries}");
 
-    let mut list = div().flex().flex_col().gap(space::xxs()).overflow_hidden();
+    let mut list = picker::list();
 
     for (vis_idx, m) in state.matches[window_start..window_end].iter().enumerate() {
         let idx = window_start + vis_idx;
@@ -187,29 +187,9 @@ pub fn render(
         let is_sel = idx == selected;
         let cmd_for_click = entry.command.clone();
 
-        let mut row = div()
-            .id(("edda-hist-item", idx))
-            .h(px(30.0))
-            .px(space::md())
-            .rounded(radius::md())
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(space::md())
+        let mut row = picker::row(("edda-hist-item", m.entry_idx))
+            .h(px(30.))
             .overflow_hidden()
-            .cursor_pointer()
-            .bg(if is_sel {
-                t.border_hsla()
-            } else {
-                backdrop::transparent()
-            })
-            .border_l_2()
-            .border_color(if is_sel {
-                t.accent_hsla()
-            } else {
-                backdrop::transparent()
-            })
-            .hover(move |s| s.bg(t.border_hsla()))
             .font_family(mono_font.clone())
             .text_size(text::md())
             .text_color(if is_sel {
@@ -247,7 +227,12 @@ pub fn render(
             );
         }
 
-        list = list.child(row);
+        list = list.child(picker::selection(
+            row,
+            ("history-selection", m.entry_idx),
+            is_sel,
+            t,
+        ));
     }
 
     if matched_count == 0 {
@@ -279,10 +264,7 @@ pub fn render(
         format!("{}/{matched_count} · {}", selected + 1, s.hist_footer_hint)
     };
 
-    let modal = modal_shell("edda-history-overlay", px(680.0), t)
-        .p(space::md())
-        .shadow(shadow::modal_lg())
-        .gap(space::md())
+    let modal = picker::panel("edda-history-overlay", px(680.0), t)
         .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
             cx.stop_propagation();
             let delta = scroll_delta_steps(event.delta);
@@ -294,9 +276,7 @@ pub fn render(
             }
         }))
         .child(
-            ds::controls::text_field(t)
-                .justify_between()
-                .gap(space::md())
+            picker::search(t)
                 .child(
                     div()
                         .flex_1()
@@ -312,51 +292,32 @@ pub fn render(
                                 .render_styled(Some(s.hist_placeholder), false, t),
                         ),
                 )
-                .child(
-                    div()
-                        .px(space::sm())
-                        .py(space::xxs())
-                        .rounded(radius::sm())
-                        .bg(t.tab_active_hsla())
-                        .font_family(mono_font)
-                        .text_size(text::xs())
-                        .text_color(t.muted_hsla())
-                        .child(SharedString::from(count_badge)),
-                ),
+                .child(ds::shortcut_badge(count_badge, mono_font, true, t)),
         )
         .child(list)
-        .child(
-            div()
-                .pt(space::sm())
-                .px(space::xs())
-                .border_t_1()
-                .border_color(t.border_hsla())
-                .text_size(text::xs())
-                .text_color(t.muted_hsla())
-                .child(SharedString::from(footer_text)),
-        );
+        .child(picker::footer(footer_text, t));
 
-    modal_backdrop("edda-history-backdrop", false)
-        .items_start()
-        .justify_center()
-        .pt(space::picker_top())
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, window, cx| {
-                this.history = None;
-                window.focus(&this.focus, cx);
-                cx.notify();
-            }),
-        )
-        .on_mouse_down(
-            MouseButton::Right,
-            cx.listener(|this, _, window, cx| {
-                this.history = None;
-                window.focus(&this.focus, cx);
-                cx.notify();
-            }),
-        )
-        .child(modal)
+    ds::surface::fade_in(
+        "history-open",
+        picker::backdrop("edda-history-backdrop", space::picker_top())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.history = None;
+                    window.focus(&this.focus, cx);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, window, cx| {
+                    this.history = None;
+                    window.focus(&this.focus, cx);
+                    cx.notify();
+                }),
+            )
+            .child(modal),
+    )
 }
 
 #[cfg(test)]

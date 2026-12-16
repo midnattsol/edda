@@ -11,216 +11,202 @@ use crate::theme::Theme;
 use crate::ui::ds;
 
 use super::state::{MissionControlState, StatusFilter};
-use super::widgets::{kbd_chip, shortcut_hint};
+use crate::ui::ds::toolbar::{kbd_chip, shortcut_group, shortcut_hint};
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn render_footer_and_drawer(
+const KEYBOARD: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="black" stroke-width="1.5" stroke-linecap="round"><rect x="1.5" y="4" width="17" height="12" rx="2.5"/><path d="M5 7.5h.1m3.2 0h.1m3.2 0h.1m3.2 0h.1M5 10.3h.1m3.2 0h.1m3.2 0h.1m3.2 0h.1M7 13h6"/></svg>"#;
+
+fn shortcut_popover(
     state: &MissionControlState,
-    total_rows: usize,
-    vis_rows: usize,
-    is_live_any: bool,
-    mono_font: SharedString,
+    overflow: bool,
+    daemon: crate::daemon::DaemonStatus,
     lang: Language,
     t: Theme,
     cx: &mut Context<EddaApp>,
-) -> (Option<Div>, Div) {
+) -> Div {
     let s = strings(lang);
-    let green = t.success_hsla();
     let en = lang == Language::En;
-    let live_label = if en { "interact" } else { "interactuar" };
-    let pins_label = if en { "pinned only" } else { "solo fijados" };
-    let shortcuts_drawer = if state.show_shortcuts {
-        let items: &[(&str, &str)] = &[
-            ("i", live_label),
-            ("Space", s.mc_sc_pin),
-            ("F", pins_label),
-            ("/", s.mc_sc_filter),
-            ("Ctrl+B", if en { "broadcast" } else { "enviar a varios" }),
-            ("Ctrl+S", s.mc_sc_sort),
-            ("Ctrl+G", s.mc_sc_density),
-            ("Ctrl+M", "MCP"),
-            ("Ctrl+L", s.mc_sc_copy_llm),
-            ("Ctrl+D", "diff"),
-            ("Ctrl+Y", s.mc_sc_approve),
-            ("Ctrl+K", s.mc_sc_send_ctrlc),
-            ("Ctrl+W", s.mc_sc_close),
-            ("Ctrl+N", s.mc_sc_new),
-            ("Alt+0–7", s.mc_sc_filters),
-        ];
-        let mut row = div()
-            .flex_shrink_0()
-            .px(ds::space::lg())
-            .py(ds::space::md())
-            .rounded(ds::radius::lg())
-            .bg(t.tab_active_hsla().opacity(0.92))
-            .border_1()
-            .border_color(t.border_hsla().opacity(0.65))
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap(ds::space::lg());
-        for &(k, desc) in items {
-            row = row.child(shortcut_hint(k, desc, mono_font.clone(), t));
+    let detached = state.status_filter == StatusFilter::Detached;
+    let mut navigation = vec![
+        ("← ↑ ↓ →", if en { "Navigate" } else { "Navegar" }),
+        (
+            "Enter",
+            if detached {
+                if en { "Reattach" } else { "Recuperar" }
+            } else {
+                s.mc_sc_open
+            },
+        ),
+        ("/", s.mc_sc_filter),
+        ("Alt+0–7", s.mc_sc_filters),
+        ("Ctrl+S", s.mc_sc_sort),
+        ("Ctrl+G", s.mc_sc_density),
+    ];
+    let mut actions = vec![("Ctrl+N", s.mc_sc_new)];
+    if detached {
+        if daemon.inventory_unknown() {
+            navigation.retain(|(key, _)| *key != "Enter");
         }
-        Some(
-            div().flex_shrink_0().child(
-                div()
-                    .id("mc-hint-scroll")
-                    .max_h(px(if state.height < 500. { 58. } else { 100. }))
-                    .overflow_y_scroll()
-                    .child(row),
-            ),
-        )
+        if daemon.can_terminate() {
+            actions.push(("Del", if en { "Terminate" } else { "Terminar" }));
+        }
     } else {
-        None
-    };
-
-    let mut left_hints = div().flex().items_center().gap(ds::space::lg());
-    if is_live_any {
-        left_hints = left_hints
-            .child(
-                div()
-                    .px(ds::space::sm())
-                    .py(ds::space::xxs())
-                    .rounded(ds::radius::pill())
-                    .bg(green.opacity(0.18))
-                    .border_1()
-                    .border_color(green.opacity(0.5))
-                    .flex()
-                    .items_center()
-                    .gap(ds::space::xs())
-                    .text_size(ds::text::xxs())
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(green)
-                    .child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(green))
-                    .child(if en { "LIVE" } else { "EN VIVO" }),
-            )
-            .child(shortcut_hint(
-                "Esc",
-                s.mc_sc_exit_live,
-                mono_font.clone(),
-                t,
-            ))
-            .child(shortcut_hint(
-                "Shift+Esc",
-                s.mc_sc_send_esc,
-                mono_font.clone(),
-                t,
-            ))
-            .child(shortcut_hint(
-                s.mc_sc_click_other,
-                s.mc_sc_switch_pane,
-                mono_font.clone(),
-                t,
-            ))
-            .child(shortcut_hint("⤢", s.mc_sc_fullscreen, mono_font.clone(), t));
-    } else if state.filter_focused {
-        left_hints = left_hints
-            .child(shortcut_hint("Enter", s.mc_sc_open, mono_font.clone(), t))
-            .child(shortcut_hint(
-                "Esc",
-                s.mc_sc_exit_filter,
-                mono_font.clone(),
-                t,
-            ));
-    } else if state.broadcast_mode {
-        left_hints = left_hints
-            .child(shortcut_hint(
-                "Enter",
-                s.mc_sc_send_visible,
-                mono_font.clone(),
-                t,
-            ))
-            .child(shortcut_hint("Esc", s.mc_sc_cancel, mono_font.clone(), t));
-    } else if state.replying_pane.is_some() {
-        left_hints = left_hints
-            .child(shortcut_hint("Enter", s.mc_sc_send, mono_font.clone(), t))
-            .child(shortcut_hint("Esc", s.mc_sc_cancel, mono_font.clone(), t));
-    } else if state.status_filter == StatusFilter::Detached {
-        let is_en = lang == Language::En;
-        left_hints = left_hints
-            .child(shortcut_hint(
-                "Enter / 2×",
-                if is_en { "reattach" } else { "recuperar" },
-                mono_font.clone(),
-                t,
-            ))
-            .child(shortcut_hint(
-                "Del",
-                if is_en { "terminate" } else { "terminar" },
-                mono_font.clone(),
-                t,
-            ))
-            .child(shortcut_hint("/", s.mc_sc_filter, mono_font.clone(), t));
-    } else {
-        left_hints = left_hints
-            .child(shortcut_hint(
-                if en { "Click / i" } else { "Clic / i" },
-                live_label,
-                mono_font.clone(),
-                t,
-            ))
-            .child(shortcut_hint(
-                "2× / Enter",
-                s.mc_sc_open,
-                mono_font.clone(),
-                t,
-            ))
-            .child(shortcut_hint("Space", s.mc_sc_pin, mono_font.clone(), t))
-            .child(shortcut_hint("F", pins_label, mono_font.clone(), t))
-            .child(shortcut_hint("/", s.mc_sc_filter, mono_font.clone(), t))
-            .child(shortcut_hint(
-                s.mc_sc_right_click,
-                s.mc_sc_menu,
-                mono_font.clone(),
-                t,
-            ));
-        let overflow = total_rows > vis_rows;
+        navigation.extend([
+            ("F", if en { "Pinned only" } else { "Solo fijados" }),
+            (s.mc_sc_right_click, s.mc_sc_menu),
+        ]);
         if overflow {
-            left_hints = left_hints.child(shortcut_hint(
-                s.mc_sc_wheel,
-                s.mc_sc_scroll_desc,
-                mono_font.clone(),
-                t,
-            ));
+            navigation.push((s.mc_sc_wheel, s.mc_sc_scroll_desc));
         }
-        left_hints = left_hints.child(shortcut_hint(
+        navigation.push((
             if overflow {
                 if en { "Shift+Wheel" } else { "Shift+Rueda" }
             } else {
                 s.mc_sc_wheel
             },
-            if en { "history" } else { "historial" },
-            mono_font.clone(),
-            t,
+            if en { "History" } else { "Historial" },
         ));
+        actions.extend([
+            (
+                if en { "Click / I" } else { "Clic / I" },
+                if en { "Interact" } else { "Interactuar" },
+            ),
+            (if en { "Space" } else { "Espacio" }, s.mc_sc_pin),
+            ("Ctrl+R", if en { "Reply" } else { "Responder" }),
+            ("Ctrl+B", if en { "Broadcast" } else { "Enviar a varios" }),
+            ("Ctrl+M", if en { "MCP access" } else { "Acceso MCP" }),
+            ("Ctrl+L", s.mc_sc_copy_llm),
+            ("Ctrl+D", if en { "Toggle diff" } else { "Alternar diff" }),
+            ("Ctrl+Y", s.mc_sc_approve),
+            (
+                "Ctrl+X",
+                if en {
+                    "Reject proposal"
+                } else {
+                    "Rechazar propuesta"
+                },
+            ),
+            ("Ctrl+K", s.mc_sc_send_ctrlc),
+            ("Ctrl+W", s.mc_sc_close),
+        ]);
     }
 
+    let narrow = state.width < 530.;
+    let view = shortcut_group(if en { "View" } else { "Vista" }, &navigation, t);
+    let pane = shortcut_group(if en { "Actions" } else { "Acciones" }, &actions, t);
+    let groups = if narrow {
+        div()
+            .flex()
+            .flex_col()
+            .gap(ds::space::xl())
+            .child(view)
+            .child(pane)
+    } else {
+        div()
+            .flex()
+            .gap(px(32.))
+            .child(view.flex_1())
+            .child(pane.flex_1())
+    };
+    let panel = ds::popover_shell("mc-hint-scroll", t)
+        .absolute()
+        .bottom(px(44.))
+        .right(ds::space::xl())
+        .w(px((state.width - 32.).clamp(0., 496.)))
+        .max_h(px((state.height - 64.).max(40.)))
+        .overflow_y_scroll()
+        .on_scroll(|_, _, cx| cx.stop_propagation())
+        .p(ds::space::xl())
+        .border_color(ds::backdrop::transparent())
+        .child(groups.flex_shrink_0());
+    div()
+        .absolute()
+        .inset_0()
+        .occlude()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                if let Some(mc) = this.mission_control.as_mut() {
+                    mc.show_shortcuts = false;
+                    cx.notify();
+                }
+            }),
+        )
+        .child(ds::surface::fade_in("mc-shortcuts-open", panel))
+}
+
+pub(super) fn render_footer_and_drawer(
+    state: &MissionControlState,
+    overflow: bool,
+    daemon: crate::daemon::DaemonStatus,
+    is_live_any: bool,
+    lang: Language,
+    t: Theme,
+    cx: &mut Context<EddaApp>,
+) -> (Option<Div>, Div) {
+    let s = strings(lang);
+    let en = lang == Language::En;
     let shortcuts_open = state.show_shortcuts;
+    let shortcuts_drawer =
+        shortcuts_open.then(|| shortcut_popover(state, overflow, daemon, lang, t, cx));
+    let mut hints = div().flex().items_center().gap(ds::space::xxl());
+    let items: &[(&str, &str)] = if is_live_any {
+        hints = hints.child(ds::status_dot(t.success_hsla(), 6.));
+        &[
+            ("Esc", s.mc_sc_exit_live),
+            ("Shift+Esc", s.mc_sc_send_esc),
+            (s.mc_sc_click_other, s.mc_sc_switch_pane),
+            ("⤢", s.mc_sc_fullscreen),
+        ]
+    } else if state.filter_focused {
+        &[("Enter", s.mc_sc_open), ("Esc", s.mc_sc_exit_filter)]
+    } else if state.broadcast_mode {
+        &[("Enter", s.mc_sc_send_visible), ("Esc", s.mc_sc_cancel)]
+    } else if state.replying_pane.is_some() {
+        &[("Enter", s.mc_sc_send), ("Esc", s.mc_sc_cancel)]
+    } else if state.status_filter == StatusFilter::Detached && daemon.inventory_unknown() {
+        &[]
+    } else if state.status_filter == StatusFilter::Detached {
+        &[
+            ("Enter", if en { "Reattach" } else { "Recuperar" }),
+            ("Del", if en { "Terminate" } else { "Terminar" }),
+            ("/", s.mc_sc_filter),
+        ]
+    } else {
+        &[
+            (
+                if en { "Click" } else { "Clic" },
+                if en { "Interact" } else { "Interactuar" },
+            ),
+            ("Enter", s.mc_sc_open),
+            (if en { "Space" } else { "Espacio" }, s.mc_sc_pin),
+            ("/", s.mc_sc_filter),
+        ]
+    };
+    for (&(key, label), min_width) in items.iter().zip([0., 420., 620., 760.]) {
+        if key == "Del" && !daemon.can_terminate() {
+            continue;
+        }
+        if state.width < min_width {
+            break;
+        }
+        hints = hints.child(shortcut_hint(key, label, t));
+    }
+
     let help_toggle = div()
         .id("mc-shortcuts-toggle")
+        .flex_shrink_0()
+        .h(px(28.))
         .px(ds::space::md())
-        .py(ds::space::xs())
         .rounded(ds::radius::md())
-        .bg(if shortcuts_open {
-            t.accent_hsla().opacity(0.18)
-        } else {
-            t.fg_hsla().opacity(0.04)
-        })
-        .border_1()
-        .border_color(if shortcuts_open {
-            t.accent_hsla().opacity(0.5)
-        } else {
-            t.border_hsla().opacity(0.45)
-        })
-        .hover(move |s| s.bg(t.fg_hsla().opacity(0.09)))
+        .hover(move |style| style.bg(t.row_hover_hsla()).text_color(t.fg_hsla()))
         .cursor_pointer()
         .flex()
         .items_center()
-        .gap(ds::space::xs())
+        .gap(ds::space::sm())
         .text_size(ds::text::xs())
         .text_color(if shortcuts_open {
-            t.accent_hsla()
+            t.fg_hsla()
         } else {
             t.muted_hsla()
         })
@@ -234,30 +220,31 @@ pub(super) fn render_footer_and_drawer(
                 }
             }),
         )
-        .child(kbd_chip("?", mono_font.clone(), t))
+        .child(
+            gpui::svg()
+                .data(KEYBOARD)
+                .size(px(16.))
+                .text_color(t.muted_hsla()),
+        )
         .child(if shortcuts_open {
             s.mc_sc_hide_shortcuts
         } else {
             s.mc_sc_more_shortcuts
-        });
-
+        })
+        .child(
+            div()
+                .text_color(t.muted_hsla())
+                .child(if shortcuts_open { "Esc" } else { "?" }),
+        );
     let footer_bar = div()
         .flex_shrink_0()
-        .pt(ds::space::xxs())
         .flex()
         .items_center()
         .justify_between()
-        .gap(ds::space::lg())
-        .child(
-            div()
-                .id("mc-hints")
-                .flex_1()
-                .min_w_0()
-                .overflow_x_scroll()
-                .child(left_hints.whitespace_nowrap().flex_shrink_0()),
-        )
+        .pl(ds::space::xs())
+        .gap(ds::space::md())
+        .child(div().flex_1().min_w_0().overflow_hidden().child(hints))
         .child(help_toggle);
-
     (shortcuts_drawer, footer_bar)
 }
 
@@ -277,11 +264,11 @@ pub(super) fn render_new_pane_ghost_card(
         .min_w(px(0.0))
         .min_h(px(0.0))
         .rounded(ds::radius::xl())
-        .bg(t.tab_active_hsla().opacity(0.28))
+        .bg(t.panel_hsla().opacity(0.28))
         .border_1()
         .border_color(t.border_hsla().opacity(0.42))
         .hover(move |s| {
-            s.bg(t.tab_active_hsla().opacity(0.55))
+            s.bg(t.panel_hsla().opacity(0.55))
                 .border_color(accent.opacity(0.55))
         })
         .cursor_pointer()

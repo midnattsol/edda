@@ -314,7 +314,7 @@ fn detached_info(
         shell_pid: None,
         cwd: cwd.map(str::to_owned),
         process_name: process_name.map(str::to_owned),
-        detached_secs,
+        detached_secs: Some(detached_secs),
         memory_bytes: 0,
     }
 }
@@ -552,4 +552,16 @@ fn grid_reserves_space_for_a_new_pane_only_when_requested() {
     assert_eq!(super::layout::Layout::new(&mc, 1, true).indices, 0..2);
     assert_eq!(super::layout::Layout::new(&mc, 1, false).indices, 0..1);
     assert!(super::layout::Layout::new(&mc, 0, true).indices.is_empty());
+}
+
+#[test]
+fn shortcuts_popover_preserves_visible_panes() {
+    let mut mc = MissionControlState::default();
+    mc.set_viewport(1180., 520., 60);
+    mc.selected = 41;
+    mc.clamp_selection(60);
+    let visible = mc.visible_range(60);
+    mc.show_shortcuts = true;
+    assert_eq!(visible, mc.visible_range(60));
+    assert!(visible.contains(&mc.selected));
 }

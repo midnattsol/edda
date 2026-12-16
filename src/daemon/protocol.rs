@@ -10,6 +10,40 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+// Only bump for incompatible wire changes. Additive features are negotiated by name.
+pub const KILL_DETACHED: &str = "kill_detached";
+pub const RETIRE_WHEN_IDLE: &str = "retire_when_idle";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonInfo {
+    pub app_version: String,
+    pub build_id: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+}
+
+impl DaemonInfo {
+    pub fn current() -> Self {
+        Self {
+            app_version: env!("CARGO_PKG_VERSION").into(),
+            build_id: env!("EDDA_BUILD_ID").into(),
+            capabilities: vec![KILL_DETACHED.into(), RETIRE_WHEN_IDLE.into()],
+        }
+    }
+
+    pub fn supports(&self, feature: &str) -> bool {
+        self.capabilities.iter().any(|name| name == feature)
+    }
+
+    pub fn older_than(&self, other: &Self) -> bool {
+        if self.app_version != other.app_version {
+            return crate::update::is_newer_version(&self.app_version, &other.app_version);
+        }
+        matches!((self.build_id.parse::<u64>(), other.build_id.parse::<u64>()),
+            (Ok(ours), Ok(theirs)) if ours < theirs)
+    }
+}
+
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_FRAME_LEN: usize = 4 * 1024 * 1024;
 
@@ -21,6 +55,7 @@ pub const TAG_RESIZE: u8 = 3;
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ClientReq {
     Ping,
+    RetireWhenIdle { replacement: DaemonInfo },
     List,
     Spawn {
         cwd: PathBuf,
@@ -63,7 +98,7 @@ pub struct DaemonPaneInfo {
     pub shell_pid: Option<u32>,
     pub alive: bool,
     #[serde(default)]
-    pub attached_clients: usize,
+    pub attached_clients: Option<usize>,
     #[serde(default)]
     pub detached_secs: Option<u64>,
 }
@@ -74,7 +109,12 @@ pub enum DaemonResp {
     Pong {
         version: u32,
         pid: u32,
+        #[serde(default)]
+        info: Option<DaemonInfo>,
+        #[serde(default)]
+        retiring: bool,
     },
+    RetirementPending,
     PaneList {
         panes: Vec<DaemonPaneInfo>,
     },

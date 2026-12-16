@@ -14,7 +14,7 @@ use crate::ui::{ds, titlebar::icons};
 use super::state::{
     GridDensity, MissionCard, MissionControlState, MissionCounts, SortMode, StatusFilter,
 };
-use super::widgets::{filter_pill, status_badge, toolbar_toggle};
+use crate::ui::ds::toolbar::{filter_pill, status_badge, toolbar_toggle};
 
 pub(super) fn detached_button(
     app: &EddaApp,
@@ -208,13 +208,13 @@ pub(super) fn render_header_bar(
         bar = bar.child(
             div()
                 .flex_shrink_0()
-                .text_size(px(15.))
+                .text_size(ds::text::title())
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(t.fg_hsla())
                 .child("Mission Control"),
         );
     }
-    let tab = |id: &'static str, label: &'static str, count: usize, active: bool| {
+    let tab = |id: &'static str, label: &'static str, count: Option<usize>, active: bool| {
         div()
             .id(id)
             .h_full()
@@ -225,15 +225,15 @@ pub(super) fn render_header_bar(
             .border_b_1()
             .border_color(t.fg_hsla().opacity(if active { 0.85 } else { 0. }))
             .text_color(if active { t.fg_hsla() } else { t.muted_hsla() })
-            .text_size(px(13.))
+            .text_size(ds::text::lg())
             .hover(move |style| style.text_color(t.fg_hsla()))
             .cursor_pointer()
             .child(label)
             .child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(ds::text::xs())
                     .text_color(t.muted_hsla())
-                    .child(count.to_string()),
+                    .child(count.map_or_else(|| "—".to_owned(), |n| n.to_string())),
             )
     };
     let mut tabs = div().h_full().flex().items_center().gap(ds::space::xl());
@@ -246,7 +246,7 @@ pub(super) fn render_header_bar(
         tab(
             "mc-panels",
             if en { "Panels" } else { "Paneles" },
-            panes,
+            Some(panes),
             !detached,
         )
         .on_mouse_down(
@@ -277,7 +277,7 @@ pub(super) fn render_header_bar(
                 } else {
                     "En segundo plano"
                 },
-                app.detached_sessions.len(),
+                (!app.daemon_status.inventory_unknown()).then_some(app.detached_sessions.len()),
                 detached,
             )
             .on_mouse_down(
@@ -353,7 +353,7 @@ pub(super) fn render_header_bar(
     if detached {
         if total > 1 {
             let controls =
-                super::detached::bulk_actions(en, total, app.detached_sessions.len(), t, cx);
+                super::detached::bulk_actions(en, total, app.detached_sessions.len(), app.daemon_status.can_terminate(), t, cx);
             bar = bar.child(options(state, controls, en, t, cx));
         }
         return finish(bar);
@@ -807,7 +807,7 @@ fn options(
         .justify_center()
         .rounded(ds::radius::md())
         .cursor_pointer()
-        .text_size(px(13.))
+        .text_size(ds::text::lg())
         .text_color(t.muted_hsla())
         .tooltip(ds::tooltip(
             if en {

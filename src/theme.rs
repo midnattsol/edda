@@ -222,6 +222,24 @@ impl Theme {
         rgb(self.tab_active).into()
     }
 
+    /// Shared surfaces for dialogs, popovers and floating controls.
+    pub fn panel_hsla(&self) -> Hsla {
+        self.tab_active_hsla()
+    }
+
+    pub fn row_hover_hsla(&self) -> Hsla {
+        self.fg_hsla().opacity(0.055)
+    }
+
+    pub fn row_selected_hsla(&self) -> Hsla {
+        self.accent_hsla().opacity(0.18)
+    }
+
+    /// Translucent so keycaps follow the underlying selection and hover.
+    pub fn keycap_hsla(&self) -> Hsla {
+        self.bar_hsla().opacity(0.32)
+    }
+
     pub fn tab_hover_hsla(&self) -> Hsla {
         rgb(self.tab_hover).into()
     }
@@ -518,6 +536,16 @@ mod tests {
             rel_luminance_u8(to_u8(rgb.r), to_u8(rgb.g), to_u8(rgb.b))
         };
         for t in THEMES {
+            let panel = t.panel_hsla();
+            for surface in [
+                panel,
+                panel.blend(t.row_hover_hsla()),
+                panel.blend(t.row_selected_hsla()),
+            ] {
+                let keycap = surface.blend(t.keycap_hsla());
+                let ratio = contrast_ratio(luminance(t.muted_hsla()), luminance(keycap));
+                assert!(ratio >= 4.5, "{} keycap on {surface:?}: {ratio}", t.id);
+            }
             for (fg, bg) in [
                 (t.muted_hsla(), t.tab_active_hsla()),
                 (t.muted_hsla(), t.tab_hover_hsla()),

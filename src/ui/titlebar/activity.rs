@@ -54,11 +54,7 @@ pub(super) fn label(
     // Bound the animated prefix to the tab width and preserve grapheme clusters.
     let letters = title.grapheme_indices(true).take(16);
     let count = letters.clone().count() as f32;
-    let light = if t.bg_hsla().l < 0.5 {
-        gpui::rgb(0xfff5da).into()
-    } else {
-        t.fg_hsla()
-    };
+    let light = t.fg_hsla();
     let highlights = letters.enumerate().filter_map(|(i, (start, letter))| {
         let distance = ((i as f32 + 0.5) / count - center).abs();
         let strength = 1. - distance / 0.33;
