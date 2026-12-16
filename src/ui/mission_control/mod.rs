@@ -8,9 +8,7 @@ mod card_header;
 mod card_menu;
 mod chrome;
 mod detached;
-mod gallery;
 mod layout;
-mod perspective;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -112,13 +110,6 @@ pub fn render_mission_control(
         .as_mut()?
         .set_viewport(size.width.into(), size.height.into(), total);
     let state = app.mission_control.as_mut()?;
-    if let Some((started, _)) = state.transition {
-        if started.elapsed().as_millis() < 380 {
-            window.request_animation_frame();
-        } else {
-            state.transition = None;
-        }
-    }
     let sessions = if detached {
         filter_detached_sessions(&app.detached_sessions, &state.filter.text)
     } else {
@@ -126,9 +117,7 @@ pub fn render_mission_control(
     };
     let shown = if detached { sessions.len() } else { total };
     // Keep the keyboard target visible if an earlier tab closes or urgency changes.
-    if state.gallery
-        && let Some(id) = state.interactive_pane
-    {
+    if let Some(id) = state.interactive_pane {
         if let Some(index) = cards.iter().position(|card| card.pane_id == id) {
             state.selected = index;
         } else {
@@ -136,12 +125,6 @@ pub fn render_mission_control(
         }
     }
     state.clamp_selection(shown);
-    state.gallery_order.clear();
-    if state.gallery && !detached {
-        state
-            .gallery_order
-            .extend(cards.iter().map(|card| card.pane_id));
-    }
     let ghost = !detached
         && state.filter.text.trim().is_empty()
         && state.status_filter == StatusFilter::All
@@ -156,8 +139,8 @@ pub fn render_mission_control(
         state.preview_panes.extend(
             layout
                 .indices
-                .iter()
-                .filter_map(|&i| cards.get(i).map(|c| c.pane_id)),
+                .clone()
+                .filter_map(|i| cards.get(i).map(|c| c.pane_id)),
         );
     }
     let background = if detached {
@@ -241,7 +224,7 @@ pub fn render_mission_control(
         );
     } else {
         let mut stage = layout::stage();
-        for &global_idx in &layout.indices {
+        for global_idx in layout.indices.clone() {
             let slot = layout.slot(global_idx);
             let Some(card) = cards.get_mut(global_idx) else {
                 stage = stage.child(slot.child(render_new_pane_ghost_card(
@@ -259,85 +242,28 @@ pub fn render_mission_control(
             let is_live = state.interactive_pane == Some(card.pane_id);
             let is_pinned = state.is_pinned(card.pane_id);
             let is_replying = state.replying_pane == Some(card.pane_id);
-            let mut slot = if state.gallery && !is_selected {
-                slot.child(perspective::side(
-                    layout.projection(global_idx),
-                    card.title.clone(),
-                    std::mem::take(&mut card.preview),
-                    mono_font.clone(),
-                    t,
-                ))
-            } else {
-                let pane = render_pane_card(
-                    card,
-                    global_idx,
-                    total,
-                    state.history.contains_key(&card.pane_id),
-                    state.gallery,
-                    is_selected,
-                    is_live,
-                    is_pinned,
-                    is_replying,
-                    state.density,
-                    has_groups,
-                    &state.reply_input,
-                    mono_font.clone(),
-                    app.config.font.ligatures,
-                    terminal_bg,
-                    lang,
-                    t,
-                    cx,
-                );
-
-                slot.child(pane)
-            };
-            let pane_id = card.pane_id;
-            if state.gallery && !is_selected {
-                slot = slot.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .occlude()
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |app, _, _, cx| {
-                                cx.stop_propagation();
-                                if let Some(mc) = &mut app.mission_control {
-                                    mc.select_gallery(global_idx, Some(pane_id));
-                                    cx.notify();
-                                }
-                            }),
-                        ),
-                );
-            }
-            stage = stage.child(slot);
-        }
-        if state.gallery {
-            let card = &cards[selected];
-            let details = card.cwd.as_deref().unwrap_or_default();
-            grid = grid.child(gallery::heading(
-                &card.title,
-                details,
-                selected,
+            let pane = render_pane_card(
+                card,
+                global_idx,
                 total,
+                state.history.contains_key(&card.pane_id),
+                is_selected,
+                is_live,
+                is_pinned,
+                is_replying,
+                state.density,
+                has_groups,
+                &state.reply_input,
+                mono_font.clone(),
+                app.config.font.ligatures,
+                terminal_bg,
                 lang,
-                state,
                 t,
-            ));
+                cx,
+            );
+            stage = stage.child(slot.child(pane));
         }
         grid = grid.child(stage);
-        if state.gallery && total > 1 {
-            grid = grid.child(gallery::rail(state, total, t, cx, &cards, |i| {
-                let card = &cards[i];
-                let lines = app
-                    .snapshots
-                    .get(&card.pane_id)
-                    .map(|s| s.lines.as_slice())
-                    .unwrap_or_default();
-                gallery::miniature(lines, &card.title, t)
-            }));
-        }
     }
 
     let total_rows = total.div_ceil(cols);
@@ -352,17 +278,6 @@ pub fn render_mission_control(
         t,
         cx,
     );
-    let footer_bar = if state.gallery
-        && !state.filter_focused
-        && !state.broadcast_mode
-        && state.replying_pane.is_none()
-        && !state.show_shortcuts
-        && let Some(card) = cards.get(selected)
-    {
-        gallery::footer(card, is_live_any, lang, t, cx)
-    } else {
-        footer_bar
-    };
     let mut container = div()
         .id("edda-mission-control-backdrop")
         .occlude()
@@ -417,33 +332,14 @@ pub fn render_mission_control(
             if let Some(mc) = this.mission_control.as_mut()
                 && mc.card_menu.is_none()
                 && !mc.more_open
-                && (mc.gallery || mc.interactive_pane.is_none())
+                && mc.interactive_pane.is_none()
                 && mc.replying_pane.is_none()
                 && let delta = mc.wheel.steps(None, event.delta, false)
                 && delta != 0
                 && mc.scroll_rows(-delta, shown)
             {
-                if mc.gallery && mc.interactive_pane.is_some() {
-                    this.focus_gallery_selection();
-                }
                 cx.notify();
             }
-        }))
-        .children(state.gallery.then(|| {
-            div()
-                .absolute()
-                .left(gpui::relative(0.25))
-                .top(gpui::relative(0.23))
-                .w(gpui::relative(0.5))
-                .h(gpui::relative(0.25))
-                .rounded_full()
-                .shadow(vec![gpui::BoxShadow {
-                    color: t.fg_hsla().opacity(0.075),
-                    offset: gpui::point(px(0.), px(0.)),
-                    blur_radius: px((state.width * 0.18).min(300.)),
-                    spread_radius: px(12.),
-                    inset: false,
-                }])
         }))
         .child(header);
 
@@ -462,9 +358,7 @@ pub fn render_mission_control(
         container = container.child(drawer);
     }
 
-    if !detached || !state.gallery || state.show_shortcuts || shown == 0 {
-        container = container.child(footer_bar);
-    }
+    container = container.child(footer_bar);
 
     if let Some(menu) = state.card_menu {
         container = container.child(render_card_context_menu(

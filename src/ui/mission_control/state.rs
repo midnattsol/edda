@@ -182,10 +182,6 @@ pub struct MissionControlState {
     pub height: f32,
     pub more_open: bool,
     pub menu_scroll: gpui::ScrollHandle,
-    pub gallery: bool,
-    /// Pane order from the last rendered gallery, including filters and sorting.
-    pub(crate) gallery_order: Vec<PaneId>,
-    pub(super) transition: Option<(std::time::Instant, f32)>,
     pub broadcast_input: TextInput,
     pub interactive_pane: Option<PaneId>,
     pub(crate) last_edit: Option<(PaneId, std::time::Instant)>,
@@ -203,13 +199,6 @@ pub struct MissionControlState {
 }
 
 impl MissionControlState {
-    pub fn new(windows: bool) -> Self {
-        Self {
-            gallery: !windows,
-            ..Self::default()
-        }
-    }
-
     pub fn focus_search(&mut self) {
         self.more_open = false;
         self.filter_focused = true;
@@ -217,22 +206,6 @@ impl MissionControlState {
         self.replying_pane = None;
         self.broadcast_mode = false;
         self.card_menu = None;
-    }
-
-    pub fn gallery_fraction(&self) -> f32 {
-        let target = u8::from(self.gallery) as f32;
-        let Some((started, from)) = self.transition else {
-            return target;
-        };
-        let remaining = (1. - started.elapsed().as_secs_f32() / 0.38).max(0.);
-        target + (from - target) * remaining.powi(3)
-    }
-
-    pub fn switch_view(&mut self) {
-        self.transition = Some((std::time::Instant::now(), self.gallery_fraction()));
-        self.gallery = !self.gallery;
-        self.card_menu = None;
-        self.more_open = false;
     }
 
     pub fn set_viewport(&mut self, width: f32, height: f32, total: usize) {
@@ -321,7 +294,6 @@ impl MissionControlState {
     pub(crate) fn remove_pane(&mut self, pane: PaneId) {
         self.pane_telemetry.remove(&pane);
         self.history.remove(&pane);
-        self.gallery_order.retain(|id| *id != pane);
         self.preview_panes.retain(|id| *id != pane);
         self.pinned_panes.retain(|id| *id != pane);
         self.focus_mode &= !self.pinned_panes.is_empty();
@@ -347,31 +319,6 @@ impl MissionControlState {
     pub fn exit_live(&mut self) {
         self.interactive_pane = None;
     }
-    pub fn select_gallery(&mut self, index: usize, pane: Option<PaneId>) {
-        self.selected = index;
-        self.show_shortcuts = false;
-        self.more_open = false;
-        self.exit_live();
-        if self.gallery
-            && self.status_filter != StatusFilter::Detached
-            && let Some(id) = pane
-        {
-            self.enter_live(id);
-        }
-    }
-
-    pub fn gallery_neighbor(&self, total: usize, forward: bool) -> usize {
-        if total == 0 {
-            return 0;
-        }
-        let current = self.selected.min(total - 1);
-        if forward {
-            (current + 1) % total
-        } else {
-            current.checked_sub(1).unwrap_or(total - 1)
-        }
-    }
-
     pub fn clamp_selection(&mut self, total: usize) {
         if total == 0 {
             self.selected = 0;
@@ -439,9 +386,6 @@ impl MissionControlState {
     }
 
     pub fn scroll_rows(&mut self, delta: isize, total: usize) -> bool {
-        if self.gallery {
-            return self.move_selection(delta, total);
-        }
         let (cols, vis_rows) = self.grid(total);
         let total_rows = total.div_ceil(cols);
         let max_scroll = total_rows.saturating_sub(vis_rows);
@@ -467,7 +411,6 @@ impl MissionControlState {
 
     pub fn reset_view(&mut self) {
         self.exit_live();
-        self.gallery_order.clear();
 
         self.selected = 0;
         self.scroll_row = 0;
@@ -657,7 +600,7 @@ fn preview_max_lines(app: &EddaApp, state: &MissionControlState) -> usize {
         .iter()
         .filter(|pid| app.panes.contains_key(pid))
         .count();
-    if state.gallery || state.focus_mode && (1..=3).contains(&active_pins) {
+    if state.focus_mode && (1..=3).contains(&active_pins) {
         PREVIEW_LINES_FOCUS
     } else {
         state.density.preview_lines()
@@ -758,33 +701,33 @@ pub fn collect_mission_cards_with_counts(
                 let preview_match = if let Some(crate::pty::DirtyTail::Dirty(lines)) =
                     session.map(|s| s.dirty_screen_tail(max_lines))
                 {
-                        lines
+                    lines
+                        .iter()
+                        .any(|line| line.to_ascii_lowercase().contains(&q))
+                } else {
+                    snap.is_some_and(|s| {
+                        let last_non_empty = s
+                            .lines
                             .iter()
-                            .any(|line| line.to_ascii_lowercase().contains(&q))
-                    } else {
-                        snap.is_some_and(|s| {
-                            let last_non_empty = s
-                                .lines
-                                .iter()
-                                .rposition(|l| l.spans.iter().any(|sp| !sp.text.trim().is_empty()));
-                            let cursor_row = s
-                                .cursor_visible
-                                .then_some(s.cursor_row)
-                                .filter(|&r| r < s.lines.len());
-                            let end_idx = match (last_non_empty, cursor_row) {
-                                (Some(a), Some(b)) => a.max(b),
-                                (Some(a), None) => a,
-                                (None, Some(b)) => b,
-                                (None, None) => return false,
-                            };
-                            let end = end_idx + 1;
-                            let start = preview_start(end, max_lines, cursor);
-                            let end = end.min(start.saturating_add(max_lines));
-                            s.lines[start..end]
-                                .iter()
-                                .any(|l| l.plain_text().to_ascii_lowercase().contains(&q))
-                        })
-                    };
+                            .rposition(|l| l.spans.iter().any(|sp| !sp.text.trim().is_empty()));
+                        let cursor_row = s
+                            .cursor_visible
+                            .then_some(s.cursor_row)
+                            .filter(|&r| r < s.lines.len());
+                        let end_idx = match (last_non_empty, cursor_row) {
+                            (Some(a), Some(b)) => a.max(b),
+                            (Some(a), None) => a,
+                            (None, Some(b)) => b,
+                            (None, None) => return false,
+                        };
+                        let end = end_idx + 1;
+                        let start = preview_start(end, max_lines, cursor);
+                        let end = end.min(start.saturating_add(max_lines));
+                        s.lines[start..end]
+                            .iter()
+                            .any(|l| l.plain_text().to_ascii_lowercase().contains(&q))
+                    })
+                };
                 if !title_match && !proc_match && !group_match && !cwd_match && !preview_match {
                     continue;
                 }

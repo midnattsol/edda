@@ -108,25 +108,3 @@ pub fn compact_button(
         .rounded(radius::md())
         .text_size(text::sm())
 }
-
-pub fn icon_btn(
-    id: &'static str,
-    label: String,
-    icon: gpui::AnyElement,
-    t: Theme,
-    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
-) -> impl gpui::IntoElement {
-    use gpui::StatefulInteractiveElement;
-    div()
-        .id(id)
-        .tooltip(super::tooltip(label, t))
-        .size(px(32.))
-        .rounded(px(9.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .hover(move |s| s.bg(t.fg_hsla().opacity(0.09)))
-        .on_click(on_click)
-        .child(icon)
-}

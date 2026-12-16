@@ -530,66 +530,26 @@ fn filtering_resets_scroll_and_selection() {
 }
 
 #[test]
-fn gallery_only_builds_neighbours_and_keeps_selection_across_view_changes() {
-    use super::layout::Layout;
-    let mut mc = MissionControlState::new(false);
+fn grid_only_builds_visible_rows_and_keeps_keyboard_selection_in_view() {
+    let mut mc = MissionControlState::default();
     mc.set_viewport(1180., 760., 1000);
-    mc.move_selection(998, 1000);
-    assert_eq!(Layout::new(&mc, 1000, false).indices, [997, 999, 998]);
-    mc.filter.insert_str("edda");
-    mc.switch_view();
-    assert!(!mc.gallery);
-    mc.transition = None;
-    assert!(Layout::new(&mc, 1000, false).indices.contains(&998));
-    mc.switch_view();
-    assert!(mc.gallery);
-    assert_eq!(mc.selected, 998);
-    assert_eq!(mc.filter.text, "edda");
-    assert!(mc.scroll_rows(1, 1000));
-    assert_eq!(mc.selected, 999);
-}
-
-#[test]
-fn gallery_geometry_is_stable_across_navigation() {
-    use super::layout::Layout;
-    let mut mc = MissionControlState::new(false);
-    mc.set_viewport(1180., 760., 4);
-    for index in [0, 1, 2, 3, 0, 3] {
-        mc.select_gallery(index, Some(PaneId(index as u64)));
-        let layout = Layout::new(&mc, 4, false);
-        assert_eq!(layout.projection(index), (0., 0.));
-        assert_eq!(layout.projection((index + 1) % 4).0, 1.);
-        assert_eq!(layout.projection((index + 3) % 4).0, -1.);
-        assert!(mc.transition.is_none());
-    }
-    mc.switch_view();
-    assert!(!mc.gallery);
-    assert!(Layout::new(&mc, 0, true).indices.is_empty());
-}
-
-#[test]
-fn gallery_arrows_cycle_within_visible_results() {
-    let mut mc = MissionControlState::new(false);
-    assert_eq!(mc.gallery_neighbor(0, false), 0);
-    assert_eq!(mc.gallery_neighbor(1, true), 0);
-    assert_eq!(mc.gallery_neighbor(3, false), 2);
-    assert_eq!(mc.gallery_neighbor(3, true), 1);
-    mc.selected = 2;
-    assert_eq!(mc.gallery_neighbor(3, true), 0);
-    assert_eq!(mc.gallery_neighbor(3, false), 1);
-}
-
-#[test]
-fn gallery_routes_input_only_to_an_explicit_live_selection() {
-    let mut mc = MissionControlState::new(false);
-    mc.select_gallery(2, Some(PaneId(42)));
-    assert_eq!(mc.interactive_pane, Some(PaneId(42)));
-    mc.select_gallery(mc.gallery_neighbor(3, true), Some(PaneId(7)));
-    assert_eq!(mc.selected, 0);
-    assert_eq!(mc.interactive_pane, Some(PaneId(7)));
+    mc.selected = 998;
+    mc.clamp_selection(1000);
+    let layout = super::layout::Layout::new(&mc, 1000, false);
+    assert_eq!(layout.indices, mc.visible_range(1000));
+    assert!(layout.indices.contains(&998));
+    assert!(layout.indices.len() < 1000);
+    assert!(mc.interactive_pane.is_none());
+    mc.enter_live(PaneId(42));
     mc.focus_search();
     assert!(mc.interactive_pane.is_none());
-    mc.status_filter = StatusFilter::Detached;
-    mc.select_gallery(1, None);
-    assert!(mc.interactive_pane.is_none());
+}
+
+#[test]
+fn grid_reserves_space_for_a_new_pane_only_when_requested() {
+    let mut mc = MissionControlState::default();
+    mc.set_viewport(1180., 760., 1);
+    assert_eq!(super::layout::Layout::new(&mc, 1, true).indices, 0..2);
+    assert_eq!(super::layout::Layout::new(&mc, 1, false).indices, 0..1);
+    assert!(super::layout::Layout::new(&mc, 0, true).indices.is_empty());
 }

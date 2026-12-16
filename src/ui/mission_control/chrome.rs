@@ -31,7 +31,6 @@ pub(super) fn render_footer_and_drawer(
     let pins_label = if en { "pinned only" } else { "solo fijados" };
     let shortcuts_drawer = if state.show_shortcuts {
         let items: &[(&str, &str)] = &[
-            (if cfg!(target_os = "macos") { "⌥ ←/→" } else { "Alt ←/→" }, if en { "switch terminals in gallery" } else { "cambiar de terminal en galería" }),
             ("i", live_label),
             ("Space", s.mc_sc_pin),
             ("F", pins_label),
@@ -179,15 +178,21 @@ pub(super) fn render_footer_and_drawer(
         let overflow = total_rows > vis_rows;
         if overflow {
             left_hints = left_hints.child(shortcut_hint(
-                s.mc_sc_wheel, s.mc_sc_scroll_desc, mono_font.clone(), t,
+                s.mc_sc_wheel,
+                s.mc_sc_scroll_desc,
+                mono_font.clone(),
+                t,
             ));
         }
         left_hints = left_hints.child(shortcut_hint(
             if overflow {
                 if en { "Shift+Wheel" } else { "Shift+Rueda" }
-            } else { s.mc_sc_wheel },
+            } else {
+                s.mc_sc_wheel
+            },
             if en { "history" } else { "historial" },
-            mono_font.clone(), t,
+            mono_font.clone(),
+            t,
         ));
     }
 

@@ -13,24 +13,6 @@ use crate::ui::text_input::TextInputOutcome;
 use super::EddaApp;
 
 impl EddaApp {
-    pub(crate) fn focus_gallery_selection(&mut self) {
-        let Some(mc) = self.mission_control.as_ref() else {
-            return;
-        };
-        if !mc.gallery
-            || mc.filter_focused
-            || mc.broadcast_mode
-            || mc.replying_pane.is_some()
-            || mc.status_filter == StatusFilter::Detached
-        {
-            return;
-        }
-        let (cards, _) = collect_mission_cards_with_counts(self, mc, self.theme());
-        if let Some(mc) = &mut self.mission_control {
-            mc.select_gallery(mc.selected, cards.get(mc.selected).map(|card| card.pane_id));
-        }
-    }
-
     pub(super) fn handle_mission_control_key(
         &mut self,
         event: &KeyDownEvent,
@@ -47,52 +29,6 @@ impl EddaApp {
             && std::mem::take(&mut mc.more_open)
         {
             cx.notify();
-            return true;
-        }
-
-        // Gallery navigation owns this chord even when the centre PTY has focus.
-        let mods = &event.keystroke.modifiers;
-        if mods.alt
-            && !mods.control
-            && !mods.platform
-            && !mods.shift
-            && matches!(key, "left" | "right")
-            && let Some(mc) = self.mission_control.as_ref()
-            && mc.gallery
-            && !mc.filter_focused
-            && !mc.broadcast_mode
-            && mc.replying_pane.is_none()
-            && !mc.more_open
-            && !mc.show_shortcuts
-        {
-            let forward = key == "right";
-            let (total, pane) = if mc.status_filter == StatusFilter::Detached {
-                (
-                    crate::ui::mission_control::filter_detached_sessions(
-                        &self.detached_sessions,
-                        &mc.filter.text,
-                    )
-                    .len(),
-                    None,
-                )
-            } else if mc.gallery_order.is_empty() {
-                // A shortcut can arrive before the first frame after opening or filtering.
-                let (cards, _) = collect_mission_cards_with_counts(self, mc, self.theme());
-                let next = mc.gallery_neighbor(cards.len(), forward);
-                (cards.len(), cards.get(next).map(|card| card.pane_id))
-            } else {
-                let total = mc.gallery_order.len();
-                let next = mc.gallery_neighbor(total, forward);
-                (total, Some(mc.gallery_order[next]))
-            };
-            if let Some(mc) = self.mission_control.as_mut()
-                && total > 0
-            {
-                mc.select_gallery(mc.gallery_neighbor(total, forward), pane);
-                mc.clamp_selection(total);
-                self.terminal_keys.clear();
-                cx.notify();
-            }
             return true;
         }
 
@@ -397,14 +333,13 @@ impl EddaApp {
                         let current = mc.selected.min(last);
                         let (cols, rows) = mc.grid(det_len);
                         let page = cols * rows;
-                        let step = if mc.gallery { 1 } else { cols };
                         mc.selected = match key {
                             "home" => 0,
                             "end" => last,
                             "pageup" => current.saturating_sub(page),
                             "pagedown" => (current + page).min(last),
-                            "up" => current.saturating_sub(step),
-                            "down" => (current + step).min(last),
+                            "up" => current.saturating_sub(cols),
+                            "down" => (current + cols).min(last),
                             "left" => current.saturating_sub(1),
                             "tab" if event.keystroke.modifiers.shift => current.saturating_sub(1),
                             _ => (current + 1).min(last),
@@ -440,10 +375,10 @@ impl EddaApp {
             }
         }
 
-        let cols =
-            self.mission_control
-                .as_ref()
-                .map_or(1, |mc| if mc.gallery { 1 } else { mc.grid(total).0 }) as isize;
+        let cols = self
+            .mission_control
+            .as_ref()
+            .map_or(1, |mc| mc.grid(total).0) as isize;
         if !is_detached_view {
             match key {
                 "pageup" | "pagedown" if !filter_focused => {

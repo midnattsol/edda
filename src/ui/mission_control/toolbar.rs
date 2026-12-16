@@ -138,13 +138,6 @@ pub(super) fn render_header_bar(
                 )),
         );
     }
-    let selected_pane = cards.get(state.selected).map(|card| card.pane_id);
-    let view_tip = match (state.gallery, en) {
-        (true, true) => "Switch to Windows",
-        (false, true) => "Switch to Gallery",
-        (true, false) => "Cambiar a Ventanas",
-        (false, false) => "Cambiar a Galería",
-    };
     let group_for_new = state.group_filter;
     tools = tools
         .child(
@@ -160,37 +153,6 @@ pub(super) fn render_header_bar(
                     if let Some(mc) = this.mission_control.as_mut() {
                         mc.focus_search();
                         this.reset_cursor_blink(cx);
-                        cx.notify();
-                    }
-                }),
-            ),
-        )
-        .child(
-            icon_button(
-                "mc-view",
-                if state.gallery {
-                    icons::GRID
-                } else {
-                    icons::GALLERY
-                },
-                view_tip,
-            )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    if let Some(mc) = this.mission_control.as_mut() {
-                        mc.exit_live();
-                        mc.switch_view();
-                        if mc.gallery
-                            && !mc.filter_focused
-                            && !mc.broadcast_mode
-                            && mc.replying_pane.is_none()
-                        {
-                            mc.select_gallery(mc.selected, selected_pane);
-                        }
-                        this.mission_windows = !mc.gallery;
-                        this.config.save_mission_windows(this.mission_windows);
                         cx.notify();
                     }
                 }),
@@ -299,7 +261,6 @@ pub(super) fn render_header_bar(
                     mc.focus_mode = false;
                     mc.filter_focused = false;
                     mc.reset_view();
-                    app.focus_gallery_selection();
                 }
                 cx.notify();
             }),
@@ -639,22 +600,20 @@ pub(super) fn render_header_bar(
                 }
             }),
         ))
-        .children((!state.gallery).then(|| {
-            toolbar_toggle(
-                "mc-density-toggle",
-                format!("⊞ {cols}×{rows}"),
-                state.density == GridDensity::Compact,
-                t,
-                cx.listener(|this, _, _, cx| {
-                    cx.stop_propagation();
-                    if let Some(mc) = this.mission_control.as_mut() {
-                        mc.density.toggle();
-                        mc.reset_view();
-                        cx.notify();
-                    }
-                }),
-            )
-        }));
+        .child(toolbar_toggle(
+            "mc-density-toggle",
+            format!("⊞ {cols}×{rows}"),
+            state.density == GridDensity::Compact,
+            t,
+            cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                if let Some(mc) = this.mission_control.as_mut() {
+                    mc.density.toggle();
+                    mc.reset_view();
+                    cx.notify();
+                }
+            }),
+        ));
 
     let active_pane_ids: Vec<PaneId> = cards
         .iter()

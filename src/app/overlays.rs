@@ -134,18 +134,15 @@ impl EddaApp {
             self.close_overlays(cx);
             // Open Mission Control immediately and capture OS process telemetry asynchronously
             // so `sysinfo` never stalls the GPUI main thread.
-            let mut mc = MissionControlState::new(self.mission_windows);
-            // Match the initial gallery's tab / split order and route input to that same pane.
-            if mc.gallery
-                && let Some(tab) = self.tabs.get(self.active_tab)
-            {
+            let mut mc = MissionControlState::default();
+            if let Some(tab) = self.tabs.get(self.active_tab) {
                 let mut index = self.tabs[..self.active_tab]
                     .iter()
                     .map(|t| t.root.leaf_count())
                     .sum::<usize>();
                 tab.root.for_each_leaf(&mut |id| {
                     if id == tab.focused_pane {
-                        mc.select_gallery(index, Some(id));
+                        mc.selected = index;
                     }
                     index += 1;
                 });

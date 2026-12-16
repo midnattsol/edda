@@ -429,23 +429,8 @@ impl EddaConfig {
         let st = WindowState {
             width: width.round(),
             height: height.round(),
-            mission_windows: Self::mission_windows(),
         };
         Self::write_state(&st);
-    }
-
-    pub fn mission_windows() -> bool {
-        Self::load_state().is_some_and(|s| s.mission_windows)
-    }
-
-    pub fn save_mission_windows(&self, windows: bool) {
-        let mut state = Self::load_state().unwrap_or(WindowState {
-            width: self.window.width,
-            height: self.window.height,
-            mission_windows: false,
-        });
-        state.mission_windows = windows;
-        Self::write_state(&state);
     }
 
     fn load_state() -> Option<WindowState> {
@@ -536,8 +521,6 @@ fn clamp_finite(val: f32, min: f32, max: f32, fallback: f32) -> f32 {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct WindowState {
-    #[serde(default)]
-    mission_windows: bool,
     width: f32,
     height: f32,
 }
@@ -711,14 +694,12 @@ mod tests {
         // 5. write_state_at writes atomically with no leftover temp files.
         let state_path = root.join("state_dir").join("state.toml");
         let st = WindowState {
-            mission_windows: true,
             width: 1280.0,
             height: 800.0,
         };
         EddaConfig::write_state_at(&state_path, &st);
         let parsed: WindowState =
             toml::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
-        assert!(parsed.mission_windows);
         assert_eq!((parsed.width, parsed.height), (1280.0, 800.0));
         let leftovers: Vec<_> = std::fs::read_dir(state_path.parent().unwrap())
             .unwrap()

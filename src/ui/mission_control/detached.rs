@@ -69,7 +69,7 @@ pub(super) fn session_cards(
 
     let selected = state.selected.min(count - 1);
     let mut stage = super::layout::stage();
-    for &index in &layout.indices {
+    for index in layout.indices.clone() {
         let session = sessions[index];
         let id = session.daemon_pane_id;
         let active = index == selected;
@@ -96,34 +96,6 @@ pub(super) fn session_cards(
         } else {
             format!("{age}    ·    {memory}")
         };
-        if state.gallery && !active {
-            let side = super::perspective::side(
-                layout.projection(index),
-                format!("{project}   ·   {process}"),
-                Vec::new(),
-                app.font_family.clone(),
-                t,
-            );
-            stage = stage.child(
-                layout.slot(index).child(
-                    div()
-                        .size_full()
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |app, _, _, cx| {
-                                cx.stop_propagation();
-                                if let Some(mc) = &mut app.mission_control {
-                                    mc.selected = index;
-                                    cx.notify();
-                                }
-                            }),
-                        )
-                        .child(side),
-                ),
-            );
-            continue;
-        }
         let info = div()
             .flex()
             .flex_col()
@@ -136,11 +108,7 @@ pub(super) fn session_cards(
                 div()
                     .truncate()
                     .font_weight(FontWeight::MEDIUM)
-                    .text_size(if active && state.gallery {
-                        px(26.)
-                    } else {
-                        px(17.)
-                    })
+                    .text_size(px(17.))
                     .text_color(t.fg_hsla())
                     .child(project),
             )
@@ -230,91 +198,9 @@ pub(super) fn session_cards(
                     }
                 }),
             );
-        stage = stage.child(layout.slot(index).child(if !state.gallery {
-            row.child(actions)
-        } else {
-            row
-        }));
+        stage = stage.child(layout.slot(index).child(row.child(actions)));
     }
-    let mut body = body.flex_col().gap(ds::space::sm());
-    if state.gallery {
-        let session = sessions[selected];
-        let title = session
-            .cwd
-            .as_deref()
-            .and_then(|path| path.rsplit(['/', '\\']).find(|p| !p.is_empty()))
-            .or(session.process_name.as_deref())
-            .unwrap_or("…");
-        let detail = state::format_detached_age(session.detached_secs, en);
-        body = body.child(super::gallery::heading(
-            title,
-            &detail,
-            selected,
-            count,
-            app.language(),
-            state,
-            t,
-        ));
-    }
-    body = body.child(stage);
-    if state.gallery && count > 1 {
-        body = body.child(super::gallery::rail(state, count, t, cx, &[], |i| {
-            let item = sessions[i];
-            super::gallery::miniature(&[], &display_id(item.daemon_pane_id), t)
-        }));
-    }
-    if state.gallery {
-        let session = sessions[selected];
-        let id = session.daemon_pane_id;
-        body = body.child(
-            div()
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .gap(ds::space::md())
-                .pt(px(10.))
-                .border_t_1()
-                .border_color(t.fg_hsla().opacity(0.08))
-                .child(
-                    div()
-                        .flex_1()
-                        .truncate()
-                        .text_size(px(13.))
-                        .text_color(t.muted_hsla())
-                        .child(format!(
-                            "{}   ·   {}",
-                            session.process_name.as_deref().unwrap_or("…"),
-                            display_id(id)
-                        )),
-                )
-                .child(
-                    action(
-                        "mc-stop",
-                        if en { "Terminate…" } else { "Terminar…" },
-                        true,
-                        t,
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |app, _, _, cx| {
-                            cx.stop_propagation();
-                            app.request_terminate_detached(Some(id), cx);
-                        }),
-                    ),
-                )
-                .child(
-                    super::gallery::primary(if en { "Resume  ↵" } else { "Recuperar  ↵" }, t)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |app, _, window, cx| {
-                                cx.stop_propagation();
-                                app.reattach_detached_session(id, window, cx);
-                            }),
-                        ),
-                ),
-        );
-    }
-    body
+    body.flex_col().child(stage)
 }
 pub(super) fn bulk_actions(
     en: bool,

@@ -82,7 +82,6 @@ pub(super) fn render_pane_card(
     global_idx: usize,
     total: usize,
     browsing: bool,
-    gallery: bool,
     is_selected: bool,
     is_live: bool,
     is_pinned: bool,
@@ -103,7 +102,7 @@ pub(super) fn render_pane_card(
     let amber = t.warning_hsla();
     let red = t.error_hsla();
 
-    let compact = !gallery && density == GridDensity::Compact;
+    let compact = density == GridDensity::Compact;
     let needs_attention =
         card.proposal.is_some() || matches!(card.status, PaneLiveStatus::NeedsInput { .. });
     let is_failed = matches!(card.status, PaneLiveStatus::Failed { .. });
@@ -122,10 +121,8 @@ pub(super) fn render_pane_card(
         backdrop::transparent()
     };
 
-    let border_col = if is_live && !gallery {
+    let border_col = if is_live {
         green
-    } else if gallery {
-        t.fg_hsla().opacity(if is_selected { 0.18 } else { 0.10 })
     } else if is_selected {
         t.fg_hsla().opacity(0.48)
     } else if is_pinned {
@@ -138,7 +135,7 @@ pub(super) fn render_pane_card(
         t.border_hsla().opacity(0.75)
     };
 
-    let card_shadows = if is_live && !gallery {
+    let card_shadows = if is_live {
         vec![
             BoxShadow {
                 color: green.opacity(0.32),
@@ -155,12 +152,12 @@ pub(super) fn render_pane_card(
                 inset: false,
             },
         ]
-    } else if gallery && is_selected {
+    } else if is_selected {
         vec![
             BoxShadow {
-                color: shadow::scrim(0.68),
+                color: shadow::scrim(0.44),
                 offset: point(px(0.), px(14.)),
-                blur_radius: px(42.),
+                blur_radius: px(28.),
                 spread_radius: px(-10.),
                 inset: false,
             },
@@ -169,23 +166,6 @@ pub(super) fn render_pane_card(
                 offset: point(px(0.), px(4.)),
                 blur_radius: px(12.),
                 spread_radius: px(0.),
-                inset: false,
-            },
-        ]
-    } else if is_selected {
-        vec![
-            BoxShadow {
-                color: shadow::scrim(0.18),
-                offset: point(px(0.0), px(0.0)),
-                blur_radius: px(14.0),
-                spread_radius: px(1.0),
-                inset: false,
-            },
-            BoxShadow {
-                color: shadow::scrim(0.36),
-                offset: point(px(0.0), px(8.0)),
-                blur_radius: px(20.0),
-                spread_radius: px(0.0),
                 inset: false,
             },
         ]
@@ -205,7 +185,6 @@ pub(super) fn render_pane_card(
         card,
         global_idx,
         card_num,
-        gallery,
         is_selected,
         is_live,
         is_pinned,
@@ -233,14 +212,6 @@ pub(super) fn render_pane_card(
             ds::space::lg()
         })
         .py(ds::space::md())
-        .rounded(ds::radius::lg())
-        .bg(terminal_bg)
-        .border_1()
-        .border_color(if is_live {
-            green.opacity(0.45)
-        } else {
-            t.bar_hsla().opacity(0.9)
-        })
         .cursor_text()
         .overflow_hidden()
         .flex()
@@ -292,14 +263,6 @@ pub(super) fn render_pane_card(
             }),
         );
 
-    if gallery {
-        preview_box = preview_box
-            .border_0()
-            .rounded_none()
-            .bg(backdrop::transparent())
-            .px(px(23.))
-            .py(px(19.));
-    }
     if card.preview.is_empty() {
         if is_live {
             preview_box = preview_box.child(
@@ -318,7 +281,6 @@ pub(super) fn render_pane_card(
             std::mem::take(&mut card.preview),
             capacity,
             if is_live { card.cursor } else { None },
-            gallery,
             mono_font.clone(),
             ligatures,
             compact,
@@ -369,8 +331,6 @@ pub(super) fn render_pane_card(
     let mut body = div()
         .flex_1()
         .min_h(px(0.0))
-        .px(ds::space::md())
-        .pb(ds::space::md())
         .flex()
         .flex_col()
         .gap(if compact {
@@ -380,11 +340,13 @@ pub(super) fn render_pane_card(
         })
         .child(preview_box);
 
-    if gallery {
-        body = body.px(px(0.)).pb(px(0.));
-    }
     if let Some(footer_el) = footer {
-        body = body.child(footer_el);
+        body = body.child(
+            div()
+                .px(ds::space::md())
+                .pb(ds::space::md())
+                .child(footer_el),
+        );
     }
 
     let mut card_el = div()
@@ -394,19 +356,13 @@ pub(super) fn render_pane_card(
         .min_h(px(0.0))
         .rounded(ds::radius::xl())
         .overflow_hidden()
-        .bg(if gallery {
-            terminal_bg
-        } else {
-            t.tab_active_hsla()
-        })
+        .bg(terminal_bg)
         .border_1()
         .border_color(border_col)
         .shadow(card_shadows)
         .hover(move |s| {
-            s.border_color(if is_live && !gallery {
+            s.border_color(if is_live {
                 green
-            } else if gallery && is_selected {
-                border_col
             } else if is_selected {
                 t.fg_hsla().opacity(0.6)
             } else if needs_attention {

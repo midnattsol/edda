@@ -1,23 +1,25 @@
-//! Titlebar right-side status pills, quick-action buttons, and window controls.
+//! Titlebar right-side status pills and window controls.
 
 use gpui::{
-    AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, WindowControlArea, div, px,
+    Context, Div, FontWeight, InteractiveElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, px,
 };
 
+#[cfg(not(target_os = "macos"))]
 use super::icons::{self, icon};
 use crate::app::{BroadcastMode, EddaApp, group_color};
+#[cfg(not(target_os = "macos"))]
+use gpui::{AnyElement, IntoElement, Window, WindowControlArea};
 
 use crate::theme::Theme;
 use crate::ui::ds;
-use crate::ui::ds::button::icon_btn;
 
-pub(super) fn render_status_and_actions(
+pub(super) fn render_status_pills(
     app: &EddaApp,
     width: f32,
     t: Theme,
     cx: &mut Context<EddaApp>,
-) -> (Div, Div, Div, Div) {
+) -> Div {
     let en = app.language() == crate::i18n::Language::En;
     let compact = width < 900.;
     let s = crate::i18n::strings(app.language());
@@ -156,28 +158,10 @@ pub(super) fn render_status_and_actions(
         );
     }
 
-    let stroke = t.fg_hsla().opacity(0.87);
-    let mut actions = div().flex_shrink_0().flex().items_center();
-    let mut sep = div();
-    if app.mission_control.is_none() {
-        let label = if en { "Command palette" } else { "Paleta de comandos" };
-        let shortcut = crate::ui::format_shortcut(&app.config.keybindings.command_palette);
-        actions = actions.pr(ds::space::md()).child(icon_btn(
-            "edda-palette-btn",
-            format!("{label} · {shortcut}"),
-            icon(icons::PALETTE, 18., stroke).into_any_element(),
-            t,
-            cx.listener(|this, _, window, cx| {
-                window.focus(&this.focus, cx);
-                this.toggle_palette(false, cx);
-            }),
-        ));
-        sep = sep.w(px(1.)).h(px(16.)).bg(t.fg_hsla().opacity(0.16));
-    }
-
-    (status_pills, actions, sep, window_controls(width, t, cx))
+    status_pills
 }
 
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn window_controls(width: f32, t: Theme, cx: &mut Context<EddaApp>) -> Div {
     let narrow = width < 600.;
     let stroke = t.fg_hsla().opacity(0.87);
@@ -218,6 +202,7 @@ pub(crate) fn window_controls(width: f32, t: Theme, cx: &mut Context<EddaApp>) -
         ))
 }
 
+#[cfg(not(target_os = "macos"))]
 fn win_btn(
     id: &'static str,
     icon: AnyElement,
