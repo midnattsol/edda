@@ -86,6 +86,7 @@ pub struct EddaApp {
     pub tab_groups: Vec<TabGroup>,
     pub active_tab: usize,
     pub titlebar: gpui::Entity<crate::ui::titlebar::TitlebarView>,
+    titlebar_sync_pending: bool,
     pub panes: HashMap<PaneId, PtySession>,
     pub snapshots: HashMap<PaneId, Arc<TermSnapshot>>,
     pub pane_groups: HashMap<PaneId, u8>,
@@ -215,6 +216,7 @@ impl EddaApp {
             tab_groups: Vec::new(),
             active_tab: 0,
             titlebar,
+            titlebar_sync_pending: false,
             panes: HashMap::new(),
             snapshots: HashMap::new(),
             pane_groups: HashMap::new(),
@@ -415,10 +417,22 @@ impl EddaApp {
         app
     }
 
-    pub(crate) fn sync_titlebar(&self, cx: &mut Context<Self>) {
-        let next = crate::ui::titlebar::TitlebarSnapshot::from_app(self, cx);
-        self.titlebar
-            .update(cx, |tb, cx| tb.apply_snapshot(next, cx));
+    pub(crate) fn sync_titlebar(&mut self, cx: &mut Context<Self>) {
+        // A titlebar listener may still hold the view while it changes the layout.
+        // Publish the final state once GPUI has released the listener's borrow.
+        if self.titlebar_sync_pending {
+            return;
+        }
+        self.titlebar_sync_pending = true;
+        let app = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = app.update(cx, |app, cx| {
+                app.titlebar_sync_pending = false;
+                let next = crate::ui::titlebar::TitlebarSnapshot::from_app(app, cx);
+                app.titlebar
+                    .update(cx, |tb, cx| tb.apply_snapshot(next, cx));
+            });
+        });
     }
 
     pub(crate) fn is_window_active(&self) -> bool {

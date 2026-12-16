@@ -81,5 +81,32 @@ keys Return
 timeout 5 tail --pid="$app" -f /dev/null
 wait "$app"
 unset app
+
+# Exercise the mouse listener itself. The keyboard shortcut bypasses TitlebarView.
+cat >>"$config" <<'CONFIG'
+
+[profiles.demo]
+name = "pepe"
+[profiles.demo.linux]
+shell = "/bin/bash"
+startup = 'echo "$EDDA_PROFILE" > "$HOME/initial-profile"'
+CONFIG
+WAYLAND_DISPLAY=edda-test "$bin" --profile demo >"$out/profile.log" 2>&1 &
+app=$!
+for _ in {1..50}; do
+    [[ -s initial-profile ]] && break
+    kill -0 "$app"
+    sleep .1
+done
+grep -qx demo initial-profile
+sleep 2
+capture profile
+xdotool mousemove --window "$win" 265 22 sleep .2 click 1
+capture profile-plus
+sleep .5
+xdotool type --delay 35 'echo "${EDDA_PROFILE:-plain}" > "$HOME/next-profile"'
+keys Return
+grep -qx plain next-profile
+kill -0 "$app"
 echo "UI smoke checks passed"
 BASH
