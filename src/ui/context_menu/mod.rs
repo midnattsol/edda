@@ -17,6 +17,97 @@ use crate::ui::ds::{TITLEBAR_HEIGHT, divider, popover_shell, space};
 
 pub(super) type MenuAction = Box<dyn Fn(&mut EddaApp, &mut Window, &mut Context<EddaApp>)>;
 
+use crate::ui::ds::surface::MenuTrigger;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Page {
+    Send,
+    Split,
+    Group,
+    Access,
+    TabGroups,
+    Profiles,
+}
+
+fn trigger_row(
+    app: &mut EddaApp,
+    id: &'static str,
+    target: Option<(Page, usize)>,
+    event: MenuTrigger,
+    cx: &mut Context<EddaApp>,
+) {
+    let Some(menu) = app.context_menu.as_mut() else {
+        return;
+    };
+    if event == MenuTrigger::Leave {
+        if menu.hover_task.as_ref().is_some_and(|(row, _)| *row == id) {
+            menu.hover_task = None;
+        }
+        return;
+    }
+    menu.hover_task = None;
+    if menu.submenu == target {
+        return;
+    }
+    // Allow diagonal travel to a lower child without switching to a passing row.
+    // Leaving that row or dismissing the menu drops the pending task.
+    if menu.submenu.is_some() && event == MenuTrigger::Enter {
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(150))
+                .await;
+            let _ = this.update(cx, |app, cx| apply_target(app, target, cx));
+        });
+        menu.hover_task = Some((id, task));
+    } else {
+        apply_target(app, target, cx);
+    }
+}
+
+fn apply_target(app: &mut EddaApp, target: Option<(Page, usize)>, cx: &mut Context<EddaApp>) {
+    let Some(menu) = app.context_menu.as_mut() else {
+        return;
+    };
+    if let Some((page, index)) = target {
+        menu.show_page(page, index);
+        if page == Page::Send {
+            app.load_send_targets(cx);
+        }
+    } else {
+        menu.go_back();
+    }
+    cx.notify();
+}
+
+fn navigation_row(
+    index: isize,
+    label: &'static str,
+    value: String,
+    page: Page,
+    menu: &ContextMenuState,
+    t: Theme,
+    cx: &mut Context<EddaApp>,
+) -> Stateful<Div> {
+    let id = match page {
+        Page::Send => "ctx-send-to-trigger",
+        Page::Split => "ctx-split",
+        Page::Group => "ctx-group",
+        Page::TabGroups => "ctx-tab-groups",
+        Page::Profiles => "ctx-grp-profile",
+        Page::Access => "ctx-access",
+    };
+    ds::submenu_row(
+        index,
+        id,
+        label,
+        value,
+        menu.page() == Some(page),
+        t,
+        cx,
+        move |app, event, cx| trigger_row(app, id, Some((page, index as usize)), event, cx),
+    )
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum ContextMenuTarget {
     Pane(PaneId),
@@ -29,7 +120,7 @@ pub struct ContextMenuState {
     pub position: Point<Pixels>,
     pub scroll: gpui::ScrollHandle,
     pub link: Option<crate::pty::DetectedLink>,
-    submenu: Option<(pane_menu::Page, usize)>,
+    submenu: Option<(Page, usize)>,
     hover_task: Option<(&'static str, gpui::Task<()>)>,
     pub hovered_send_target: Option<PaneId>,
     pub send_targets: Vec<SendTarget>,
@@ -37,11 +128,11 @@ pub struct ContextMenuState {
 }
 
 impl ContextMenuState {
-    fn page(&self) -> Option<pane_menu::Page> {
+    fn page(&self) -> Option<Page> {
         self.submenu.map(|(page, _)| page)
     }
 
-    fn show_page(&mut self, page: pane_menu::Page, index: usize) {
+    fn show_page(&mut self, page: Page, index: usize) {
         self.submenu = Some((page, index));
         self.hovered_send_target = None;
     }
@@ -156,21 +247,16 @@ pub fn render(
             let Some(tab) = app.tabs.get(tab_idx) else {
                 return div().id("edda-context-backdrop");
             };
-            let other_groups = app
-                .tab_groups
-                .iter()
-                .filter(|g| Some(g.id) != tab.group_id)
-                .count();
             let leave_row = usize::from(tab.group_id.is_some());
             let keep_row = usize::from(tab_menu::show_keep_alive(app));
-            let rows = 3 + other_groups + leave_row + keep_row;
+            let rows = 3 + leave_row + keep_row;
             (268.0f32, 12.0 + rows as f32 * 33.0 + 11.0)
         }
         ContextMenuTarget::TabGroup(group_id) => {
             if app.tab_group(group_id).is_none() {
                 return div().id("edda-context-backdrop");
             }
-            (240.0f32, 236.0f32)
+            (268.0f32, 265.0f32)
         }
     };
     let max_x = (f32::from(vp.width) - menu_w - 10.0).max(10.0);
@@ -192,10 +278,10 @@ pub fn render(
     let mono_font = app.font_family.clone();
     popup = match menu.target {
         ContextMenuTarget::Tab(tab_idx) => {
-            tab_menu::populate_tab_menu(popup, app, tab_idx, mono_font, t, cx)
+            tab_menu::populate_tab_menu(popup, app, menu, tab_idx, mono_font, t, cx)
         }
         ContextMenuTarget::TabGroup(group_id) => {
-            tab_menu::populate_tab_group_menu(popup, app, group_id, mono_font, t, cx)
+            tab_menu::populate_tab_group_menu(popup, app, menu, group_id, mono_font, t, cx)
         }
         ContextMenuTarget::Pane(pane_id) => {
             pane_menu::populate_pane_menu(popup, app, menu, pane_id, mono_font, t, cx)
@@ -225,16 +311,16 @@ pub fn render(
         .on_scroll(|_, _, cx| cx.stop_propagation())
         .child(popup);
 
-    if let ContextMenuTarget::Pane(source) = menu.target
-        && let Some((page, index)) = menu.submenu
+    if let Some((page, index)) = menu.submenu
         && let Some(anchor) = menu.scroll.bounds_for_item(index)
     {
-        use pane_menu::Page;
         let height = match page {
             Page::Send => (menu.send_targets.len() as f32 * 40. + 48.).min(360.),
             Page::Split => 71.,
             Page::Group => 158.,
             Page::Access => 100.,
+            Page::TabGroups => (app.tab_groups.len() as f32 * 29. + 52.).min(360.),
+            Page::Profiles => (app.config.profiles.len() as f32 * 29. + 81.).min(360.),
         };
         let row_y = f32::from(anchor.origin.y + menu.scroll.offset().y);
         let (sub_x, sub_y, sub_w) = submenu_bounds(
@@ -247,7 +333,9 @@ pub fn render(
         );
         let max_height = (f32::from(vp.height) - sub_y - 8.).clamp(40., 360.);
         if page == Page::Send {
-            if !menu.send_targets.is_empty() {
+            if let ContextMenuTarget::Pane(source) = menu.target
+                && !menu.send_targets.is_empty()
+            {
                 backdrop = backdrop.child(send_submenu::render_send_to_submenu(
                     app,
                     source,
@@ -270,7 +358,15 @@ pub fn render(
                 .overflow_y_scroll()
                 .p(space::sm())
                 .gap(space::hairline());
-            backdrop = backdrop.child(pane_menu::populate_submenu(child, app, page, source, t, cx));
+            backdrop = backdrop.child(match menu.target {
+                ContextMenuTarget::Pane(source) => {
+                    pane_menu::populate_submenu(child, app, page, source, t, cx)
+                }
+                ContextMenuTarget::Tab(idx) => tab_menu::groups_submenu(child, app, idx, t, cx),
+                ContextMenuTarget::TabGroup(gid) => {
+                    tab_menu::profiles_submenu(child, app, gid, t, cx)
+                }
+            });
         }
     }
 
@@ -317,10 +413,10 @@ mod tests {
     #[test]
     fn submenu_clears_send_preview_and_escape_returns_to_main_menu_once() {
         let mut menu = ContextMenuState::new(ContextMenuTarget::Pane(PaneId(1)), Point::default());
-        menu.show_page(pane_menu::Page::Send, 4);
+        menu.show_page(Page::Send, 4);
         menu.hovered_send_target = Some(PaneId(2));
-        menu.show_page(pane_menu::Page::Split, 9);
-        assert_eq!(menu.page(), Some(pane_menu::Page::Split));
+        menu.show_page(Page::Split, 9);
+        assert_eq!(menu.page(), Some(Page::Split));
         assert!(menu.hovered_send_target.is_none());
         assert!(menu.go_back());
         assert!(!menu.go_back());

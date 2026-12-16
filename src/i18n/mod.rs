@@ -96,7 +96,7 @@ define_ui_strings!(
     ctx_zoom_restore, ctx_zoom_pane, ctx_new_tab, ctx_broadcast_disable, ctx_broadcast_group,
     ctx_broadcast_splits, ctx_broadcast_label, ctx_split_label, ctx_split_right_short,
     ctx_split_down_short, ctx_ai_access, ctx_no_group, ctx_access_off, ctx_access_ro, ctx_access_rw,
-    ctx_close_pane, ctx_tab_new_group, ctx_tab_move_group, ctx_tab_move_to,
+    ctx_close_pane, ctx_tab_new_group, ctx_tab_move_group, ctx_grp_profile, ctx_no_profile, ctx_group_name, ctx_manage_profiles,
     pty_spawn_failed, pty_input_failed, ctx_tab_leave_group, ctx_tab_rename, ctx_tab_keep_alive, ctx_tab_close, ctx_grp_rename, ctx_grp_new_tab,
     ctx_grp_expand, ctx_grp_collapse, ctx_grp_ungroup, ctx_grp_close,
     // Command palette

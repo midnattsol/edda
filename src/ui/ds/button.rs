@@ -129,10 +129,15 @@ pub fn status_pill(id: impl Into<ElementId>, color: Hsla) -> Stateful<gpui::Div>
 }
 
 pub fn sidebar_action(id: &'static str, t: Theme) -> Stateful<gpui::Div> {
+    quiet_action(id, t).w_full().h(px(32.))
+}
+
+/// Secondary actions on settings pages and toolbars.
+pub fn quiet_action(id: impl Into<ElementId>, t: Theme) -> Stateful<gpui::Div> {
     div()
         .id(id)
-        .w_full()
-        .h(px(32.))
+        .h(px(30.))
+        .text_size(text::base())
         .px(space::md())
         .rounded(radius::md())
         .border_1()

@@ -63,6 +63,7 @@ pub enum WorkspaceLayoutNode {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct WorkspaceTabConfig {
+    pub profile: Option<String>,
     pub title: Option<String>,
     pub group: Option<String>,
     pub color: Option<u8>,
@@ -89,6 +90,7 @@ pub struct ResolvedWorkspace {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedWorkspaceTab {
+    pub profile: Option<String>,
     pub title: Option<String>,
     pub group: Option<String>,
     pub color_idx: Option<u8>,
@@ -180,6 +182,13 @@ pub fn resolve_workspace_plan(
         return Err(format!("workspace '{name}' has no tabs configured"));
     }
 
+    for tab in &ws.tabs {
+        if let Some(id) = &tab.profile
+            && !config.profiles.contains_key(id)
+        {
+            return Err(format!("unknown profile '{id}' in workspace '{name}'"));
+        }
+    }
     let ws_root = ws.root.as_deref().map_or_else(|| fallback_dir.to_path_buf(), |r| expand_workspace_path(r, fallback_dir));
     let tabs = ws.tabs.iter().map(|tab| {
         let tab_cwd = tab.cwd.as_deref().map_or_else(|| ws_root.clone(), |c| expand_workspace_path(c, &ws_root));
@@ -195,6 +204,7 @@ pub fn resolve_workspace_plan(
             }
         };
         ResolvedWorkspaceTab {
+            profile: tab.profile.clone(),
             title: clean_opt(tab.title.as_deref()),
             group: clean_opt(tab.group.as_deref()),
             color_idx: tab.color.map(|c| c % TAB_GROUP_COLOR_COUNT),
@@ -206,14 +216,25 @@ pub fn resolve_workspace_plan(
 }
 
 pub fn workspace_command_args(shell: &str, cmd: &str) -> (String, Vec<String>) {
-    let base = shell.rsplit(['/', '\\']).next().unwrap_or(shell).to_ascii_lowercase();
+    let (program, mut prefix) = crate::wsl::parse_shell_spec(shell);
+    if crate::wsl::is_wsl_executable(&program) {
+        prefix.extend(["--exec".into(), "bash".into(), "-lc".into(), cmd.into()]);
+        return (program, prefix);
+    }
+    let shell = program.as_str();
+    let base = shell
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(shell)
+        .to_ascii_lowercase();
     let stem = base.strip_suffix(".exe").unwrap_or(&base);
     let args = match stem {
         "cmd" => vec!["/C".to_owned(), cmd.to_owned()],
         "pwsh" | "powershell" => vec!["-Command".to_owned(), cmd.to_owned()],
         _ => vec!["-lc".to_owned(), cmd.to_owned()],
     };
-    (shell.to_owned(), args)
+    prefix.extend(args);
+    (program, prefix)
 }
 
 #[cfg(test)]
@@ -264,4 +285,22 @@ mod tests {
         assert_eq!(workspace_command_args("pwsh.exe", "Get-Date"), ("pwsh.exe".into(), vec!["-Command".into(), "Get-Date".into()]));
         assert_eq!(workspace_command_args(r"C:\cmd.exe", "dir"), (r"C:\cmd.exe".into(), vec!["/C".into(), "dir".into()]));
     }
+}
+
+#[test]
+fn workspace_profile_and_wsl_command() {
+    let mut cfg: EddaConfig = toml::from_str("[[workspaces.dev.tabs]]\nprofile='client'").unwrap();
+    assert!(resolve_workspace_plan(&cfg, "dev", Path::new(".")).is_err());
+    cfg.profiles.insert("client".into(), Default::default());
+    assert_eq!(
+        resolve_workspace_plan(&cfg, "dev", Path::new("."))
+            .unwrap()
+            .tabs[0]
+            .profile
+            .as_deref(),
+        Some("client")
+    );
+    let (program, args) = workspace_command_args("wsl:Ubuntu", "echo test");
+    assert_eq!(program, "wsl.exe");
+    assert_eq!(args, ["-d", "Ubuntu", "--exec", "bash", "-lc", "echo test"]);
 }

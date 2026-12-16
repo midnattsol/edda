@@ -1,7 +1,7 @@
 //! Tab and tab-group context menu items.
 
 use gpui::{
-    Context, Div, FontWeight, InteractiveElement, ParentElement, SharedString, Stateful,
+    Context, Div, InteractiveElement, ParentElement, SharedString, Stateful,
     StatefulInteractiveElement, Styled, div, px,
 };
 
@@ -12,7 +12,7 @@ use crate::ui::ds;
 use crate::ui::ds::backdrop;
 use crate::ui::format_shortcut;
 
-use super::menu_item;
+use super::{ContextMenuState, MenuTrigger, Page, menu_item, navigation_row, trigger_row};
 
 macro_rules! item {
     ($rows:expr, $cx:expr, $mono:expr, $t:expr; $id:expr, $label:expr, $sc:expr, $en:expr, $danger:expr, $auto:expr, $act:expr $(,)?) => {
@@ -29,6 +29,19 @@ macro_rules! item {
             $cx,
             $act,
         )
+        .on_hover($cx.listener(move |app, &inside, _, cx| {
+            trigger_row(
+                app,
+                $id,
+                None,
+                if inside {
+                    MenuTrigger::Enter
+                } else {
+                    MenuTrigger::Leave
+                },
+                cx,
+            )
+        }))
     };
 }
 
@@ -39,6 +52,7 @@ pub(super) fn show_keep_alive(app: &EddaApp) -> bool {
 pub(super) fn populate_tab_menu(
     mut popup: Stateful<Div>,
     app: &EddaApp,
+    menu: &ContextMenuState,
     tab_idx: usize,
     mono_font: SharedString,
     t: Theme,
@@ -47,56 +61,15 @@ pub(super) fn populate_tab_menu(
     let rows = ds::surface::MenuRows::default();
     let s = strings(app.language());
     let current_gid = app.tabs.get(tab_idx).and_then(|tb| tb.group_id);
-    popup = popup.child(item!(rows, cx, mono_font, t;
-        "ctx-tab-new-group",
-        s.ctx_tab_new_group,
+    popup = popup.child(navigation_row(
+        rows.next(),
+        s.ctx_tab_move_group,
         String::new(),
-        true,
-        false,
-        false,
-        Box::new(move |this, _, cx| {
-            this.create_tab_group_for_tab(tab_idx, false, cx);
-        }),
+        Page::TabGroups,
+        menu,
+        t,
+        cx,
     ));
-
-    for g in &app.tab_groups {
-        if Some(g.id) == current_gid {
-            continue;
-        }
-        let gid = g.id;
-        let g_color = tab_group_color(g.color_idx, t);
-        let g_name = SharedString::from(if g.name.is_empty() {
-            s.ctx_tab_move_group.to_owned()
-        } else {
-            format!("{}: {}", s.ctx_tab_move_to, g.name)
-        });
-        popup = popup.child(
-            div()
-                .id(("ctx-tab-join-group", gid))
-                .flex_shrink_0()
-                .h(px(32.0))
-                .px(ds::space::md())
-                .rounded(ds::radius::md())
-                .flex()
-                .items_center()
-                .gap(ds::space::md())
-                .cursor_pointer()
-                .tab_index(rows.next())
-                .focus(move |s| s.bg(t.accent_hsla().opacity(0.35)))
-                .text_size(ds::text::lg())
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.fg_hsla())
-                .hover(move |s| s.bg(t.border_hsla()))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.context_menu = None;
-                    this.assign_tab_to_group(tab_idx, Some(gid), cx);
-                    window.focus(&this.focus, cx);
-                }))
-                .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(g_color))
-                .child(g_name),
-        );
-    }
 
     if current_gid.is_some() {
         popup = popup.child(item!(rows, cx, mono_font, t;
@@ -125,11 +98,16 @@ pub(super) fn populate_tab_menu(
                 this.start_tab_rename(tab_idx, cx);
             }),
         ));
-    if show_keep_alive(app) && let Some(tab) = app.tabs.get(tab_idx) {
+    if show_keep_alive(app)
+        && let Some(tab) = app.tabs.get(tab_idx)
+    {
         let id = tab.id;
         let mut supported = true;
         tab.root.for_each_leaf(&mut |pid| {
-            supported &= app.panes.get(&pid).is_some_and(|p| p.daemon_pane_id().is_some());
+            supported &= app
+                .panes
+                .get(&pid)
+                .is_some_and(|p| p.daemon_pane_id().is_some());
         });
         popup = popup.child(item!(rows, cx, mono_font, t;
             "ctx-tab-keep-alive",
@@ -146,16 +124,16 @@ pub(super) fn populate_tab_menu(
         ));
     }
     popup = popup.child(item!(rows, cx, mono_font, t;
-            "ctx-tab-close",
-            s.ctx_tab_close,
-            String::new(),
-            true,
-            true,
-            false,
-            Box::new(move |this, window, cx| {
-                this.close_tab(tab_idx, window, cx);
-            }),
-        ));
+        "ctx-tab-close",
+        s.ctx_tab_close,
+        String::new(),
+        true,
+        true,
+        false,
+        Box::new(move |this, window, cx| {
+            this.close_tab(tab_idx, window, cx);
+        }),
+    ));
 
     popup
 }
@@ -163,6 +141,7 @@ pub(super) fn populate_tab_menu(
 pub(super) fn populate_tab_group_menu(
     mut popup: Stateful<Div>,
     app: &EddaApp,
+    menu: &ContextMenuState,
     group_id: TabGroupId,
     mono_font: SharedString,
     t: Theme,
@@ -216,6 +195,19 @@ pub(super) fn populate_tab_group_menu(
 
         popup = popup
             .child(color_row)
+            .child(navigation_row(
+                rows.next(),
+                s.ctx_grp_profile,
+                group
+                    .profile
+                    .as_deref()
+                    .map(|id| app.profile_label(id))
+                    .unwrap_or_else(|| s.ctx_no_profile.to_owned()),
+                Page::Profiles,
+                menu,
+                t,
+                cx,
+            ))
             .child(rows.separator(t))
             .child(item!(rows, cx, mono_font, t;
                 "ctx-grp-rename",
@@ -280,4 +272,132 @@ pub(super) fn populate_tab_group_menu(
     }
 
     popup
+}
+
+fn choice(label: String, hint: String, color: Option<gpui::Hsla>, t: Theme) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(ds::space::md())
+        .w_full()
+        .children(color.map(|c| ds::status_dot(c, 8.).flex_shrink_0()))
+        .child(div().flex_1().min_w_0().truncate().child(label))
+        .child(
+            div()
+                .max_w(px(116.))
+                .truncate()
+                .text_size(ds::text::base())
+                .text_color(t.fg_hsla().opacity(0.7))
+                .child(hint),
+        )
+}
+
+pub(super) fn groups_submenu(
+    mut popup: Stateful<Div>,
+    app: &EddaApp,
+    idx: usize,
+    t: Theme,
+    cx: &mut Context<EddaApp>,
+) -> Stateful<Div> {
+    let s = strings(app.language());
+    let rows = ds::surface::MenuRows::default();
+    let current = app.tabs[idx].group_id;
+    popup = popup.child(
+        ds::menu_row(rows.next(), "new-group", true, false, t)
+            .child(choice(
+                format!("+  {}", s.ctx_tab_new_group),
+                s.ctx_no_profile.into(),
+                None,
+                t,
+            ))
+            .on_click(cx.listener(move |app, _, window, cx| {
+                cx.stop_propagation();
+                app.context_menu = None;
+                app.create_tab_group_for_tab(idx, true, cx);
+                window.focus(&app.focus, cx);
+            })),
+    );
+    let mut first = true;
+    for (i, g) in app.tab_groups.iter().enumerate() {
+        if current == Some(g.id) {
+            continue;
+        }
+        if first {
+            popup = popup.child(rows.separator(t));
+            first = false;
+        }
+        let gid = g.id;
+        let name = if g.name.is_empty() {
+            format!("{} {}", s.ctx_group_name, i + 1)
+        } else {
+            g.name.clone()
+        };
+        let hint = g
+            .profile
+            .as_deref()
+            .map(|id| app.profile_label(id))
+            .unwrap_or_else(|| s.ctx_no_profile.into());
+        popup = popup.child(
+            ds::menu_row(rows.next(), ("join-group", gid), true, false, t)
+                .child(choice(name, hint, Some(app.group_color(g, t)), t))
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    cx.stop_propagation();
+                    app.context_menu = None;
+                    app.assign_tab_to_group(idx, Some(gid), cx);
+                    window.focus(&app.focus, cx);
+                    cx.notify();
+                })),
+        );
+    }
+    popup
+}
+
+pub(super) fn profiles_submenu(
+    mut popup: Stateful<Div>,
+    app: &EddaApp,
+    gid: TabGroupId,
+    t: Theme,
+    cx: &mut Context<EddaApp>,
+) -> Stateful<Div> {
+    let s = strings(app.language());
+    let rows = ds::surface::MenuRows::default();
+    let selected = app.tab_group(gid).and_then(|g| g.profile.as_ref());
+    let profiles = app.config.profiles.iter().map(|(id, p)| {
+        let color = p
+            .rgb()
+            .map(|rgb| gpui::rgb(rgb).into())
+            .unwrap_or_else(|| t.tab_group_color(p.color_idx()));
+        (Some(id), app.profile_label(id), Some(color))
+    });
+    for (i, (id, name, color)) in std::iter::once((None, s.ctx_no_profile.to_owned(), None))
+        .chain(profiles)
+        .enumerate()
+    {
+        let hint = if selected == id { "✓" } else { "" };
+        let profile = id.cloned();
+        popup = popup.child(
+            ds::menu_row(rows.next(), ("bind-profile", i), true, false, t)
+                .child(choice(name, hint.into(), color, t))
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    cx.stop_propagation();
+                    app.context_menu = None;
+                    app.set_group_profile(gid, profile.clone(), cx);
+                    window.focus(&app.focus, cx);
+                    cx.notify();
+                })),
+        );
+    }
+    popup.child(rows.separator(t)).child(menu_item(
+        rows.next(),
+        "manage-group-profiles",
+        s.ctx_manage_profiles.into(),
+        String::new(),
+        true,
+        false,
+        true,
+        app.font_family.clone(),
+        t,
+        cx,
+        Box::new(|app, _, cx| app.manage_profiles(cx)),
+    ))
 }

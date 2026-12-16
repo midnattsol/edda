@@ -24,6 +24,7 @@ pub(crate) enum TitleActivity {
 }
 mod session;
 mod shell_integration;
+pub(crate) use shell_integration::profile_shell;
 #[cfg(not(target_os = "linux"))]
 pub(crate) use shell_integration::is_shell_helper;
 mod spawn;

@@ -74,6 +74,7 @@ impl EddaApp {
             .iter()
             .filter(|g| used_groups.contains(&g.id))
             .map(|g| SavedTabGroup {
+                profile: g.profile.clone(),
                 id: g.id,
                 name: g.name.clone(),
                 color_idx: g.color_idx,
@@ -108,6 +109,7 @@ impl EddaApp {
                     .get(pid)
                     .map(|s| (s.target.clone(), s.auto_tmux));
                 SavedPaneNode::Leaf {
+                    profile: session.and_then(|s| s.profile.clone()),
                     cwd,
                     focused: *pid == focused_pane,
                     daemon_pane_id,
@@ -140,6 +142,7 @@ impl EddaApp {
             let new_id = self.alloc_id();
             group_id_map.insert(g.id, new_id);
             self.tab_groups.push(TabGroup {
+                profile: g.profile.clone(),
                 id: new_id,
                 name: g.name.clone(),
                 color_idx: g.color_idx,
@@ -193,6 +196,7 @@ impl EddaApp {
     ) -> Option<PaneNode> {
         match saved {
             SavedPaneNode::Leaf {
+                profile,
                 cwd,
                 focused,
                 daemon_pane_id,
@@ -202,7 +206,18 @@ impl EddaApp {
                 let attached_id = daemon_pane_id
                     .filter(|_| self.config.window.persist_sessions.uses_daemon())
                     .and_then(|id| self.attach_daemon_pane(id));
-                let pane_id = attached_id.or_else(|| self.spawn_pane(dir, None))?;
+                let pane_id = if let Some(id) = attached_id {
+                    if let Some(pane) = self.panes.get_mut(&id)
+                        && pane.profile.is_none()
+                    {
+                        pane.profile = profile.clone();
+                    }
+                    id
+                } else {
+                    self.spawn_configured(dir, None, profile.as_deref(), false)
+                        .map_err(|e| eprintln!("edda: restore failed: {e}"))
+                        .ok()?
+                };
                 if attached_id.is_some()
                     && let Some((target, auto_tmux)) = ssh_target
                 {
@@ -412,50 +427,75 @@ impl EddaApp {
                     }).collect();
                     for (&(id, _), job) in batch.iter().zip(jobs) {
                         let result = job.await;
-                        if this.update_in(cx, |app, window, cx| {
-                            app.reattaching.remove(&id);
-                            app.detached_sessions.retain(|d| d.daemon_pane_id != id);
-                            let Some((session, snap)) = result else { return };
-                            if session.is_exited() {
-                                return;
-                            }
-                            session.claim_reattached_session();
-                            let pane_id = PaneId(app.alloc_id());
-                            app.panes.insert(pane_id, session);
-                            app.snapshots.insert(pane_id, std::sync::Arc::new(snap));
-                            let tab_id = app.alloc_id();
-                            app.tabs.push(Tab {
-                                keep_alive: true,
-                                id: tab_id,
-                                root: PaneNode::Leaf(pane_id),
-                                focused_pane: pane_id,
-                                custom_title: None,
-                                active_process: None,
-                                group_id: None,
-                                zoomed: false,
-                                needs_attention: false,
-                                progress: None,
-                                is_working: false,
-                                title_activity: Default::default(),
-                            });
-                            // A delayed handshake must not steal focus after the
-                            // user switches windows, starts editing or leaves this view.
-                            if window.is_window_active()
-                                && app.mc_telemetry_gen == request_gen
-                                && app.pending_close.is_none()
-                                && app.mission_control.as_ref().is_some_and(|mc| {
-                                    mc.status_filter == crate::ui::mission_control::StatusFilter::Detached
-                                        && !mc.filter_focused && mc.card_menu.is_none()
-                                        && !mc.broadcast_mode && mc.interactive_pane.is_none()
-                                        && mc.replying_pane.is_none()
-                                })
-                            {
-                                app.active_tab = app.tabs.len() - 1;
-                                app.mission_control = None;
-                                window.focus(&app.focus, cx);
-                            }
-                            app.commit_layout_change(window, cx);
-                        }).is_err() { return; }
+                        if this
+                            .update_in(cx, |app, window, cx| {
+                                app.reattaching.remove(&id);
+                                app.detached_sessions.retain(|d| d.daemon_pane_id != id);
+                                let Some((session, snap)) = result else {
+                                    return;
+                                };
+                                if session.is_exited() {
+                                    return;
+                                }
+                                session.claim_reattached_session();
+                                let pane_id = PaneId(app.alloc_id());
+                                let group_id = session
+                                    .profile
+                                    .as_deref()
+                                    .and_then(|id| app.profile_group(id));
+                                let index = group_id
+                                    .and_then(|gid| {
+                                        app.tabs.iter().rposition(|t| t.group_id == Some(gid))
+                                    })
+                                    .map_or(app.tabs.len(), |i| i + 1);
+                                if app.active_tab >= index && !app.tabs.is_empty() {
+                                    app.active_tab += 1;
+                                }
+                                app.panes.insert(pane_id, session);
+                                app.snapshots.insert(pane_id, std::sync::Arc::new(snap));
+                                let tab_id = app.alloc_id();
+                                app.tabs.insert(
+                                    index,
+                                    Tab {
+                                        keep_alive: true,
+                                        id: tab_id,
+                                        root: PaneNode::Leaf(pane_id),
+                                        focused_pane: pane_id,
+                                        custom_title: None,
+                                        active_process: None,
+                                        group_id,
+                                        zoomed: false,
+                                        needs_attention: false,
+                                        progress: None,
+                                        is_working: false,
+                                        title_activity: Default::default(),
+                                    },
+                                );
+                                // A delayed handshake must not steal focus after the
+                                // user switches windows, starts editing or leaves this view.
+                                if window.is_window_active()
+                                    && app.mc_telemetry_gen == request_gen
+                                    && app.pending_close.is_none()
+                                    && app.mission_control.as_ref().is_some_and(|mc| {
+                                        mc.status_filter
+                                            == crate::ui::mission_control::StatusFilter::Detached
+                                            && !mc.filter_focused
+                                            && mc.card_menu.is_none()
+                                            && !mc.broadcast_mode
+                                            && mc.interactive_pane.is_none()
+                                            && mc.replying_pane.is_none()
+                                    })
+                                {
+                                    app.active_tab = index;
+                                    app.mission_control = None;
+                                    window.focus(&app.focus, cx);
+                                }
+                                app.commit_layout_change(window, cx);
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
                     }
                 }
                 let _ = this.update(cx, |app, cx| {

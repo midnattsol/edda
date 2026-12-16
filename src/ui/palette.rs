@@ -22,12 +22,15 @@ pub struct PaletteState {
     pub input: TextInput,
     pub selected: usize,
     pub snippets_only: bool,
+    profiles_only: bool,
     entries: Vec<PaletteEntry>,
     filtered: Vec<usize>,
 }
 
 #[derive(Debug, Clone)]
 pub enum PaletteAction {
+    OpenProfile(String),
+    ManageProfiles,
     NewTab,
     NewWindow,
     SplitRight,
@@ -132,6 +135,7 @@ impl PaletteState {
         Self {
             input: TextInput::default(),
             selected: 0,
+            profiles_only: false,
             snippets_only: true,
             entries,
             filtered,
@@ -365,10 +369,47 @@ impl PaletteState {
         Self {
             input: TextInput::default(),
             selected: 0,
+            profiles_only: false,
             snippets_only: false,
             entries,
             filtered,
         }
+    }
+
+    pub fn profiles(config: &crate::config::EddaConfig, lang: Language) -> Self {
+        let mut state = Self {
+            input: TextInput::default(),
+            selected: 0,
+            profiles_only: true,
+            snippets_only: false,
+            entries: Vec::new(),
+            filtered: Vec::new(),
+        };
+        state.add_profiles(config, lang);
+        state
+    }
+
+    pub fn add_profiles(&mut self, config: &crate::config::EddaConfig, lang: Language) {
+        let en = lang == Language::En;
+        for (id, p) in &config.profiles {
+            let label = if en { "Open profile" } else { "Abrir perfil" };
+            let prod = if p.production { "PROD · " } else { "" };
+            self.entries.push(PaletteEntry::new(
+                format!("{label} · {prod}{}", p.label(id)),
+                id,
+                PaletteAction::OpenProfile(id.clone()),
+            ));
+        }
+        self.entries.push(PaletteEntry::new(
+            if en {
+                "Manage profiles"
+            } else {
+                "Gestionar perfiles"
+            },
+            "",
+            PaletteAction::ManageProfiles,
+        ));
+        self.refilter();
     }
 
     pub fn refilter(&mut self) {
@@ -419,6 +460,8 @@ pub fn execute_action(
     cx: &mut Context<EddaApp>,
 ) {
     match action {
+        PaletteAction::OpenProfile(id) => app.open_profile(&id, window, cx),
+        PaletteAction::ManageProfiles => app.manage_profiles(cx),
         PaletteAction::NewTab => {
             app.new_tab(window, cx);
         }
@@ -653,7 +696,13 @@ pub fn render(
             }
         }))
         .child(picker::search(t).child(state.input.render_styled(
-            Some(if state.snippets_only {
+            Some(if state.profiles_only {
+                if app.language() == Language::En {
+                    "Search profiles..."
+                } else {
+                    "Buscar perfiles..."
+                }
+            } else if state.snippets_only {
                 if app.language() == Language::En {
                     "Search snippets..."
                 } else {

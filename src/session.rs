@@ -38,6 +38,8 @@ impl From<SavedSplitAxis> for SplitAxis {
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum SavedPaneNode {
     Leaf {
+        #[serde(default)]
+        profile: Option<String>,
         cwd: PathBuf,
         #[serde(default)]
         focused: bool,
@@ -56,6 +58,8 @@ pub enum SavedPaneNode {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedTabGroup {
+    #[serde(default)]
+    pub profile: Option<String>,
     pub id: u64,
     pub name: String,
     pub color_idx: u8,
@@ -146,6 +150,7 @@ mod tests {
             version: SESSION_SCHEMA_VERSION,
             active_tab: 1,
             tab_groups: vec![SavedTabGroup {
+                profile: None,
                 id: 10,
                 name: "Backend".to_owned(),
                 color_idx: 2,
@@ -161,12 +166,14 @@ mod tests {
                         axis: SavedSplitAxis::Horizontal,
                         ratio: 0.45,
                         first: Box::new(SavedPaneNode::Leaf {
+                            profile: None,
                             cwd: PathBuf::from("/tmp"),
                             focused: false,
                             daemon_pane_id: Some(7),
                             ssh_target: Some(("dev@prod".to_owned(), true)),
                         }),
                         second: Box::new(SavedPaneNode::Leaf {
+                            profile: None,
                             cwd: PathBuf::from("/var"),
                             focused: true,
                             daemon_pane_id: None,
@@ -180,6 +187,7 @@ mod tests {
                     group_id: None,
                     zoomed: true,
                     root: SavedPaneNode::Leaf {
+                        profile: None,
                         cwd: PathBuf::from("/"),
                         focused: true,
                         daemon_pane_id: Some(9),

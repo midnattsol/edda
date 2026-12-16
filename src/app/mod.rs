@@ -11,14 +11,15 @@ pub(crate) mod mac_menu;
 mod mission_control_input;
 mod overlays;
 mod panes;
+mod profiles;
+mod tmux_gateway;
+mod workspace_launch;
 mod render;
 mod session_io;
 mod settings;
 mod shortcuts;
 mod state;
 mod tab_groups;
-mod tmux_gateway;
-mod workspace_launch;
 #[cfg(test)]
 mod tests;
 
@@ -98,6 +99,7 @@ pub struct EddaApp {
     last_published_status: HashMap<PaneId, &'static str>,
     control_server: Option<ControlServer>,
     pub broadcast: BroadcastMode,
+    broadcast_guard: grants::BroadcastGuard,
     pane_rects: HashMap<PaneId, (f32, f32, f32, f32)>,
     pub painted_layouts: Rc<RefCell<HashMap<PaneId, PanePaintedLayout>>>,
     pub render_caches: TerminalRenderCaches,
@@ -207,6 +209,7 @@ impl EddaApp {
             last_published_status: HashMap::new(),
             control_server: None,
             broadcast: BroadcastMode::Off,
+            broadcast_guard: Default::default(),
             pane_rects: HashMap::new(),
             painted_layouts: Rc::new(RefCell::new(HashMap::new())),
             render_caches: Rc::new(RefCell::new(HashMap::new())),
@@ -284,7 +287,10 @@ impl EddaApp {
             .or_else(|| std::env::current_dir().ok())
             .or_else(crate::platform::home_dir)
             .unwrap_or_else(|| PathBuf::from("/"));
-        let launched = if let Some(ws_name) = launch.workspace.as_deref() {
+        let launched = if let Some(id) = launch.profile.as_deref() {
+            app.spawn_profile_tab(id, &start_dir, None, cx);
+            true
+        } else if let Some(ws_name) = launch.workspace.as_deref() {
             app.launch_workspace(ws_name, &start_dir)
         } else {
             restore_on_open && app.try_restore_workspace_session(&start_dir)

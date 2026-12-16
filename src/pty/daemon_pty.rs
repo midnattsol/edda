@@ -97,19 +97,24 @@ impl PtySession {
             env.push((k.to_owned(), v.to_owned()));
         }
 
-        let mut attachment = submit_spawn(stream, &ClientReq::Spawn {
-            cwd: cwd.to_owned(),
-            cols,
-            rows,
-            width_px,
-            height_px,
-            direct_command: command.is_some(),
-            program,
-            args: cmd_args,
-            env,
-        })?;
+        let direct_command =
+            command.is_some() && !extra_env.iter().any(|(k, _)| *k == "EDDA_PROFILE_INIT");
+        let mut attachment = submit_spawn(
+            stream,
+            &ClientReq::Spawn {
+                cwd: cwd.to_owned(),
+                cols,
+                rows,
+                width_px,
+                height_px,
+                direct_command,
+                program,
+                args: cmd_args,
+                env,
+            },
+        )?;
         // A running daemon from an older release may omit the new flag.
-        attachment.direct_command = command.is_some();
+        attachment.direct_command = direct_command;
         Self::from_daemon_attachment(
             title, attachment, cols, rows, cell_w, cell_h, width_px, height_px,
             scrollback_lines, wake_tx,
@@ -351,6 +356,7 @@ impl PtySession {
             daemon_handle: Some((attachment.daemon_pane_id, attachment.writer, detach_on_drop)),
             last_size: (cols, rows, cell_w, cell_h),
             shell_pid: attachment.shell_pid,
+            profile: attachment.profile,
             direct_command: attachment.direct_command,
             wsl_distro: None,
         })

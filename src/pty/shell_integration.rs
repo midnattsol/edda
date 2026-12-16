@@ -527,3 +527,87 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
+
+/// Dedicated startup files keep hooks out of terminal input, history, and the
+/// shared integration scripts. The hook runs in the interactive shell itself.
+pub(crate) fn profile_shell(program: &str, integration: bool) -> Result<ShellLaunchPlan, String> {
+    let root = crate::platform::cache_dir()
+        .ok_or("Missing cache directory")?
+        .join("profile-init")
+        .join(if integration { "integrated" } else { "plain" });
+    let mut plan = ShellLaunchPlan {
+        program: program.to_owned(),
+        args: vec![],
+        extra_env: vec![],
+    };
+    let kind = detect_shell_kind(program);
+    let init = "__edda_init=$EDDA_PROFILE_INIT; unset EDDA_PROFILE_INIT; eval \"$__edda_init\"; unset __edda_init";
+    match kind {
+        Some(ShellKind::Bash | ShellKind::Zsh) => {
+            let zsh = kind == Some(ShellKind::Zsh);
+            let dir = root.join(if zsh { "zsh" } else { "bash" });
+            std::fs::create_dir_all(&dir).map_err(|_| "Cannot create profile startup directory")?;
+            let rc = if zsh {
+                let orig = std::env::var("ZDOTDIR").unwrap_or_default();
+                plan.extra_env.push(("EDDA_ORIG_ZDOTDIR".into(), orig));
+                plan.extra_env
+                    .push(("ZDOTDIR".into(), dir.to_string_lossy().into_owned()));
+                write_if_changed(
+                    &dir.join(".zshenv"),
+                    r#"[[ ! -r "${EDDA_ORIG_ZDOTDIR:-$HOME}/.zshenv" ]] || source "${EDDA_ORIG_ZDOTDIR:-$HOME}/.zshenv"
+"#,
+                )?;
+                r#"if [[ -n "$EDDA_ORIG_ZDOTDIR" ]]; then export ZDOTDIR="$EDDA_ORIG_ZDOTDIR"; else unset ZDOTDIR; fi
+unset EDDA_ORIG_ZDOTDIR
+[[ ! -r "${ZDOTDIR:-$HOME}/.zshrc" ]] || source "${ZDOTDIR:-$HOME}/.zshrc""#
+            } else {
+                plan.args = vec![
+                    "--rcfile".into(),
+                    dir.join("bashrc").to_string_lossy().into_owned(),
+                ];
+                "[ ! -r ~/.bashrc ] || . ~/.bashrc"
+            };
+            let integration = if !integration {
+                ""
+            } else if zsh {
+                ZSH_SCRIPT
+            } else {
+                BASH_SCRIPT
+            };
+            write_if_changed(
+                &dir.join(if zsh { ".zshrc" } else { "bashrc" }),
+                &format!("{rc}\n{init}\n{integration}\n"),
+            )?;
+        }
+        Some(ShellKind::Fish | ShellKind::Pwsh) => {
+            if integration {
+                plan = prepare_shell_launch(program, true, crate::platform::cache_dir().as_deref());
+            }
+            if kind == Some(ShellKind::Fish) {
+                plan.args.extend(["-C".into(),"set -l edda_init $EDDA_PROFILE_INIT; set -e EDDA_PROFILE_INIT; eval $edda_init".into()]);
+            } else {
+                let script = "$eddaInit=$env:EDDA_PROFILE_INIT; Remove-Item Env:EDDA_PROFILE_INIT; . ([scriptblock]::Create($eddaInit)); Remove-Variable eddaInit";
+                if let Some(cmd) = plan.args.last_mut() {
+                    cmd.push_str("; ");
+                    cmd.push_str(script)
+                } else {
+                    plan.args = vec!["-NoExit".into(), "-Command".into(), script.into()]
+                }
+            }
+        }
+        None if matches!(
+            program
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .as_str(),
+            "cmd" | "cmd.exe"
+        ) =>
+        {
+            plan.args = vec!["/K".into(), "%EDDA_PROFILE_INIT%".into()];
+        }
+        _ => return Err("Unsupported startup shell".to_owned()),
+    }
+    Ok(plan)
+}

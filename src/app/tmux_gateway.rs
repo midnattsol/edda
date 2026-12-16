@@ -62,6 +62,7 @@ impl EddaApp {
                         }
                         let group_id = self.alloc_id();
                         self.tab_groups.push(TabGroup {
+                            profile: None,
                             id: group_id,
                             name: "tmux".to_owned(),
                             color_idx: 2, // green

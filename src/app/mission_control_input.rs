@@ -170,6 +170,9 @@ impl EddaApp {
         // Editors own their keys before grid shortcuts (including Ctrl+Y/K/W).
         // Avoid collecting and sorting every pane just to edit a string.
         if let Some(mc) = self.mission_control.as_mut() {
+            if mc.broadcast_mode && key != "enter" {
+                self.broadcast_guard.pending = None;
+            }
             if mc.broadcast_mode && !matches!(key, "enter" | "escape") {
                 if mc.broadcast_input.handle_key(event, cx).is_handled() {
                     cx.notify();
@@ -227,6 +230,7 @@ impl EddaApp {
                 if let Some(mc) = self.mission_control.as_mut()
                     && (targets.is_empty() || mc.targets_changed(&targets))
                 {
+                    self.broadcast_guard.pending = None;
                     mc.broadcast_targets = targets;
                     let message = if self.language() == crate::i18n::Language::En {
                         "Recipients changed. Review them before sending again."
@@ -234,6 +238,9 @@ impl EddaApp {
                         "Los destinatarios cambiaron. Revísalos antes de volver a enviar."
                     };
                     self.show_toast(message.to_owned(), cx);
+                    return true;
+                }
+                if !self.confirm_broadcast(None, targets, cx) {
                     return true;
                 }
             }

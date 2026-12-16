@@ -119,6 +119,8 @@ pub enum DaemonResp {
         panes: Vec<DaemonPaneInfo>,
     },
     Attached {
+        #[serde(default)]
+        profile: Option<String>,
         id: u64,
         shell_pid: Option<u32>,
         alive: bool,

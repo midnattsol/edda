@@ -27,6 +27,7 @@ use super::{
 };
 
 pub struct PtySession {
+    pub(crate) profile: Option<String>,
     pub(super) title: String,
     pub(super) term: Arc<Mutex<Crosswords<EddaEventListener>>>,
     pub(super) listener: EddaEventListener,

@@ -92,6 +92,9 @@ pub struct EddaConfig {
     pub control: ControlConfig,
     pub keybindings: KeybindingsConfig,
     #[serde(default)]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub profiles: BTreeMap<String, crate::profiles::Profile>,
+    #[serde(default)]
     pub workspaces: BTreeMap<String, WorkspaceConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub snippets: Vec<SnippetConfig>,
@@ -342,6 +345,7 @@ impl Default for EddaConfig {
             terminal: TerminalConfig::default(),
             control: ControlConfig::default(),
             keybindings: KeybindingsConfig::default(),
+            profiles: BTreeMap::new(),
             workspaces: BTreeMap::new(),
             snippets: Vec::new(),
         }

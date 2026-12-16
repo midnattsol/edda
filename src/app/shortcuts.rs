@@ -318,6 +318,9 @@ impl EddaApp {
         }
 
         if let Some(action) = resolve_shortcut(event, &self.config.keybindings) {
+            if event.is_held && matches!(action, ShortcutAction::ToggleBroadcast) {
+                return;
+            }
             self.perform_shortcut(action, window, cx);
             return;
         }

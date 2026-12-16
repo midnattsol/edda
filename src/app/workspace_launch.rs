@@ -21,14 +21,20 @@ impl EddaApp {
 
         for ws_tab in &plan.tabs {
             let group_id = ws_tab.group.as_ref().map(|group_name| {
-                if let Some(existing) = self.tab_groups.iter().find(|g| g.name == *group_name) {
+                if let Some(existing) = self
+                    .tab_groups
+                    .iter()
+                    .find(|g| g.profile == ws_tab.profile && g.name == *group_name)
+                {
                     existing.id
                 } else {
                     let gid = self.alloc_id();
                     let color_idx = ws_tab
                         .color_idx
+                        .or_else(|| ws_tab.profile.as_ref().and_then(|id| self.config.profiles.get(id)).map(|p|p.color_idx()))
                         .unwrap_or((self.tab_groups.len() as u8) % TAB_GROUP_COLOR_COUNT);
                     self.tab_groups.push(TabGroup {
+                        profile: ws_tab.profile.clone(),
                         id: gid,
                         name: group_name.clone(),
                         color_idx,
@@ -38,10 +44,19 @@ impl EddaApp {
                 }
             });
 
+            let group_id = group_id.or_else(|| {
+                ws_tab
+                    .profile
+                    .as_deref()
+                    .and_then(|id| self.profile_group(id))
+            });
             let mut focused_pane: Option<PaneId> = None;
-            let Some(root) =
-                self.spawn_workspace_node(&ws_tab.root, fallback_dir, &mut focused_pane)
-            else {
+            let Some(root) = self.spawn_workspace_node(
+                &ws_tab.root,
+                fallback_dir,
+                &mut focused_pane,
+                ws_tab.profile.as_deref(),
+            ) else {
                 continue;
             };
             let focused = focused_pane.unwrap_or_else(|| root.first_leaf());
@@ -84,6 +99,7 @@ impl EddaApp {
         node: &ResolvedWorkspaceNode,
         fallback_dir: &Path,
         focused_out: &mut Option<PaneId>,
+        profile: Option<&str>,
     ) -> Option<PaneNode> {
         match node {
             ResolvedWorkspaceNode::Leaf {
@@ -96,7 +112,7 @@ impl EddaApp {
                 } else {
                     fallback_dir
                 };
-                let pane_id = if let Some(cmd) = command {
+                let result = if let Some(cmd) = command {
                     let shell = self
                         .config
                         .terminal
@@ -104,11 +120,22 @@ impl EddaApp {
                         .as_deref()
                         .map(str::to_owned)
                         .unwrap_or_else(crate::platform::default_shell);
+                    let shell = if let Some(id) = profile {
+                        self.config
+                            .profiles
+                            .get(id)?
+                            .resolve(id, std::env::consts::OS, &shell)
+                            .ok()?
+                            .shell?
+                    } else {
+                        shell
+                    };
                     let (prog, args) = workspace_command_args(&shell, cmd);
-                    self.spawn_pane(dir, Some((&prog, &args)))?
+                    self.spawn_configured(dir, Some((&prog, &args)), profile, false)
                 } else {
-                    self.spawn_pane(dir, None)?
+                    self.spawn_configured(dir, None, profile, false)
                 };
+                let pane_id = result.map_err(|e| eprintln!("edda: {e}")).ok()?;
                 if *focus && focused_out.is_none() {
                     *focused_out = Some(pane_id);
                 }
@@ -120,8 +147,10 @@ impl EddaApp {
                 first,
                 second,
             } => {
-                let first_node = self.spawn_workspace_node(first, fallback_dir, focused_out);
-                let second_node = self.spawn_workspace_node(second, fallback_dir, focused_out);
+                let first_node =
+                    self.spawn_workspace_node(first, fallback_dir, focused_out, profile);
+                let second_node =
+                    self.spawn_workspace_node(second, fallback_dir, focused_out, profile);
                 match (first_node, second_node) {
                     (Some(a), Some(b)) => Some(PaneNode::Split {
                         id: SplitId(self.alloc_id()),

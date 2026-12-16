@@ -339,6 +339,7 @@ impl EddaApp {
                             .unwrap_or((self.tab_groups.len() as u8) % TAB_GROUP_COLOR_COUNT)
                             % TAB_GROUP_COLOR_COUNT;
                         self.tab_groups.push(TabGroup {
+                            profile: None,
                             id: gid,
                             name,
                             color_idx,

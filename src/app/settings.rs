@@ -265,6 +265,9 @@ impl EddaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if crate::ui::settings::profiles::handle_key(self, event, cx) {
+            return true;
+        }
         let Some(st) = &self.settings_overlay else {
             return false;
         };

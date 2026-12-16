@@ -149,16 +149,98 @@ impl EddaApp {
         cwd: &Path,
         command: Option<(&str, &[String])>,
     ) -> Option<PaneId> {
+        self.spawn_configured(cwd, command, None, false)
+            .map_err(|e| eprintln!("edda: {e}"))
+            .ok()
+    }
+
+    pub(super) fn spawn_configured(
+        &mut self,
+        cwd: &Path,
+        command: Option<(&str, &[String])>,
+        profile: Option<&str>,
+        use_profile_dir: bool,
+    ) -> Result<PaneId, String> {
         let pane_id = PaneId(self.alloc_id());
         let cell_w = self.cell_width_px().round() as u16;
         let cell_h = self.line_height_px().round() as u16;
-        let mut owned_env: Vec<(&'static str, String)> = Vec::new();
-        if let Some(server) = &self.control_server {
-            owned_env.push(("EDDA_SOCKET", server.socket_path().to_string_lossy().into_owned()));
-            owned_env.push(("EDDA_PANE_ID", pane_id.0.to_string()));
+        let mut shell = self.config.terminal.shell.clone();
+        let mut dir = cwd.to_owned();
+        let mut wsl_cwd = self.active_wsl_cwd();
+        let mut env = std::collections::BTreeMap::new();
+        let mut startup = None;
+        if let Some(id) = profile {
+            let p = self
+                .config
+                .profiles
+                .get(id)
+                .ok_or_else(|| format!("Unknown profile: {id}"))?;
+            let default = shell.clone().unwrap_or_else(crate::platform::default_shell);
+            let resolved = p.launch(id, &default)?;
+            shell = resolved.shell;
+            env = resolved.env;
+            let (program, mut args) =
+                crate::wsl::parse_shell_spec(shell.as_deref().unwrap_or(&default));
+            let wsl = crate::wsl::is_wsl_executable(&program);
+            let hook = resolved
+                .startup
+                .filter(|v| !v.trim().is_empty() && command.is_none());
+            if let Some(code) = &hook {
+                env.insert("EDDA_PROFILE_INIT".into(), code.clone());
+            }
+            if wsl {
+                let mut keys = env.keys().cloned().collect::<Vec<_>>();
+                if let Ok(inherited) = std::env::var("WSLENV") {
+                    keys.push(inherited)
+                }
+                env.insert("WSLENV".into(), keys.join(":"));
+                let path = resolved.cwd.as_deref().unwrap_or("~");
+                if !use_profile_dir && let Some(linux) = &wsl_cwd {
+                    crate::wsl::append_wsl_cd_arg(&program, &mut args, Some(linux));
+                } else if !path.is_empty() {
+                    args.extend(["--cd".into(), path.into()]);
+                }
+                if hook.is_some() {
+                    args.extend(["--exec".into(),"bash".into(),"-c".into(),
+                        r#"exec bash --rcfile <(printf '%s\n' '[ ! -r ~/.bashrc ] || . ~/.bashrc' 'eval "$EDDA_PROFILE_INIT"; unset EDDA_PROFILE_INIT')" -i"#.into()]);
+                }
+                startup = Some((program, args));
+            } else {
+                if use_profile_dir && let Some(path) = resolved.cwd {
+                    dir = crate::workspaces::expand_workspace_path(&path, cwd);
+                    if !dir.is_dir() {
+                        return Err(format!("Invalid profile directory: {}", dir.display()));
+                    }
+                }
+                if hook.is_some() {
+                    if !args.is_empty() {
+                        return Err("Use a shell without arguments for startup hooks".into());
+                    }
+                    let plan = crate::pty::profile_shell(
+                        &program,
+                        self.config.terminal.shell_integration,
+                    )?;
+                    env.extend(plan.extra_env);
+                    startup = Some((plan.program, plan.args));
+                }
+            }
+            wsl_cwd = None;
         }
-        let extra_env: Vec<(&str, &str)> = owned_env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        let wsl_cwd = self.active_wsl_cwd();
+        let command = command.or_else(|| {
+            startup
+                .as_ref()
+                .map(|(prog, args)| (prog.as_str(), args.as_slice()))
+        });
+        let cwd = dir.as_path();
+        if let Some(server) = &self.control_server {
+            env.insert(
+                "EDDA_SOCKET".into(),
+                server.socket_path().to_string_lossy().into_owned(),
+            );
+            env.insert("EDDA_PANE_ID".into(), pane_id.0.to_string());
+        }
+        let extra_env: Vec<(&str, &str)> =
+            env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         #[cfg(unix)]
         let use_daemon = self.config.window.persist_sessions.uses_daemon();
         #[cfg(not(unix))]
@@ -166,27 +248,48 @@ impl EddaApp {
         let session_res = if use_daemon {
             #[cfg(unix)]
             {
-                PtySession::spawn_persistent(cwd, 100, 30, cell_w, cell_h, self.config.terminal.effective_scrollback_lines(), self.config.terminal.shell.as_deref(), command, &extra_env, self.wake_tx.clone(), self.config.terminal.shell_integration, wsl_cwd.as_deref(), self.config.window.daemon_detached_ttl_days)
+                PtySession::spawn_persistent(
+                    cwd,
+                    100,
+                    30,
+                    cell_w,
+                    cell_h,
+                    self.config.terminal.effective_scrollback_lines(),
+                    shell.as_deref(),
+                    command,
+                    &extra_env,
+                    self.wake_tx.clone(),
+                    self.config.terminal.shell_integration,
+                    wsl_cwd.as_deref(),
+                    self.config.window.daemon_detached_ttl_days,
+                )
             }
             #[cfg(not(unix))]
             {
                 unreachable!()
             }
         } else {
-            PtySession::spawn_with_shell_integration(cwd, 100, 30, cell_w, cell_h, self.config.terminal.effective_scrollback_lines(), self.config.terminal.shell.as_deref(), command, &extra_env, self.wake_tx.clone(), self.config.terminal.shell_integration, wsl_cwd.as_deref())
+            PtySession::spawn_with_shell_integration(
+                cwd,
+                100,
+                30,
+                cell_w,
+                cell_h,
+                self.config.terminal.effective_scrollback_lines(),
+                shell.as_deref(),
+                command,
+                &extra_env,
+                self.wake_tx.clone(),
+                self.config.terminal.shell_integration,
+                wsl_cwd.as_deref(),
+            )
         };
-        match session_res {
-            Ok(session) => {
-                let snap = session.snapshot();
-                self.panes.insert(pane_id, session);
-                self.snapshots.insert(pane_id, std::sync::Arc::new(snap));
-                Some(pane_id)
-            }
-            Err(err) => {
-                eprintln!("edda: failed to spawn PTY: {err}");
-                None
-            }
-        }
+        let mut session = session_res?;
+        session.profile = profile.map(str::to_owned);
+        let snap = session.snapshot();
+        self.panes.insert(pane_id, session);
+        self.snapshots.insert(pane_id, std::sync::Arc::new(snap));
+        Ok(pane_id)
     }
 
     pub(super) fn spawn_tab_with_command(
@@ -199,6 +302,11 @@ impl EddaApp {
             self.show_toast(crate::i18n::strings(self.language()).pty_spawn_failed.to_owned(), cx);
             return None;
         };
+        self.push_pane_tab(pane_id);
+        self.tabs.last_mut()
+    }
+
+    pub(super) fn push_pane_tab(&mut self, pane_id: PaneId) {
         let tab_id = self.alloc_id();
         self.tabs.push(Tab {
             keep_alive: false,
@@ -215,7 +323,6 @@ impl EddaApp {
             group_id: None,
         });
         self.active_tab = self.tabs.len() - 1;
-        self.tabs.last_mut()
     }
 
     pub fn new_tab(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -372,8 +479,16 @@ impl EddaApp {
             return;
         };
         let split_id = SplitId(self.alloc_id());
-        let Some(new_pane) = self.spawn_pane(cwd, command) else {
-            return;
+        let profile = self
+            .profile_of(target)
+            .filter(|_| command.is_none())
+            .map(str::to_owned);
+        let new_pane = match self.spawn_configured(cwd, command, profile.as_deref(), false) {
+            Ok(id) => id,
+            Err(error) => {
+                self.show_toast(error, cx);
+                return;
+            }
         };
         if let Some(tab) = self.tabs.get_mut(self.active_tab)
             && tab.root.split(target, axis, split_id, new_pane)
@@ -443,7 +558,7 @@ impl EddaApp {
         self.force_close_pane(pane_id, window, cx);
     }
 
-    fn record_closed_tab(&mut self, pane_id: PaneId, custom_title: Option<String>) {
+    fn record_closed_tab(&mut self, pane_id: PaneId, custom_title: Option<String>, group_id: Option<super::TabGroupId>) {
         let Some(session) = self.panes.get(&pane_id) else {
             return;
         };
@@ -455,7 +570,12 @@ impl EddaApp {
             .filter(|p| p.is_dir())
             .or_else(crate::platform::home_dir)
             .unwrap_or_else(|| PathBuf::from("/"));
-        self.closed_tabs.push(super::ClosedTabRecord { cwd, custom_title });
+        self.closed_tabs.push(super::ClosedTabRecord {
+            group_id,
+            cwd,
+            custom_title,
+            profile: session.profile.clone(),
+        });
         if self.closed_tabs.len() > 16 {
             self.closed_tabs.remove(0);
         }
@@ -471,11 +591,21 @@ impl EddaApp {
         } else {
             self.active_cwd()
         };
-        let Some(tab) = self.spawn_tab_with_command(&dir, None, cx) else {
-            self.closed_tabs.push(rec);
-            return;
+        let pane = match self.spawn_configured(&dir, None, rec.profile.as_deref(), false) {
+            Ok(id) => id,
+            Err(error) => {
+                self.closed_tabs.push(rec);
+                self.show_toast(error, cx);
+                return;
+            }
         };
-        tab.custom_title = rec.custom_title;
+        self.push_pane_tab(pane);
+        self.tabs[self.active_tab].custom_title = rec.custom_title;
+        if let Some(group) = rec.group_id.filter(|id| self.tab_group(*id).is_some())
+            .or_else(|| rec.profile.as_deref().and_then(|id| self.profile_group(id)))
+        {
+            self.assign_tab_to_group(self.active_tab, Some(group), cx);
+        }
         self.commit_layout_change(window, cx);
     }
 
@@ -550,7 +680,7 @@ impl EddaApp {
             && tab.root.leaf_count() == 1
         {
             let title = tab.custom_title.clone();
-            self.record_closed_tab(pane_id, title);
+            self.record_closed_tab(pane_id, title, tab.group_id);
         }
         self.cleanup_pane(pane_id);
 
@@ -636,7 +766,7 @@ impl EddaApp {
         }
         let focused_pid = self.tabs[tab_idx].focused_pane;
         let title = self.tabs[tab_idx].custom_title.clone();
-        self.record_closed_tab(focused_pid, title);
+        self.record_closed_tab(focused_pid, title, self.tabs[tab_idx].group_id);
         let Some((removed, active_id, removed_active)) =
             remove_tab_for_close(&mut self.tabs, &mut self.active_tab, tab_idx)
         else {

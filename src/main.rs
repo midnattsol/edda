@@ -11,6 +11,7 @@ mod i18n;
 mod keys;
 mod llm;
 mod pane;
+mod profiles;
 mod platform;
 mod plugins;
 mod pty;
@@ -87,6 +88,7 @@ fn parse_cli_args_from(
                 working_dir: None,
                 command: Some(cmd),
                 workspace: None,
+                profile: None,
             });
         }
         if !first.starts_with('-')
@@ -96,6 +98,7 @@ fn parse_cli_args_from(
                 working_dir: None,
                 command: Some((plugin_path.to_string_lossy().into_owned(), raw_args[1..].to_vec())),
                 workspace: None,
+                profile: None,
             });
         }
     }
@@ -118,6 +121,7 @@ fn parse_cli_args_from(
                        edda <plugin> [ARGS...]        Run an external plugin from ~/.config/edda/plugins/\n\n\
                      OPTIONS:\n  \
                        -w, --working-dir <DIR>   Start in the given working directory\n      \
+                       --profile <ID>        Open a terminal profile from config.toml\n  \
                        --workspace <NAME>    Open a named workspace from config.toml\n  \
                        -e, --command <CMD...>    Run command instead of default shell (must be last)\n  \
                        -V, --version             Print version\n  \
@@ -142,6 +146,17 @@ fn parse_cli_args_from(
                 if !dir.is_empty() {
                     out.working_dir = Some(PathBuf::from(dir));
                 }
+            }
+            arg if arg == "--profile" || arg.starts_with("--profile=") => {
+                let name = arg
+                    .strip_prefix("--profile=")
+                    .map(str::to_owned)
+                    .or_else(|| args.next());
+                let Some(name) = name.filter(|id| profiles::valid_id(id)) else {
+                    eprintln!("edda: --profile requires a profile ID");
+                    return Err(2);
+                };
+                out.profile = Some(name);
             }
             "--workspace" => {
                 let Some(name) = args.next() else {
@@ -179,7 +194,15 @@ fn parse_cli_args_from(
         }
     }
 
-    if let Some(ws_name) = out.workspace.as_deref() {
+    if let Some(id) = &out.profile {
+        if out.workspace.is_some()
+            || out.command.is_some()
+            || !load_config().profiles.contains_key(id)
+        {
+            eprintln!("edda: unknown profile '{id}' or incompatible launch options");
+            return Err(2);
+        }
+    } else if let Some(ws_name) = out.workspace.as_deref() {
         let cfg = load_config();
         let fallback_dir = out
             .working_dir
@@ -211,7 +234,12 @@ impl WindowLaunch {
         config.window.restore_session
             && matches!(
                 self,
-                Self::Startup(LaunchArgs { working_dir: None, command: None, workspace: None })
+                Self::Startup(LaunchArgs {
+                    working_dir: None,
+                    command: None,
+                    workspace: None,
+                    profile: None
+                })
             )
     }
 }
@@ -305,6 +333,26 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_launches_only_known_profiles() {
+        let config = || toml::from_str::<EddaConfig>("[profiles.demo]").unwrap();
+        for args in [vec!["--profile", "demo"], vec!["--profile=demo"]] {
+            let launch =
+                parse_cli_args_from(args.into_iter().map(String::from).collect(), config).unwrap();
+            assert_eq!(launch.profile.as_deref(), Some("demo"));
+        }
+        for args in [
+            vec!["--profile"],
+            vec!["--profile=x"],
+            vec!["--profile=demo", "--workspace", "w"],
+            vec!["--profile=demo", "-e", "bash"],
+        ] {
+            assert!(
+                parse_cli_args_from(args.into_iter().map(String::from).collect(), config).is_err()
+            );
+        }
+    }
 
     fn test_config_with_workspace() -> EddaConfig {
         toml::from_str(

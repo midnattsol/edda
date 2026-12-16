@@ -5,7 +5,7 @@ use gpui::{Hsla, Pixels, Point, ScrollDelta};
 use crate::app::{EddaApp, PaneProposal, TabGroupId};
 use crate::pane::PaneId;
 use crate::pty::{PaneLiveStatus, ProgressStatus, PtySession, TermLine, TermSnapshot};
-use crate::theme::{Theme, tab_group_color};
+use crate::theme::Theme;
 use crate::ui::text_input::TextInput;
 
 const PREVIEW_LINES_NORMAL: usize = 18;
@@ -641,7 +641,7 @@ pub fn collect_mission_cards_with_counts(
                 g.name.clone()
             }
         });
-        let group_color = group.map(|g| tab_group_color(g.color_idx, t));
+        let group_color = group.map(|g| app.group_color(g, t));
 
         let mut leaf_ids = Vec::new();
         tab.root.for_each_leaf(&mut |id| leaf_ids.push(id));
@@ -655,6 +655,11 @@ pub fn collect_mission_cards_with_counts(
                 .clone()
                 .or_else(|| snap.map(|s| s.title.clone()).filter(|s| !s.is_empty()))
                 .unwrap_or_else(|| "shell".to_owned());
+            let base_title = if let Some(id) = app.profile_of(pane_id) {
+                format!("{} · {base_title}", app.profile_label(id))
+            } else {
+                base_title
+            };
             let title = if leaf_count > 1 {
                 format!("{base_title} · {} {}", s.mc_pane_sg, split_idx + 1)
             } else {

@@ -3,6 +3,7 @@
 
 mod agents_shortcuts;
 mod controls;
+pub(crate) mod profiles;
 mod sections;
 mod terminal_section;
 
@@ -38,14 +39,16 @@ pub enum SettingsTab {
     #[default]
     Appearance,
     Terminal,
+    Profiles,
     Agents,
     Shortcuts,
 }
 
 impl SettingsTab {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Appearance,
         Self::Terminal,
+        Self::Profiles,
         Self::Agents,
         Self::Shortcuts,
     ];
@@ -53,7 +56,8 @@ impl SettingsTab {
     pub fn next(self) -> Self {
         match self {
             Self::Appearance => Self::Terminal,
-            Self::Terminal => Self::Agents,
+            Self::Terminal => Self::Profiles,
+            Self::Profiles => Self::Agents,
             Self::Agents => Self::Shortcuts,
             Self::Shortcuts => Self::Appearance,
         }
@@ -63,7 +67,8 @@ impl SettingsTab {
         match self {
             Self::Appearance => Self::Shortcuts,
             Self::Terminal => Self::Appearance,
-            Self::Agents => Self::Terminal,
+            Self::Profiles => Self::Terminal,
+            Self::Agents => Self::Profiles,
             Self::Shortcuts => Self::Agents,
         }
     }
@@ -74,6 +79,8 @@ impl SettingsTab {
             (Self::Appearance, Language::Es) => "Apariencia",
             (Self::Terminal, Language::En) => "Terminal",
             (Self::Terminal, Language::Es) => "Terminal",
+            (Self::Profiles, Language::En) => "Profiles",
+            (Self::Profiles, Language::Es) => "Perfiles",
             (Self::Agents, Language::En) => "AI & Agents",
             (Self::Agents, Language::Es) => "Agentes IA",
             (Self::Shortcuts, Language::En) => "Shortcuts",
@@ -99,6 +106,7 @@ pub enum SettingsDropdown {
 
 #[derive(Debug, Clone, Default)]
 pub struct SettingsOverlayState {
+    pub(crate) draft: Option<profiles::Draft>,
     pub highlighted: usize,
     pub option_scroll: gpui::ScrollHandle,
     pub page_scroll: gpui::ScrollHandle,
@@ -246,6 +254,7 @@ pub fn render_settings_overlay(
     let section_body: Div = match state.active_tab {
         SettingsTab::Appearance => render_appearance(app, state, lang, t, cx),
         SettingsTab::Terminal => render_terminal(app, state, lang, t, cx),
+        SettingsTab::Profiles => profiles::render(app, state, lang, t, cx),
         SettingsTab::Agents => render_agents(app, state, lang, t, cx),
         SettingsTab::Shortcuts => render_shortcuts(app, lang, t),
     };
@@ -266,7 +275,9 @@ pub fn render_settings_overlay(
                 .child(state.active_tab.label(lang)),
         )
         .child(div().flex_1())
-        .child(
+        .child(if state.active_tab == SettingsTab::Profiles {
+            profiles::header(state, lang, t, cx)
+        } else {
             div()
                 .text_size(text::xs())
                 .text_color(t.muted_hsla())
@@ -274,8 +285,8 @@ pub fn render_settings_overlay(
                     "Saved automatically"
                 } else {
                     "Guardado automático"
-                }),
-        );
+                })
+        });
 
     let content_pane = div()
         .id("edda-settings-scroll")
@@ -336,6 +347,7 @@ mod tests {
         let mut tab = SettingsTab::Appearance;
         for expected in [
             SettingsTab::Terminal,
+            SettingsTab::Profiles,
             SettingsTab::Agents,
             SettingsTab::Shortcuts,
             SettingsTab::Appearance,

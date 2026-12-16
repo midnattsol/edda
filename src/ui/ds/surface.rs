@@ -199,7 +199,7 @@ pub fn submenu_row<V: 'static>(
                 .items_center()
                 .gap(space::md())
                 .flex_shrink_0()
-                .child(div().text_size(text::base()).opacity(0.75).child(value))
+                .child(div().text_size(text::base()).opacity(0.75).max_w(px(112.)).truncate().child(value))
                 .child(div().text_size(text::lg()).opacity(0.8).child("›")),
         )
         .on_hover(cx.listener(move |view, &inside, _, cx| {

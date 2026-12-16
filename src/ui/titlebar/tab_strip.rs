@@ -9,7 +9,7 @@ use gpui::{
 
 use super::activity;
 use super::icons::{self, icon};
-use crate::app::{EddaApp, RenameTarget, Tab, TabDrop, TabGroupId, tab_group_color};
+use crate::app::{EddaApp, RenameTarget, Tab, TabDrop, TabGroupId};
 use crate::pty::TitleActivity;
 use crate::theme::Theme;
 use crate::ui::context_menu::ContextMenuTarget;
@@ -221,6 +221,8 @@ pub(super) fn render_tab_strip_and_spacer(
     let mut outlines = Vec::new();
     let mut tab_strip = div()
         .id("edda-tab-strip")
+        .text_size(ds::text::xl())
+        .line_height(px(20.))
         .min_w_0()
         .h_full()
         .flex()
@@ -251,7 +253,7 @@ pub(super) fn render_tab_strip_and_spacer(
             && prev_group != Some(group.id)
         {
             let gid = group.id;
-            let g_color = tab_group_color(group.color_idx, t);
+            let g_color = app.group_color(group, t);
             let renaming_group_input = app
                 .renaming
                 .as_ref()
@@ -279,7 +281,6 @@ pub(super) fn render_tab_strip_and_spacer(
                 .gap(ds::space::xs())
                 .cursor_pointer()
                 .hover(move |s| s.bg(g_color.opacity(0.07)))
-                .text_size(ds::text::sm())
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(t.fg_hsla())
                 .on_mouse_down(
@@ -326,14 +327,16 @@ pub(super) fn render_tab_strip_and_spacer(
                 if !group.name.is_empty() {
                     control = control.child(
                         div()
-                            .max_w(px(156.))
+                            .max_w(px(tab_width))
                             .truncate()
                             .child(SharedString::from(group.name.clone())),
                     );
                 }
                 if group.collapsed {
                     let color = activity::color(group_status, t).unwrap_or(t.muted_hsla());
-                    control = control.child(div().text_color(color).child(count.to_string()));
+                    control = control.child(
+                        div().text_size(ds::text::base()).text_color(color).child(count.to_string()),
+                    );
                 }
             }
 
@@ -407,7 +410,21 @@ pub(super) fn render_tab_strip_and_spacer(
                     .map(|s| s.title.as_str())
             })
             .unwrap_or("shell");
-        let title = SharedString::from(base_title.to_owned());
+        let title = match app.profile_of(tab.focused_pane) {
+            Some(id)
+                if group_info.and_then(|g| g.profile.as_deref()) == Some(id)
+                    && app.config.profiles.get(id).is_some_and(|p| p.production) =>
+            {
+                SharedString::from(format!("PROD · {base_title}"))
+            }
+            Some(id) if group_info.and_then(|g| g.profile.as_deref()) != Some(id) => {
+                SharedString::from(format!("{} · {base_title}", app.profile_label(id)))
+            }
+            None if group_info.is_some_and(|g| g.profile.is_some()) => {
+                SharedString::from(format!("{} · {base_title}", crate::i18n::strings(app.language()).ctx_no_profile))
+            }
+            _ => SharedString::from(base_title.to_owned()),
+        };
         let drag_title = title.clone();
         let drag = TabDrag {
             owner: cx.entity_id(),
@@ -439,8 +456,6 @@ pub(super) fn render_tab_strip_and_spacer(
             .justify_between()
             .gap(px(2.))
             .cursor_pointer()
-            .text_size(ds::text::xl())
-            .line_height(px(20.0))
             .on_drag(drag, move |_, grab, _, cx| {
                 let lbl = if pane_count > 1 {
                     SharedString::from(format!("{drag_title} · {pane_count}"))
@@ -497,7 +512,7 @@ pub(super) fn render_tab_strip_and_spacer(
         if preview.is_none()
             && let Some(group) = group_info
         {
-            let color = tab_group_color(group.color_idx, t);
+            let color = app.group_color(group, t);
             let targeted = drop_group == Some(group.id);
             tab_el = tab_el.child(
                 div()
@@ -660,6 +675,13 @@ pub(super) fn render_tab_strip_and_spacer(
                     this.new_tab(window, cx);
                     window.focus(&this.focus, cx);
                 }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|app, _, _, cx| {
+                        cx.stop_propagation();
+                        app.open_profile_picker(cx);
+                    }),
+                )
                 .child(icon(icons::ADD, 17., t.fg_hsla().opacity(0.86))),
         );
 

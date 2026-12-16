@@ -147,6 +147,7 @@ use crate::pty::{ProgressStatus, TermCursorShape, TermSnapshot};
             dummy_tab(4, None),
         ];
         let groups = vec![TabGroup {
+            profile: None,
             id: 10,
             name: "work".to_owned(),
             color_idx: 0,
@@ -340,6 +341,7 @@ color = 3
             dummy_tab(2, None),       // normal tab 4
         ];
         let mut tab_groups = vec![TabGroup {
+            profile: None,
             id: tmux_group_id,
             name: "tmux".to_owned(),
             color_idx: 2,
@@ -394,6 +396,7 @@ color = 3
             dummy_tab(10, None),      // gateway tab at end (idx 2)
         ];
         let mut tab_groups = vec![TabGroup {
+            profile: None,
             id: 100,
             name: "tmux".to_owned(),
             color_idx: 2,
@@ -452,6 +455,7 @@ color = 3
             dummy_tab(50, None),      // outside tab (active)
         ];
         let mut tab_groups = vec![TabGroup {
+            profile: None,
             id: gid,
             name: "tmux".to_owned(),
             color_idx: 2,
@@ -500,6 +504,7 @@ color = 3
             dummy_tab(10, None),      // gateway host outside group
         ];
         let mut tab_groups = vec![TabGroup {
+            profile: None,
             id: gid,
             name: "tmux".to_owned(),
             color_idx: 2,

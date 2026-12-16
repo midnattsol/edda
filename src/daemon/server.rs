@@ -101,6 +101,7 @@ struct Subscriber {
 }
 
 struct DaemonPty {
+    profile: Option<String>,
     id: u64,
     shell_pid: Option<u32>,
     direct_command: bool,
@@ -315,6 +316,8 @@ impl ServerState {
         if cwd.is_dir() {
             cmd.cwd(cwd);
         }
+        cmd.env_remove("EDDA_PROFILE");
+        cmd.env_remove("EDDA_PROFILE_INIT");
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -342,6 +345,10 @@ impl ServerState {
         let detached_since = Arc::new(Mutex::new(None));
 
         let pty = Arc::new(DaemonPty {
+            profile: env
+                .iter()
+                .find(|(k, _)| k == "EDDA_PROFILE")
+                .map(|(_, v)| v.clone()),
             id,
             shell_pid,
             direct_command,
@@ -784,6 +791,7 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                             Ok(pty) => {
                                 let response = DaemonResp::Attached {
                                     id: pty.id,
+                                    profile: pty.profile.clone(),
                                     shell_pid: pty.shell_pid,
                                     alive: true,
                                     direct_command,
@@ -863,6 +871,7 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                             }
                             let response = DaemonResp::Attached {
                                 id: pty.id,
+                                profile: pty.profile.clone(),
                                 shell_pid: pty.shell_pid,
                                 alive,
                                 direct_command: pty.direct_command,
@@ -1007,6 +1016,7 @@ impl TestServerHarness {
         let id = self.state.next_pane_id.fetch_add(1, Ordering::Relaxed);
         let pty = Arc::new(DaemonPty {
             id,
+            profile: None,
             shell_pid: child.process_id(),
             direct_command: true,
             alive: Arc::new(AtomicBool::new(true)),

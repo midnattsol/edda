@@ -53,6 +53,8 @@ pub(super) fn configure_spawn_env_with_vk_guard(
     remove_vk_driver_files: bool,
 ) {
     cmd.cwd(cwd);
+    cmd.env_remove("EDDA_PROFILE");
+    cmd.env_remove("EDDA_PROFILE_INIT");
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
     cmd.env("TERM_PROGRAM", "edda");
@@ -316,7 +318,12 @@ impl PtySession {
             daemon_handle: None,
             last_size: (cols, rows, cell_w, cell_h),
             shell_pid,
-            direct_command: command.is_some(),
+            profile: None,
+            direct_command: command.is_some()
+                && !extra_env.iter().any(|(k, _)| {
+                    *k == "EDDA_PROFILE_INIT"
+                        || (*k == "EDDA_PROFILE" && crate::wsl::is_wsl_executable(&program))
+                }),
             wsl_distro,
         })
     }
@@ -409,6 +416,7 @@ impl PtySession {
             daemon_handle: None,
             last_size: (cols, rows, cell_w, cell_h),
             shell_pid: None,
+            profile: None,
             direct_command: false,
             wsl_distro: None,
         })

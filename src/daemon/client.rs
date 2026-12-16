@@ -17,6 +17,7 @@ use super::{DaemonStatus, daemon_socket_path};
 
 /// Active connection to a single daemon-hosted PTY.
 pub struct DaemonAttachment {
+    pub profile: Option<String>,
     pub daemon_pane_id: u64,
     pub direct_command: bool,
     pub shell_pid: Option<u32>,
@@ -399,6 +400,7 @@ fn finish_attach(mut stream: UnixStream) -> Result<DaemonAttachment, String> {
     let DaemonResp::Attached {
         id,
         shell_pid,
+        profile,
         direct_command,
         alive,
         device_replies,
@@ -429,6 +431,7 @@ fn finish_attach(mut stream: UnixStream) -> Result<DaemonAttachment, String> {
     Ok(DaemonAttachment {
         daemon_pane_id: id,
         shell_pid,
+        profile,
         direct_command,
         alive,
         device_replies,

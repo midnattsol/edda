@@ -2,7 +2,7 @@
 
 ## Interactive Settings (`Ctrl+,` / `Cmd+,`)
 
-Press `Ctrl+,` (`Cmd+,` on macOS) or choose **Settings** from the Command Palette (`Ctrl+Shift+P`) to configure Edda interactively. Every change applies live and is saved atomically to `config.toml`.
+Press `Ctrl+,` (`Cmd+,` on macOS) or choose **Settings** from the Command Palette (`Ctrl+Shift+P`) to configure Edda interactively. Outside the profile editor, every change applies live and is saved atomically to `config.toml`.
 
 Use `↑` and `↓` to switch sections, `Tab` and `Shift+Tab` to move between controls, and `Page Up` or `Page Down` to scroll. Press `Enter` or `Space` to activate a control. In a dropdown, browse with the arrow keys, `Home`, or `End`. Confirm with `Enter` or cancel with `Esc`. A second `Esc` closes Settings.
 
@@ -14,6 +14,51 @@ In a context menu, use the arrows or `Tab` to focus an action, `Enter` to activa
 - **Shortcuts**: Quick reference of active keybindings.
 
 ---
+
+## Terminal profiles
+
+Open **Settings → Profiles** and choose **New profile**. Give it a stable ID such as `acme`, a display name and a color. Use **Save** to apply the draft. Right-click **+**, search the command palette for the profile, or run `edda --profile acme`. A regular click on **+** still opens a normal terminal.
+
+```toml
+[profiles.acme]
+name = "Acme"
+color = "green"
+production = false
+secrets = []
+
+[profiles.acme.env]
+AWS_PROFILE = "acme"
+
+[profiles.acme.linux]
+shell = "/bin/bash"
+cwd = "~/code"
+startup = 'export CLIENT_NAME="Acme"'
+
+[profiles.acme.macos]
+shell = "/bin/zsh"
+cwd = "~/code"
+
+[profiles.acme.windows]
+shell = "pwsh.exe"
+cwd = 'C:\work'
+startup = '$env:CLIENT_NAME = "Acme"'
+
+[profiles.acme.wsl]
+cwd = "/home/me/code"
+startup = 'export CLIENT_NAME="Acme"'
+
+[[workspaces.client.tabs]]
+profile = "acme"
+title = "Acme"
+```
+
+- IDs accept ASCII letters, numbers, underscores and hyphens. The shell receives the ID in `EDDA_PROFILE`. Colors follow the theme (`blue`, `green`, `yellow`, `purple`, `cyan`, `red`) or use a quoted `"#RRGGBB"` value.
+- Set common `shell`, `cwd`, `startup` and `env` in the profile. Platform settings override those defaults, merging environment variables by name. With `shell = "wsl:Ubuntu"` on Windows, the WSL block supplies the directory, startup and environment overrides. Use absolute Linux paths there. WSL hooks use Bash.
+- Startup runs trusted code in each new interactive shell. Use a shell executable without arguments for hooks (Bash, Zsh, Fish, PowerShell or CMD). Reattaching to a live session skips startup. Workspace paths take precedence and explicit workspace commands replace the hook.
+- Expand **Environment variables** or **Secrets** to add multiple entries before saving. Use **⋯** on a row to edit it or remove it from this profile. For a stored secret, **Delete from keyring** also deletes the local credential after confirmation and **Save**. **Cancel** discards pending edits. Only variable names go in `secrets`. Each machine needs its own entry in Secret Service on Linux, Keychain on macOS or Credential Manager on Windows. The service is `edda.profile.<id>` and the account is the variable name. A missing or locked entry blocks launch. Removing a reference or deleting the profile leaves the credential in the system store.
+- Ordinary variables and startup commands are plain text in the config. Processes in the terminal inherit the resolved environment, including secrets. Profiles share the OS account, shell settings and filesystem. Use separate CLI configuration directories where needed.
+- Opening a profile reuses its active group, falls back to its first group or creates one. Right-click a tab and choose **Add to group → New group** to create a group without a profile. Right-click its header and choose **New tab profile** to associate it with a profile. Multiple groups can share a profile and keep their own names.
+- Use **New tab in group** to launch with that group’s profile. Changing the group profile or moving an open tab preserves running shells and their credentials. Splits inherit the source pane’s profile. Mark production profiles to show **PROD**. To broadcast across profiles, repeat the action within five seconds with the same recipients.
 
 ## `config.toml` Reference
 

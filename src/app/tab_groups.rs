@@ -58,6 +58,7 @@ impl EddaApp {
         let id = self.alloc_id();
         let color_idx = (self.tab_groups.len() as u8) % TAB_GROUP_COLOR_COUNT;
         self.tab_groups.push(TabGroup {
+            profile: None,
             id,
             name: String::new(),
             color_idx,
@@ -187,6 +188,12 @@ impl EddaApp {
         cx: &mut Context<Self>,
     ) {
         let cwd = self.active_cwd();
+        if let Some(id) = self.tab_group(group_id).and_then(|g| g.profile.clone()) {
+            if self.spawn_profile_tab(&id, &cwd, Some(group_id), cx) {
+                self.commit_layout_change(window, cx);
+            }
+            return;
+        }
         let Some(pane_id) = self.spawn_pane(&cwd, None) else {
             return;
         };

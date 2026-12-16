@@ -6,7 +6,7 @@ use gpui::{
 };
 
 use crate::app::EddaApp;
-use crate::theme::{Theme, tab_group_color};
+use crate::theme::Theme;
 use crate::ui::ds;
 
 use super::state::MissionControlState;
@@ -44,7 +44,7 @@ pub(super) fn render_secondary_bars(
         ));
         for group in &app.tab_groups {
             let gid = group.id;
-            let gcol = tab_group_color(group.color_idx, t);
+            let gcol = app.group_color(group, t);
             let label = if group.name.is_empty() {
                 s.mc_group_default.to_owned()
             } else {

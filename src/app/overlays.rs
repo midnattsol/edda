@@ -468,7 +468,10 @@ impl EddaApp {
                     if snippets_only {
                         PaletteState::new_snippets_only(&snippets, lang)
                     } else {
-                        PaletteState::new_with_snippets(&cfg.keybindings, lang, &snippets)
+                        let mut state =
+                            PaletteState::new_with_snippets(&cfg.keybindings, lang, &snippets);
+                        state.add_profiles(&cfg, lang);
+                        state
                     }
                 })
                 .await;

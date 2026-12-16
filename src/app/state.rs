@@ -9,6 +9,7 @@ use crate::pty::{DetectedLink, ProgressStatus};
 pub type TabGroupId = u64;
 
 pub struct TabGroup {
+    pub profile: Option<String>,
     pub id: TabGroupId,
     pub name: String,
     pub color_idx: u8,
@@ -64,6 +65,7 @@ pub struct LaunchArgs {
     pub working_dir: Option<PathBuf>,
     pub command: Option<(String, Vec<String>)>,
     pub workspace: Option<String>,
+    pub profile: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,6 +148,8 @@ pub enum PendingClose {
 
 #[derive(Debug, Clone)]
 pub struct ClosedTabRecord {
+    pub group_id: Option<TabGroupId>,
+    pub profile: Option<String>,
     pub cwd: PathBuf,
     pub custom_title: Option<String>,
 }

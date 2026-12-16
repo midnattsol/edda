@@ -139,17 +139,10 @@ pub(crate) fn checkbox(
 
 pub(crate) const DROPDOWN_WIDTH: f32 = 200.0;
 
-pub fn dropdown(
-    row: isize,
-    id: &'static str,
-    content: AnyElement,
-    is_open: bool,
-    t: Theme,
-    click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
-) -> gpui::Stateful<Div> {
+/// Shared geometry and theme states for controls in a settings row.
+fn field_surface(id: impl Into<gpui::ElementId>, t: Theme) -> gpui::Stateful<Div> {
     div()
         .id(id)
-        .tab_index(row)
         .w(px(DROPDOWN_WIDTH))
         .h(px(30.))
         .px(space::md())
@@ -159,6 +152,69 @@ pub fn dropdown(
         .border_color(t.fg_hsla().opacity(0.09))
         .hover(move |s| s.bg(t.fg_hsla().opacity(0.08)))
         .focus(move |s| s.border_color(t.accent_hsla()))
+}
+
+pub(crate) fn text_field(
+    id: impl Into<gpui::ElementId>,
+    selected: bool,
+    t: Theme,
+) -> gpui::Stateful<Div> {
+    let field = field_surface(id, t)
+        .min_w_0()
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .text_size(text::base())
+        .text_color(t.fg_hsla())
+        .cursor_text();
+    if selected {
+        field.border_color(t.accent_hsla().opacity(0.65))
+    } else {
+        field
+    }
+}
+
+pub(crate) fn color_swatch(
+    id: impl Into<gpui::ElementId>,
+    color: gpui::Hsla,
+    selected: bool,
+    t: Theme,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .size(px(30.))
+        .rounded(radius::md())
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |s| s.bg(t.row_hover_hsla()))
+        .child(
+            div()
+                .size(px(16.))
+                .rounded_full()
+                .bg(color)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(check_mark(t.bg_hsla()).with_spring(
+                    "selection",
+                    transition(selected),
+                    |el, v| el.opacity(v.clamp(0., 1.)),
+                )),
+        )
+}
+
+pub fn dropdown(
+    row: isize,
+    id: &'static str,
+    content: AnyElement,
+    is_open: bool,
+    t: Theme,
+    click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> gpui::Stateful<Div> {
+    field_surface(id, t)
+        .tab_index(row)
         .cursor_pointer()
         .flex()
         .items_center()
@@ -185,7 +241,7 @@ pub fn dropdown(
 }
 
 pub(crate) fn row_shell(
-    label: &'static str,
+    label: impl IntoElement,
     hint: Option<&'static str>,
     control: AnyElement,
     is_last: bool,
@@ -246,4 +302,52 @@ pub(crate) fn plain_label(
         .text_color(fg)
         .child(label.into())
         .into_any_element()
+}
+
+/// Collapsible settings section with the same motion and typography as a dropdown.
+pub(crate) fn disclosure(
+    id: &'static str,
+    label: &'static str,
+    count: usize,
+    open: bool,
+    t: Theme,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let indicator = div()
+        .flex()
+        .items_center()
+        .gap(space::md())
+        .px(space::md())
+        .text_size(text::base())
+        .text_color(t.muted_hsla())
+        .child(count.to_string())
+        .child(chevron().text_color(t.muted_hsla()).with_spring(
+            "expand",
+            transition(open),
+            move |icon, v| {
+                // The shared chevron points down at rest. Fold it to the right.
+                let angle = (v - 1.) * std::f32::consts::FRAC_PI_2;
+                icon.with_transformation(Transformation::rotate(radians(angle)))
+            },
+        ));
+    row_shell(label, None, indicator.into_any_element(), true, t)
+        .id(id)
+        .cursor_pointer()
+        .hover(move |s| s.bg(t.row_hover_hsla()))
+        .on_click(on_click)
+}
+
+pub(crate) fn disclosure_row(
+    id: impl Into<gpui::ElementId>,
+    open: bool,
+    row: Div,
+) -> impl IntoElement {
+    div()
+        .flex_shrink_0()
+        .overflow_hidden()
+        .child(row.h(px(42.)).flex_shrink_0())
+        .with_spring(id, transition(open), move |el, v| {
+            let level = v.clamp(0., 1.);
+            el.h(px(42. * level)).opacity(level)
+        })
 }
