@@ -674,3 +674,362 @@ fn quiet_prompt_stops_sweep_until_output_resumes() {
     session.feed_output(b"\r\nworking");
     assert_eq!(status(), TitleActivity::Working);
 }
+
+#[test]
+fn bracketed_paste_sanitizer_strips_nested_and_start_sequences() {
+    use super::input::sanitize_bracketed_paste_into;
+
+    let cases = [
+        ("plain text 123", b"plain text 123".as_slice()),
+        ("\x1b[20\x1b[201~1~", b"".as_slice()),
+        ("\x1b\x1b[201~", b"\x1b".as_slice()),
+        ("\x1b[200~", b"".as_slice()),
+        ("\x1b[200\x1b[201~~", b"".as_slice()),
+        ("before\x1b[20\x1b[201~1~after\x1b[200~ok", b"beforeafterok".as_slice()),
+    ];
+    for (input, expected) in cases {
+        let mut out = Vec::new();
+        sanitize_bracketed_paste_into(input, &mut out);
+        assert_eq!(out, expected, "input={input:?}");
+        assert!(!out.windows(6).any(|w| w == b"\x1b[201~" || w == b"\x1b[200~"));
+    }
+
+    // End-to-end write_paste in bracketed paste mode wraps cleanly without inner ESC[200~/201~.
+    struct CaptureWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for CaptureWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (wake, _) = async_channel::bounded(1);
+    let session = PtySession::spawn_virtual(
+        "paste".into(),
+        80,
+        24,
+        8,
+        16,
+        10,
+        Box::new(CaptureWriter(std::sync::Arc::clone(&captured))),
+        wake,
+    )
+    .unwrap();
+    session.feed_output(b"\x1b[?2004h");
+    session.write_paste("hi\x1b[20\x1b[201~1~!\x1b[200~");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if captured.lock().unwrap().len() >= b"\x1b[200~hi!\x1b[201~".len() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for bracketed paste write");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(captured.lock().unwrap().as_slice(), b"\x1b[200~hi!\x1b[201~");
+}
+
+#[test]
+fn x10_mouse_release_preserves_modifier_and_motion_bits() {
+    use super::input::encode_x10_mouse_event;
+
+    // Left (0) + shift (4) + alt (8) + ctrl (16) + motion (32) = 60 -> release sets low 2 bits to 3 (63).
+    assert_eq!(
+        encode_x10_mouse_event(60, false, 10, 5),
+        Some([0x1b, b'[', b'M', 63 + 32, 42, 37])
+    );
+    // Middle (1) + shift (4) = 5 -> (5 & !3) | 3 = 7.
+    assert_eq!(
+        encode_x10_mouse_event(5, false, 1, 1),
+        Some([0x1b, b'[', b'M', 7 + 32, 33, 33])
+    );
+    // Right (2) + ctrl (16) = 18 -> (18 & !3) | 3 = 19.
+    assert_eq!(
+        encode_x10_mouse_event(18, false, 1, 1),
+        Some([0x1b, b'[', b'M', 19 + 32, 33, 33])
+    );
+    // Press keeps original button bits.
+    assert_eq!(
+        encode_x10_mouse_event(4, true, 1, 1),
+        Some([0x1b, b'[', b'M', 4 + 32, 33, 33])
+    );
+    // Coordinates above 223 are omitted in X10 mode.
+    assert_eq!(encode_x10_mouse_event(0, false, 224, 1), None);
+}
+
+#[test]
+fn clear_screen_clears_atlas_placements_and_retires_exposed_textures() {
+    use image::{Frame, RgbaImage};
+    use rio_vt::ansi::graphics::AtlasPlacement;
+    use smallvec::smallvec;
+
+    let session = small_terminal();
+    let mk_img = |fill: u8| {
+        let rgba = RgbaImage::from_raw(2, 2, vec![fill; 16]).unwrap();
+        std::sync::Arc::new(gpui::RenderImage::new(smallvec![Frame::new(rgba)]))
+    };
+    let exposed_img = mk_img(10);
+    let exposed_id = exposed_img.id;
+    let unexposed_img = mk_img(20);
+
+    {
+        let mut guard = session.lock_term();
+        guard.graphics.atlas_placements.push(AtlasPlacement {
+            image_key: 1,
+            abs_row: 0,
+            col: 0,
+            columns: 2,
+            rows: 2,
+            src_x: 0,
+            src_y: 0,
+            src_width: 2,
+            src_height: 2,
+            total_width: 2,
+            total_height: 2,
+            insert_cell_w: 8,
+            insert_cell_h: 16,
+        });
+    }
+    {
+        let mut textures = session.textures.lock().unwrap();
+        textures.insert(1, (exposed_img, true));
+        textures.insert(2, (unexposed_img, false));
+    }
+
+    session.clear_screen();
+
+    assert!(session.lock_term().graphics.atlas_placements.is_empty());
+    assert!(session.textures.lock().unwrap().is_empty());
+    assert!(
+        session
+            .has_retired_textures
+            .load(std::sync::atomic::Ordering::Acquire)
+    );
+    let retired = session.drain_retired_textures();
+    assert_eq!(retired.len(), 1);
+    assert_eq!(retired[0].id, exposed_id);
+}
+
+#[test]
+fn spawn_trims_shell_override_and_strips_vk_driver_files_when_edda_set() {
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    assert_eq!(
+        super::spawn::resolve_shell_spec(Some("   \t\n ")),
+        crate::platform::default_shell()
+    );
+    assert_eq!(
+        super::spawn::resolve_shell_spec(Some("  /bin/zsh  ")),
+        "/bin/zsh"
+    );
+
+    let mut cmd_stripped = portable_pty::CommandBuilder::new("sh");
+    cmd_stripped.env("VK_DRIVER_FILES", "/usr/share/vulkan/icd.d/intel_icd.json");
+    super::spawn::configure_spawn_env_with_vk_guard(
+        &mut cmd_stripped,
+        Path::new("."),
+        &[],
+        &[],
+        true,
+    );
+    assert!(cmd_stripped.get_env("VK_DRIVER_FILES").is_none());
+
+    let mut cmd_kept = portable_pty::CommandBuilder::new("sh");
+    cmd_kept.env("VK_DRIVER_FILES", "/custom/user.json");
+    super::spawn::configure_spawn_env_with_vk_guard(
+        &mut cmd_kept,
+        Path::new("."),
+        &[],
+        &[],
+        false,
+    );
+    assert_eq!(
+        cmd_kept.get_env("VK_DRIVER_FILES"),
+        Some(OsStr::new("/custom/user.json"))
+    );
+}
+
+#[test]
+fn shell_integration_write_if_changed_and_zsh_zdotdir_guards() {
+    use super::shell_integration::{prepare_zsh_with_orig, write_if_changed};
+
+    let tmp = std::env::temp_dir().join(format!("edda-si-r310-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let file = tmp.join("test.zsh");
+    write_if_changed(&file, "hello").unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "hello");
+
+    #[cfg(unix)]
+    let ino_before = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&file).unwrap().ino()
+    };
+    write_if_changed(&file, "hello").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().ino(),
+            ino_before,
+            "write_if_changed must not rewrite identical file"
+        );
+    }
+    write_if_changed(&file, "changed").unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "changed");
+
+    let root = tmp.join("si-root");
+    let zsh_dir = root.join("zsh");
+    let zsh_dir_str = zsh_dir.to_string_lossy().into_owned();
+
+    // When ZDOTDIR already equals Edda's zsh dir, EDDA_ORIG_ZDOTDIR must NOT be pushed.
+    let same_plan = prepare_zsh_with_orig("/bin/zsh", &root, Some(&zsh_dir_str)).unwrap();
+    assert!(same_plan.extra_env.iter().any(|(k, v)| k == "ZDOTDIR" && v == &zsh_dir_str));
+    assert!(
+        !same_plan.extra_env.iter().any(|(k, _)| k == "EDDA_ORIG_ZDOTDIR"),
+        "must skip EDDA_ORIG_ZDOTDIR when orig == dir"
+    );
+
+    // When ZDOTDIR is a custom user directory, EDDA_ORIG_ZDOTDIR is preserved.
+    let custom_plan = prepare_zsh_with_orig("/bin/zsh", &root, Some("/custom/zdotdir")).unwrap();
+    assert!(
+        custom_plan
+            .extra_env
+            .iter()
+            .any(|(k, v)| k == "EDDA_ORIG_ZDOTDIR" && v == "/custom/zdotdir")
+    );
+
+    // Both .zshenv and .zshrc must guard against EDDA_ORIG_ZDOTDIR == dir.
+    let zshenv = std::fs::read_to_string(zsh_dir.join(".zshenv")).unwrap();
+    let zshrc = std::fs::read_to_string(zsh_dir.join(".zshrc")).unwrap();
+    let guard = format!("!= '{zsh_dir_str}'");
+    assert!(zshenv.contains(&guard), ".zshenv missing recursion guard: {zshenv}");
+    assert!(zshrc.contains(&guard), ".zshrc missing recursion guard: {zshrc}");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn dirty_tail_contended_does_not_latch_stale_prompt_pending() {
+    let session = small_terminal();
+    let _ = session.take_ready_snapshot();
+    assert_eq!(session.dirty_screen_tail(16), DirtyTail::Clean);
+
+    session.feed_output(b"\x1b]133;C\x07Password:");
+    session.timing.lock().unwrap().last_activity_at =
+        Some(Instant::now() - Duration::from_secs(4));
+
+    let held = session.lock_term();
+    assert_eq!(session.dirty_screen_tail(16), DirtyTail::Contended);
+    assert_eq!(
+        session.title_activity(false, PaneActivity::Idle, None, None),
+        TitleActivity::Working
+    );
+    assert!(
+        session.timing.lock().unwrap().prompt_pending.is_none(),
+        "contended try_lock must not latch prompt_pending"
+    );
+    drop(held);
+
+    assert!(matches!(session.dirty_screen_tail(16), DirtyTail::Dirty(_)));
+    assert_eq!(
+        session.title_activity(false, PaneActivity::Idle, None, None),
+        TitleActivity::Waiting
+    );
+    assert_eq!(session.timing.lock().unwrap().prompt_pending, Some(true));
+}
+
+#[test]
+fn graphic_to_render_image_rejects_oversized_or_mismatched_buffers() {
+    use rio_graphics::{ColorType, GraphicData, GraphicId};
+
+    let make = |width, height, color_type, pixels| GraphicData {
+        id: GraphicId::new(1),
+        width,
+        height,
+        color_type,
+        pixels,
+        is_opaque: false,
+        resize: None,
+        display_width: None,
+        display_height: None,
+        transmit_time: Instant::now(),
+    };
+
+    // Overflowing dimensions must return None cleanly.
+    assert!(super::radar::graphic_to_render_image(&make(usize::MAX, 2, ColorType::Rgba, vec![])).is_none());
+    // Oversized dimensions with tiny pixel buffer must return None before Vec::with_capacity.
+    assert!(
+        super::radar::graphic_to_render_image(&make(100_000, 100_000, ColorType::Rgba, vec![0; 16]))
+            .is_none()
+    );
+    // Mismatched RGB buffer length must return None.
+    assert!(
+        super::radar::graphic_to_render_image(&make(2, 2, ColorType::Rgb, vec![0; 11])).is_none()
+    );
+    // Valid 2x2 RGBA buffer succeeds.
+    assert!(
+        super::radar::graphic_to_render_image(&make(2, 2, ColorType::Rgba, vec![255; 16])).is_some()
+    );
+}
+
+#[test]
+fn filter_cache_batches_extraction_and_respects_cancellation() {
+    use std::cell::Cell;
+
+    let (wake, _) = async_channel::bounded(1);
+    let session = PtySession::spawn_virtual(
+        "filter-batch".into(),
+        40,
+        10,
+        8,
+        16,
+        300,
+        Box::new(std::io::sink()),
+        wake,
+    )
+    .unwrap();
+    for i in 0..200 {
+        session.feed_output(format!("match {i}\r\n").as_bytes());
+    }
+
+    let mut cache = FilterCache::default();
+    let (batched, total) = cache.update(&session.term, "match", None, 150, || false);
+    let (fresh, fresh_total) = filter_lines(&session.term, "match", None, 150, || false);
+    assert_eq!(batched.len(), 150);
+    assert_eq!((batched, total), (fresh, fresh_total));
+
+    // Cancel after scan_recent finishes (during batched extraction across 150 > 64 rows).
+    let calls = Cell::new(0usize);
+    let mut cache_cancel = FilterCache::default();
+    let (cancelled_lines, cancelled_total) =
+        cache_cancel.update(&session.term, "match", None, 150, || {
+            let n = calls.get() + 1;
+            calls.set(n);
+            // scan_recent runs for 210 rows in chunks of 64 (4 iterations + post-scan check + 1st batch check = 6);
+            // trigger cancellation on the 2nd extraction batch check.
+            n >= 8
+        });
+    assert!(cancelled_lines.is_empty());
+    assert_eq!(cancelled_total, 0);
+}
+
+#[test]
+fn has_running_job_cached_matches_direct_command_and_child_state() {
+    let mut session = small_terminal();
+    assert!(!session.has_running_job_cached());
+
+    session.direct_command = true;
+    assert!(session.has_running_job_cached());
+
+    session.direct_command = false;
+    session.timing.lock().unwrap().cached_has_child = Some((Instant::now(), true));
+    assert!(session.has_running_job_cached());
+
+    session.exited.store(true, std::sync::atomic::Ordering::Release);
+    assert!(!session.has_running_job_cached());
+}

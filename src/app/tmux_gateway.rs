@@ -8,7 +8,7 @@ use crate::pane::{PaneId, PaneNode, SplitAxis, SplitId};
 use crate::pty::PtySession;
 use crate::tmux::{TmuxEvent, TmuxLayoutNode, TmuxPaneWriter, parse_tmux_layout};
 
-use super::{EddaApp, Tab, TabGroup, TmuxGatewayState, TmuxPendingCmd};
+use super::{EddaApp, Tab, TabGroup, TabGroupId, TmuxGatewayState, TmuxPendingCmd};
 
 impl EddaApp {
     pub fn detach_active_tmux(&mut self, cx: &mut Context<Self>) {
@@ -57,6 +57,9 @@ impl EddaApp {
             for ev in events {
                 match ev {
                     TmuxEvent::Entered => {
+                        if self.tmux_gateways.contains_key(&gw_id) {
+                            self.teardown_tmux_gateway_silent(gw_id);
+                        }
                         let group_id = self.alloc_id();
                         self.tab_groups.push(TabGroup {
                             id: group_id,
@@ -126,16 +129,11 @@ impl EddaApp {
                             removed.root.for_each_leaf(&mut |id| leaves.push(id));
                             for leaf in leaves {
                                 self.cleanup_pane(leaf);
-                                if let Some((_, tmux_pid)) = self.tmux_pane_map.remove(&leaf)
-                                    && let Some(gw) = self.tmux_gateways.get_mut(&gw_id)
-                                {
-                                    gw.tmux_pane_to_edda.remove(&tmux_pid);
-                                }
                             }
                             if pos < self.active_tab {
                                 self.active_tab -= 1;
-                            } else if self.active_tab >= self.tabs.len() && !self.tabs.is_empty() {
-                                self.active_tab = self.tabs.len() - 1;
+                            } else if self.active_tab >= self.tabs.len() {
+                                self.active_tab = self.tabs.len().saturating_sub(1);
                             }
                             self.prune_empty_tab_groups();
                             self.bump_layout_version();
@@ -256,7 +254,7 @@ impl EddaApp {
             return;
         }
 
-        let mut newly_created_tmux_panes = Vec::new();
+        let mut newly_created_tmux_panes: Vec<(u64, PaneId)> = Vec::new();
         let scrollback = self.config.terminal.effective_scrollback_lines();
         let cell_w = self.cell_width_px().round() as u16;
         let cell_h = self.line_height_px().round() as u16;
@@ -281,6 +279,9 @@ impl EddaApp {
                 ) {
                     Ok(session) => session,
                     Err(error) => {
+                        for (_, partial_edda_pid) in newly_created_tmux_panes {
+                            self.cleanup_pane(partial_edda_pid);
+                        }
                         self.show_toast(error, cx);
                         return;
                     }
@@ -292,7 +293,7 @@ impl EddaApp {
                 if let Some(gw) = self.tmux_gateways.get_mut(&gateway_id) {
                     gw.tmux_pane_to_edda.insert(*tmux_pid, edda_pid);
                 }
-                newly_created_tmux_panes.push(*tmux_pid);
+                newly_created_tmux_panes.push((*tmux_pid, edda_pid));
             }
         }
 
@@ -370,7 +371,7 @@ impl EddaApp {
             }
         }
 
-        for tmux_pid in newly_created_tmux_panes {
+        for (tmux_pid, _) in newly_created_tmux_panes {
             self.send_tmux_cmd(
                 gateway_id,
                 &format!("capture-pane -p -e -t %{tmux_pid}\n"),
@@ -407,22 +408,18 @@ impl EddaApp {
         if children.len() == 1 {
             return self.tmux_layout_to_pane_node(&children[0], pane_map);
         }
-        let first = self.tmux_layout_to_pane_node(&children[0], pane_map);
-        let rest = &children[1..];
-        let first_dim = match axis {
-            SplitAxis::Horizontal => children[0].width() as f32,
-            SplitAxis::Vertical => children[0].height() as f32,
+        // Halve the sibling list so a wide layout also yields a shallow split tree.
+        let (left, right) = children.split_at(children.len().div_ceil(2));
+        let extent = |nodes: &[TmuxLayoutNode]| {
+            nodes.iter().map(|node| match axis {
+                SplitAxis::Horizontal => node.width() as f32,
+                SplitAxis::Vertical => node.height() as f32,
+            }).sum::<f32>()
         };
-        let rest_dim: f32 = rest
-            .iter()
-            .map(|c| match axis {
-                SplitAxis::Horizontal => c.width() as f32,
-                SplitAxis::Vertical => c.height() as f32,
-            })
-            .sum();
-        let total = (first_dim + rest_dim).max(1.0);
-        let ratio = (first_dim / total).clamp(0.15, 0.85);
-        let second = self.tmux_children_to_split(axis, rest, pane_map);
+        let left_dim = extent(left);
+        let ratio = (left_dim / (left_dim + extent(right)).max(1.0)).clamp(0.15, 0.85);
+        let first = self.tmux_children_to_split(axis, left, pane_map);
+        let second = self.tmux_children_to_split(axis, right, pane_map);
         PaneNode::Split {
             id: SplitId(self.alloc_id()),
             axis,
@@ -432,33 +429,32 @@ impl EddaApp {
         }
     }
 
+    pub(super) fn teardown_tmux_gateway_silent(&mut self, gateway_id: PaneId) -> Option<TabGroupId> {
+        let (group_id, panes_to_clean) = teardown_tmux_gateway_state(
+            gateway_id,
+            &mut self.tabs,
+            &mut self.tab_groups,
+            &mut self.active_tab,
+            &mut self.tmux_gateways,
+            &mut self.tmux_pane_map,
+        )?;
+        for edda_pid in panes_to_clean {
+            self.cleanup_pane(edda_pid);
+        }
+        self.prune_empty_tab_groups();
+        self.bump_layout_version();
+        Some(group_id)
+    }
+
     pub(super) fn teardown_tmux_gateway(
         &mut self,
         gateway_id: PaneId,
         reason: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let Some(gw) = self.tmux_gateways.remove(&gateway_id) else {
+        if self.teardown_tmux_gateway_silent(gateway_id).is_none() {
             return;
-        };
-        let tab_ids: HashSet<u64> = gw.window_to_tab_id.values().copied().collect();
-        let active_id = self.tabs.get(self.active_tab).map(|tab| tab.id);
-        self.tabs.retain(|t| !tab_ids.contains(&t.id));
-        for edda_pid in gw.tmux_pane_to_edda.values().copied() {
-            self.cleanup_pane(edda_pid);
-            self.tmux_pane_map.remove(&edda_pid);
         }
-        if !self.tabs.iter().any(|t| t.group_id == Some(gw.group_id)) {
-            self.tab_groups.retain(|g| g.id != gw.group_id);
-        }
-        if let Some(idx) = active_id.and_then(|id| Tab::index_by_id(&self.tabs, id)) {
-            self.active_tab = idx;
-        } else if let Some(gw_tab_idx) = self.tabs.iter().position(|t| t.root.contains(gateway_id)) {
-            self.active_tab = gw_tab_idx;
-        } else if self.active_tab >= self.tabs.len() && !self.tabs.is_empty() {
-            self.active_tab = self.tabs.len() - 1;
-        }
-        self.bump_layout_version();
         let base = crate::i18n::strings(self.language()).tmux_disconnected;
         let msg = match reason {
             Some(r) => format!("{base} ({r})"),
@@ -466,5 +462,40 @@ impl EddaApp {
         };
         self.show_toast(msg, cx);
     }
+}
 
+pub(super) fn teardown_tmux_gateway_state(
+    gateway_id: PaneId,
+    tabs: &mut Vec<Tab>,
+    tab_groups: &mut Vec<TabGroup>,
+    active_tab: &mut usize,
+    tmux_gateways: &mut HashMap<PaneId, TmuxGatewayState>,
+    tmux_pane_map: &mut HashMap<PaneId, (PaneId, u64)>,
+) -> Option<(TabGroupId, Vec<PaneId>)> {
+    let gw = tmux_gateways.remove(&gateway_id)?;
+    let tab_ids: HashSet<u64> = gw.window_to_tab_id.values().copied().collect();
+    let active_id = tabs.get(*active_tab).map(|tab| tab.id);
+    tabs.retain(|t| !tab_ids.contains(&t.id));
+
+    let mut panes_to_clean: HashSet<PaneId> = gw.tmux_pane_to_edda.values().copied().collect();
+    tmux_pane_map.retain(|&edda_pid, &mut (g, _)| {
+        if g == gateway_id {
+            panes_to_clean.insert(edda_pid);
+            false
+        } else {
+            true
+        }
+    });
+
+    if !tabs.iter().any(|t| t.group_id == Some(gw.group_id)) {
+        tab_groups.retain(|g| g.id != gw.group_id);
+    }
+    if let Some(idx) = active_id.and_then(|id| Tab::index_by_id(tabs, id)) {
+        *active_tab = idx;
+    } else if let Some(gw_tab_idx) = tabs.iter().position(|t| t.root.contains(gateway_id)) {
+        *active_tab = gw_tab_idx;
+    } else if *active_tab >= tabs.len() {
+        *active_tab = tabs.len().saturating_sub(1);
+    }
+    Some((gw.group_id, panes_to_clean.into_iter().collect()))
 }

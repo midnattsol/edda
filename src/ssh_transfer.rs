@@ -248,11 +248,32 @@ fn is_valid_remote_path(s: &str) -> bool {
         && !s.contains("://")
 }
 
+// Probe the actual scp executable without operands. No connection is opened.
+// Transitional OpenSSH versions accept -s to select SFTP. Modern versions
+// accept it as a no-op. Older clients reject it and use a remote shell.
+fn legacy_scp_diagnostic(stderr: &str) -> bool {
+    let first = stderr.lines().next().unwrap_or_default();
+    first.contains("illegal option") || first.contains("invalid option") || first.contains("unknown option")
+}
+
+fn needs_shell_quoting(path: &str) -> bool {
+    !path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b)) || path.starts_with('-')
+}
+
+fn scp_wire_dir(path: &str) -> &str {
+    match path {
+        "" | "~" | "~/" => ".",
+        _ => path.strip_prefix("~/").unwrap_or(path),
+    }
+}
+
 /// Builds the `scp` argument vector:
 /// - Automatically adds `-r` ONLY when at least one dropped path is a directory.
 /// - Reuses Edda's OpenSSH `ControlMaster` socket on Unix (no extra password/2FA prompt).
 /// - Uses `-o BatchMode=yes` so it never hangs silently waiting for interactive input.
-pub fn build_scp_args(target: &ScpTarget, local_paths: &[PathBuf], remote_dir: &str) -> Vec<String> {
+fn build_scp_args(
+    target: &ScpTarget, local_paths: &[PathBuf], remote_dir: &str, legacy: bool,
+) -> Vec<String> {
     let mut args = vec![
         "-p".to_owned(),
         "-o".to_owned(),
@@ -277,31 +298,23 @@ pub fn build_scp_args(target: &ScpTarget, local_paths: &[PathBuf], remote_dir: &
         args.push("-o".to_owned());
         args.push(format!("ControlPath={}", cp.display()));
     }
+    let wire_dir = scp_wire_dir(remote_dir);
+    if !legacy && needs_shell_quoting(wire_dir) {
+        args.push("-s".to_owned());
+    }
     args.push("--".to_owned());
     for path in local_paths {
         args.push(path.to_string_lossy().into_owned());
     }
-    // Normalize `~` / `~/sub` for OpenSSH 9+ SFTP-mode `scp` (relative paths resolve from remote $HOME).
-    let trimmed = remote_dir.trim();
-    let wire_dir = if trimmed.is_empty() || trimmed == "~" {
-        "."
-    } else if let Some(sub) = trimmed.strip_prefix("~/") {
-        if sub.is_empty() { "." } else { sub }
+    let remote_spec = if legacy {
+        let prefix = if wire_dir.starts_with('-') { "./" } else { "" };
+        let quoted = wire_dir.replace('\'', "'\\''");
+        format!("{}:'{prefix}{quoted}'", target.destination)
     } else {
-        trimmed
+        format!("{}:{wire_dir}", target.destination)
     };
-    let remote_spec = format!("{}:{}", target.destination, escape_remote_path(wire_dir));
     args.push(remote_spec);
     args
-}
-
-fn escape_remote_path(path: &str) -> String {
-    if path.bytes().all(|b| {
-        b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'~' | b'+')
-    }) {
-        return path.to_owned();
-    }
-    format!("'{}'", path.replace('\'', r"'\''"))
 }
 
 /// Executes `scp` synchronously (intended to run on a background worker thread).
@@ -313,7 +326,14 @@ pub fn run_scp_upload(
     if local_paths.is_empty() {
         return Err("no files to upload".to_owned());
     }
-    let args = build_scp_args(target, local_paths, remote_dir);
+    let legacy = if needs_shell_quoting(scp_wire_dir(remote_dir)) {
+        let probe = Command::new("scp").env("LC_ALL", "C").arg("-s").output()
+            .map_err(|e| format!("scp capability check failed: {e}"))?;
+        legacy_scp_diagnostic(&String::from_utf8_lossy(&probe.stderr))
+    } else {
+        false
+    };
+    let args = build_scp_args(target, local_paths, remote_dir, legacy);
     let output = Command::new("scp")
         .args(&args)
         .output()
@@ -374,20 +394,26 @@ mod tests {
             identity: None,
         };
         let file_only = vec![PathBuf::from("/tmp/nonexistent-edda-file.txt")];
-        let args_file = build_scp_args(&target, &file_only, "/var/www");
+        let args_file = build_scp_args(&target, &file_only, "/var/www", false);
         assert!(!args_file.contains(&"-r".to_owned()));
         assert!(args_file.windows(2).any(|w| w == ["-P", "2222"]));
         assert_eq!(args_file.last().map(String::as_str), Some("dev@srv:/var/www"));
 
         let with_dir = vec![std::env::temp_dir()];
-        let args_dir = build_scp_args(&target, &with_dir, "/var/www/my app");
+        let args_dir = build_scp_args(&target, &with_dir, "/var/www/my app", false);
         assert!(args_dir.contains(&"-r".to_owned()));
+        assert!(args_dir.contains(&"-s".to_owned()));
+        let legacy = build_scp_args(&target, &file_only, "~/it's here ", true);
+        assert!(!legacy.contains(&"-s".to_owned()));
+        assert_eq!(legacy.last().unwrap(), "dev@srv:'it'\\''s here '");
+        assert!(legacy_scp_diagnostic("scp: illegal option -- s"));
+        assert!(!legacy_scp_diagnostic("usage: scp ..."));
         assert_eq!(
             args_dir.last().map(String::as_str),
-            Some("dev@srv:'/var/www/my app'")
+            Some("dev@srv:/var/www/my app")
         );
 
-        let args_home = build_scp_args(&target, &file_only, "~/deploy");
+        let args_home = build_scp_args(&target, &file_only, "~/deploy", false);
         assert_eq!(args_home.last().map(String::as_str), Some("dev@srv:deploy"));
     }
 

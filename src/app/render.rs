@@ -6,7 +6,7 @@ use gpui::{
     SharedString, Styled, Window, canvas, div,
 };
 
-use crate::pane::{PaneNode, SplitAxis};
+use crate::pane::{PaneId, PaneNode, SplitAxis};
 use crate::ui::ds;
 use crate::ui::mission_control::render_mission_control;
 use crate::ui::modals::{render_close_confirm, render_diff_modal, render_proposal_bar};
@@ -31,11 +31,10 @@ impl Render for EddaApp {
         if self.live_filter.as_ref().is_some_and(|f| !self.panes.contains_key(&f.pane_id)) {
             self.retarget_live_filter(cx);
         }
-        if !self.window_active && self.cursor_blink_task_active {
-            self.ensure_cursor_blink_task(cx);
-        } else if self.has_active_overlay() {
+        if self.has_active_overlay() {
             self.hovered_link = None;
-        } else if !self.cursor_blink_task_active && self.active_cursor_blinking() {
+        }
+        if should_sync_cursor_blink_task(self.cursor_blink_task_active, self.active_cursor_blinking()) {
             self.ensure_cursor_blink_task(cx);
         }
         self.sync_pane_sizes(window);
@@ -138,21 +137,57 @@ impl Render for EddaApp {
                 this.handle_external_drop(paths.paths(), cx);
             }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
-                if let Some((pane_id, btn)) = this.tui_mouse_down
-                    && let Some(session) = this.panes.get(&pane_id)
-                    && session.mouse_drag_active()
-                    && let Some((row, col)) = this.point_to_cell_click(pane_id, event.position)
-                {
-                    session.send_mouse_event(
-                        btn,
-                        col,
-                        row,
-                        true,
-                        true,
-                        event.modifiers.shift,
-                        event.modifiers.alt,
-                        event.modifiers.control,
-                    );
+                if let Some((pane_id, btn)) = this.tui_mouse_down {
+                    if event.pressed_button != Some(tui_drag_button(btn)) {
+                        this.tui_mouse_down = None;
+                        this.last_tui_drag = None;
+                        if let Some(session) = this.panes.get(&pane_id) {
+                            let (row, col) =
+                                this.point_to_cell_click(pane_id, event.position).unwrap_or((0, 0));
+                            session.send_mouse_event(
+                                btn,
+                                col,
+                                row,
+                                false,
+                                false,
+                                event.modifiers.shift,
+                                event.modifiers.alt,
+                                event.modifiers.control,
+                            );
+                        }
+                    } else if let Some(session) = this.panes.get(&pane_id)
+                        && session.mouse_drag_active()
+                        && let Some((row, col)) = this.point_to_cell_click(pane_id, event.position)
+                    {
+                        let mod_bits = tui_drag_mod_bits(
+                            event.modifiers.shift,
+                            event.modifiers.alt,
+                            event.modifiers.control,
+                        );
+                        if matches!(
+                            tui_drag_dedup(
+                                &mut this.last_tui_drag,
+                                event.pressed_button,
+                                pane_id,
+                                row,
+                                col,
+                                btn,
+                                mod_bits,
+                            ),
+                            Ok(true)
+                        ) {
+                            session.send_mouse_event(
+                                btn,
+                                col,
+                                row,
+                                true,
+                                true,
+                                event.modifiers.shift,
+                                event.modifiers.alt,
+                                event.modifiers.control,
+                            );
+                        }
+                    }
                 }
                 if let Some(origin) = this.titlebar_drag_origin {
                     if event.pressed_button != Some(MouseButton::Left) {
@@ -370,6 +405,44 @@ impl Render for EddaApp {
         }
 
         root
+    }
+}
+
+pub(super) fn should_sync_cursor_blink_task(task_active: bool, blink_active: bool) -> bool {
+    task_active != blink_active
+}
+
+pub(super) fn tui_drag_button(btn: u8) -> MouseButton {
+    match btn {
+        1 => MouseButton::Middle,
+        2 => MouseButton::Right,
+        _ => MouseButton::Left,
+    }
+}
+
+pub(super) fn tui_drag_mod_bits(shift: bool, alt: bool, control: bool) -> u8 {
+    u8::from(shift) | (u8::from(alt) << 1) | (u8::from(control) << 2)
+}
+
+pub(super) fn tui_drag_dedup(
+    last_drag: &mut Option<(PaneId, usize, usize, u8, u8)>,
+    pressed_button: Option<MouseButton>,
+    pane_id: PaneId,
+    row: usize,
+    col: usize,
+    btn: u8,
+    mod_bits: u8,
+) -> Result<bool, ()> {
+    if pressed_button != Some(tui_drag_button(btn)) {
+        *last_drag = None;
+        return Err(());
+    }
+    let key = (pane_id, row, col, btn, mod_bits);
+    if *last_drag == Some(key) {
+        Ok(false)
+    } else {
+        *last_drag = Some(key);
+        Ok(true)
     }
 }
 

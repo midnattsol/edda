@@ -336,13 +336,13 @@ impl EddaApp {
         if let Some(target_session) = self.panes.get(&target_pane) {
             target_session.write_paste(&md);
             if let Some(tab_idx) = self.tabs.iter().position(|tb| tb.root.contains(target_pane)) {
-                self.active_tab = tab_idx;
                 if let Some(tb) = self.tabs.get_mut(tab_idx) {
-                    tb.focused_pane = target_pane;
                     tb.zoomed = false;
                 }
+                self.focus_tab_and_pane(tab_idx, target_pane, window, cx);
+            } else {
+                window.focus(&self.focus, cx);
             }
-            window.focus(&self.focus, cx);
             self.record_agent_audit(
                 None,
                 "route",
@@ -367,21 +367,35 @@ impl EddaApp {
         let Some(src) = self.active_pane_id() else {
             return;
         };
-        if let Some(tgt) = self.list_send_targets(src, &crate::platform::ProcessTreeSnapshot::capture())
-            .into_iter().find(|t| t.agent_name.is_some())
-        {
-            let label = tgt.display_label();
-            self.send_context_to_pane(src, tgt.pane_id, &label, window, cx);
-        } else {
-            let msg = match self.language {
-                Language::En => "No AI agent pane detected",
-                Language::Es => "No se detectó ningún panel con agente IA",
-            };
-            self.show_toast(msg.to_owned(), cx);
-        }
+        cx.spawn_in(window, async move |this, cx| {
+            let tree = cx
+                .background_executor()
+                .spawn(async move { crate::platform::ProcessTreeSnapshot::capture() })
+                .await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                if !app.panes.contains_key(&src) || app.active_pane_id() != Some(src) {
+                    return;
+                }
+                if let Some(tgt) = app
+                    .list_send_targets(src, &tree)
+                    .into_iter()
+                    .find(|t| t.agent_name.is_some())
+                {
+                    let label = tgt.display_label();
+                    app.send_context_to_pane(src, tgt.pane_id, &label, window, cx);
+                } else {
+                    let msg = match app.language {
+                        Language::En => "No AI agent pane detected",
+                        Language::Es => "No se detectó ningún panel con agente IA",
+                    };
+                    app.show_toast(msg.to_owned(), cx);
+                }
+            });
+        })
+        .detach();
     }
 
-    pub(super) fn set_pending_close(&mut self, target: super::PendingClose) {
+    pub(super) fn set_pending_close(&mut self, target: super::PendingClose, cx: &mut Context<Self>) {
         // Deferred popovers paint above ordinary overlays, including this dialog.
         self.context_menu = None;
         if let Some(settings) = &mut self.settings_overlay {
@@ -391,17 +405,43 @@ impl EddaApp {
             mc.more_open = false;
             mc.card_menu = None;
         }
-        let procs = self.active_process_names_for_pending(&target);
+        let procs = self.cached_process_names_for_pending(&target);
+        let is_detached = matches!(target, super::PendingClose::Detached(_));
         self.pending_close = Some((target, procs));
+        self.pending_close_gen = self.pending_close_gen.wrapping_add(1);
+        if is_detached {
+            return;
+        }
+        let req_gen = self.pending_close_gen;
+        cx.spawn(async move |this, cx| {
+            let tree = cx
+                .background_executor()
+                .spawn(async move { crate::platform::ProcessTreeSnapshot::capture() })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.pending_close_gen != req_gen {
+                    return;
+                }
+                let Some((pending, _)) = app.pending_close.as_ref() else {
+                    return;
+                };
+                let resolved = app.resolve_pending_process_names(pending, &tree);
+                if let Some((_, procs)) = app.pending_close.as_mut()
+                    && *procs != resolved
+                {
+                    *procs = resolved;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
-    /// Returns deduplicated human-readable names of active processes (preferring detected AI
-    /// agent names like `agy`/`claude` over generic runtimes like `node`) for a pending close.
-    pub fn active_process_names_for_pending(&self, pending: &super::PendingClose) -> Vec<String> {
+    fn pending_close_pane_ids(&self, pending: &super::PendingClose) -> Vec<PaneId> {
         let mut pane_ids = Vec::new();
         match pending {
             super::PendingClose::Window(jobs) => pane_ids.extend_from_slice(jobs),
-            super::PendingClose::Detached(_) => return Vec::new(),
+            super::PendingClose::Detached(_) => {}
             super::PendingClose::Pane(id) => pane_ids.push(*id),
             super::PendingClose::Tab(id) => {
                 if let Some(tab) = self.tabs.iter().find(|tab| tab.id == *id) {
@@ -414,10 +454,72 @@ impl EddaApp {
                 }
             }
         }
-        let tree = crate::platform::ProcessTreeSnapshot::capture();
+        pane_ids
+    }
+
+    /// Synchronously collects cached process/agent names for a pending close without scanning
+    /// the OS process tree on the UI thread.
+    pub fn cached_process_names_for_pending(&self, pending: &super::PendingClose) -> Vec<String> {
+        let pane_ids = self.pending_close_pane_ids(pending);
+        if pane_ids.is_empty() {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         for pid in pane_ids {
-            if let Some((name, _)) = self.detect_pane_process(pid, None, &tree)
+            let tab = self.tabs.iter().find(|t| t.root.contains(pid));
+            let active_proc = tab
+                .filter(|t| t.focused_pane == pid)
+                .and_then(|t| t.active_process.as_deref());
+            let name = self
+                .pane_owners
+                .get(&pid)
+                .map(|(_, owner)| owner.clone())
+                .or_else(|| {
+                    active_proc
+                        .and_then(looks_like_agent_label)
+                        .map(str::to_owned)
+                })
+                .or_else(|| {
+                    self.snapshots
+                        .get(&pid)
+                        .and_then(|s| detect_agent_from_lines(&s.lines))
+                        .map(str::to_owned)
+                })
+                .or_else(|| {
+                    tab.and_then(|t| t.custom_title.as_deref())
+                        .and_then(looks_like_agent_label)
+                        .map(str::to_owned)
+                })
+                .or_else(|| {
+                    self.snapshots
+                        .get(&pid)
+                        .and_then(|s| looks_like_agent_label(&s.title))
+                        .map(str::to_owned)
+                })
+                .or_else(|| active_proc.map(str::to_owned));
+            if let Some(name) = name
+                && !out.contains(&name)
+            {
+                out.push(name);
+            }
+        }
+        out
+    }
+
+    /// Resolves deduplicated human-readable names of active processes (preferring detected AI
+    /// agent names like `agy`/`claude` over generic runtimes like `node`) for a pending close.
+    pub fn resolve_pending_process_names(
+        &self,
+        pending: &super::PendingClose,
+        tree: &crate::platform::ProcessTreeSnapshot,
+    ) -> Vec<String> {
+        let pane_ids = self.pending_close_pane_ids(pending);
+        if pane_ids.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for pid in pane_ids {
+            if let Some((name, _)) = self.detect_pane_process(pid, None, tree)
                 && !out.contains(&name)
             {
                 out.push(name);
@@ -557,17 +659,30 @@ impl EddaApp {
         } else {
             PtySession::spawn_with_shell_integration(&cwd, 100, 30, cell_w, cell_h, self.config.terminal.effective_scrollback_lines(), self.config.terminal.shell.as_deref(), Some((&prog, &args)), &[], self.wake_tx.clone(), false, None)
         };
-        if let Ok(session) = session_res {
-            let snap = session.snapshot();
-            self.panes.insert(pane_id, session);
-            self.snapshots.insert(pane_id, std::sync::Arc::new(snap));
-            self.commit_layout_change(window, cx);
-            let msg = if self.language() == Language::En {
-                format!("Reconnecting SSH: {}", info.target)
-            } else {
-                format!("Reconectando SSH: {}", info.target)
-            };
-            self.show_toast(msg, cx);
+        match session_res {
+            Ok(session) => {
+                self.teardown_tmux_gateway(pane_id, None, cx);
+                let snap = session.snapshot();
+                if let Some(old) = self.panes.insert(pane_id, session) {
+                    self.pending_dropped_images.extend(old.drain_all_textures());
+                }
+                self.snapshots.insert(pane_id, std::sync::Arc::new(snap));
+                self.commit_layout_change(window, cx);
+                let msg = if self.language() == Language::En {
+                    format!("Reconnecting SSH: {}", info.target)
+                } else {
+                    format!("Reconectando SSH: {}", info.target)
+                };
+                self.show_toast(msg, cx);
+            }
+            Err(err) => {
+                let msg = if self.language() == Language::En {
+                    format!("SSH reconnect failed: {err}")
+                } else {
+                    format!("Error al reconectar SSH: {err}")
+                };
+                self.show_toast(msg, cx);
+            }
         }
     }
 }

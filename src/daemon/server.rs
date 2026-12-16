@@ -1,14 +1,16 @@
 //! Persistent PTY daemon server (`edda daemon`) — owns live OS PTYs across Edda restarts.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::Read;
+use std::ffi::OsString;
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Read};
 use std::net::Shutdown;
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::io::AsRawFd;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -46,6 +48,7 @@ impl Outgoing {
 struct Outbox {
     socket: UnixStream,
     queue: Option<std::sync::mpsc::SyncSender<Outgoing>>,
+    worker: Option<thread::JoinHandle<()>>,
 }
 
 impl Outbox {
@@ -56,7 +59,7 @@ impl Outbox {
         let mut socket = self.socket.try_clone()?;
         // At most 512 live chunks of 32 KiB, shared across subscribers.
         let (tx, rx) = std::sync::mpsc::sync_channel::<Outgoing>(512);
-        thread::Builder::new()
+        let worker = thread::Builder::new()
             .name("edda-daemon-output".into())
             .spawn(move || {
                 for frame in rx {
@@ -67,7 +70,15 @@ impl Outbox {
                 }
             })?;
         self.queue = Some(tx);
+        self.worker = Some(worker);
         Ok(())
+    }
+
+    fn flush_and_close(&mut self) {
+        self.queue.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 
     fn send(&mut self, frame: Outgoing) -> std::io::Result<()> {
@@ -174,10 +185,34 @@ struct ServerState {
     next_sub_id: AtomicU64,
     active_conns: AtomicUsize,
     shutdown: AtomicBool,
+    wake_write: OwnedFd,
+    spawn_gate: RwLock<()>,
+    shutdown_done: (Mutex<Option<Result<(), String>>>, Condvar),
+    shutdown_replies_pending: (Mutex<usize>, Condvar),
+}
+
+struct ShutdownReplyGuard<'a>(&'a ServerState);
+
+impl Drop for ShutdownReplyGuard<'_> {
+    fn drop(&mut self) {
+        let (lock, cvar) = &self.0.shutdown_replies_pending;
+        if let Ok(mut pending) = lock.lock() {
+            *pending = pending.saturating_sub(1);
+        }
+        cvar.notify_all();
+    }
+}
+
+struct ActiveConnGuard(Arc<ServerState>);
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.active_conns.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl ServerState {
-    fn new() -> Self {
+    fn new(wake_write: OwnedFd) -> Self {
         Self {
             panes: Mutex::new(HashMap::new()),
             // Session files outlive daemon processes. Give each daemon its own
@@ -189,6 +224,67 @@ impl ServerState {
             next_sub_id: AtomicU64::new(1),
             active_conns: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
+            wake_write,
+            spawn_gate: RwLock::new(()),
+            shutdown_done: (Mutex::new(None), Condvar::new()),
+            shutdown_replies_pending: (Mutex::new(0), Condvar::new()),
+        }
+    }
+
+    fn wake(&self) {
+        let byte = [1u8; 1];
+        loop {
+            let n = unsafe {
+                libc::write(
+                    self.wake_write.as_raw_fd(),
+                    byte.as_ptr().cast::<libc::c_void>(),
+                    1,
+                )
+            };
+            if n >= 0 {
+                break;
+            }
+            if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+    }
+
+    fn signal_shutdown_done(&self, result: Result<(), String>) {
+        let (lock, cvar) = &self.shutdown_done;
+        *lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
+        cvar.notify_all();
+    }
+
+    fn wait_shutdown_done(&self, timeout: Duration) -> Result<(), String> {
+        let (lock, cvar) = &self.shutdown_done;
+        let guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (done, _) = cvar.wait_timeout_while(guard, timeout, |done| done.is_none())
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        done.clone().unwrap_or_else(|| Err("daemon shutdown timed out".to_owned()))
+    }
+
+    fn enter_spawn(&self) -> Result<std::sync::RwLockReadGuard<'_, ()>, String> {
+        let guard = self.spawn_gate.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.shutdown.load(Ordering::Acquire) {
+            return Err("daemon is shutting down".to_owned());
+        }
+        Ok(guard)
+    }
+
+    fn begin_shutdown_reply(&self) -> ShutdownReplyGuard<'_> {
+        let (lock, _) = &self.shutdown_replies_pending;
+        if let Ok(mut pending) = lock.lock() {
+            *pending += 1;
+        }
+        ShutdownReplyGuard(self)
+    }
+
+    fn wait_shutdown_replies(&self, timeout: Duration) {
+        let (lock, cvar) = &self.shutdown_replies_pending;
+        if let Ok(guard) = lock.lock() {
+            let _ = cvar.wait_timeout_while(guard, timeout, |n| *n > 0);
         }
     }
 
@@ -197,6 +293,9 @@ impl ServerState {
         &self, cwd: &Path, cols: u16, rows: u16, width_px: u16, height_px: u16,
         direct_command: bool, program: &str, args: &[String], env: &[(String, String)], initial: Subscriber,
     ) -> Result<Arc<DaemonPty>, String> {
+        // Keep the permit until registration. Shutdown drains only after all
+        // admitted spawns have either registered their PTY or failed.
+        let _permit = self.enter_spawn()?;
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
@@ -326,9 +425,8 @@ impl ServerState {
                 format!("spawn daemon pty reader failed: {e}")
             })?;
 
-        if let Ok(mut map) = self.panes.lock() {
-            map.insert(id, Arc::clone(&pty));
-        }
+        self.panes.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, Arc::clone(&pty));
         Ok(pty)
     }
 
@@ -369,23 +467,84 @@ impl ServerState {
     }
 
     fn kill_all_panes(&self) {
-        let all: Vec<Arc<DaemonPty>> = self
-            .panes
-            .lock()
-            .map(|mut m| m.drain().map(|(_, p)| p).collect())
-            .unwrap_or_default();
-        for pty in all {
+        let all = {
+            let mut panes = self.panes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *panes)
+        };
+        for pty in all.into_values() {
             pty.kill();
         }
     }
+}
+
+fn daemon_lock_path(socket_path: &Path) -> OsString {
+    let mut os = socket_path.as_os_str().to_os_string();
+    os.push(".lock");
+    os
+}
+
+fn create_wake_pipe() -> Result<(OwnedFd, OwnedFd), String> {
+    let mut fds = [-1 as libc::c_int; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(format!("pipe failed: {}", std::io::Error::last_os_error()));
+    }
+    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    for fd in [read_fd.as_raw_fd(), write_fd.as_raw_fd()] {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } == -1 {
+            return Err(format!("fcntl F_SETFD failed: {}", std::io::Error::last_os_error()));
+        }
+        let fl = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if fl == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK) } == -1 {
+            return Err(format!("fcntl F_SETFL failed: {}", std::io::Error::last_os_error()));
+        }
+    }
+    Ok((read_fd, write_fd))
 }
 
 pub fn run_daemon_server(socket_path: &Path, detached_ttl: Option<Duration>) -> Result<(), String> {
     if let Some(parent) = socket_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    let lock_path = daemon_lock_path(socket_path);
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(&lock_path)
+        .map_err(|e| format!("open lock {}: {e}", lock_path.display()))?;
+
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            break;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() != ErrorKind::WouldBlock {
+            return Err(format!("lock {}: {err}", lock_path.display()));
+        }
+        // A successful connect alone can hit the backlog of a closing listener.
+        if super::client::ping_daemon(socket_path) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "daemon lock held on {} but socket unreachable",
+                socket_path.display()
+            ));
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+
     // If another live daemon is already listening on this socket, exit cleanly.
-    if socket_path.exists() {
+    if socket_path.symlink_metadata().is_ok() {
         if UnixStream::connect(socket_path).is_ok() {
             return Ok(());
         }
@@ -397,31 +556,80 @@ pub fn run_daemon_server(socket_path: &Path, detached_ttl: Option<Duration>) -> 
     let _ = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600));
     let _ = listener.set_nonblocking(true);
 
+    let (wake_read, wake_write) = create_wake_pipe()?;
     let listener_fd = listener.as_raw_fd();
-    let state = Arc::new(ServerState::new());
+    let wake_read_fd = wake_read.as_raw_fd();
+    let state = Arc::new(ServerState::new(wake_write));
     let mut idle_since: Option<Instant> = None;
 
     while !state.shutdown.load(Ordering::Acquire) {
-        let mut pfd = libc::pollfd {
-            fd: listener_fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let ready = unsafe { libc::poll(&mut pfd, 1, 1000) };
-        if ready > 0 && (pfd.revents & libc::POLLIN) != 0 {
-            while let Ok((stream, _)) = listener.accept() {
-                idle_since = None;
-                let _ = stream.set_nonblocking(false);
-                // Bounded write timeout prevents a stalled subscriber from freezing the PTY reader thread.
-                let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-                let st = Arc::clone(&state);
-                st.active_conns.fetch_add(1, Ordering::AcqRel);
-                let _ = thread::Builder::new()
-                    .name("edda-daemon-client".to_owned())
-                    .spawn(move || {
-                        handle_client(st.as_ref(), stream);
-                        st.active_conns.fetch_sub(1, Ordering::AcqRel);
-                    });
+        let mut pfds = [
+            libc::pollfd {
+                fd: listener_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake_read_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let ready = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 1000) };
+        if ready > 0 && (pfds[1].revents & libc::POLLIN) != 0 {
+            let mut drain = [0u8; 64];
+            while unsafe {
+                libc::read(
+                    wake_read_fd,
+                    drain.as_mut_ptr().cast::<libc::c_void>(),
+                    drain.len(),
+                )
+            } > 0
+            {}
+        }
+        if state.shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        if ready > 0 && (pfds[0].revents & libc::POLLIN) != 0 {
+            loop {
+                if state.shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        idle_since = None;
+                        let _ = stream.set_nonblocking(false);
+                        // Bounded write timeout prevents a stalled subscriber from freezing the PTY reader thread.
+                        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                        let st = Arc::clone(&state);
+                        st.active_conns.fetch_add(1, Ordering::AcqRel);
+                        if thread::Builder::new()
+                            .name("edda-daemon-client".to_owned())
+                            .spawn(move || {
+                                let conn = ActiveConnGuard(st);
+                                handle_client(conn.0.as_ref(), stream);
+                            })
+                            .is_err()
+                        {
+                            state.active_conns.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::Interrupted
+                                | ErrorKind::ConnectionAborted
+                                | ErrorKind::ConnectionReset
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => {
+                        thread::sleep(Duration::from_millis(50));
+                        break;
+                    }
+                }
             }
         }
         state.prune_dead_and_expired_panes(detached_ttl);
@@ -435,15 +643,32 @@ pub fn run_daemon_server(socket_path: &Path, detached_ttl: Option<Duration>) -> 
         }
     }
 
-    let _ = std::fs::remove_file(socket_path);
-    Ok(())
+    state.shutdown.store(true, Ordering::Release);
+    drop(listener);
+    let result = match std::fs::remove_file(socket_path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("unlink {}: {e}", socket_path.display())),
+    };
+    drop(lock_file);
+    // The socket can be rebound while old children finish. No new spawn
+    // can pass enter_spawn after this barrier, even on an existing stream.
+    drop(state.spawn_gate.write().unwrap_or_else(std::sync::PoisonError::into_inner));
+    state.kill_all_panes();
+    state.signal_shutdown_done(result.clone());
+    state.wait_shutdown_replies(Duration::from_millis(200));
+    result
 }
 
 fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
     let Ok(write_clone) = read_stream.try_clone() else {
         return;
     };
-    let write_stream = Arc::new(Mutex::new(Outbox { socket: write_clone, queue: None }));
+    let write_stream = Arc::new(Mutex::new(Outbox {
+        socket: write_clone,
+        queue: None,
+        worker: None,
+    }));
     let sub_id = state.next_sub_id.fetch_add(1, Ordering::Relaxed);
     let mut attached: Option<Arc<DaemonPty>> = None;
 
@@ -484,6 +709,9 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                 };
                 match req {
                     ClientReq::Ping => {
+                        if state.shutdown.load(Ordering::Acquire) {
+                            break;
+                        }
                         let _ = send_resp(
                             &write_stream,
                             &DaemonResp::Pong {
@@ -662,9 +890,8 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                         if let Some(prev) = attached.take() {
                             prev.detach_subscriber(sub_id);
                         }
-                        if let Ok(mut map) = state.panes.lock()
-                            && let Some(pty) = map.remove(&id)
-                        {
+                        let target = state.panes.lock().ok().and_then(|mut map| map.remove(&id));
+                        if let Some(pty) = target {
                             pty.kill();
                         }
                         let _ = send_resp(&write_stream, &DaemonResp::Ok);
@@ -674,9 +901,18 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                         if let Some(prev) = attached.take() {
                             prev.detach_subscriber(sub_id);
                         }
-                        state.kill_all_panes();
-                        state.shutdown.store(true, Ordering::Release);
-                        let _ = send_resp(&write_stream, &DaemonResp::Ok);
+                        let _reply_guard = state.begin_shutdown_reply();
+                        if !state.shutdown.swap(true, Ordering::AcqRel) {
+                            state.wake();
+                        }
+                        let response = match state.wait_shutdown_done(Duration::from_millis(1500)) {
+                            Ok(()) => DaemonResp::Ok,
+                            Err(message) => DaemonResp::Error { message },
+                        };
+                        if let Ok(mut s) = write_stream.lock() {
+                            let _ = s.send(Outgoing::Response(response));
+                            s.flush_and_close();
+                        }
                         break;
                     }
                 }
@@ -694,4 +930,75 @@ fn send_resp(stream: &Arc<Mutex<Outbox>>, resp: &DaemonResp) -> std::io::Result<
         .lock()
         .map_err(|_| std::io::Error::other("stream mutex poisoned"))
         .and_then(|mut s| s.send(Outgoing::Response(resp.clone())))
+}
+
+#[cfg(test)]
+pub(super) struct TestServerHarness {
+    state: Arc<ServerState>,
+    _wake_read: OwnedFd,
+}
+
+#[cfg(test)]
+impl TestServerHarness {
+    pub(super) fn new() -> Self {
+        let (wake_read, wake_write) = create_wake_pipe().expect("wake pipe");
+        Self {
+            state: Arc::new(ServerState::new(wake_write)),
+            _wake_read: wake_read,
+        }
+    }
+
+    pub(super) fn insert_custom_pane(&self, child: Box<dyn Child + Send + Sync>) -> u64 {
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("openpty");
+        let sink = pair.master.take_writer().expect("take_writer");
+        let master = Arc::new(Mutex::new(pair.master));
+        let writer = PtyWriter::for_master(sink, None, &master).expect("PtyWriter");
+        drop(pair.slave);
+
+        let id = self.state.next_pane_id.fetch_add(1, Ordering::Relaxed);
+        let pty = Arc::new(DaemonPty {
+            id,
+            shell_pid: child.process_id(),
+            direct_command: true,
+            alive: Arc::new(AtomicBool::new(true)),
+            master,
+            writer,
+            child: Mutex::new(child),
+            replay: Arc::new(Mutex::new(VecDeque::new())),
+            subscribers: Arc::new(Mutex::new(Vec::new())),
+            detached_since: Arc::new(Mutex::new(None)),
+        });
+        self.state.panes.lock().unwrap().insert(id, pty);
+        id
+    }
+
+    pub(super) fn serve_one(&self, stream: UnixStream) {
+        handle_client(self.state.as_ref(), stream);
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+
+    #[test]
+    fn closing_rejects_spawns_and_never_acknowledges_unconfirmed_shutdown() {
+        let (_read, write) = create_wake_pipe().unwrap();
+        let state = ServerState::new(write);
+        let permit = state.enter_spawn().unwrap();
+        state.shutdown.store(true, Ordering::Release);
+        assert!(state.spawn_gate.try_write().is_err());
+        drop(permit);
+        assert!(state.enter_spawn().is_err());
+        assert!(state.wait_shutdown_done(Duration::ZERO).is_err());
+        state.signal_shutdown_done(Err("unlink failed".to_owned()));
+        assert_eq!(state.wait_shutdown_done(Duration::ZERO).unwrap_err(), "unlink failed");
+    }
 }

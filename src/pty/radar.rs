@@ -81,7 +81,7 @@ pub(super) struct SyncTiming {
     pub(super) work_started_at: Option<Instant>,
     pub(super) last_activity_at: Option<Instant>,
     pub(super) substantial_work: bool,
-    prompt_pending: Option<bool>,
+    pub(super) prompt_pending: Option<bool>,
     pub(super) cached_has_child: Option<(Instant, bool)>,
     pub(super) cached_cwd: Option<(Instant, Option<std::path::PathBuf>)>,
 }
@@ -268,8 +268,18 @@ pub(super) fn graphic_to_render_image(data: &GraphicData) -> Option<Arc<RenderIm
     if w == 0 || h == 0 {
         return None;
     }
+    let pixels = (w as usize).checked_mul(h as usize)?;
+    let bpp = match data.color_type {
+        ColorType::Rgba => 4,
+        ColorType::Rgb => 3,
+    };
+    let expected_len = pixels.checked_mul(bpp)?;
+    if data.pixels.len() != expected_len {
+        return None;
+    }
+    let bgra_len = pixels.checked_mul(4)?;
     // GPUI's RenderImage expects BGRA8 pixel order.
-    let mut bgra = Vec::with_capacity((w as usize).checked_mul(h as usize)?.checked_mul(4)?);
+    let mut bgra = Vec::with_capacity(bgra_len);
     match data.color_type {
         ColorType::Rgba => {
             for px in data.pixels.as_chunks::<4>().0 {
@@ -390,9 +400,14 @@ impl super::session::PtySession {
                 || self.alt_screen_active()
                 || self.is_virtual())
             && let Some(hint) = match self.dirty_screen_tail(16) {
-                Some(lines) => lines.iter().filter(|s| !s.trim().is_empty()).take(4)
+                super::DirtyTail::Dirty(lines) => lines
+                    .iter()
+                    .filter(|s| !s.trim().is_empty())
+                    .take(4)
                     .find_map(|line| prompt_hint(&line.to_ascii_lowercase())),
-                None => detect_needs_input(&snap.lines),
+                super::DirtyTail::Clean | super::DirtyTail::Contended => {
+                    detect_needs_input(&snap.lines)
+                }
             }
         {
             return super::PaneLiveStatus::NeedsInput { hint };
@@ -464,12 +479,28 @@ impl super::session::PtySession {
                 .unwrap_or_default();
             if last.is_some_and(|at| at.elapsed() >= Duration::from_millis(super::WORKING_WINDOW_MS))
                 && cached.unwrap_or_else(|| {
-                    let waiting = match self.dirty_screen_tail(16) {
-                        Some(lines) => lines.iter().filter(|s| !s.trim().is_empty()).take(4)
-                            .any(|line| prompt_hint(&line.to_ascii_lowercase()).is_some()),
-                        None => snap.is_some_and(|s| detect_needs_input(&s.lines).is_some()),
+                    let (waiting, cacheable) = match self.dirty_screen_tail(16) {
+                        super::DirtyTail::Dirty(lines) => (
+                            lines
+                                .iter()
+                                .filter(|s| !s.trim().is_empty())
+                                .take(4)
+                                .any(|line| prompt_hint(&line.to_ascii_lowercase()).is_some()),
+                            true,
+                        ),
+                        super::DirtyTail::Clean => (
+                            snap.is_some_and(|s| detect_needs_input(&s.lines).is_some()),
+                            true,
+                        ),
+                        super::DirtyTail::Contended => (
+                            snap.is_some_and(|s| detect_needs_input(&s.lines).is_some()),
+                            false,
+                        ),
                     };
-                    if let Ok(mut t) = self.timing.lock() && t.last_activity_at == last {
+                    if cacheable
+                        && let Ok(mut t) = self.timing.lock()
+                        && t.last_activity_at == last
+                    {
                         t.prompt_pending = Some(waiting);
                     }
                     waiting

@@ -556,3 +556,217 @@ fn healthy_client_receives_output_before_slow_clients_time_out() {
     drop(stalled);
     shutdown_daemon(&sock);
 }
+
+#[test]
+fn concurrent_daemon_startup_arbitrates_via_flock_without_unlinking_winner() {
+    use std::sync::{Arc, Barrier};
+
+    let seq = TEST_DAEMON_SEQ.fetch_add(1, Ordering::Relaxed);
+    let sock = std::env::temp_dir().join(format!(
+        "edda-daemon-concurrent-{}-{seq}.sock",
+        std::process::id(),
+    ));
+    let mut lock_os = sock.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock_path = PathBuf::from(lock_os);
+    let _ = std::fs::remove_file(&sock);
+    let _ = std::fs::remove_file(&lock_path);
+
+    // Pre-create a stale socket file to verify the winner unlinks stale sockets safely under flock.
+    std::fs::write(&sock, b"stale").unwrap();
+
+    let n_threads = 5;
+    let barrier = Arc::new(Barrier::new(n_threads));
+    let mut handles = Vec::with_capacity(n_threads);
+    for _ in 0..n_threads {
+        let sock_srv = sock.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            b.wait();
+            run_daemon_server(&sock_srv, None)
+        }));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut stream = loop {
+        if let Ok(s) = UnixStream::connect(&sock) {
+            break s;
+        }
+        assert!(Instant::now() < deadline, "winner daemon never bound socket");
+        thread::sleep(Duration::from_millis(15));
+    };
+    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    write_json(&mut stream, &ClientReq::Ping).unwrap();
+    let Frame::Json(raw) = read_frame(&mut stream).unwrap() else {
+        panic!("expected Pong");
+    };
+    assert!(matches!(
+        serde_json::from_slice::<DaemonResp>(&raw).unwrap(),
+        DaemonResp::Pong { .. }
+    ));
+
+    // Wait briefly so losing contenders settle; winner's socket must remain intact and reachable.
+    thread::sleep(Duration::from_millis(100));
+    let mut ping2 = UnixStream::connect(&sock).unwrap();
+    ping2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    write_json(&mut ping2, &ClientReq::Ping).unwrap();
+    assert!(matches!(read_frame(&mut ping2).unwrap(), Frame::Json(_)));
+
+    write_json(&mut ping2, &ClientReq::Shutdown).unwrap();
+    wait_for_ok(&mut ping2);
+    assert!(!sock.exists(), "socket must be unlinked before Ok arrives");
+
+    for handle in handles {
+        assert_eq!(handle.join().unwrap(), Ok(()));
+    }
+    let _ = std::fs::remove_file(&lock_path);
+}
+
+#[test]
+fn shutdown_unlinks_socket_before_ok_arrives_and_allows_immediate_restart() {
+    let sock = start_test_daemon("shutdown-sync", None);
+    assert!(sock.exists());
+
+    let mut client = UnixStream::connect(&sock).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    write_json(&mut client, &ClientReq::Shutdown).unwrap();
+    wait_for_ok(&mut client);
+
+    // Must already be unlinked by the time DaemonResp::Ok arrives (no sleep).
+    assert!(!sock.exists(), "socket still existed when Shutdown Ok arrived");
+
+    // Immediately starting a new daemon on the same path must succeed cleanly.
+    let sock_srv = sock.clone();
+    let server = thread::spawn(move || run_daemon_server(&sock_srv, None));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut restarted = loop {
+        if let Ok(s) = UnixStream::connect(&sock) {
+            break s;
+        }
+        assert!(Instant::now() < deadline, "restarted daemon did not bind in time");
+        thread::sleep(Duration::from_millis(15));
+    };
+    restarted.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    write_json(&mut restarted, &ClientReq::Shutdown).unwrap();
+    wait_for_ok(&mut restarted);
+    assert!(!sock.exists());
+    assert_eq!(server.join().unwrap(), Ok(()));
+
+    let mut lock_os = sock.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let _ = std::fs::remove_file(PathBuf::from(lock_os));
+}
+
+#[test]
+fn shutdown_on_attached_connection_unlinks_socket_before_ok_arrives() {
+    let sock = start_test_daemon("shutdown-attached", None);
+    let (mut attached, _, _) = spawn_shell(&sock, "printf READY; exec sleep 10");
+    assert_eq!(read_frame(&mut attached).unwrap(), Frame::Data(b"READY".to_vec()));
+
+    write_json(&mut attached, &ClientReq::Shutdown).unwrap();
+    wait_for_ok(&mut attached);
+    assert!(!sock.exists(), "socket still existed when attached Shutdown Ok arrived");
+
+    let mut lock_os = sock.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let _ = std::fs::remove_file(PathBuf::from(lock_os));
+}
+
+#[test]
+fn kill_does_not_block_other_requests_while_pty_kill_runs() {
+    use portable_pty::{Child, ChildKiller, ExitStatus};
+    use std::sync::{Arc, Mutex, mpsc};
+
+    #[derive(Debug, Clone)]
+    struct DummyKiller;
+    impl ChildKiller for DummyKiller {
+        fn kill(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+            Box::new(self.clone())
+        }
+    }
+
+    #[derive(Debug)]
+    struct BlockingWaitChild {
+        entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+        release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+        exited: bool,
+    }
+    impl ChildKiller for BlockingWaitChild {
+        fn kill(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+            Box::new(DummyKiller)
+        }
+    }
+    impl Child for BlockingWaitChild {
+        fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+            if self.exited {
+                Ok(Some(ExitStatus::with_exit_code(0)))
+            } else {
+                Ok(None)
+            }
+        }
+        fn wait(&mut self) -> std::io::Result<ExitStatus> {
+            if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+            self.exited = true;
+            Ok(ExitStatus::with_exit_code(0))
+        }
+        fn process_id(&self) -> Option<u32> {
+            Some(999_999)
+        }
+    }
+
+    let harness = Arc::new(super::server::TestServerHarness::new());
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let blocked_id = harness.insert_custom_pane(Box::new(BlockingWaitChild {
+        entered_tx: Mutex::new(Some(entered_tx)),
+        release_rx: Mutex::new(Some(release_rx)),
+        exited: false,
+    }));
+
+    let (mut c1, s1) = UnixStream::pair().unwrap();
+    c1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let h1 = Arc::clone(&harness);
+    let t1 = thread::spawn(move || h1.serve_one(s1));
+
+    // Trigger Kill on client 1 and wait until pty.kill() is actively inside Child::wait().
+    write_json(&mut c1, &ClientReq::Kill { id: blocked_id }).unwrap();
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("Kill did not enter pty.kill()");
+
+    // While pty.kill() is blocked, a concurrent List request locking state.panes must succeed immediately.
+    let (mut c2, s2) = UnixStream::pair().unwrap();
+    c2.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+    let h2 = Arc::clone(&harness);
+    let t2 = thread::spawn(move || h2.serve_one(s2));
+
+    write_json(&mut c2, &ClientReq::List).unwrap();
+    let Frame::Json(raw_list) = read_frame(&mut c2)
+        .expect("List was blocked while pty.kill() ran")
+    else {
+        panic!("expected PaneList");
+    };
+    let DaemonResp::PaneList { panes } = serde_json::from_slice(&raw_list).unwrap() else {
+        panic!("expected PaneList");
+    };
+    assert!(panes.is_empty(), "killed pane must already be removed from state.panes");
+    drop(c2);
+    t2.join().unwrap();
+
+    // Unblock pty.kill() and confirm Kill finishes with Ok.
+    release_tx.send(()).unwrap();
+    wait_for_ok(&mut c1);
+    drop(c1);
+    t1.join().unwrap();
+}

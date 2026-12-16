@@ -49,7 +49,9 @@ impl ControlServer {
     /// Starts the unified `tieline/1` server at `$XDG_RUNTIME_DIR/tieline/edda-<pid>.sock`
     /// with an atomic `$XDG_RUNTIME_DIR/edda.sock` symlink and `EventBus` pub-sub.
     pub fn start(tx: async_channel::Sender<PendingControlRequest>) -> Result<Self, String> {
-        Self::start_in_dir(&runtime_dir(), &tieline::tieline_runtime_dir(), tx)
+        let dir = runtime_dir();
+        ensure_secure_runtime_dir(&dir)?;
+        Self::start_in_dir(&dir, &tieline::tieline_runtime_dir(), tx)
     }
 
     pub(super) fn start_in_dir(
@@ -330,6 +332,89 @@ pub fn send_request(socket: &Path, req: &ControlRequest) -> Result<ControlRespon
             .error
             .map_or_else(|| "unknown error".to_owned(), |e| e.message);
         Ok(ControlResponse::err(msg))
+    }
+}
+
+fn ensure_secure_runtime_dir(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::io::ErrorKind;
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+        match std::fs::symlink_metadata(dir) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(dir)
+                    .map_err(|e| format!("create control runtime dir {}: {e}", dir.display()))?;
+            }
+            Err(e) => {
+                return Err(format!("stat control runtime dir {}: {e}", dir.display()));
+            }
+            Ok(_) => {}
+        }
+
+        let meta = std::fs::symlink_metadata(dir)
+            .map_err(|e| format!("stat control runtime dir {}: {e}", dir.display()))?;
+        if !meta.is_dir() {
+            return Err(format!(
+                "control runtime path {} is not a directory",
+                dir.display()
+            ));
+        }
+        let uid = unsafe { libc::geteuid() };
+        if meta.uid() != uid {
+            return Err(format!(
+                "control runtime dir {} owned by uid {} (expected {uid})",
+                dir.display(),
+                meta.uid()
+            ));
+        }
+        if (meta.permissions().mode() & 0o777) != 0o700 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("chmod 0700 {}: {e}", dir.display()))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("create control runtime dir {}: {e}", dir.display()))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ensure_secure_runtime_dir_creates_0700_and_rejects_symlinks() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let root = std::env::temp_dir().join(format!("edda-ctrl-dir-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let runtime = root.join("edda-runtime");
+        ensure_secure_runtime_dir(&runtime).unwrap();
+        let meta = std::fs::symlink_metadata(&runtime).unwrap();
+        assert!(meta.is_dir());
+        assert_eq!(meta.uid(), unsafe { libc::geteuid() });
+        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+
+        // Tightens overly permissive existing dir back to 0700.
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_secure_runtime_dir(&runtime).unwrap();
+        let meta2 = std::fs::symlink_metadata(&runtime).unwrap();
+        assert_eq!(meta2.permissions().mode() & 0o777, 0o700);
+
+        // Rejects symlinks to prevent /tmp symlink attacks.
+        let link = root.join("symlink-runtime");
+        std::os::unix::fs::symlink(&runtime, &link).unwrap();
+        assert!(ensure_secure_runtime_dir(&link).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

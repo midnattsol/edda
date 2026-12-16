@@ -90,7 +90,7 @@ pub fn send_daemon_kill(stream: &Arc<Mutex<UnixStream>>, id: u64) {
     }
 }
 
-fn ping_daemon(sock: &Path) -> bool {
+pub(super) fn ping_daemon(sock: &Path) -> bool {
     let Ok(mut stream) = UnixStream::connect(sock) else {
         return false;
     };
@@ -124,6 +124,9 @@ pub fn ensure_daemon_running(detached_ttl_days: u64) -> Option<PathBuf> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if crate::gpu::edda_set_vk_driver_files() {
+        cmd.env_remove("VK_DRIVER_FILES");
+    }
     // Detach into its own session so closing the Edda GUI window never sends SIGHUP to the daemon.
     unsafe {
         cmd.pre_exec(|| {
@@ -131,7 +134,12 @@ pub fn ensure_daemon_running(detached_ttl_days: u64) -> Option<PathBuf> {
             Ok(())
         });
     }
-    cmd.spawn().ok()?;
+    let mut child = cmd.spawn().ok()?;
+    let _ = thread::Builder::new()
+        .name("edda-daemon-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
 
     let deadline = Instant::now() + Duration::from_millis(900);
     while Instant::now() < deadline {
@@ -172,7 +180,11 @@ pub fn kill_detached_pane(id: u64, shell_pid: Option<u32>) -> Result<(), String>
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     write_json(&mut stream, &ClientReq::KillDetached { id, shell_pid })
         .map_err(|e| format!("send kill failed: {e}"))?;
-    let Frame::Json(raw) = read_frame(&mut stream).map_err(|e| e.to_string())? else {
+    read_control_reply(&mut stream)
+}
+
+fn read_control_reply(stream: &mut UnixStream) -> Result<(), String> {
+    let Frame::Json(raw) = read_frame(stream).map_err(|e| e.to_string())? else {
         return Err("missing daemon reply".into());
     };
     match serde_json::from_slice::<DaemonResp>(&raw) {
@@ -191,8 +203,7 @@ pub fn stop_daemon() -> Result<(), String> {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     write_json(&mut stream, &ClientReq::Shutdown)
         .map_err(|e| format!("send shutdown failed: {e}"))?;
-    let _ = read_frame(&mut stream);
-    Ok(())
+    read_control_reply(&mut stream)
 }
 
 /// A local fallback is safe only while no Spawn frame could have been sent.
@@ -293,4 +304,20 @@ fn finish_attach(mut stream: UnixStream) -> Result<DaemonAttachment, String> {
         reader: stream,
         writer: Arc::new(Mutex::new(write_clone)),
     })
+}
+
+#[cfg(test)]
+mod control_reply_tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_requires_a_positive_acknowledgement() {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        write_json(&mut server, &DaemonResp::Error { message: "timeout".into() }).unwrap();
+        assert_eq!(read_control_reply(&mut client).unwrap_err(), "timeout");
+        write_json(&mut server, &DaemonResp::Ok).unwrap();
+        assert!(read_control_reply(&mut client).is_ok());
+        drop(server);
+        assert!(read_control_reply(&mut client).is_err());
+    }
 }

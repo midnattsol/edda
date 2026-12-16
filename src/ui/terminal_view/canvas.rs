@@ -34,6 +34,7 @@ use super::lines::build_line_text_and_highlights_with_decors;
 
 type LineDecors = Rc<Vec<LineDecor>>;
 type PreparedRow = (Option<Rc<ShapedLine>>, LineDecors);
+type CursorGlyphKey = (String, bool, bool);
 
 /// Draw straight box rules across the entire cell, independent of font bearings
 /// and line spacing. Only the canvas shaping copy changes, never the PTY text.
@@ -73,6 +74,32 @@ fn prepare_rules(text: &mut String, runs: &mut [TextRun], decors: &mut Vec<LineD
     *text = output;
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct FilterFrameKey {
+    lines_ptr: usize,
+    lines_len: usize,
+    visible: std::ops::Range<usize>,
+    query_lower: String,
+    regex_str: Option<String>,
+}
+
+impl FilterFrameKey {
+    fn new(
+        lines: &Rc<Vec<TermLine>>,
+        visible: std::ops::Range<usize>,
+        query_lower: String,
+        regex_str: Option<String>,
+    ) -> Self {
+        Self {
+            lines_ptr: Rc::as_ptr(lines) as usize,
+            lines_len: lines.len(),
+            visible,
+            query_lower,
+            regex_str,
+        }
+    }
+}
+
 /// Cached shaped rows for a single terminal pane.
 pub struct PaneLineCache {
     font_size_bits: u32,
@@ -88,6 +115,18 @@ pub struct PaneLineCache {
     row_pool: HashMap<u64, PreparedRow>,
     /// Previous frame's row pool for two-generation bounded eviction.
     prev_pool: HashMap<u64, PreparedRow>,
+    /// Frame-level fast-path key for Live Filter mode.
+    last_filter_key: Option<FilterFrameKey>,
+    /// Weak handle to the `Rc<Vec<TermLine>>` backing `last_filter_key` (ABA-safe).
+    last_filter_lines: std::rc::Weak<Vec<TermLine>>,
+    /// Prepared rows for the last rendered Live Filter frame.
+    last_filter_prepared: Rc<Vec<PreparedRow>>,
+    /// Key for the cached block cursor glyph: `(grapheme, bold, italic)`.
+    cursor_glyph_key: Option<CursorGlyphKey>,
+    /// Cached shaped block cursor glyph (foreground inverted to `t.bg_hsla()`).
+    cursor_glyph: Option<ShapedLine>,
+    // Snapshot and position identify both the cell width and the shaped glyph.
+    cursor_cell: Option<(u64, CursorPaintSpec, usize, bool)>,
 }
 
 impl Default for PaneLineCache {
@@ -103,8 +142,124 @@ impl Default for PaneLineCache {
             last_prepared: Rc::new(Vec::new()),
             row_pool: HashMap::new(),
             prev_pool: HashMap::new(),
+            last_filter_key: None,
+            last_filter_lines: std::rc::Weak::new(),
+            last_filter_prepared: Rc::new(Vec::new()),
+            cursor_glyph_key: None,
+            cursor_glyph: None,
+            cursor_cell: None,
         }
     }
+}
+
+impl PaneLineCache {
+    fn sync_style(
+        &mut self,
+        font_size_bits: u32,
+        theme_id: &'static str,
+        font_family: &SharedString,
+        ligatures: bool,
+    ) {
+        if self.font_size_bits != font_size_bits
+            || self.theme_id != theme_id
+            || self.font_family != *font_family
+            || self.ligatures != ligatures
+        {
+            self.font_size_bits = font_size_bits;
+            self.theme_id = theme_id;
+            self.font_family = font_family.clone();
+            self.ligatures = ligatures;
+            let mut f = font(font_family.clone());
+            if !ligatures {
+                f.features = FontFeatures::disable_ligatures();
+            }
+            self.base_font = f;
+            self.last_snap_gen = 0;
+            self.last_overlay_hash = 0;
+            self.last_prepared = Rc::new(Vec::new());
+            self.row_pool.clear();
+            self.prev_pool.clear();
+            self.last_filter_key = None;
+            self.last_filter_lines = std::rc::Weak::new();
+            self.last_filter_prepared = Rc::new(Vec::new());
+            self.cursor_glyph_key = None;
+            self.cursor_glyph = None;
+            self.cursor_cell = None;
+        }
+    }
+
+    fn get_filter_prepared(
+        &self,
+        key: &FilterFrameKey,
+        lines: &Rc<Vec<TermLine>>,
+    ) -> Option<Rc<Vec<PreparedRow>>> {
+        if self.last_filter_key.as_ref() == Some(key)
+            && self
+                .last_filter_lines
+                .upgrade()
+                .is_some_and(|prev| Rc::ptr_eq(&prev, lines))
+        {
+            Some(Rc::clone(&self.last_filter_prepared))
+        } else {
+            None
+        }
+    }
+
+    fn store_filter_prepared(
+        &mut self,
+        key: FilterFrameKey,
+        lines: &Rc<Vec<TermLine>>,
+        prepared: Rc<Vec<PreparedRow>>,
+    ) {
+        self.last_filter_prepared = Rc::clone(&prepared);
+        self.last_filter_lines = Rc::downgrade(lines);
+        self.last_filter_key = Some(key);
+    }
+
+    fn cached_cursor_cell(&self, generation: u64, spec: CursorPaintSpec) -> Option<(usize, Option<ShapedLine>)> {
+        let (previous, position, width, has_glyph) = self.cursor_cell?;
+        if generation == 0 || previous != generation || position != spec {
+            return None;
+        }
+        Some((width, if has_glyph { self.cursor_glyph.clone() } else { None }))
+    }
+
+    fn get_cursor_glyph(&self, grapheme: &str, bold: bool, italic: bool) -> Option<ShapedLine> {
+        let (k_grapheme, k_bold, k_italic) = self.cursor_glyph_key.as_ref()?;
+        if k_grapheme == grapheme && *k_bold == bold && *k_italic == italic {
+            self.cursor_glyph.clone()
+        } else {
+            None
+        }
+    }
+
+    fn store_cursor_glyph(
+        &mut self,
+        grapheme: String,
+        bold: bool,
+        italic: bool,
+        shaped: ShapedLine,
+    ) {
+        self.cursor_glyph_key = Some((grapheme, bold, italic));
+        self.cursor_glyph = Some(shaped);
+    }
+}
+
+fn cursor_cell_width_and_glyph_key(
+    lines: &[TermLine],
+    spec: CursorPaintSpec,
+) -> Option<(usize, Option<CursorGlyphKey>)> {
+    let line = lines.get(spec.row)?;
+    let cell_info = cell_char_at(line, spec.col);
+    let width_cells = cell_info.as_ref().map_or(1, |(_, w, _, _)| (*w).max(1));
+    let glyph_key = if spec.kind == CursorPaintKind::Block {
+        cell_info.and_then(|(grapheme, _, bold, italic)| {
+            (grapheme != " ").then_some((grapheme, bold, italic))
+        })
+    } else {
+        None
+    };
+    Some((width_cells, glyph_key))
 }
 
 /// Shared per-pane line shaping caches owned by `EddaApp`.
@@ -366,42 +521,38 @@ pub(super) fn render_live_filter_canvas(
             let font_size_bits = font_size_px.to_bits();
             let mut caches = render_caches.borrow_mut();
             let cache = caches.entry(pane_id).or_default();
+            cache.sync_style(font_size_bits, t.id, &font_family, ligatures);
 
-            if cache.font_size_bits != font_size_bits
-                || cache.theme_id != t.id
-                || cache.font_family != font_family
-                || cache.ligatures != ligatures
-            {
-                cache.font_size_bits = font_size_bits;
-                cache.theme_id = t.id;
-                cache.font_family = font_family.clone();
-                cache.ligatures = ligatures;
-                let mut f = font(font_family.clone());
-                if !ligatures {
-                    f.features = FontFeatures::disable_ligatures();
-                }
-                cache.base_font = f;
-                cache.last_snap_gen = 0;
-                cache.last_prepared = Rc::new(Vec::new());
-                cache.row_pool.clear();
-                cache.prev_pool.clear();
+            let filter_key = FilterFrameKey::new(
+                &lines,
+                visible.clone(),
+                query_lower,
+                compiled_regex.as_ref().map(|re| re.as_str().to_owned()),
+            );
+            if let Some(hit) = cache.get_filter_prepared(&filter_key, &lines) {
+                return (hit, cell_w);
             }
 
-            let lines = &lines[visible];
-            let max_pool = (lines.len() * 2).max(128);
+            let visible_lines = &lines[visible];
+            let max_pool = (visible_lines.len() * 2).max(128);
             if cache.row_pool.len() > max_pool {
                 cache.prev_pool = std::mem::take(&mut cache.row_pool);
             }
             let empty_decors: LineDecors = Rc::default();
-            let mut prepared: Vec<PreparedRow> = Vec::with_capacity(lines.len());
+            let mut prepared: Vec<PreparedRow> = Vec::with_capacity(visible_lines.len());
             let mut row_matches: Vec<SearchMatch> = Vec::new();
 
-            for line in lines {
+            for line in visible_lines {
                 if line.spans.is_empty() {
                     prepared.push((None, Rc::clone(&empty_decors)));
                     continue;
                 }
-                find_line_query_matches(line, &query_lower, compiled_regex.as_ref(), &mut row_matches);
+                find_line_query_matches(
+                    line,
+                    &filter_key.query_lower,
+                    compiled_regex.as_ref(),
+                    &mut row_matches,
+                );
                 let hash = hash_row(line, None, None, &row_matches, None);
                 if let Some(hit) = cache.row_pool.get(&hash) {
                     prepared.push((hit.0.clone(), Rc::clone(&hit.1)));
@@ -447,7 +598,9 @@ pub(super) fn render_live_filter_canvas(
                 prepared.push((shaped, decors));
             }
 
-            (prepared, cell_w)
+            let prepared_rc = Rc::new(prepared);
+            cache.store_filter_prepared(filter_key, &lines, Rc::clone(&prepared_rc));
+            (prepared_rc, cell_w)
         },
         move |bounds: Bounds<Pixels>, (prepared, cell_w), window, cx| {
             let line_h_px = px(line_h);
@@ -506,33 +659,13 @@ pub(super) fn render_terminal_canvas(
         search_matches[start..end].to_vec()
     };
     let overlay_hash = hash_overlays(active_sel, &visible_matches, active_match);
-    let snap_for_paint = Arc::clone(&snap);
 
     canvas(
         move |bounds: Bounds<Pixels>, window, _| {
             let font_size_bits = font_size_px.to_bits();
             let mut caches = render_caches.borrow_mut();
             let cache = caches.entry(pane_id).or_default();
-
-            if cache.font_size_bits != font_size_bits
-                || cache.theme_id != t.id
-                || cache.font_family != font_family
-                || cache.ligatures != ligatures
-            {
-                cache.font_size_bits = font_size_bits;
-                cache.theme_id = t.id;
-                cache.font_family = font_family.clone();
-                cache.ligatures = ligatures;
-                let mut f = font(font_family.clone());
-                if !ligatures {
-                    f.features = FontFeatures::disable_ligatures();
-                }
-                cache.base_font = f;
-                cache.last_snap_gen = 0;
-                cache.last_prepared = Rc::new(Vec::new());
-                cache.row_pool.clear();
-                cache.prev_pool.clear();
-            }
+            cache.sync_style(font_size_bits, t.id, &font_family, ligatures);
 
             let origin_x = f32::from(bounds.origin.x);
             let origin_y = f32::from(bounds.origin.y);
@@ -548,6 +681,45 @@ pub(super) fn render_terminal_canvas(
                 },
             );
 
+            let cursor_paint_info: Option<(usize, Option<ShapedLine>)> = cursor.and_then(|spec| {
+                if let Some(hit) = cache.cached_cursor_cell(snap.generation, spec) {
+                    return Some(hit);
+                }
+                let (width_cells, glyph_key) =
+                    cursor_cell_width_and_glyph_key(&snap.lines, spec)?;
+                let shaped_glyph = glyph_key.map(|(grapheme, bold, italic)| {
+                    if let Some(cached) = cache.get_cursor_glyph(&grapheme, bold, italic) {
+                        cached
+                    } else {
+                        let mut glyph_font = cache.base_font.clone();
+                        if bold {
+                            glyph_font.weight = FontWeight::BOLD;
+                        }
+                        if italic {
+                            glyph_font.style = FontStyle::Italic;
+                        }
+                        let run = TextRun {
+                            len: grapheme.len(),
+                            font: glyph_font,
+                            color: t.bg_hsla(),
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        let shaped = window.text_system().shape_line(
+                            SharedString::from(grapheme.clone()),
+                            px(font_size_px),
+                            &[run],
+                            None,
+                        );
+                        cache.store_cursor_glyph(grapheme, bold, italic, shaped.clone());
+                        shaped
+                    }
+                });
+                cache.cursor_cell = Some((snap.generation, spec, width_cells, shaped_glyph.is_some()));
+                Some((width_cells, shaped_glyph))
+            });
+
             // O(1) fast path: monotonic snapshot generation (ABA-safe) + identical overlays.
             // Block cursor blink is painted as an overlay in `paint()`, so it hits this fast path.
             let snap_gen = snap.generation;
@@ -556,7 +728,7 @@ pub(super) fn render_terminal_canvas(
                 && cache.last_overlay_hash == overlay_hash
                 && cache.last_prepared.len() == row_count
             {
-                return (Rc::clone(&cache.last_prepared), cell_w, cache.base_font.clone());
+                return (Rc::clone(&cache.last_prepared), cell_w, cursor_paint_info);
             }
 
             // Content-addressed two-generation pool: scrolled rows hit in O(1).
@@ -642,9 +814,9 @@ pub(super) fn render_terminal_canvas(
             cache.last_prepared = Rc::clone(&prepared_rc);
             cache.last_snap_gen = snap_gen;
             cache.last_overlay_hash = overlay_hash;
-            (prepared_rc, cell_w, cache.base_font.clone())
+            (prepared_rc, cell_w, cursor_paint_info)
         },
-        move |bounds: Bounds<Pixels>, (prepared, cell_w, base_font), window, cx| {
+        move |bounds: Bounds<Pixels>, (prepared, cell_w, cursor_paint_info), window, cx| {
             let line_h_px = px(line_h);
             let max_x = f32::from(bounds.right());
             let row_count = prepared.len();
@@ -682,14 +854,10 @@ pub(super) fn render_terminal_canvas(
             }
             if let Some(spec) = cursor
                 && spec.row < row_count
+                && let Some((width_cells, cursor_glyph)) = cursor_paint_info
             {
                 let origin =
                     point(bounds.origin.x, bounds.origin.y + px(spec.row as f32 * line_h));
-                let cell_info = snap_for_paint
-                    .lines
-                    .get(spec.row)
-                    .and_then(|line| cell_char_at(line, spec.col));
-                let width_cells = cell_info.as_ref().map_or(1, |(_, w, _, _)| (*w).max(1));
                 if spec.kind == CursorPaintKind::Block {
                     decor::paint_cursor(
                         origin,
@@ -700,30 +868,7 @@ pub(super) fn render_terminal_canvas(
                         t.cursor_hsla(),
                         window,
                     );
-                    if let Some((grapheme, _, bold, italic)) = cell_info
-                        && grapheme != " "
-                    {
-                        let mut glyph_font = base_font;
-                        if bold {
-                            glyph_font.weight = FontWeight::BOLD;
-                        }
-                        if italic {
-                            glyph_font.style = FontStyle::Italic;
-                        }
-                        let run = TextRun {
-                            len: grapheme.len(),
-                            font: glyph_font,
-                            color: t.bg_hsla(),
-                            background_color: None,
-                            underline: None,
-                            strikethrough: None,
-                        };
-                        let shaped = window.text_system().shape_line(
-                            SharedString::from(grapheme),
-                            px(font_size_px),
-                            &[run],
-                            None,
-                        );
+                    if let Some(shaped) = cursor_glyph {
                         let glyph_origin =
                             point(origin.x + px(spec.col as f32 * cell_w), origin.y);
                         let _ = shaped.paint(
@@ -859,5 +1004,146 @@ mod tests {
 
         let with_cursor = hash_row(&line, Some(2), None, &[], None);
         assert_ne!(base, with_cursor);
+    }
+
+    #[test]
+    fn filter_frame_key_hits_on_identical_inputs_and_misses_on_changes_or_style_reset() {
+        let mut cache = PaneLineCache::default();
+        let font_fam = SharedString::from("monospace");
+        cache.sync_style(14.0f32.to_bits(), "dark", &font_fam, true);
+
+        let lines = Rc::new(vec![make_line(&[("error line", false, false)])]);
+        let prepared = Rc::new(vec![(None, Rc::default())]);
+        let key = FilterFrameKey::new(&lines, 0..1, "error".to_owned(), None);
+        cache.store_filter_prepared(key.clone(), &lines, Rc::clone(&prepared));
+
+        // Exact match returns the cached Rc in O(1).
+        let hit = cache.get_filter_prepared(&key, &lines).expect("cache hit");
+        assert!(Rc::ptr_eq(&hit, &prepared));
+
+        // Changing visible range, query_lower, regex_str, or lines_len misses.
+        let diff_visible = FilterFrameKey::new(&lines, 0..0, "error".to_owned(), None);
+        assert!(cache.get_filter_prepared(&diff_visible, &lines).is_none());
+
+        let diff_query = FilterFrameKey::new(&lines, 0..1, "warn".to_owned(), None);
+        assert!(cache.get_filter_prepared(&diff_query, &lines).is_none());
+
+        let diff_regex = FilterFrameKey::new(&lines, 0..1, String::new(), Some("err.*".to_owned()));
+        assert!(cache.get_filter_prepared(&diff_regex, &lines).is_none());
+
+        let mut diff_len_key = key.clone();
+        diff_len_key.lines_len = 2;
+        assert!(cache.get_filter_prepared(&diff_len_key, &lines).is_none());
+
+        // Different Rc allocation with identical contents misses (Weak ptr_eq check).
+        let other_lines = Rc::new(vec![make_line(&[("error line", false, false)])]);
+        let other_key = FilterFrameKey::new(&other_lines, 0..1, "error".to_owned(), None);
+        assert!(cache.get_filter_prepared(&other_key, &other_lines).is_none());
+
+        // Font/theme/ligatures change clears filter cache.
+        cache.sync_style(15.0f32.to_bits(), "dark", &font_fam, true);
+        assert!(cache.get_filter_prepared(&key, &lines).is_none());
+    }
+
+    #[test]
+    fn cursor_cell_hit_requires_same_snapshot_position_and_style() {
+        let spec = CursorPaintSpec { row: 1, col: 2, kind: CursorPaintKind::Block };
+        let mut cache = PaneLineCache {
+            cursor_cell: Some((42, spec, 2, false)),
+            ..Default::default()
+        };
+        assert_eq!(cache.cached_cursor_cell(42, spec).unwrap().0, 2);
+        assert!(cache.cached_cursor_cell(43, spec).is_none());
+        assert!(cache.cached_cursor_cell(42, CursorPaintSpec { col: 3, ..spec }).is_none());
+        cache.sync_style(16.0_f32.to_bits(), "test", &SharedString::from("mono"), false);
+        assert!(cache.cached_cursor_cell(42, spec).is_none());
+    }
+
+    #[test]
+    fn cursor_glyph_cache_and_cell_width_handle_all_cursor_shapes_and_style_resets() {
+        let mut cache = PaneLineCache::default();
+        let font_fam = SharedString::from("monospace");
+        cache.sync_style(14.0f32.to_bits(), "dark", &font_fam, true);
+
+        let shaped = ShapedLine::default();
+        cache.store_cursor_glyph("A".to_owned(), false, false, shaped);
+        assert!(cache.get_cursor_glyph("A", false, false).is_some());
+        assert!(cache.get_cursor_glyph("B", false, false).is_none());
+        assert!(cache.get_cursor_glyph("A", true, false).is_none());
+        assert!(cache.get_cursor_glyph("A", false, true).is_none());
+
+        // Style/theme/ligature change invalidates cached cursor glyph.
+        cache.sync_style(14.0f32.to_bits(), "light", &font_fam, true);
+        assert!(cache.get_cursor_glyph("A", false, false).is_none());
+
+        // cursor_cell_width_and_glyph_key resolves width_cells for every cursor kind,
+        // and only requests glyph caching for non-space Block cursors.
+        let lines = vec![make_line(&[("中 ", true, false)])];
+        assert_eq!(
+            cursor_cell_width_and_glyph_key(
+                &lines,
+                CursorPaintSpec {
+                    row: 0,
+                    col: 0,
+                    kind: CursorPaintKind::Block,
+                },
+            ),
+            Some((2, Some(("中".to_owned(), true, false))))
+        );
+        assert_eq!(
+            cursor_cell_width_and_glyph_key(
+                &lines,
+                CursorPaintSpec {
+                    row: 0,
+                    col: 2,
+                    kind: CursorPaintKind::Block,
+                },
+            ),
+            Some((1, None))
+        );
+        assert_eq!(
+            cursor_cell_width_and_glyph_key(
+                &lines,
+                CursorPaintSpec {
+                    row: 0,
+                    col: 0,
+                    kind: CursorPaintKind::HollowBlock,
+                },
+            ),
+            Some((2, None))
+        );
+        assert_eq!(
+            cursor_cell_width_and_glyph_key(
+                &lines,
+                CursorPaintSpec {
+                    row: 0,
+                    col: 0,
+                    kind: CursorPaintKind::Underline,
+                },
+            ),
+            Some((2, None))
+        );
+        assert_eq!(
+            cursor_cell_width_and_glyph_key(
+                &lines,
+                CursorPaintSpec {
+                    row: 0,
+                    col: 0,
+                    kind: CursorPaintKind::Beam,
+                },
+            ),
+            Some((2, None))
+        );
+        assert_eq!(
+            cursor_cell_width_and_glyph_key(
+                &lines,
+                CursorPaintSpec {
+                    row: 1,
+                    col: 0,
+                    kind: CursorPaintKind::Block,
+                },
+            ),
+            None
+        );
     }
 }

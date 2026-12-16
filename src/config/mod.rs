@@ -4,7 +4,7 @@ mod shortcuts;
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize, de};
 
@@ -355,16 +355,31 @@ impl EddaConfig {
 
     pub fn load_or_create() -> Self {
         let Some(path) = Self::config_path() else { return Self::default(); };
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            return match toml::from_str::<Self>(&raw) {
-                Ok(mut cfg) => { cfg.clamp(); cfg }
-                Err(err) => { eprintln!("edda: invalid config at {}: {err}", path.display()); Self::default() }
-            };
+        Self::load_or_create_at(&path)
+    }
+
+    pub(crate) fn load_or_create_at(path: &Path) -> Self {
+        match std::fs::read_to_string(path) {
+            Ok(raw) => match toml::from_str::<Self>(&raw) {
+                Ok(mut cfg) => {
+                    cfg.clamp();
+                    cfg
+                }
+                Err(err) => {
+                    eprintln!("edda: invalid config at {}: {err}", path.display());
+                    Self::default()
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let default = Self::default();
+                let _ = crate::platform::atomic_write(path, default.to_commented_toml().as_bytes());
+                default
+            }
+            Err(err) => {
+                eprintln!("edda: failed to read config at {}: {err}", path.display());
+                Self::default()
+            }
         }
-        let default = Self::default();
-        if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
-        let _ = std::fs::write(&path, default.to_commented_toml());
-        default
     }
 
     pub fn save_to(&self, path: &std::path::Path) -> Result<(), String> {
@@ -439,8 +454,13 @@ impl EddaConfig {
 
     fn write_state(st: &WindowState) {
         let Some(path) = Self::state_path() else { return; };
-        if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
-        if let Ok(raw) = toml::to_string_pretty(st) { let _ = std::fs::write(&path, raw); }
+        Self::write_state_at(&path, st);
+    }
+
+    fn write_state_at(path: &Path, st: &WindowState) {
+        if let Ok(raw) = toml::to_string_pretty(st) {
+            let _ = crate::platform::atomic_write(path, raw.as_bytes());
+        }
     }
 
     pub fn to_commented_toml(&self) -> String {
@@ -638,5 +658,75 @@ mod tests {
         let serialized = toml::to_string_pretty(&EddaConfig::default()).unwrap();
         assert!(!serialized.contains("snippets = []"));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn load_or_create_at_only_writes_on_not_found_and_write_state_is_atomic() {
+        let root = std::env::temp_dir().join(format!(
+            "edda-cfg-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1. NotFound creates defaults atomically.
+        let missing_cfg = root.join("nested").join("config.toml");
+        let cfg = EddaConfig::load_or_create_at(&missing_cfg);
+        assert_eq!(cfg.theme, EddaConfig::default().theme);
+        assert!(missing_cfg.is_file());
+
+        // 2. Invalid TOML returns default without overwriting user's file.
+        let invalid_cfg = root.join("broken.toml");
+        let broken_body = "this is = [not valid toml\n";
+        std::fs::write(&invalid_cfg, broken_body).unwrap();
+        let cfg2 = EddaConfig::load_or_create_at(&invalid_cfg);
+        assert_eq!(cfg2.theme, EddaConfig::default().theme);
+        assert_eq!(std::fs::read_to_string(&invalid_cfg).unwrap(), broken_body);
+
+        // 3. IsADirectory (non-NotFound error) does not remove or overwrite directory.
+        let dir_as_cfg = root.join("dir_as_config.toml");
+        std::fs::create_dir_all(&dir_as_cfg).unwrap();
+        let marker = dir_as_cfg.join("keep.txt");
+        std::fs::write(&marker, "keep").unwrap();
+        let _ = EddaConfig::load_or_create_at(&dir_as_cfg);
+        assert!(dir_as_cfg.is_dir());
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "keep");
+
+        // 4. PermissionDenied (when not running as root) does not overwrite file.
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let locked_cfg = root.join("locked.toml");
+            let original = "theme = \"nord\"\n";
+            std::fs::write(&locked_cfg, original).unwrap();
+            std::fs::set_permissions(&locked_cfg, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let _ = EddaConfig::load_or_create_at(&locked_cfg);
+            std::fs::set_permissions(&locked_cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(std::fs::read_to_string(&locked_cfg).unwrap(), original);
+        }
+
+        // 5. write_state_at writes atomically with no leftover temp files.
+        let state_path = root.join("state_dir").join("state.toml");
+        let st = WindowState {
+            mission_windows: true,
+            width: 1280.0,
+            height: 800.0,
+        };
+        EddaConfig::write_state_at(&state_path, &st);
+        let parsed: WindowState =
+            toml::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert!(parsed.mission_windows);
+        assert_eq!((parsed.width, parsed.height), (1280.0, 800.0));
+        let leftovers: Vec<_> = std::fs::read_dir(state_path.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

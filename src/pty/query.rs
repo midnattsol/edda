@@ -20,6 +20,14 @@ use super::{
 
 const MAX_SYNC_SCAN_HISTORY: usize = 100_000;
 const MAX_SEARCH_MATCHES: usize = 20_000;
+const EXTRACT_BATCH: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DirtyTail {
+    Clean,
+    Contended,
+    Dirty(Vec<String>),
+}
 
 impl PtySession {
     /// Read a small absolute range without moving the terminal's own viewport.
@@ -36,11 +44,13 @@ impl PtySession {
 
     /// Read just the requested tail for hidden cards, without extracting a
     /// styled snapshot or waiting on the parser.
-    pub(crate) fn dirty_screen_tail(&self, limit: usize) -> Option<Vec<String>> {
+    pub(crate) fn dirty_screen_tail(&self, limit: usize) -> DirtyTail {
         if !self.is_dirty() {
-            return None;
+            return DirtyTail::Clean;
         }
-        let grid = self.term.try_lock().ok()?;
+        let Ok(grid) = self.term.try_lock() else {
+            return DirtyTail::Contended;
+        };
         let mut lines = Vec::new();
         let mut buf = String::new();
         for row in (0..grid.screen_lines()).rev() {
@@ -53,7 +63,7 @@ impl PtySession {
                 break;
             }
         }
-        Some(lines)
+        DirtyTail::Dirty(lines)
     }
 
     pub fn visible_plain_text(&self) -> String {
@@ -493,13 +503,25 @@ impl FilterCache {
         self.hits.extend(new_hits.into_iter().rev());
         self.hits.drain(..self.hits.len().saturating_sub(max_lines));
 
-        let mut lines = Vec::new();
-        for abs in visible_hits.into_iter().chain(self.hits.iter().rev().copied()).take(max_lines) {
+        let target_rows: Vec<i64> = visible_hits
+            .into_iter()
+            .chain(self.hits.iter().rev().copied())
+            .take(max_lines)
+            .collect();
+        let mut lines = Vec::with_capacity(target_rows.len());
+        for chunk in target_rows.chunks(EXTRACT_BATCH) {
+            if cancelled() {
+                return (Vec::new(), 0);
+            }
             let grid = term.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let oldest = grid.lines_evicted() as i64;
             let base = oldest + grid.history_size() as i64;
-            if (oldest..base + grid.screen_lines() as i64).contains(&abs) {
-                lines.push(extract_line(&grid, Line((abs - base) as i32), grid.columns()));
+            let top = base + grid.screen_lines() as i64;
+            let cols = grid.columns();
+            for &abs in chunk {
+                if (oldest..top).contains(&abs) {
+                    lines.push(extract_line(&grid, Line((abs - base) as i32), cols));
+                }
             }
         }
         lines.reverse();

@@ -275,29 +275,63 @@ pub fn atomic_write(path: &Path, content: &[u8]) -> Result<(), String> {
     if let Err(err) = std::fs::rename(&tmp, path) {
         #[cfg(windows)]
         {
-            if path.exists() {
-                let _ = std::fs::remove_file(path);
-                if let Err(retry_err) = std::fs::rename(&tmp, path) {
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err(format!("rename file: {retry_err}"));
+            let mut last_err = err;
+            for delay_ms in [5u64, 10, 20, 40, 80] {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                match std::fs::rename(&tmp, path) {
+                    Ok(()) => return Ok(()),
+                    Err(retry_err) => last_err = retry_err,
                 }
-                return Ok(());
             }
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("rename file: {last_err}"));
         }
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("rename file: {err}"));
+        #[cfg(not(windows))]
+        {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("rename file: {err}"));
+        }
     }
     Ok(())
 }
 
 /// Spawns a detached external command with working directory `cwd`.
 pub fn spawn_command(program: &str, args: &[String], cwd: &Path) -> Result<(), String> {
-    std::process::Command::new(program)
+    use std::process::Stdio;
+    let mut child = std::process::Command::new(program)
         .args(args)
         .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("failed to spawn {program}: {e}"))
+        .map_err(|e| format!("failed to spawn {program}: {e}"))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_notify_args<'a>(title: &'a str, body: &'a str) -> [&'a str; 5] {
+    [
+        "--app-name=Edda",
+        "--icon=utilities-terminal",
+        "--",
+        title,
+        body,
+    ]
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_osascript_args<'a>(title: &'a str, body: &'a str) -> [&'a str; 5] {
+    [
+        "-e",
+        "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run",
+        "--",
+        title,
+        body,
+    ]
 }
 
 /// Sends a best-effort native desktop notification without blocking the UI thread.
@@ -307,36 +341,19 @@ pub fn send_desktop_notification(title: &str, body: &str) {
     std::thread::spawn(move || {
         #[cfg(target_os = "linux")]
         let _ = std::process::Command::new("notify-send")
-            .args([
-                "--app-name=Edda",
-                "--icon=utilities-terminal",
-                &title,
-                &body,
-            ])
+            .args(linux_notify_args(&title, &body))
             .status();
 
         #[cfg(target_os = "macos")]
-        {
-            let script = format!(
-                "display notification \"{}\" with title \"{}\"",
-                escape_applescript(&body),
-                escape_applescript(&title),
-            );
-            let _ = std::process::Command::new("osascript")
-                .args(["-e", &script])
-                .status();
-        }
+        let _ = std::process::Command::new("osascript")
+            .args(macos_osascript_args(&title, &body))
+            .status();
 
         #[cfg(target_os = "windows")]
         {
             let _ = (title, body);
         }
     });
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn escape_applescript(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 /// Resolves a human-readable process name for a PID with a short-TTL cache (5s) and O(1) Linux
@@ -463,8 +480,8 @@ pub struct ProcessTreeSnapshot {
 
 impl ProcessTreeSnapshot {
     pub fn capture() -> Self {
-        // Reuse a persistent `sysinfo::System` so `UpdateKind::OnlyIfNotSet` avoids re-reading
-        // `/proc/<pid>/cmdline` (and macOS/Windows equivalents) for already-known processes.
+        // Reuse a persistent `sysinfo::System` across captures, but always refresh command lines so
+        // processes that `fork` and `exec` reflect their post-`exec` cmdline instead of stale data.
         static SYS: std::sync::Mutex<Option<sysinfo::System>> = std::sync::Mutex::new(None);
         let mut guard = SYS
             .lock()
@@ -475,7 +492,7 @@ impl ProcessTreeSnapshot {
             true,
             sysinfo::ProcessRefreshKind::nothing()
                 .without_tasks()
-                .with_cmd(sysinfo::UpdateKind::OnlyIfNotSet)
+                .with_cmd(sysinfo::UpdateKind::Always)
                 .with_memory(),
         );
         let proc_count = sys.processes().len();
@@ -575,7 +592,26 @@ mod tests {
     #[test]
     fn resolves_platform_dirs_and_shell() {
         assert!(!default_shell().is_empty());
-        assert_eq!(escape_applescript(r#"a "b" \c"#), r#"a \"b\" \\c"#);
+        assert_eq!(
+            linux_notify_args("--urgency=critical", "-body"),
+            [
+                "--app-name=Edda",
+                "--icon=utilities-terminal",
+                "--",
+                "--urgency=critical",
+                "-body",
+            ]
+        );
+        assert_eq!(
+            macos_osascript_args("title \"quoted\"\nline2", "body \\slash"),
+            [
+                "-e",
+                "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run",
+                "--",
+                "title \"quoted\"\nline2",
+                "body \\slash",
+            ]
+        );
         if home_dir().is_some() {
             assert!(config_dir().is_some());
             assert!(cache_dir().is_some());
@@ -723,5 +759,61 @@ mod tests {
         assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_tree_snapshot_refreshes_exec_updated_cmdline() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new("sh")
+            .args([
+                "-c",
+                "echo PRE_EXEC; read go; exec sh -c 'echo POST_EXEC; read stop'",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn sh");
+
+        let pid = child.id();
+        let mut stdin = child.stdin.take().expect("stdin");
+        let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+
+        let mut line = String::new();
+        stdout.read_line(&mut line).expect("read pre-exec marker");
+        assert_eq!(line.trim(), "PRE_EXEC");
+
+        let snap_before = ProcessTreeSnapshot::capture();
+        let cmd_before = snap_before
+            .commands
+            .get(&pid)
+            .expect("child present before exec");
+        assert!(
+            cmd_before.contains("PRE_EXEC"),
+            "expected PRE_EXEC in cmdline, got {cmd_before:?}"
+        );
+
+        writeln!(stdin, "go").expect("trigger exec");
+        stdin.flush().expect("flush go");
+
+        line.clear();
+        stdout.read_line(&mut line).expect("read post-exec marker");
+        assert_eq!(line.trim(), "POST_EXEC");
+
+        let snap_after = ProcessTreeSnapshot::capture();
+        let cmd_after = snap_after
+            .commands
+            .get(&pid)
+            .expect("child present after exec");
+        assert!(
+            cmd_after.contains("POST_EXEC") && !cmd_after.contains("PRE_EXEC"),
+            "expected refreshed POST_EXEC cmdline, got {cmd_after:?}"
+        );
+
+        let _ = writeln!(stdin, "stop");
+        drop(stdin);
+        let _ = child.wait();
     }
 }

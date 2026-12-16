@@ -755,8 +755,9 @@ pub fn collect_mission_cards_with_counts(
                 let cwd_match = cwd
                     .as_deref()
                     .is_some_and(|c| c.to_ascii_lowercase().contains(&q));
-                let preview_match =
-                    if let Some(lines) = session.and_then(|s| s.dirty_screen_tail(max_lines)) {
+                let preview_match = if let Some(crate::pty::DirtyTail::Dirty(lines)) =
+                    session.map(|s| s.dirty_screen_tail(max_lines))
+                {
                         lines
                             .iter()
                             .any(|line| line.to_ascii_lowercase().contains(&q))

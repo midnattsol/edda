@@ -152,47 +152,50 @@ impl TmuxControlParser {
     fn process_control_line(&mut self, raw: &[u8], events: &mut Vec<TmuxEvent>) {
         // Strip leading ESC\ if tmux glued ST to a line.
         let raw = raw.strip_prefix(b"\x1b\\").unwrap_or(raw);
-        if raw.is_empty() {
-            if let Some((_, lines)) = &mut self.in_block {
-                lines.push(String::new());
+
+        // Inside `%begin ... %end` / `%error`, only close on a matching `cmd_num`;
+        // all other lines (including nested `%begin`, mismatched `%end`/`%error`, or `%exit`)
+        // are payload belonging to the active response block.
+        if let Some((active_num, lines)) = &mut self.in_block {
+            if let Some(rest) = raw.strip_prefix(b"%end ")
+                && parse_block_cmd_num(rest) == Some(*active_num)
+            {
+                let (cmd_num, lines) = self.in_block.take().expect("checked Some");
+                events.push(TmuxEvent::Response {
+                    cmd_num,
+                    ok: true,
+                    lines,
+                });
+                return;
+            }
+            if let Some(rest) = raw.strip_prefix(b"%error ")
+                && parse_block_cmd_num(rest) == Some(*active_num)
+            {
+                let (cmd_num, lines) = self.in_block.take().expect("checked Some");
+                events.push(TmuxEvent::Response {
+                    cmd_num,
+                    ok: false,
+                    lines,
+                });
+                return;
+            }
+            if lines.len() < 65_536 {
+                lines.push(String::from_utf8_lossy(raw).into_owned());
             }
             return;
         }
 
-        // Handle response block termination first.
-        if let Some(rest) = raw.strip_prefix(b"%end ") {
-            if let Some((cmd_num, lines)) = self.in_block.take() {
-                let parsed_num = parse_block_cmd_num(rest).unwrap_or(cmd_num);
-                events.push(TmuxEvent::Response {
-                    cmd_num: parsed_num,
-                    ok: true,
-                    lines,
-                });
-            }
+        if raw.is_empty() {
             return;
         }
-        if let Some(rest) = raw.strip_prefix(b"%error ") {
-            if let Some((cmd_num, lines)) = self.in_block.take() {
-                let parsed_num = parse_block_cmd_num(rest).unwrap_or(cmd_num);
-                events.push(TmuxEvent::Response {
-                    cmd_num: parsed_num,
-                    ok: false,
-                    lines,
-                });
-            }
-            return;
-        }
+
         if let Some(rest) = raw.strip_prefix(b"%begin ") {
             let cmd_num = parse_block_cmd_num(rest).unwrap_or(0);
             self.in_block = Some((cmd_num, Vec::new()));
             return;
         }
-
-        // Inside `%begin ... %end`, every non-control line belongs to the command output.
-        if let Some((_, lines)) = &mut self.in_block {
-            if lines.len() < 65_536 {
-                lines.push(String::from_utf8_lossy(raw).into_owned());
-            }
+        // Ignore stray `%end` / `%error` outside an active block.
+        if raw.starts_with(b"%end ") || raw.starts_with(b"%error ") {
             return;
         }
 
@@ -416,5 +419,56 @@ mod tests {
         parser.feed(b"\x1b\\ok", &mut passthrough, &mut events);
         assert_eq!(passthrough, b"ok");
         assert!(parser.is_passthrough_fast(b"\x1b[31mred\x1b[0m"));
+    }
+
+    #[test]
+    fn block_ignores_mismatched_end_error_begin_and_closes_only_on_matching_cmd_num() {
+        let mut parser = TmuxControlParser::default();
+        let mut passthrough = Vec::new();
+        let mut events = Vec::new();
+
+        parser.feed(
+            b"\x1bP1000p\
+              %end 1700000 99 0\r\n\
+              %error 1700000 99 0\r\n\
+              %begin 1700000 42 0\r\n\
+              line 1\r\n\
+              %end 1700000 99 0\r\n\
+              %error 1700000 7 0\r\n\
+              %begin 1700000 43 0\r\n\
+              %end invalid\r\n\
+              %exit fake\r\n\
+              %end 1700000 42 0\r\n\
+              %begin 1700000 44 0\r\n\
+              oops\r\n\
+              %error 1700000 44 0\r\n",
+            &mut passthrough,
+            &mut events,
+        );
+
+        assert!(parser.is_active());
+        assert_eq!(
+            events,
+            vec![
+                TmuxEvent::Entered,
+                TmuxEvent::Response {
+                    cmd_num: 42,
+                    ok: true,
+                    lines: vec![
+                        "line 1".to_owned(),
+                        "%end 1700000 99 0".to_owned(),
+                        "%error 1700000 7 0".to_owned(),
+                        "%begin 1700000 43 0".to_owned(),
+                        "%end invalid".to_owned(),
+                        "%exit fake".to_owned(),
+                    ],
+                },
+                TmuxEvent::Response {
+                    cmd_num: 44,
+                    ok: false,
+                    lines: vec!["oops".to_owned()],
+                },
+            ]
+        );
     }
 }

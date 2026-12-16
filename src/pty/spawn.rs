@@ -22,6 +22,51 @@ use super::radar::{EddaEventListener, SyncTiming};
 use super::session::PtySession;
 use super::shell_integration::prepare_shell_launch;
 
+pub(super) fn resolve_shell_spec(shell_override: Option<&str>) -> String {
+    shell_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(crate::platform::default_shell)
+}
+
+pub(super) fn configure_spawn_env(
+    cmd: &mut CommandBuilder,
+    cwd: &Path,
+    si_env: &[(String, String)],
+    extra_env: &[(&str, &str)],
+) {
+    configure_spawn_env_with_vk_guard(
+        cmd,
+        cwd,
+        si_env,
+        extra_env,
+        crate::gpu::edda_set_vk_driver_files(),
+    );
+}
+
+pub(super) fn configure_spawn_env_with_vk_guard(
+    cmd: &mut CommandBuilder,
+    cwd: &Path,
+    si_env: &[(String, String)],
+    extra_env: &[(&str, &str)],
+    remove_vk_driver_files: bool,
+) {
+    cmd.cwd(cwd);
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+    cmd.env("TERM_PROGRAM", "edda");
+    if remove_vk_driver_files {
+        cmd.env_remove("VK_DRIVER_FILES");
+    }
+    for (k, v) in si_env {
+        cmd.env(k, v);
+    }
+    for &(k, v) in extra_env {
+        cmd.env(k, v);
+    }
+}
+
 impl PtySession {
     #[allow(clippy::too_many_arguments)]
     pub fn spawn_with_shell_integration(
@@ -55,9 +100,7 @@ impl PtySession {
             match command {
                 Some((prog, args)) => (prog.to_owned(), args.to_vec(), Vec::new()),
                 None => {
-                    let shell = shell_override
-                        .map(str::to_owned)
-                        .unwrap_or_else(crate::platform::default_shell);
+                    let shell = resolve_shell_spec(shell_override);
                     let (shell_prog, shell_args) = crate::wsl::parse_shell_spec(&shell);
                     if shell_args.is_empty() {
                         let plan = prepare_shell_launch(
@@ -92,16 +135,7 @@ impl PtySession {
         for arg in &cmd_args {
             cmd.arg(arg);
         }
-        cmd.cwd(cwd);
-        cmd.env("TERM", "xterm-256color");
-        cmd.env("COLORTERM", "truecolor");
-        cmd.env("TERM_PROGRAM", "edda");
-        for (k, v) in &si_env {
-            cmd.env(k, v);
-        }
-        for &(k, v) in extra_env {
-            cmd.env(k, v);
-        }
+        configure_spawn_env(&mut cmd, cwd, &si_env, extra_env);
 
         let child = pair
             .slave

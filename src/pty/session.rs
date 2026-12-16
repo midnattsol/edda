@@ -120,12 +120,31 @@ impl Drop for PtySession {
             });
             return;
         }
-        if let Some(child_arc) = &self.child
-            && let Ok(mut child) = child_arc.lock()
-            && matches!(child.try_wait(), Ok(None))
-        {
-            let _ = child.kill();
+        let master = self.master.take();
+        if let Some(child) = self.child.take() {
+            // portable-pty may wait for SIGHUP before escalating to kill.
+            // Keep that grace period and the final wait off the UI thread.
+            let worker_child = Arc::clone(&child);
+            if std::thread::Builder::new()
+                .name("edda-pty-reaper".to_owned())
+                .spawn(move || {
+                    drop(master);
+                    terminate_and_reap(&worker_child);
+                })
+                .is_err()
+            {
+                // Thread exhaustion must not leave the child running or unreaped.
+                terminate_and_reap(&child);
+            }
         }
+    }
+}
+
+fn terminate_and_reap(child: &Mutex<Box<dyn Child + Send + Sync>>) {
+    let mut child = child.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if matches!(child.try_wait(), Ok(None)) {
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
@@ -354,7 +373,8 @@ impl PtySession {
         let old_cols = self.last_size.0;
         self.last_size = (cols, rows, cell_w, cell_h);
 
-        let shrinking_at_prompt = cols < old_cols && !self.is_virtual() && !self.has_running_job();
+        let shrinking_at_prompt =
+            cols < old_cols && !self.is_virtual() && !self.has_running_job_cached();
         {
             let mut guard = self.lock_term();
             // Prevent multi-line shell prompts with right-prompts (e.g. Starship / Powerlevel10k)
@@ -482,8 +502,14 @@ impl PtySession {
     }
 
     /// An explicit command is itself the job, even when it has no children.
+    #[allow(dead_code)]
     pub fn has_running_job(&self) -> bool {
         self.has_running_job_with(crate::platform::has_child_process)
+    }
+
+    /// Cached variant of `has_running_job` for hot UI paths like resize.
+    pub fn has_running_job_cached(&self) -> bool {
+        !self.is_exited() && (self.direct_command || self.has_running_child_cached())
     }
 
     pub(crate) fn has_running_job_with(&self, check: impl FnMut(u32) -> bool) -> bool {

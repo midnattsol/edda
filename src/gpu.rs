@@ -2,6 +2,8 @@
 
 #[cfg(target_os = "linux")]
 use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(target_os = "linux")]
 const INTEL_VENDOR: &str = "0x8086";
@@ -9,6 +11,21 @@ const INTEL_VENDOR: &str = "0x8086";
 const AMD_VENDOR: &str = "0x1002";
 #[cfg(target_os = "linux")]
 const NVIDIA_VENDOR: &str = "0x10de";
+
+#[cfg(target_os = "linux")]
+static EDDA_SET_VK_DRIVER_FILES: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` iff `prefer_integrated_vulkan_icd()` set `VK_DRIVER_FILES` on Linux.
+pub fn edda_set_vk_driver_files() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        EDDA_SET_VK_DRIVER_FILES.load(Ordering::Acquire)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
 
 /// On hybrid Linux systems (Intel/AMD iGPU + NVIDIA dGPU), pins `VK_DRIVER_FILES`
 /// to the integrated Mesa Vulkan ICD so startup skips waking the discrete GPU.
@@ -19,7 +36,7 @@ pub fn prefer_integrated_vulkan_icd() {
 
 #[cfg(target_os = "linux")]
 fn prefer_integrated_linux() {
-    if has_user_gpu_override() {
+    if has_user_gpu_override(|key| std::env::var_os(key).is_some()) {
         return;
     }
     let Some(icd_path) = detect_hybrid_igpu_icd() else {
@@ -29,18 +46,19 @@ fn prefer_integrated_linux() {
     unsafe {
         std::env::set_var("VK_DRIVER_FILES", icd_path);
     }
+    EDDA_SET_VK_DRIVER_FILES.store(true, Ordering::Release);
 }
 
 #[cfg(target_os = "linux")]
-fn has_user_gpu_override() -> bool {
+fn has_user_gpu_override(is_set: impl Fn(&str) -> bool) -> bool {
     [
         "VK_DRIVER_FILES",
         "VK_ICD_FILENAMES",
         "__NV_PRIME_RENDER_OFFLOAD",
         "EDDA_USE_DGPU",
     ]
-    .iter()
-    .any(|key| std::env::var_os(key).is_some())
+    .into_iter()
+    .any(is_set)
 }
 
 #[cfg(target_os = "linux")]
@@ -83,4 +101,22 @@ fn detect_hybrid_igpu_icd() -> Option<&'static str> {
 #[cfg(target_os = "linux")]
 fn first_existing(candidates: &[&'static str]) -> Option<&'static str> {
     candidates.iter().copied().find(|p| Path::new(p).exists())
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn edda_set_vk_driver_files_is_false_off_linux() {
+        assert!(!super::edda_set_vk_driver_files());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn respects_each_user_override_without_mutating_the_process_environment() {
+        assert!(!super::has_user_gpu_override(|_| false));
+        for key in ["VK_DRIVER_FILES", "VK_ICD_FILENAMES", "__NV_PRIME_RENDER_OFFLOAD", "EDDA_USE_DGPU"] {
+            assert!(super::has_user_gpu_override(|name| name == key));
+        }
+    }
 }

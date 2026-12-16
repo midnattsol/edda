@@ -1,5 +1,6 @@
 //! Pane and tab lifecycle: spawning, focusing, splitting, zooming, and closing.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use gpui::{Context, Window};
@@ -17,8 +18,20 @@ impl EddaApp {
         if self.tui_mouse_down.is_some_and(|(id, _)| id == pane_id) {
             self.tui_mouse_down = None;
         }
+        if self.last_tui_drag.is_some_and(|(id, ..)| id == pane_id) {
+            self.last_tui_drag = None;
+        }
+        self.pane_scroll_accum.remove(&pane_id);
         if self.hovered_link.as_ref().is_some_and(|h| h.pane_id == pane_id) {
             self.hovered_link = None;
+        }
+        if let Some((gw_id, tmux_pid)) = self.tmux_pane_map.remove(&pane_id)
+            && let Some(gw) = self.tmux_gateways.get_mut(&gw_id)
+        {
+            gw.tmux_pane_to_edda.remove(&tmux_pid);
+        }
+        if self.tmux_gateways.contains_key(&pane_id) {
+            self.teardown_tmux_gateway_silent(pane_id);
         }
         self.pane_groups.remove(&pane_id);
         if self.can_read_pane(pane_id)
@@ -417,17 +430,13 @@ impl EddaApp {
             );
             return;
         }
-        if self.tmux_gateways.contains_key(&pane_id) {
-            self.send_tmux_cmd(pane_id, "detach-client\n", TmuxPendingCmd::Ignore);
-            self.teardown_tmux_gateway(pane_id, None, cx);
-        }
         if self.config.window.confirm_close_running
             && self
                 .panes
                 .get(&pane_id)
                 .is_some_and(|s| s.has_running_job_with(crate::platform::close_child_check()))
         {
-            self.set_pending_close(PendingClose::Pane(pane_id));
+            self.set_pending_close(PendingClose::Pane(pane_id), cx);
             cx.notify();
             return;
         }
@@ -472,6 +481,9 @@ impl EddaApp {
 
     /// Detaches a split pane into its own standalone tab right after the current tab.
     pub fn detach_pane_to_tab(&mut self, pane_id: PaneId, window: &Window, cx: &mut Context<Self>) {
+        if !can_detach_pane_to_tab(&self.tmux_pane_map, pane_id) {
+            return;
+        }
         let Some(tab_idx) = self.tabs.iter().position(|t| t.root.contains(pane_id)) else {
             return;
         };
@@ -530,6 +542,10 @@ impl EddaApp {
     }
 
     pub(super) fn force_close_pane(&mut self, pane_id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tmux_gateways.contains_key(&pane_id) {
+            self.send_tmux_cmd(pane_id, "detach-client\n", TmuxPendingCmd::Ignore);
+            self.teardown_tmux_gateway(pane_id, None, cx);
+        }
         if let Some(tab) = self.tabs.iter().find(|t| t.root.contains(pane_id))
             && tab.root.leaf_count() == 1
         {
@@ -577,6 +593,9 @@ impl EddaApp {
             }
             self.commit_layout_change(window, cx);
         } else {
+            for gw in self.tmux_gateways.values_mut() {
+                gw.window_to_tab_id.retain(|_, &mut tid| tid != old_tab.id);
+            }
             let removed_active = tab_idx == self.active_tab;
             if tab_idx < self.active_tab {
                 self.active_tab -= 1;
@@ -603,7 +622,7 @@ impl EddaApp {
                 }
             });
             if has_active {
-                self.set_pending_close(PendingClose::Tab(self.tabs[tab_idx].id));
+                self.set_pending_close(PendingClose::Tab(self.tabs[tab_idx].id), cx);
                 cx.notify();
                 return;
             }
@@ -618,12 +637,32 @@ impl EddaApp {
         let focused_pid = self.tabs[tab_idx].focused_pane;
         let title = self.tabs[tab_idx].custom_title.clone();
         self.record_closed_tab(focused_pid, title);
-        let removed = self.tabs.remove(tab_idx);
-        self.cleanup_tab_panes(&removed);
-        let removed_active = tab_idx == self.active_tab;
-        if tab_idx < self.active_tab {
-            self.active_tab -= 1;
+        let Some((removed, active_id, removed_active)) =
+            remove_tab_for_close(&mut self.tabs, &mut self.active_tab, tab_idx)
+        else {
+            return;
+        };
+        let mut gw_panes = Vec::new();
+        removed.root.for_each_leaf(&mut |id| {
+            if self.tmux_gateways.contains_key(&id) {
+                gw_panes.push(id);
+            }
+        });
+        for gw_id in gw_panes {
+            if self.panes.get(&gw_id).is_some_and(|s| !s.is_exited()) {
+                self.send_tmux_cmd(gw_id, "detach-client\n", TmuxPendingCmd::Ignore);
+            }
         }
+        for gw in self.tmux_gateways.values_mut() {
+            gw.window_to_tab_id.retain(|_, &mut tid| tid != removed.id);
+        }
+        self.cleanup_tab_panes(&removed);
+        let removed_active = reconcile_active_tab_after_close(
+            &self.tabs,
+            &mut self.active_tab,
+            active_id,
+            removed_active,
+        );
         self.finalize_after_tab_removal(removed_active, window, cx);
     }
 
@@ -658,7 +697,7 @@ impl EddaApp {
             && !jobs.is_empty()
         {
             window.focus(&self.focus, cx);
-            self.set_pending_close(PendingClose::Window(jobs));
+            self.set_pending_close(PendingClose::Window(jobs), cx);
             cx.notify();
             return false;
         }
@@ -695,5 +734,48 @@ impl EddaApp {
             PendingClose::Group(gid) => self.force_close_tab_group(gid, window, cx),
         }
     }
+}
 
+pub(super) fn can_detach_pane_to_tab(
+    tmux_pane_map: &HashMap<PaneId, (PaneId, u64)>,
+    pane_id: PaneId,
+) -> bool {
+    !tmux_pane_map.contains_key(&pane_id)
+}
+
+pub(super) fn remove_tab_for_close(
+    tabs: &mut Vec<Tab>,
+    active_tab: &mut usize,
+    tab_idx: usize,
+) -> Option<(Tab, Option<u64>, bool)> {
+    if tab_idx >= tabs.len() {
+        return None;
+    }
+    let active_id = tabs.get(*active_tab).map(|t| t.id);
+    let removed_active = tab_idx == *active_tab;
+    let removed = tabs.remove(tab_idx);
+    if tab_idx < *active_tab {
+        *active_tab -= 1;
+    } else if *active_tab >= tabs.len() {
+        *active_tab = tabs.len().saturating_sub(1);
+    }
+    Some((removed, active_id, removed_active))
+}
+
+pub(super) fn reconcile_active_tab_after_close(
+    tabs: &[Tab],
+    active_tab: &mut usize,
+    active_id: Option<u64>,
+    removed_active: bool,
+) -> bool {
+    let still_removed =
+        removed_active || active_id.is_some_and(|aid| Tab::index_by_id(tabs, aid).is_none());
+    if let Some(aid) = active_id
+        && let Some(pos) = Tab::index_by_id(tabs, aid)
+    {
+        *active_tab = pos;
+    } else if *active_tab >= tabs.len() {
+        *active_tab = tabs.len().saturating_sub(1);
+    }
+    still_removed
 }

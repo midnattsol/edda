@@ -90,10 +90,15 @@ impl PaneNode {
                 ..
             } => {
                 if *id == target_split {
-                    if new_ratio.is_finite() {
-                        *ratio = new_ratio.clamp(0.15, 0.85);
+                    if !new_ratio.is_finite() {
+                        return false;
                     }
-                    return true;
+                    let clamped = new_ratio.clamp(0.15, 0.85);
+                    if (clamped - *ratio).abs() > f32::EPSILON {
+                        *ratio = clamped;
+                        return true;
+                    }
+                    return false;
                 }
                 first.set_ratio(target_split, new_ratio)
                     || second.set_ratio(target_split, new_ratio)
@@ -350,5 +355,38 @@ mod tests {
         assert_eq!(root.navigate(PaneId(3), Direction::Up), Some(PaneId(2)));
         assert_eq!(root.navigate(PaneId(3), Direction::Left), Some(PaneId(1)));
         assert_eq!(root.navigate(PaneId(1), Direction::Left), None);
+    }
+
+    #[test]
+    fn set_ratio_returns_true_only_when_clamped_ratio_changes() {
+        let mut root = PaneNode::Leaf(PaneId(1));
+        root.split(PaneId(1), SplitAxis::Horizontal, SplitId(10), PaneId(2));
+
+        // Initial ratio is 0.5; setting 0.5 again returns false.
+        assert!(!root.set_ratio(SplitId(10), 0.5));
+
+        // Non-finite ratios return false and do not alter ratio.
+        assert!(!root.set_ratio(SplitId(10), f32::NAN));
+        assert!(!root.set_ratio(SplitId(10), f32::INFINITY));
+        assert!(!root.set_ratio(SplitId(10), f32::NEG_INFINITY));
+
+        // Missing split id returns false.
+        assert!(!root.set_ratio(SplitId(999), 0.7));
+
+        // Changing to 0.7 returns true; repeating 0.7 returns false.
+        assert!(root.set_ratio(SplitId(10), 0.7));
+        assert!(!root.set_ratio(SplitId(10), 0.7));
+
+        // Clamping to upper bound 0.85: first time changes from 0.7 -> 0.85 (true),
+        // subsequent out-of-range moves stay clamped at 0.85 (false).
+        assert!(root.set_ratio(SplitId(10), 0.95));
+        assert!(!root.set_ratio(SplitId(10), 0.99));
+        assert!(!root.set_ratio(SplitId(10), 0.85));
+
+        // Clamping to lower bound 0.15: first time changes 0.85 -> 0.15 (true),
+        // further moves below 0.15 stay clamped (false).
+        assert!(root.set_ratio(SplitId(10), 0.01));
+        assert!(!root.set_ratio(SplitId(10), -0.5));
+        assert!(!root.set_ratio(SplitId(10), 0.15));
     }
 }

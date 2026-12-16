@@ -11,6 +11,48 @@ use rio_vt::crosswords::grid::Scroll;
 use super::TermSnapshot;
 use super::session::PtySession;
 
+const BRACKETED_PASTE_START: &[u8] = b"\x1b[200~";
+const BRACKETED_PASTE_END: &[u8] = b"\x1b[201~";
+
+pub(super) fn sanitize_bracketed_paste_into(text: &str, out: &mut Vec<u8>) {
+    let bytes = text.as_bytes();
+    if !text.contains("\x1b[201~") && !text.contains("\x1b[200~") {
+        out.extend_from_slice(bytes);
+        return;
+    }
+    let start_len = out.len();
+    for &b in bytes {
+        out.push(b);
+        if b == b'~' {
+            let payload = &out[start_len..];
+            if payload.ends_with(BRACKETED_PASTE_END) || payload.ends_with(BRACKETED_PASTE_START) {
+                out.truncate(out.len() - BRACKETED_PASTE_END.len());
+            }
+        }
+    }
+}
+
+pub(super) fn encode_x10_mouse_event(
+    cb: u8,
+    pressed: bool,
+    cx: usize,
+    cy: usize,
+) -> Option<[u8; 6]> {
+    if cx <= 223 && cy <= 223 {
+        let b = if pressed { cb } else { (cb & !3) | 3 };
+        Some([
+            0x1b,
+            b'[',
+            b'M',
+            b.saturating_add(32),
+            (cx as u8) + 32,
+            (cy as u8) + 32,
+        ])
+    } else {
+        None
+    }
+}
+
 impl PtySession {
     #[inline]
     fn mode_snapshot(&self) -> Mode {
@@ -81,11 +123,9 @@ impl PtySession {
             let bytes = if session.mode_snapshot().contains(Mode::BRACKETED_PASTE) {
                 bracketed.get_or_insert_with(|| {
                     let mut buf = Vec::with_capacity(text.len() + 12);
-                    buf.extend_from_slice(b"\x1b[200~");
-                    for part in text.split("\x1b[201~") {
-                        buf.extend_from_slice(part.as_bytes());
-                    }
-                    buf.extend_from_slice(b"\x1b[201~");
+                    buf.extend_from_slice(BRACKETED_PASTE_START);
+                    sanitize_bracketed_paste_into(text, &mut buf);
+                    buf.extend_from_slice(BRACKETED_PASTE_END);
                     Arc::from(buf)
                 })
             } else {
@@ -139,9 +179,7 @@ impl PtySession {
                 let len = cursor.position() as usize;
                 let _ = self.writer.input(buf[..len].into());
             }
-        } else if cx <= 223 && cy <= 223 {
-            let b = if pressed { cb } else { 3 };
-            let bytes = [0x1b, b'[', b'M', b.saturating_add(32), (cx as u8) + 32, (cy as u8) + 32];
+        } else if let Some(bytes) = encode_x10_mouse_event(cb, pressed, cx, cy) {
             let _ = self.writer.input(bytes.as_slice().into());
         }
     }
@@ -207,6 +245,21 @@ impl PtySession {
             let mut guard = self.lock_term();
             guard.clear_saved_history();
             guard.graphics.clear_all_kitty_state();
+            guard.graphics.atlas_placements.clear();
+            guard.send_graphics_updates();
+        }
+        self.listener.flush_deferred();
+        if let Ok(mut live) = self.textures.lock() {
+            let retired: Vec<_> = live
+                .drain()
+                .filter_map(|(_, (img, exposed))| exposed.then_some(img))
+                .collect();
+            if !retired.is_empty() {
+                if let Ok(mut slot) = self.retired_textures.lock() {
+                    slot.extend(retired);
+                }
+                self.has_retired_textures.store(true, Ordering::Release);
+            }
         }
         self.arm_redraw_grace();
         self.write_input(b"\x0c");

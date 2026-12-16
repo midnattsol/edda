@@ -87,40 +87,58 @@ pub fn prepare_shell_launch(
     }
 }
 
+pub(super) fn write_if_changed(path: &Path, content: &str) -> Result<(), String> {
+    if std::fs::read_to_string(path).ok().as_deref() == Some(content) {
+        return Ok(());
+    }
+    crate::platform::atomic_write(path, content.as_bytes())
+}
+
 fn prepare_zsh(program: &str, root: &Path) -> Option<ShellLaunchPlan> {
+    let orig = std::env::var("ZDOTDIR").ok();
+    prepare_zsh_with_orig(program, root, orig.as_deref())
+}
+
+pub(super) fn prepare_zsh_with_orig(
+    program: &str,
+    root: &Path,
+    orig_zdotdir: Option<&str>,
+) -> Option<ShellLaunchPlan> {
     let dir = root.join("zsh");
     std::fs::create_dir_all(&dir).ok()?;
     let edda_zsh = dir.join("edda.zsh");
-    std::fs::write(&edda_zsh, ZSH_SCRIPT).ok()?;
+    write_if_changed(&edda_zsh, ZSH_SCRIPT).ok()?;
 
-    let zshenv = concat!(
-        "if [[ -n \"$EDDA_ORIG_ZDOTDIR\" ]]; then\n",
-        "  [[ -f \"$EDDA_ORIG_ZDOTDIR/.zshenv\" ]] && source \"$EDDA_ORIG_ZDOTDIR/.zshenv\"\n",
-        "elif [[ -f \"$HOME/.zshenv\" ]]; then\n",
-        "  source \"$HOME/.zshenv\"\n",
-        "fi\n",
+    let escaped_dir = escape_single_quotes(&dir);
+    let escaped_edda_zsh = escape_single_quotes(&edda_zsh);
+
+    let zshenv = format!(
+        "if [[ -n \"$EDDA_ORIG_ZDOTDIR\" && \"$EDDA_ORIG_ZDOTDIR\" != '{escaped_dir}' ]]; then\n  \
+         [[ -f \"$EDDA_ORIG_ZDOTDIR/.zshenv\" ]] && source \"$EDDA_ORIG_ZDOTDIR/.zshenv\"\n\
+         elif [[ -f \"$HOME/.zshenv\" ]]; then\n  \
+         source \"$HOME/.zshenv\"\n\
+         fi\n"
     );
-    std::fs::write(dir.join(".zshenv"), zshenv).ok()?;
+    write_if_changed(&dir.join(".zshenv"), &zshenv).ok()?;
 
     let zshrc = format!(
-        "if [[ -n \"$EDDA_ORIG_ZDOTDIR\" ]]; then\n\
-           export ZDOTDIR=\"$EDDA_ORIG_ZDOTDIR\"\n\
-           [[ -f \"$ZDOTDIR/.zshrc\" ]] && source \"$ZDOTDIR/.zshrc\"\n\
-         else\n\
-           unset ZDOTDIR\n\
-           [[ -f \"$HOME/.zshrc\" ]] && source \"$HOME/.zshrc\"\n\
+        "if [[ -n \"$EDDA_ORIG_ZDOTDIR\" && \"$EDDA_ORIG_ZDOTDIR\" != '{escaped_dir}' ]]; then\n  \
+         export ZDOTDIR=\"$EDDA_ORIG_ZDOTDIR\"\n  \
+         [[ -f \"$ZDOTDIR/.zshrc\" ]] && source \"$ZDOTDIR/.zshrc\"\n\
+         else\n  \
+         unset ZDOTDIR\n  \
+         [[ -f \"$HOME/.zshrc\" ]] && source \"$HOME/.zshrc\"\n\
          fi\n\
-         [[ -f '{}' ]] && source '{}'\n",
-        escape_single_quotes(&edda_zsh),
-        escape_single_quotes(&edda_zsh),
+         [[ -f '{escaped_edda_zsh}' ]] && source '{escaped_edda_zsh}'\n"
     );
-    std::fs::write(dir.join(".zshrc"), zshrc).ok()?;
+    write_if_changed(&dir.join(".zshrc"), &zshrc).ok()?;
 
     let mut extra_env = vec![("ZDOTDIR".to_owned(), dir.to_string_lossy().into_owned())];
-    if let Ok(orig) = std::env::var("ZDOTDIR")
+    if let Some(orig) = orig_zdotdir
         && !orig.is_empty()
+        && Path::new(orig) != dir
     {
-        extra_env.push(("EDDA_ORIG_ZDOTDIR".to_owned(), orig));
+        extra_env.push(("EDDA_ORIG_ZDOTDIR".to_owned(), orig.to_owned()));
     }
 
     Some(ShellLaunchPlan {
@@ -134,7 +152,7 @@ fn prepare_bash(program: &str, root: &Path) -> Option<ShellLaunchPlan> {
     let dir = root.join("bash");
     std::fs::create_dir_all(&dir).ok()?;
     let edda_bash = dir.join("edda.bash");
-    std::fs::write(&edda_bash, BASH_SCRIPT).ok()?;
+    write_if_changed(&edda_bash, BASH_SCRIPT).ok()?;
 
     let rcfile = dir.join("edda-bashrc");
     let rc_content = format!(
@@ -143,7 +161,7 @@ fn prepare_bash(program: &str, root: &Path) -> Option<ShellLaunchPlan> {
          . '{}'\n",
         escape_single_quotes(&edda_bash),
     );
-    std::fs::write(&rcfile, rc_content).ok()?;
+    write_if_changed(&rcfile, &rc_content).ok()?;
 
     Some(ShellLaunchPlan {
         program: program.to_owned(),
@@ -159,7 +177,7 @@ fn prepare_fish(program: &str, root: &Path) -> Option<ShellLaunchPlan> {
     let dir = root.join("fish");
     std::fs::create_dir_all(&dir).ok()?;
     let edda_fish = dir.join("edda.fish");
-    std::fs::write(&edda_fish, FISH_SCRIPT).ok()?;
+    write_if_changed(&edda_fish, FISH_SCRIPT).ok()?;
 
     Some(ShellLaunchPlan {
         program: program.to_owned(),
@@ -175,7 +193,7 @@ fn prepare_pwsh(program: &str, root: &Path) -> Option<ShellLaunchPlan> {
     let dir = root.join("pwsh");
     std::fs::create_dir_all(&dir).ok()?;
     let edda_ps1 = dir.join("edda.ps1");
-    std::fs::write(&edda_ps1, PWSH_SCRIPT).ok()?;
+    write_if_changed(&edda_ps1, PWSH_SCRIPT).ok()?;
 
     let escaped = edda_ps1.to_string_lossy().replace('\'', "''");
     Some(ShellLaunchPlan {

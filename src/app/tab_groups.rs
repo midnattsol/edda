@@ -1,12 +1,14 @@
 //! Tab group CRUD, ordering, contiguity normalization, and inline rename actions.
 
+use std::collections::HashMap;
+
 use gpui::{Context, Window};
 
-use crate::pane::PaneNode;
+use crate::pane::{PaneId, PaneNode};
 use crate::theme::TAB_GROUP_COLOR_COUNT;
 use crate::ui::text_input::TextInput;
 
-use super::{EddaApp, PendingClose, RenameTarget, Tab, TabGroup, TabGroupId};
+use super::{EddaApp, PendingClose, RenameTarget, Tab, TabGroup, TabGroupId, TmuxGatewayState, TmuxPendingCmd};
 
 impl EddaApp {
     pub fn move_active_tab(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -275,7 +277,7 @@ impl EddaApp {
                 });
             }
             if has_active {
-                self.set_pending_close(PendingClose::Group(group_id));
+                self.set_pending_close(PendingClose::Group(group_id), cx);
                 cx.notify();
                 return;
             }
@@ -289,24 +291,22 @@ impl EddaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let active_id = self.tabs.get(self.active_tab).map(|t| t.id);
-        let mut removed_active = false;
-        let mut idx = self.tabs.len();
-        while idx > 0 {
-            idx -= 1;
-            if self.tabs[idx].group_id == Some(group_id) {
-                let removed = self.tabs.remove(idx);
-                if Some(removed.id) == active_id {
-                    removed_active = true;
-                }
-                self.cleanup_tab_panes(&removed);
+        let gw_ids = collect_group_gateway_ids(group_id, &self.tabs, &self.tmux_gateways);
+        for gw_id in gw_ids {
+            if self.panes.get(&gw_id).is_some_and(|s| !s.is_exited()) {
+                self.send_tmux_cmd(gw_id, "detach-client\n", TmuxPendingCmd::Ignore);
             }
         }
-        if !removed_active
-            && let Some(aid) = active_id
-            && let Some(pos) = self.tabs.iter().position(|t| t.id == aid)
-        {
-            self.active_tab = pos;
+        let (removed_active, panes_to_clean) = close_tab_group_state(
+            group_id,
+            &mut self.tabs,
+            &mut self.tab_groups,
+            &mut self.active_tab,
+            &mut self.tmux_gateways,
+            &mut self.tmux_pane_map,
+        );
+        for pid in panes_to_clean {
+            self.cleanup_pane(pid);
         }
         self.finalize_after_tab_removal(removed_active, window, cx);
     }
@@ -494,5 +494,79 @@ pub(super) fn next_tab_index(
     }
     // Fallback if every tab belongs to a collapsed group.
     Some((active_tab as isize + delta).rem_euclid(len as isize) as usize)
+}
+
+pub(super) fn collect_group_gateway_ids(
+    group_id: TabGroupId,
+    tabs: &[Tab],
+    tmux_gateways: &HashMap<PaneId, TmuxGatewayState>,
+) -> Vec<PaneId> {
+    let mut gw_ids: Vec<PaneId> = tmux_gateways
+        .iter()
+        .filter_map(|(&gw_id, gw)| (gw.group_id == group_id).then_some(gw_id))
+        .collect();
+    for tab in tabs.iter().filter(|t| t.group_id == Some(group_id)) {
+        tab.root.for_each_leaf(&mut |id| {
+            if tmux_gateways.contains_key(&id) && !gw_ids.contains(&id) {
+                gw_ids.push(id);
+            }
+        });
+    }
+    gw_ids
+}
+
+pub(super) fn close_tab_group_state(
+    group_id: TabGroupId,
+    tabs: &mut Vec<Tab>,
+    tab_groups: &mut Vec<TabGroup>,
+    active_tab: &mut usize,
+    tmux_gateways: &mut HashMap<PaneId, TmuxGatewayState>,
+    tmux_pane_map: &mut HashMap<PaneId, (PaneId, u64)>,
+) -> (bool, Vec<PaneId>) {
+    let active_id = tabs.get(*active_tab).map(|t| t.id);
+    let gw_ids = collect_group_gateway_ids(group_id, tabs, tmux_gateways);
+    let mut panes_to_clean = Vec::new();
+    for gw_id in gw_ids {
+        if let Some((_, gw_panes)) = super::tmux_gateway::teardown_tmux_gateway_state(
+            gw_id,
+            tabs,
+            tab_groups,
+            active_tab,
+            tmux_gateways,
+            tmux_pane_map,
+        ) {
+            panes_to_clean.extend(gw_panes);
+        }
+    }
+    let mut idx = tabs.len();
+    while idx > 0 {
+        idx = idx.min(tabs.len());
+        if idx == 0 {
+            break;
+        }
+        idx -= 1;
+        if tabs[idx].group_id == Some(group_id) {
+            let removed = tabs.remove(idx);
+            if idx < *active_tab {
+                *active_tab -= 1;
+            } else if *active_tab >= tabs.len() {
+                *active_tab = tabs.len().saturating_sub(1);
+            }
+            removed.root.for_each_leaf(&mut |pid| {
+                panes_to_clean.push(pid);
+            });
+        }
+    }
+    tab_groups.retain(|g| tabs.iter().any(|t| t.group_id == Some(g.id)));
+    let removed_active = active_id.is_some_and(|aid| Tab::index_by_id(tabs, aid).is_none());
+    if !removed_active
+        && let Some(aid) = active_id
+        && let Some(pos) = Tab::index_by_id(tabs, aid)
+    {
+        *active_tab = pos;
+    } else if *active_tab >= tabs.len() {
+        *active_tab = tabs.len().saturating_sub(1);
+    }
+    (removed_active, panes_to_clean)
 }
 

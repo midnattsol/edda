@@ -141,26 +141,48 @@ fn split_shell_words(raw: &str) -> Vec<String> {
     parts
 }
 
-/// Extracts the target WSL distro name from `(program, args)` if `-d` / `--distribution` is present.
+fn is_wsl_value_flag(arg: &str) -> bool {
+    matches!(
+        arg,
+        "-d" | "--distribution" | "-u" | "--user" | "--cd" | "--shell-type"
+    )
+}
+
+fn is_wsl_exec_boundary(arg: &str) -> bool {
+    matches!(arg, "--" | "-e" | "--exec")
+}
+
+/// Extracts the target WSL distro name from `(program, args)` if `-d` / `--distribution` is present
+/// before any command-boundary flag (`--`, `-e`, `--exec`).
 pub fn extract_wsl_distro(program: &str, args: &[String]) -> Option<String> {
     if !is_wsl_executable(program) {
         return None;
     }
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if is_wsl_exec_boundary(arg) {
+            break;
+        }
         if arg == "-d" || arg == "--distribution" {
-            return iter.next().filter(|s| !s.is_empty()).cloned();
+            return args.get(i + 1).filter(|s| !s.is_empty()).cloned();
         }
         if let Some(rest) = arg.strip_prefix("--distribution=")
             && !rest.is_empty()
         {
             return Some(rest.to_owned());
         }
+        if is_wsl_value_flag(arg) {
+            i += 2;
+        } else {
+            i += 1;
+        }
     }
     None
 }
 
-/// Appends `--cd <linux_cwd>` when launching `wsl.exe` from an existing WSL pane's Linux directory.
+/// Inserts `--cd <linux_cwd>` (before any `--`, `-e`, or `--exec` boundary) when launching
+/// `wsl.exe` from an existing WSL pane's Linux directory.
 pub fn append_wsl_cd_arg(program: &str, args: &mut Vec<String>, linux_cwd: Option<&str>) {
     if !is_wsl_executable(program) {
         return;
@@ -168,12 +190,42 @@ pub fn append_wsl_cd_arg(program: &str, args: &mut Vec<String>, linux_cwd: Optio
     let Some(dir) = linux_cwd.filter(|d| d.starts_with('/')) else {
         return;
     };
-    let has_cd = args
-        .iter()
-        .any(|a| a == "--cd" || a.starts_with("--cd="));
+
+    let mut insert_idx = args.len();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if is_wsl_exec_boundary(arg) {
+            insert_idx = i;
+            break;
+        }
+        if is_wsl_value_flag(arg) {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+
+    let mut has_cd = false;
+    let mut j = 0;
+    while j < insert_idx {
+        let arg = args[j].as_str();
+        if arg == "--cd" || arg.starts_with("--cd=") {
+            has_cd = true;
+            break;
+        }
+        if is_wsl_value_flag(arg) {
+            j += 2;
+        } else {
+            j += 1;
+        }
+    }
+
     if !has_cd {
-        args.push("--cd".to_owned());
-        args.push(dir.to_owned());
+        args.splice(
+            insert_idx..insert_idx,
+            ["--cd".to_owned(), dir.to_owned()],
+        );
     }
 }
 
@@ -274,5 +326,58 @@ mod tests {
             windows_unc_to_wsl_linux("\\\\wsl$\\Debian\\"),
             Some(("Debian".to_owned(), "/".to_owned()))
         );
+    }
+
+    #[test]
+    fn stops_wsl_scanning_at_exec_boundaries_and_inserts_cd_before_them() {
+        for boundary in ["--", "-e", "--exec"] {
+            let (prog, mut args) = parse_shell_spec(&format!(
+                "wsl.exe -d Ubuntu -u alice {boundary} mycmd --cd /ignored -d FakeDistro"
+            ));
+            assert_eq!(extract_wsl_distro(&prog, &args).as_deref(), Some("Ubuntu"));
+
+            append_wsl_cd_arg(&prog, &mut args, Some("/home/alice/proj"));
+            assert_eq!(
+                args,
+                vec![
+                    "-d",
+                    "Ubuntu",
+                    "-u",
+                    "alice",
+                    "--cd",
+                    "/home/alice/proj",
+                    boundary,
+                    "mycmd",
+                    "--cd",
+                    "/ignored",
+                    "-d",
+                    "FakeDistro",
+                ]
+            );
+
+            // Does not match `-d` past boundary when no `-d` precedes it.
+            let (_, after_only) =
+                parse_shell_spec(&format!("wsl.exe {boundary} wsl -d InnerDistro"));
+            assert_eq!(extract_wsl_distro(&prog, &after_only), None);
+        }
+
+        // Value of `-u` equal to `--` does not prematurely terminate WSL option scanning.
+        let (prog, mut args) = parse_shell_spec("wsl.exe -u -- -d Ubuntu -- bash");
+        assert_eq!(extract_wsl_distro(&prog, &args).as_deref(), Some("Ubuntu"));
+        append_wsl_cd_arg(&prog, &mut args, Some("/work"));
+        assert_eq!(
+            args,
+            vec!["-u", "--", "-d", "Ubuntu", "--cd", "/work", "--", "bash"]
+        );
+
+        // Existing `--cd` before boundary suppresses insertion.
+        let mut with_cd = vec![
+            "--cd".to_owned(),
+            "/existing".to_owned(),
+            "--".to_owned(),
+            "bash".to_owned(),
+        ];
+        append_wsl_cd_arg("wsl.exe", &mut with_cd, Some("/other"));
+        assert_eq!(with_cd, vec!["--cd", "/existing", "--", "bash"]);
     }
 }

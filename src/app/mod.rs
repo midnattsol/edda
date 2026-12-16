@@ -107,6 +107,8 @@ pub struct EddaApp {
     pub closed_tabs: Vec<ClosedTabRecord>,
     pub last_tui_hover: Option<(PaneId, usize, usize, u8)>,
     pub tui_mouse_down: Option<(PaneId, u8)>,
+    pub last_tui_drag: Option<(PaneId, usize, usize, u8, u8)>,
+    pub pane_scroll_accum: HashMap<PaneId, f32>,
     pub selection: Option<TextSelection>,
     pub hovered_link: Option<HoveredLink>,
     last_hover_cell: Option<(PaneId, usize, usize, u64)>,
@@ -147,6 +149,7 @@ pub struct EddaApp {
     pub pane_ssh: HashMap<PaneId, crate::ssh_transfer::SshPaneInfo>,
     recent_ssh_hosts: Vec<String>,
     pub pending_close: Option<(PendingClose, Vec<String>)>,
+    pending_close_gen: u64,
     tmux_gateways: HashMap<PaneId, TmuxGatewayState>,
     tmux_pane_map: HashMap<PaneId, (PaneId, u64)>,
     last_tmux_client_size: (u16, u16),
@@ -212,6 +215,8 @@ impl EddaApp {
             closed_tabs: Vec::new(),
             tui_mouse_down: None,
             last_tui_hover: None,
+            last_tui_drag: None,
+            pane_scroll_accum: HashMap::new(),
             selection: None,
             hovered_link: None,
             last_hover_cell: None,
@@ -252,6 +257,7 @@ impl EddaApp {
             pane_ssh: HashMap::new(),
             recent_ssh_hosts: Vec::new(),
             pending_close: None,
+            pending_close_gen: 0,
             tmux_gateways: HashMap::new(),
             tmux_pane_map: HashMap::new(),
             last_tmux_client_size: (0, 0),
@@ -671,6 +677,7 @@ impl EddaApp {
     }
 
     pub(super) fn finish_tui_mouse_up(&mut self, event: &MouseUpEvent) {
+        self.last_tui_drag = None;
         if let Some((pane_id, btn)) = self.tui_mouse_down.take()
             && let Some(session) = self.panes.get(&pane_id)
             && let Some((row, col)) = self.point_to_cell_click(pane_id, event.position)

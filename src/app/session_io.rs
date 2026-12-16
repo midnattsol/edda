@@ -487,7 +487,7 @@ impl EddaApp {
             targets.retain(|(pane_id, _)| *pane_id == id);
         }
         if !targets.is_empty() {
-            self.set_pending_close(super::PendingClose::Detached(targets));
+            self.set_pending_close(super::PendingClose::Detached(targets), cx);
             cx.notify();
         }
     }

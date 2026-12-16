@@ -274,10 +274,8 @@ pub(super) fn render_terminal_pane(
             }
         }))
         .on_scroll(cx.listener(move |this, event: &ScrollEvent, window, cx| {
-            let delta_lines = match event.delta {
-                ScrollDelta::Lines(pt) => (pt.y * 3.0).round() as i32,
-                ScrollDelta::Pixels(pt) => (f32::from(pt.y) / 16.0).round() as i32,
-            };
+            let accum = this.pane_scroll_accum.entry(pane_id).or_default();
+            let delta_lines = accumulate_scroll_lines(accum, event.delta, line_h);
             if delta_lines == 0 {
                 return;
             }
@@ -609,6 +607,7 @@ fn try_forward_tui_mouse_down(
         return false;
     }
     app.last_tui_hover = None;
+    app.last_tui_drag = None;
     app.tui_mouse_down = Some((pane_id, button));
     session.send_mouse_event(
         button,
@@ -621,6 +620,43 @@ fn try_forward_tui_mouse_down(
         event.modifiers.control,
     );
     true
+}
+
+/// Converts discrete or pixel-precision scroll deltas into integer line steps,
+/// maintaining a per-pane fractional pixel remainder in `accum`.
+pub(crate) fn accumulate_scroll_lines(accum: &mut f32, delta: ScrollDelta, line_h: f32) -> i32 {
+    match delta {
+        ScrollDelta::Lines(pt) => {
+            *accum = 0.0;
+            if !pt.y.is_finite() || pt.y == 0.0 {
+                return 0;
+            }
+            let rounded = (pt.y * 3.0).round() as i32;
+            if rounded == 0 {
+                if pt.y > 0.0 { 1 } else { -1 }
+            } else {
+                rounded
+            }
+        }
+        ScrollDelta::Pixels(pt) => {
+            let px_y = f32::from(pt.y);
+            if !px_y.is_finite() || px_y == 0.0 {
+                return 0;
+            }
+            if !accum.is_finite() || (*accum != 0.0 && accum.signum() != px_y.signum()) {
+                *accum = 0.0;
+            }
+            *accum += px_y;
+            let step = if line_h.is_finite() {
+                line_h.max(1.0)
+            } else {
+                1.0
+            };
+            let steps = (*accum / step).trunc() as i32;
+            *accum -= steps as f32 * step;
+            steps
+        }
+    }
 }
 
 /// Clips a terminal image placement rect to the padded pane viewport.
@@ -671,7 +707,9 @@ pub(crate) fn clip_image_rect(
 
 #[cfg(test)]
 mod tests {
-    use super::clip_image_rect;
+    use gpui::{ScrollDelta, point, px};
+
+    use super::{accumulate_scroll_lines, clip_image_rect};
 
     #[test]
     fn clip_image_rect_in_bounds() {
@@ -789,6 +827,71 @@ mod tests {
         assert_eq!(
             clip_image_rect(20.0, 30.0, 100.0, 80.0, 10.0, 8.0, Some((0.0, 0.0, f32::INFINITY, 300.0))),
             None
+        );
+    }
+
+    #[test]
+    fn accumulate_scroll_lines_accumulates_fractional_pixels_and_resets_cleanly() {
+        let mut accum = 0.0;
+        let line_h = 20.0;
+
+        // Sub-line trackpad events accumulate across calls until reaching 1 line step.
+        assert_eq!(
+            accumulate_scroll_lines(&mut accum, ScrollDelta::Pixels(point(px(0.0), px(8.0))), line_h),
+            0
+        );
+        assert!((accum - 8.0).abs() < 1e-5);
+        assert_eq!(
+            accumulate_scroll_lines(&mut accum, ScrollDelta::Pixels(point(px(0.0), px(8.0))), line_h),
+            0
+        );
+        assert!((accum - 16.0).abs() < 1e-5);
+        assert_eq!(
+            accumulate_scroll_lines(&mut accum, ScrollDelta::Pixels(point(px(0.0), px(8.0))), line_h),
+            1
+        );
+        assert!((accum - 4.0).abs() < 1e-5);
+
+        // Direction reversal discards the prior positive remainder.
+        assert_eq!(
+            accumulate_scroll_lines(&mut accum, ScrollDelta::Pixels(point(px(0.0), px(-10.0))), line_h),
+            0
+        );
+        assert!((accum - (-10.0)).abs() < 1e-5);
+        assert_eq!(
+            accumulate_scroll_lines(&mut accum, ScrollDelta::Pixels(point(px(0.0), px(-15.0))), line_h),
+            -1
+        );
+        assert!((accum - (-5.0)).abs() < 1e-5);
+
+        // Zero and non-finite pixel deltas do not disturb the accumulator.
+        assert_eq!(
+            accumulate_scroll_lines(&mut accum, ScrollDelta::Pixels(point(px(0.0), px(0.0))), line_h),
+            0
+        );
+        assert_eq!(
+            accumulate_scroll_lines(&mut accum, ScrollDelta::Pixels(point(px(0.0), px(f32::NAN))), line_h),
+            0
+        );
+        assert!((accum - (-5.0)).abs() < 1e-5);
+
+        // Discrete line deltas reset accumulator and preserve sign for small non-zero values.
+        assert_eq!(
+            accumulate_scroll_lines(&mut accum, ScrollDelta::Lines(point(0.0, 0.1)), line_h),
+            1
+        );
+        assert_eq!(accum, 0.0);
+        assert_eq!(
+            accumulate_scroll_lines(&mut accum, ScrollDelta::Lines(point(0.0, -0.1)), line_h),
+            -1
+        );
+        assert_eq!(
+            accumulate_scroll_lines(&mut accum, ScrollDelta::Lines(point(0.0, 2.0)), line_h),
+            6
+        );
+        assert_eq!(
+            accumulate_scroll_lines(&mut accum, ScrollDelta::Lines(point(0.0, 0.0)), line_h),
+            0
         );
     }
 }

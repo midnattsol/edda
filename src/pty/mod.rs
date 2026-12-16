@@ -46,7 +46,7 @@ pub use extract::extract_line as extract_line_for_bench;
 pub use links::find_url_at_col;
 #[cfg(target_os = "linux")]
 pub use query::linux_foreground_child;
-pub(crate) use query::FilterCache;
+pub(crate) use query::{DirtyTail, FilterCache};
 pub use session::PtySession;
 
 /// Quiet window after a PTY write burst before publishing a snapshot (coalesces split ANSI frames).
