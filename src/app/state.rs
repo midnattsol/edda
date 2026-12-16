@@ -151,6 +151,7 @@ pub struct ClosedTabRecord {
     pub group_id: Option<TabGroupId>,
     pub profile: Option<String>,
     pub cwd: PathBuf,
+    pub wsl_cwd: Option<String>,
     pub custom_title: Option<String>,
 }
 
@@ -187,7 +188,6 @@ pub(super) struct TmuxGatewayState {
 #[derive(Debug, Clone)]
 pub struct DetachedSessionInfo {
     pub daemon_pane_id: u64,
-    #[allow(dead_code)]
     pub shell_pid: Option<u32>,
     pub cwd: Option<String>,
     pub process_name: Option<String>,

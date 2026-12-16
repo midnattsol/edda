@@ -1,5 +1,14 @@
 //! `edda-arcade` — External 60 FPS Kitty Graphics arcade & libretro plugin for Edda.
 //!
+//! Platform & Frame-Rate Contract:
+//! - **Unix-only runtime**: Relies on POSIX `termios` raw mode, `TIOCGWINSZ` ioctl geometry,
+//!   and `libc::poll` over `STDIN_FILENO`; non-Unix targets exit immediately with status `1`.
+//! - **60 FPS Kitty Graphics loop**: Presents full RGB24 frames at a `16_667 us` (~60 Hz) budget
+//!   over the PTY using Kitty Graphics APC frames and Kitty Keyboard Protocol (`>11u`). Because it
+//!   continuously emits frame updates at 60 FPS, Edda launches plugins in ephemeral local PTYs
+//!   (without `edda daemon` persistence) so closing the tab/window terminates the plugin cleanly
+//!   instead of streaming 60 FPS frames into `edda daemon` replay buffers.
+//!
 //! Usage:
 //! - `edda arcade`                                   -> Play built-in 60 FPS pixel-art Starfighter demo
 //! - `edda arcade tetris` / `edda tetris`            -> Play built-in 60 FPS pixel-art Tetris
@@ -230,11 +239,15 @@ fn parse_cli_args<I: IntoIterator<Item = String>>(default_tetris: bool, args: I)
                     }
                 }
             }
-            "tetris" if rom_arg.is_none() && core_arg.is_none() && !Path::new("tetris").exists() => {
+            "tetris"
+                if rom_arg.is_none() && core_arg.is_none() && !Path::new("tetris").exists() =>
+            {
                 builtin = BuiltinGame::Tetris;
             }
             "starfighter"
-                if rom_arg.is_none() && core_arg.is_none() && !Path::new("starfighter").exists() =>
+                if rom_arg.is_none()
+                    && core_arg.is_none()
+                    && !Path::new("starfighter").exists() =>
             {
                 builtin = BuiltinGame::Starfighter;
             }
@@ -252,8 +265,10 @@ fn parse_cli_args<I: IntoIterator<Item = String>>(default_tetris: bool, args: I)
 }
 
 fn main() {
-    let (builtin, core_arg, rom_arg) =
-        match parse_cli_args(invoked_as_tetris(), std::env::args().skip(1)) {
+    let (builtin, core_arg, rom_arg) = match parse_cli_args(
+        invoked_as_tetris(),
+        std::env::args().skip(1),
+    ) {
         CliAction::Help => {
             println!(
                 "edda-arcade — External 60 FPS Kitty Graphics arcade & libretro plugin for Edda\n\n\
@@ -391,7 +406,12 @@ fn main() {
                             tetris::H as u32,
                         );
                         if renderer
-                            .present_rgb24(&tetris_game.rgb, tetris::W as u32, tetris::H as u32, rect)
+                            .present_rgb24(
+                                &tetris_game.rgb,
+                                tetris::W as u32,
+                                tetris::H as u32,
+                                rect,
+                            )
                             .is_err()
                         {
                             break;
@@ -470,7 +490,12 @@ mod tests {
         let rect_zero = fit_placement_rect(80, 24, 0, 0, 320, 200);
         let rect_default = fit_placement_rect(80, 24, 640, 384, 320, 200);
         assert_eq!(
-            (rect_zero.left_col, rect_zero.top_row, rect_zero.cols, rect_zero.rows),
+            (
+                rect_zero.left_col,
+                rect_zero.top_row,
+                rect_zero.cols,
+                rect_zero.rows
+            ),
             (
                 rect_default.left_col,
                 rect_default.top_row,
@@ -483,8 +508,16 @@ mod tests {
 
     #[test]
     fn fit_placement_rect_tiny_and_zero_terminal_bounds_never_overflow() {
-        for &(cols, rows) in &[(10, 4), (15, 5), (8, 3), (4, 2), (2, 1), (0, 0), (10, 0), (0, 10)]
-        {
+        for &(cols, rows) in &[
+            (10, 4),
+            (15, 5),
+            (8, 3),
+            (4, 2),
+            (2, 1),
+            (0, 0),
+            (10, 0),
+            (0, 10),
+        ] {
             for &(fw, fh) in &[(320, 200), (200, 400), (800, 100), (0, 0)] {
                 let rect = fit_placement_rect(cols, rows, 0, 0, fw, fh);
                 assert_rect_within_bounds(rect, cols, rows);
@@ -552,7 +585,11 @@ mod tests {
         assert_eq!(
             parse_cli_args(
                 false,
-                ["--core".to_owned(), "fbneo.so".to_owned(), "mslug.zip".to_owned()]
+                [
+                    "--core".to_owned(),
+                    "fbneo.so".to_owned(),
+                    "mslug.zip".to_owned()
+                ]
             ),
             CliAction::Run {
                 builtin: BuiltinGame::Starfighter,

@@ -46,6 +46,7 @@ pub fn render_proposal_bar(
         .justify_between()
         .gap(space::lg())
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .child(
             div()
                 .flex_1()
@@ -55,6 +56,8 @@ pub fn render_proposal_bar(
                 .gap(space::xs())
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .text_size(text::xs())
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(amber)
@@ -62,6 +65,8 @@ pub fn render_proposal_bar(
                 )
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .px(space::md())
                         .py(space::xs())
                         .rounded(radius::md())
@@ -71,8 +76,6 @@ pub fn render_proposal_bar(
                         .font_family(mono_font)
                         .text_size(text::base())
                         .text_color(t.fg_hsla())
-                        .whitespace_nowrap()
-                        .overflow_hidden()
                         .child(SharedString::from(proposal.text.trim().to_owned())),
                 ),
         )

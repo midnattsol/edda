@@ -33,14 +33,17 @@ impl EddaApp {
         self.mission_control = None;
         self.settings_overlay = None;
         self.ssh_overlay = None;
+        self.pending_close = None;
         self.hovered_link = None;
         self.last_hover_cell = None;
+        self.ime_marked_text = None;
         self.ssh_load_gen = self.ssh_load_gen.wrapping_add(1);
         self.palette_load_gen = self.palette_load_gen.wrapping_add(1);
         self.history_load_gen = self.history_load_gen.wrapping_add(1);
         self.mc_telemetry_gen = self.mc_telemetry_gen.wrapping_add(1);
         self.search_request = None;
         self.ensure_cursor_blink_task(cx);
+        self.sync_titlebar(cx);
     }
 
     pub fn open_ssh_overlay(&mut self, cx: &mut Context<Self>) {
@@ -130,6 +133,7 @@ impl EddaApp {
         self.commit_rename(cx);
         if self.mission_control.is_some() {
             self.mission_control = None;
+            self.sync_titlebar(cx);
         } else {
             self.close_overlays(cx);
             // Open Mission Control immediately and capture OS process telemetry asynchronously
@@ -196,7 +200,8 @@ impl EddaApp {
         self.last_hover_cell = None;
         self.palette_load_gen = self.palette_load_gen.wrapping_add(1);
         self.history_load_gen = self.history_load_gen.wrapping_add(1);
-        let mut menu = ContextMenuState::new(target, position);
+        let mut menu =
+            ContextMenuState::new(target, position).with_submenu_focus(cx.focus_handle());
         // Keep the original target even if the TUI scrolls while the menu is open.
         if let ContextMenuTarget::Pane(pid) = target
             && !self
@@ -383,11 +388,7 @@ impl EddaApp {
             return false;
         }
         let ks = &event.keystroke;
-        if ks.modifiers.alt
-            && !ks.modifiers.control
-            && !ks.modifiers.platform
-            && ks.key.eq_ignore_ascii_case("r")
-        {
+        if matches_shortcut(event, "alt+r") {
             self.toggle_live_filter_regex(cx);
             return true;
         }
@@ -573,6 +574,7 @@ impl EddaApp {
         };
         match event.keystroke.key.as_str() {
             "escape" => {
+                self.sync_titlebar(cx);
                 cx.notify();
                 true
             }
@@ -585,6 +587,7 @@ impl EddaApp {
                 let outcome = input.handle_key(event, cx);
                 self.renaming = Some((target, input));
                 if outcome.is_handled() {
+                    self.sync_titlebar(cx);
                     cx.notify();
                 }
                 true
@@ -601,20 +604,18 @@ impl EddaApp {
             return false;
         }
         let ks = &event.keystroke;
-        if ks.modifiers.alt && !ks.modifiers.control && !ks.modifiers.platform {
-            if ks.key.eq_ignore_ascii_case("r") {
-                if let Some(st) = self.search.as_mut() {
-                    st.use_regex = !st.use_regex;
-                }
-                self.refresh_search(cx);
-                return true;
-            } else if ks.key.eq_ignore_ascii_case("c") {
-                if let Some(st) = self.search.as_mut() {
-                    st.case_sensitive = !st.case_sensitive;
-                }
-                self.refresh_search(cx);
-                return true;
+        if matches_shortcut(event, "alt+r") {
+            if let Some(st) = self.search.as_mut() {
+                st.use_regex = !st.use_regex;
             }
+            self.refresh_search(cx);
+            return true;
+        } else if matches_shortcut(event, "alt+c") {
+            if let Some(st) = self.search.as_mut() {
+                st.case_sensitive = !st.case_sensitive;
+            }
+            self.refresh_search(cx);
+            return true;
         }
         match ks.key.as_str() {
             "escape" => {
@@ -880,7 +881,7 @@ impl EddaApp {
             cx.notify();
             return true;
         }
-        if event.keystroke.modifiers.alt && key == "t" {
+        if matches_shortcut(event, "alt+t") {
             if let Some(ssh) = self.ssh_overlay.as_mut() {
                 ssh.auto_tmux = !ssh.auto_tmux;
                 cx.notify();

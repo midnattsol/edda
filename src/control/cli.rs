@@ -8,7 +8,6 @@ use super::default_socket_path;
 use super::protocol::{ControlRequest, ControlResponse};
 use super::server::send_request;
 
-
 pub fn run_ctl_cli(args: &[String]) -> i32 {
     let mut socket = default_socket_path();
     let mut idx = 0usize;
@@ -160,7 +159,10 @@ pub(super) fn parse_ctl_request(sub: &str, args: &[String]) -> Result<ControlReq
             while i < args.len() {
                 match args[i].as_str() {
                     "--until" => {
-                        until = args.get(i + 1).ok_or("--until requires a condition")?.clone();
+                        until = args
+                            .get(i + 1)
+                            .ok_or("--until requires a condition")?
+                            .clone();
                         i += 2;
                     }
                     "--timeout" => {
@@ -193,7 +195,9 @@ pub(super) fn parse_ctl_request(sub: &str, args: &[String]) -> Result<ControlReq
         }
         "propose" => {
             if args.len() < 2 {
-                return Err("usage: edda ctl propose <pane_id> <text> [--reason <reason>]".to_owned());
+                return Err(
+                    "usage: edda ctl propose <pane_id> <text> [--reason <reason>]".to_owned(),
+                );
             }
             let pane_id = args[0].parse::<u64>().map_err(|_| "invalid pane_id")?;
             let mut reason = None;
@@ -325,7 +329,9 @@ pub(super) fn parse_ctl_request(sub: &str, args: &[String]) -> Result<ControlReq
                 message: parts.join(" "),
             })
         }
-        other => Err(format!("unknown subcommand '{other}' (run 'edda ctl help')")),
+        other => Err(format!(
+            "unknown subcommand '{other}' (run 'edda ctl help')"
+        )),
     }
 }
 
@@ -346,3 +352,19 @@ fn print_ctl_help() {
     );
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_request_over_64kib_fails_with_clear_limit_error() {
+        let huge = "x".repeat(70 * 1024);
+        let req = parse_ctl_request("send", &["1".to_owned(), huge]).unwrap();
+        let dummy_sock = std::env::temp_dir().join("edda-nonexistent-oversized.sock");
+        let err = send_request(&dummy_sock, &req).unwrap_err();
+        assert!(
+            err.contains("request exceeds 64 KiB limit"),
+            "expected clear 64 KiB limit error, got: {err}"
+        );
+    }
+}

@@ -19,7 +19,8 @@ pub(crate) const TEXT_MIME_TYPES: [&str; 3] =
 pub(crate) const FILE_LIST_MIME_TYPE: &str = "text/uri-list";
 
 /// Text mime types that we'll accept from other programs.
-pub(crate) const ALLOWED_TEXT_MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "UTF8_STRING"];
+pub(crate) const ALLOWED_TEXT_MIME_TYPES: [&str; 3] =
+    ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
 
 pub(crate) struct Clipboard {
     connection: Connection,
@@ -77,14 +78,23 @@ impl<T: ReceiveData> DataOffer<T> {
     }
 
     fn read_bytes(&self, connection: &Connection, mime_type: &str) -> Option<Vec<u8>> {
-        let pipe = Pipe::new().unwrap();
+        let pipe = match Pipe::new() {
+            Ok(pipe) => pipe,
+            Err(err) => {
+                log::error!("failed to create clipboard pipe: {err:?}");
+                return None;
+            }
+        };
         self.inner.receive_data(mime_type.to_string(), unsafe {
             BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
         });
         let fd = pipe.read;
         drop(pipe.write);
 
-        connection.flush().unwrap();
+        if let Err(err) = connection.flush() {
+            log::error!("failed to flush Wayland connection for clipboard read: {err:?}");
+            return None;
+        }
 
         match read_fd_with_timeout(fd, PIPE_READ_TIMEOUT) {
             Ok(bytes) => Some(bytes),
@@ -95,12 +105,15 @@ impl<T: ReceiveData> DataOffer<T> {
         }
     }
 
+    fn preferred_text_mime_type(&self) -> Option<&'static str> {
+        ALLOWED_TEXT_MIME_TYPES
+            .iter()
+            .copied()
+            .find(|&allowed| self.has_mime_type(allowed))
+    }
+
     fn read_text(&self, connection: &Connection) -> Option<ClipboardItem> {
-        let mime_type = self.mime_types.iter().find(|&mime_type| {
-            ALLOWED_TEXT_MIME_TYPES
-                .iter()
-                .any(|&allowed| allowed == mime_type)
-        })?;
+        let mime_type = self.preferred_text_mime_type()?;
         let bytes = self.read_bytes(connection, mime_type)?;
         let text_content = match String::from_utf8(bytes) {
             Ok(content) => content,
@@ -227,31 +240,164 @@ impl Clipboard {
     }
 
     pub fn send_bytes(&self, fd: OwnedFd, bytes: Vec<u8>) {
-        let mut written = 0;
-        self.loop_handle
-            .insert_source(
-                calloop::generic::Generic::new(
-                    File::from(fd),
-                    calloop::Interest::WRITE,
-                    calloop::Mode::Level,
-                ),
-                move |_, file, _| {
-                    let file = unsafe { file.get_mut() };
-                    loop {
-                        match file.write(&bytes[written..]) {
-                            Ok(n) if written + n == bytes.len() => {
-                                written += n;
-                                break Ok(PostAction::Remove);
-                            }
-                            Ok(n) => written += n,
-                            Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                                break Ok(PostAction::Continue);
-                            }
-                            Err(_) => break Ok(PostAction::Remove),
+        send_bytes_on_loop(&self.loop_handle, fd, bytes);
+    }
+}
+
+fn set_fd_nonblocking(fd: std::os::fd::RawFd) -> std::io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if flags & libc::O_NONBLOCK == 0 {
+        let res = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+        if res < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+fn send_bytes_on_loop(loop_handle: &LoopHandle<'static, ()>, fd: OwnedFd, bytes: Vec<u8>) {
+    if bytes.is_empty() {
+        return;
+    }
+
+    if let Err(err) = set_fd_nonblocking(fd.as_raw_fd()) {
+        log::error!("failed to set O_NONBLOCK on clipboard pipe: {err:?}");
+        return;
+    }
+
+    let mut written = 0;
+    if let Err(err) = loop_handle.insert_source(
+        calloop::generic::Generic::new(
+            File::from(fd),
+            calloop::Interest::WRITE,
+            calloop::Mode::Level,
+        ),
+        move |_, file, _| {
+            let file = unsafe { file.get_mut() };
+            loop {
+                match file.write(&bytes[written..]) {
+                    Ok(0) => break Ok(PostAction::Remove),
+                    Ok(n) => {
+                        written += n;
+                        if written >= bytes.len() {
+                            break Ok(PostAction::Remove);
                         }
                     }
-                },
-            )
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        break Ok(PostAction::Continue);
+                    }
+                    Err(err) => {
+                        log::warn!("error writing clipboard pipe: {err:?}");
+                        break Ok(PostAction::Remove);
+                    }
+                }
+            }
+        },
+    ) {
+        log::error!("failed to register clipboard write source: {err:?}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::linux::platform::{MAX_CLIPBOARD_BYTES, read_fd_with_timeout_and_limit};
+    use calloop::EventLoop;
+    use std::io::Read as _;
+    use std::os::fd::{FromRawFd, IntoRawFd};
+    use std::time::Duration;
+
+    #[derive(Clone)]
+    struct DummyOffer;
+
+    impl ReceiveData for DummyOffer {
+        fn receive_data(&self, _mime_type: String, _fd: BorrowedFd<'_>) {}
+    }
+
+    #[test]
+    fn allowed_text_mime_types_includes_text_plain_and_prefers_utf8() {
+        assert!(ALLOWED_TEXT_MIME_TYPES.contains(&"text/plain"));
+
+        let mut offer = DataOffer::new(DummyOffer);
+        offer.add_mime_type("text/plain".to_string());
+        assert_eq!(offer.preferred_text_mime_type(), Some("text/plain"));
+
+        offer.add_mime_type("text/plain;charset=utf-8".to_string());
+        assert_eq!(
+            offer.preferred_text_mime_type(),
+            Some("text/plain;charset=utf-8")
+        );
+    }
+
+    #[test]
+    fn send_bytes_sets_nonblocking_and_writes_large_payload_without_blocking() {
+        let mut event_loop = EventLoop::<()>::try_new().unwrap();
+        let pipe = Pipe::new().unwrap();
+        let write_fd = unsafe { OwnedFd::from_raw_fd(pipe.write.into_raw_fd()) };
+        let read_fd = pipe.read;
+
+        // >256 KiB exceeds the Linux 64 KiB pipe buffer, so a blocking write would deadlock
+        // the event-loop thread if O_NONBLOCK were not set.
+        let payload = vec![b'x'; 512 * 1024];
+        send_bytes_on_loop(&event_loop.handle(), write_fd, payload.clone());
+
+        // First dispatch must return promptly on EWOULDBLOCK while the reader hasn't drained yet.
+        event_loop
+            .dispatch(Some(Duration::from_millis(20)), &mut ())
             .unwrap();
+
+        let signal = event_loop.get_signal();
+        let reader_thread = std::thread::spawn(move || {
+            let mut read_file = unsafe { File::from_raw_fd(read_fd.into_raw_fd()) };
+            let mut received = Vec::new();
+            let mut buf = [0u8; 16 * 1024];
+            loop {
+                match read_file.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        received.extend_from_slice(&buf[..n]);
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(err) => panic!("unexpected read error: {err:?}"),
+                }
+            }
+            signal.stop();
+            received
+        });
+
+        event_loop
+            .run(Some(Duration::from_millis(10)), &mut (), |_| {})
+            .unwrap();
+
+        let received = reader_thread.join().unwrap();
+        assert_eq!(received.len(), payload.len());
+        assert_eq!(received, payload);
+    }
+
+    #[test]
+    fn read_fd_caps_clipboard_payload_size() {
+        assert!(MAX_CLIPBOARD_BYTES >= 16 * 1024 * 1024);
+
+        let pipe = Pipe::new().unwrap();
+        let payload = vec![b'y'; 32 * 1024];
+        let writer = std::thread::spawn({
+            let mut write = pipe.write;
+            move || {
+                let _ = write.write_all(&payload);
+            }
+        });
+
+        let err = read_fd_with_timeout_and_limit(pipe.read, Duration::from_secs(1), 8 * 1024)
+            .unwrap_err();
+        writer.join().unwrap();
+        assert!(
+            err.to_string().contains("exceeded maximum size"),
+            "unexpected error: {err}"
+        );
     }
 }

@@ -1,27 +1,64 @@
 //! Lateral "Send to ▸" submenu for routing pane context to detected AI agents or other panes.
 
 use gpui::{
-    Context, Div, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+    Context, Div, FocusHandle, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, div,
+    prelude::FluentBuilder, px,
 };
 
 use crate::app::{EddaApp, SendTarget};
 use crate::i18n::Language;
 use crate::pane::PaneId;
 use crate::theme::Theme;
+use crate::ui::ds::surface::MenuRows;
 use crate::ui::ds::{popover_shell, radius, space, text};
 
-use super::menu_sep;
+#[cfg(test)]
+pub(super) fn compute_send_submenu_tab_indices(
+    agent_count: usize,
+    other_count: usize,
+) -> Vec<isize> {
+    let rows = MenuRows::default();
+    let mut out = Vec::with_capacity(agent_count + other_count);
+    if agent_count > 0 {
+        rows.next(); // AI AGENTS header
+        for _ in 0..agent_count {
+            out.push(rows.next());
+        }
+    }
+    if other_count > 0 {
+        if agent_count > 0 {
+            rows.next(); // separator
+        }
+        rows.next(); // OTHER PANES header
+        for _ in 0..other_count {
+            out.push(rows.next());
+        }
+    }
+    out
+}
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct SubmenuBounds {
+    pub(super) x: f32,
+    pub(super) y: f32,
+    pub(super) w: f32,
+    pub(super) height: f32,
+}
+
+pub(super) struct SubmenuNavigation<'a> {
+    pub(super) submenu_scroll: &'a ScrollHandle,
+    pub(super) first_focus: Option<&'a FocusHandle>,
+}
+
 pub(super) fn render_send_to_submenu(
     app: &EddaApp,
     source_pane: PaneId,
     targets: &[SendTarget],
-    x: f32,
-    y: f32,
-    w: f32,
-    height: f32,
+    SubmenuNavigation {
+        submenu_scroll,
+        first_focus,
+    }: SubmenuNavigation<'_>,
+    SubmenuBounds { x, y, w, height }: SubmenuBounds,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> impl IntoElement {
@@ -42,11 +79,15 @@ pub(super) fn render_send_to_submenu(
         .w(px(w))
         .max_h(px(height))
         .overflow_y_scroll()
+        .track_scroll(submenu_scroll)
         .p(space::sm())
         .gap(space::xxs())
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
+    let rows = MenuRows::default();
+    let mut attached_first = false;
     let section_hdr = |label: &'static str| {
+        rows.next();
         div()
             .px(space::md())
             .pt(space::xs())
@@ -57,21 +98,22 @@ pub(super) fn render_send_to_submenu(
             .child(label)
     };
 
-    let push_rows = |sub: Stateful<Div>, list: &[&SendTarget], is_agent: bool| -> Stateful<Div> {
-        list.iter().fold(sub, |acc, tgt| {
-            let pid = tgt.pane_id;
-            let label = tgt.display_label();
-            let title = tgt.title.clone();
-            let loc = tgt.location.clone();
-            let show_sub = is_agent && !loc.is_empty();
-            acc.child(
-                div()
+    let mut push_rows =
+        |sub: Stateful<Div>, list: &[&SendTarget], is_agent: bool| -> Stateful<Div> {
+            list.iter().fold(sub, |acc, tgt| {
+                let pid = tgt.pane_id;
+                let label = tgt.display_label();
+                let title = tgt.title.clone();
+                let loc = tgt.location.clone();
+                let show_sub = is_agent && !loc.is_empty();
+                let tab_idx = rows.next();
+                let mut row = div()
                     .id(("ctx-send-target", pid.0))
                     .px(space::md())
                     .py(space::xs())
                     .rounded(radius::md())
                     .cursor_pointer()
-                    .tab_index(0)
+                    .tab_index(tab_idx)
                     .focus(move |s| s.bg(t.accent_hsla().opacity(0.35)))
                     .hover(move |st| st.bg(t.border_hsla()))
                     .on_hover(cx.listener(move |this, &hovered, _, cx| {
@@ -133,10 +175,16 @@ pub(super) fn render_send_to_submenu(
                                         .child(SharedString::from(loc)),
                                 )
                             }),
-                    ),
-            )
-        })
-    };
+                    );
+                if !attached_first {
+                    attached_first = true;
+                    if let Some(handle) = first_focus {
+                        row = row.track_focus(handle);
+                    }
+                }
+                acc.child(row)
+            })
+        };
 
     if !agents.is_empty() {
         sub = sub.child(section_hdr(if is_en { "AI AGENTS" } else { "AGENTES IA" }));
@@ -144,7 +192,7 @@ pub(super) fn render_send_to_submenu(
     }
     if !others.is_empty() {
         if !agents.is_empty() {
-            sub = sub.child(menu_sep(t));
+            sub = sub.child(rows.separator(t));
         }
         sub = sub.child(section_hdr(if is_en {
             "OTHER PANES"

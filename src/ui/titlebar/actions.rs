@@ -1,13 +1,14 @@
 //! Titlebar right-side status pills and window controls.
 
 use gpui::{
-    Context, Div, InteractiveElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px,
+    Context, Div, InteractiveElement, ParentElement, SharedString, StatefulInteractiveElement,
+    Styled, WeakEntity, div, px,
 };
 
 #[cfg(not(target_os = "macos"))]
 use super::icons::{self, icon};
-use crate::app::{BroadcastMode, EddaApp, group_color};
+use super::{TitlebarSnapshot, TitlebarView};
+use crate::app::{BroadcastMode, EddaApp};
 #[cfg(not(target_os = "macos"))]
 use gpui::{AnyElement, IntoElement, Window, WindowControlArea};
 
@@ -15,27 +16,19 @@ use crate::theme::Theme;
 use crate::ui::ds;
 
 pub(super) fn render_status_pills(
-    app: &EddaApp,
+    snap: &TitlebarSnapshot,
     width: f32,
-    t: Theme,
-    cx: &mut Context<EddaApp>,
+    app: WeakEntity<EddaApp>,
+    cx: &mut Context<TitlebarView>,
 ) -> Div {
-    let en = app.language() == crate::i18n::Language::En;
+    let t = snap.theme;
+    let en = snap.language == crate::i18n::Language::En;
     let compact = width < 900.;
-    let s = crate::i18n::strings(app.language());
+    let s = crate::i18n::strings(snap.language);
     // Status pills (Failed command / Broadcast / Zoom) shown only when active
-    let is_broadcast = app.broadcast != BroadcastMode::Off;
-    let is_zoomed = app.tabs.get(app.active_tab).is_some_and(|tb| tb.zoomed);
-    let failed_exit = app
-        .settings_overlay
-        .is_none()
-        .then(|| app.active_pane_id())
-        .flatten()
-        .and_then(|pid| {
-            let snap = app.snapshots.get(&pid)?;
-            let code = snap.last_exit_code?;
-            (code != 0 && !snap.exited).then_some((pid, code))
-        });
+    let is_broadcast = snap.broadcast != BroadcastMode::Off;
+    let is_zoomed = snap.is_zoomed;
+    let failed_exit = snap.failed_exit;
 
     let mut status_pills = div()
         .flex_shrink_0()
@@ -53,17 +46,20 @@ pub(super) fn render_status_pills(
     if let Some((pid, code)) = failed_exit
         && !(compact && is_broadcast)
     {
-        let lbl = if app.language() == crate::i18n::Language::En {
+        let lbl = if en {
             format!("✗ Exit {code} · Copy for AI")
         } else {
             format!("✗ Exit {code} · Copiar para IA")
         };
+        let app_ref = app.clone();
         status_pills = status_pills.child(
             ds::button::status_pill("edda-failed-exit-pill", t.danger_hsla())
                 .tooltip(ds::tooltip(lbl.clone(), t))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.copy_pane_for_llm(pid, cx);
-                    window.focus(&this.focus, cx);
+                .on_click(cx.listener(move |_, _, window, cx| {
+                    let _ = app_ref.update(cx, |this, cx| {
+                        this.copy_pane_for_llm(pid, cx);
+                        window.focus(&this.focus, cx);
+                    });
                 }))
                 .child(SharedString::from(if compact {
                     format!("✗ {code}")
@@ -74,7 +70,7 @@ pub(super) fn render_status_pills(
     }
 
     if is_broadcast {
-        let (label, color) = match app.broadcast {
+        let (label, color) = match snap.broadcast {
             BroadcastMode::Tab => (s.pill_broadcast_tab.to_owned(), t.danger_hsla()),
             BroadcastMode::Group(g) => (
                 if en {
@@ -82,17 +78,21 @@ pub(super) fn render_status_pills(
                 } else {
                     format!("DIFUSIÓN · G{g}")
                 },
-                group_color(g, t),
+                snap.broadcast_group_color
+                    .unwrap_or_else(|| t.danger_hsla()),
             ),
             BroadcastMode::All => (s.pill_broadcast_all.to_owned(), t.danger_hsla()),
             BroadcastMode::Off => unreachable!(),
         };
+        let app_ref = app.clone();
         status_pills = status_pills.child(
             ds::button::status_pill("edda-broadcast-pill", color)
                 .tooltip(ds::tooltip(label.clone(), t))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.disable_broadcast(cx);
-                    window.focus(&this.focus, cx);
+                .on_click(cx.listener(move |_, _, window, cx| {
+                    let _ = app_ref.update(cx, |this, cx| {
+                        this.disable_broadcast(cx);
+                        window.focus(&this.focus, cx);
+                    });
                 }))
                 .child(SharedString::from(if compact {
                     if en {
@@ -107,18 +107,72 @@ pub(super) fn render_status_pills(
     }
 
     if is_zoomed {
+        let app_ref = app;
         status_pills = status_pills.child(
             ds::button::status_pill("edda-zoom-pill", t.accent_hsla())
                 .tooltip(ds::tooltip(s.pill_zoom, t))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.toggle_zoom(window, cx);
-                    window.focus(&this.focus, cx);
+                .on_click(cx.listener(move |_, _, window, cx| {
+                    let _ = app_ref.update(cx, |this, cx| {
+                        this.toggle_zoom(window, cx);
+                        window.focus(&this.focus, cx);
+                    });
                 }))
                 .child(if compact { "⤢" } else { s.pill_zoom }),
         );
     }
 
     status_pills
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn titlebar_window_controls(width: f32, t: Theme, app: WeakEntity<EddaApp>) -> Div {
+    let narrow = width < 600.;
+    let stroke = t.fg_hsla().opacity(0.87);
+    div()
+        .flex_shrink_0()
+        .h_full()
+        .px(if narrow {
+            ds::space::xs()
+        } else {
+            ds::space::md()
+        })
+        .flex()
+        .items_center()
+        .gap(if narrow {
+            ds::space::xxs()
+        } else {
+            ds::space::sm()
+        })
+        .child(win_btn(
+            "edda-win-min",
+            icon(icons::MIN, 14., stroke).into_any_element(),
+            WindowControlArea::Min,
+            false,
+            t,
+            |_, window, _| window.minimize_window(),
+        ))
+        .child(win_btn(
+            "edda-win-max",
+            icon(icons::MAX, 14., stroke).into_any_element(),
+            WindowControlArea::Max,
+            false,
+            t,
+            |_, window, _| window.zoom_window(),
+        ))
+        .child(win_btn(
+            "edda-win-close",
+            icon(icons::CLOSE, 15., stroke).into_any_element(),
+            WindowControlArea::Close,
+            true,
+            t,
+            move |_, window, cx| {
+                let _ = app.update(cx, |this, cx| {
+                    if this.prepare_window_close(window, cx) {
+                        window.remove_window();
+                    }
+                });
+            },
+        ))
 }
 
 #[cfg(not(target_os = "macos"))]

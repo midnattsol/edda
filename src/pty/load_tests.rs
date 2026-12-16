@@ -23,17 +23,21 @@ fn paste_to_slow_readers() {
             .map(|_| {
                 PtySession::spawn_with_shell_integration(
                     &std::env::temp_dir(),
-                    80,
-                    24,
-                    8,
-                    16,
+                    crate::pty::TerminalSize {
+                        cols: 80,
+                        rows: 24,
+                        cell_w: 8,
+                        cell_h: 16,
+                    },
                     100,
-                    None,
-                    Some(("/bin/sh", &args)),
-                    &[],
+                    crate::pty::ShellOptions {
+                        shell_override: None,
+                        command: Some(("/bin/sh", &args)),
+                        extra_env: &[],
+                        shell_integration: false,
+                        wsl_cwd: None,
+                    },
                     wake.clone(),
-                    false,
-                    None,
                 )
                 .unwrap()
             })
@@ -64,10 +68,12 @@ fn history_scans() {
     let (wake, _) = async_channel::bounded(1);
     let session = PtySession::spawn_virtual(
         "history".into(),
-        160,
-        50,
-        8,
-        16,
+        crate::pty::TerminalSize {
+            cols: 160,
+            rows: 50,
+            cell_w: 8,
+            cell_h: 16,
+        },
         100_000,
         Box::new(std::io::sink()),
         wake,
@@ -83,7 +89,10 @@ fn history_scans() {
         let search = start.elapsed();
         let start = Instant::now();
         let mut cache = super::FilterCache::default();
-        assert_eq!(handle.update_filter(&mut cache, "missing", None, 400).1, total);
+        assert_eq!(
+            handle.update_filter(&mut cache, "missing", None, 400).1,
+            total
+        );
         eprintln!(
             "{total} lines: search {search:?}, filter {:?}",
             start.elapsed()
@@ -91,7 +100,10 @@ fn history_scans() {
         let start = Instant::now();
         for _ in 0..100 {
             session.feed_output(b"\r");
-            assert_eq!(handle.update_filter(&mut cache, "missing", None, 400).1, total);
+            assert_eq!(
+                handle.update_filter(&mut cache, "missing", None, 400).1,
+                total
+            );
         }
         eprintln!("incremental filter per update: {:?}", start.elapsed() / 100);
         // Probe contention independently of the elapsed time for a complete scan.

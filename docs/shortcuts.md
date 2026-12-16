@@ -49,7 +49,7 @@ All shortcuts below can be customized under `[keybindings]` in `config.toml`.
 | `Alt+1`–`Alt+9` (`Cmd+1`–`Cmd+9` on macOS) | Jump directly to tab 1–9 |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` (`Cmd+=/-/0` on macOS) | Increase / decrease / reset font size |
 | `Shift+PageUp` / `Shift+PageDown` / Wheel | Scroll terminal history |
-| `Shift+Insert` | Paste from primary selection |
+| `Shift+Insert` | Paste from primary selection on Linux (falling back to clipboard), or from clipboard on Windows and macOS |
 | `Ctrl+Hover` / `Ctrl+Click` (`Cmd+Hover/Click` on macOS) | Highlight and open HTTP(S), `file:///`, or OSC 8 links, or open `file:line(:col)` in `$EDITOR`. Right-click a link to open it or copy its URL. Use Shift + right-click when the TUI captures the mouse. |
 | Double-click tab | Rename tab inline |
 | Drag split divider | Resize split ratio |

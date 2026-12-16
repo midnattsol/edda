@@ -1,5 +1,8 @@
 //! Zero-bloat external plugin discovery (`~/.config/edda/plugins/` and `edda-<name>` on `$PATH`),
 //! following the `git` / `kubectl` external-executable model.
+//!
+//! External plugins are launched in ephemeral local tabs (without daemon persistence) and may be
+//! platform-specific (for example, `edda-arcade` targets Unix TTYs only).
 
 use std::path::{Path, PathBuf};
 
@@ -154,9 +157,19 @@ mod tests {
             assert_eq!(found[0].path, p1);
         }
 
-        assert_eq!(plugin_name_from_path(Path::new("/x/edda-arcade.exe")), Some("arcade".to_owned()));
-        assert_eq!(plugin_name_from_path(Path::new("/x/edda-mame")), Some("mame".to_owned()));
+        assert_eq!(
+            plugin_name_from_path(Path::new("/x/edda-arcade.exe")),
+            Some("arcade".to_owned())
+        );
+        assert_eq!(
+            plugin_name_from_path(Path::new("/x/edda-mame")),
+            Some("mame".to_owned())
+        );
         assert_eq!(plugin_name_from_path(Path::new("/x/.hidden")), None);
+        assert_eq!(find_plugin(""), None);
+        assert_eq!(find_plugin("../escape"), None);
+        assert_eq!(find_plugin("-flag"), None);
+        assert_eq!(find_plugin("sub/dir"), None);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

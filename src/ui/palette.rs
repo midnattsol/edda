@@ -108,11 +108,7 @@ impl PaletteState {
     }
 
     pub fn new_snippets_only(snippets: &[SnippetConfig], lang: Language) -> Self {
-        let paste_lbl = if lang == Language::En {
-            "paste"
-        } else {
-            "pegar"
-        };
+        let paste_lbl = strings(lang).pal_snippet_paste;
         let entries: Vec<PaletteEntry> = snippets
             .iter()
             .filter(|s| !s.name.trim().is_empty() && !s.text.is_empty())
@@ -260,11 +256,7 @@ impl PaletteState {
                 PaletteAction::UngroupActiveTab,
             ),
             PaletteEntry::new(
-                if lang == Language::En {
-                    "Open settings"
-                } else {
-                    "Abrir ajustes"
-                },
+                s.pal_open_settings,
                 format_shortcut(&kb.open_settings),
                 PaletteAction::OpenSettings,
             ),
@@ -314,11 +306,7 @@ impl PaletteState {
             ));
         }
         entries.push(PaletteEntry::new(
-            if is_en {
-                "Reopen closed tab"
-            } else {
-                "Reabrir pestaña cerrada"
-            },
+            s.pal_reopen_closed_tab,
             if cfg!(target_os = "macos") {
                 "Cmd+Shift+U"
             } else {
@@ -327,20 +315,12 @@ impl PaletteState {
             PaletteAction::ReopenClosedTab,
         ));
         entries.push(PaletteEntry::new(
-            if is_en {
-                "Detach pane to new tab"
-            } else {
-                "Mover panel a pestaña nueva"
-            },
+            s.pal_detach_pane,
             "split",
             PaletteAction::DetachPaneToTab,
         ));
         entries.push(PaletteEntry::new(
-            if is_en {
-                "Send context to AI agent pane"
-            } else {
-                "Enviar contexto al panel del agente IA"
-            },
+            s.pal_send_to_agent,
             "ai",
             PaletteAction::SendToAgent,
         ));
@@ -352,7 +332,7 @@ impl PaletteState {
                 };
                 entries.push(PaletteEntry::new(
                     title,
-                    if snip.run { "↵" } else { "paste" },
+                    if snip.run { "↵" } else { s.pal_snippet_paste },
                     PaletteAction::RunSnippet(snip.clone()),
                 ));
             }
@@ -390,22 +370,17 @@ impl PaletteState {
     }
 
     pub fn add_profiles(&mut self, config: &crate::config::EddaConfig, lang: Language) {
-        let en = lang == Language::En;
+        let s = strings(lang);
         for (id, p) in &config.profiles {
-            let label = if en { "Open profile" } else { "Abrir perfil" };
             let prod = if p.production { "PROD · " } else { "" };
             self.entries.push(PaletteEntry::new(
-                format!("{label} · {prod}{}", p.label(id)),
+                format!("{} · {prod}{}", s.pal_open_profile, p.label(id)),
                 id,
                 PaletteAction::OpenProfile(id.clone()),
             ));
         }
         self.entries.push(PaletteEntry::new(
-            if en {
-                "Manage profiles"
-            } else {
-                "Gestionar perfiles"
-            },
+            s.pal_manage_profiles,
             "",
             PaletteAction::ManageProfiles,
         ));
@@ -633,7 +608,7 @@ pub fn render(
                     .min_w_0()
                     .flex_1()
                     .gap(space::xxs())
-                    .child(entry.label.clone())
+                    .child(div().min_w_0().truncate().child(entry.label.clone()))
                     .child(
                         div()
                             .font_family(mono_font.clone())
@@ -645,7 +620,13 @@ pub fn render(
                     ),
             )
         } else {
-            row.h(px(34.0)).child(entry.label.clone())
+            row.h(px(34.0)).child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(entry.label.clone()),
+            )
         };
 
         if !entry.hint.is_empty() {
@@ -684,38 +665,36 @@ pub fn render(
         format!("{}/{total} · {}", selected + 1, s.pal_footer_hint)
     };
 
-    let modal = picker::panel("edda-palette", px(480.0), t)
-        .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
-            cx.stop_propagation();
-            let delta = scroll_delta_steps(event.delta);
-            if delta != 0
-                && let Some(st) = this.palette.as_mut()
-                && st.move_selection(delta, false)
-            {
-                cx.notify();
-            }
-        }))
-        .child(picker::search(t).child(state.input.render_styled(
-            Some(if state.profiles_only {
-                if app.language() == Language::En {
-                    "Search profiles..."
-                } else {
-                    "Buscar perfiles..."
+    let modal =
+        picker::panel("edda-palette", px(480.0), t)
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                cx.stop_propagation();
+                let delta = scroll_delta_steps(event.delta);
+                if delta != 0
+                    && let Some(st) = this.palette.as_mut()
+                    && st.move_selection(delta, false)
+                {
+                    cx.notify();
                 }
-            } else if state.snippets_only {
-                if app.language() == Language::En {
-                    "Search snippets..."
-                } else {
-                    "Buscar snippets..."
-                }
-            } else {
-                s.pal_placeholder
-            }),
-            false,
-            t,
-        )))
-        .child(list)
-        .child(picker::footer(footer_text, t));
+            }))
+            .child(
+                picker::search(t).child(div().flex_1().min_w_0().child(
+                    state.input.render_scrollable(
+                        "palette-input",
+                        Some(if state.profiles_only {
+                            s.pal_search_profiles
+                        } else if state.snippets_only {
+                            s.pal_search_snippets
+                        } else {
+                            s.pal_placeholder
+                        }),
+                        true,
+                        t,
+                    ),
+                )),
+            )
+            .child(list)
+            .child(picker::footer(footer_text, t));
 
     ds::surface::fade_in(
         "palette-open",
@@ -768,8 +747,20 @@ mod tests {
     #[test]
     fn palette_localizes_entries_for_en_and_es() {
         let kb = KeybindingsConfig::default();
-        let en = PaletteState::new_for_lang(&kb, Language::En);
-        let es = PaletteState::new_for_lang(&kb, Language::Es);
+        let paste_snippet = [SnippetConfig {
+            name: "Deploy".to_owned(),
+            text: "echo deploy".to_owned(),
+            run: false,
+            category: None,
+        }];
+        let en = PaletteState::new_for_lang_with_snippets(&kb, Language::En, &paste_snippet);
+        let es = PaletteState::new_for_lang_with_snippets(&kb, Language::Es, &paste_snippet);
+        assert!(
+            PaletteState::new_for_lang(&kb, Language::Es)
+                .entries
+                .iter()
+                .any(|e| e.label.as_ref() == "Nueva pestaña")
+        );
 
         assert!(en.entries.iter().any(|e| e.label.as_ref() == "New tab"));
         assert!(
@@ -777,6 +768,9 @@ mod tests {
                 .iter()
                 .any(|e| e.label.as_ref().starts_with("Theme: "))
         );
+        assert!(en.entries.iter().any(
+            |e| matches!(e.action, PaletteAction::RunSnippet(_)) && e.hint.as_ref() == "paste"
+        ));
         assert!(
             es.entries
                 .iter()
@@ -787,6 +781,12 @@ mod tests {
                 .iter()
                 .any(|e| e.label.as_ref().starts_with("Tema: "))
         );
+        assert!(es.entries.iter().any(
+            |e| matches!(e.action, PaletteAction::RunSnippet(_)) && e.hint.as_ref() == "pegar"
+        ));
+        assert!(!es.entries.iter().any(
+            |e| matches!(e.action, PaletteAction::RunSnippet(_)) && e.hint.as_ref() == "paste"
+        ));
 
         for st in [&en, &es] {
             assert!(st.entries.iter().any(|e| matches!(

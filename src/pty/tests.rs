@@ -17,407 +17,432 @@ use super::query::{
 use super::radar::{SyncTiming, detect_needs_input};
 use super::*;
 
+struct DummyListener;
+impl EventListener for DummyListener {
+    fn send_event(&self, _event: RioEvent, _window: WindowId) {}
+}
 
-    struct DummyListener;
-    impl EventListener for DummyListener {
-        fn send_event(&self, _event: RioEvent, _window: WindowId) {}
+#[test]
+fn extracts_url_at_column() {
+    let line = "see https://github.com/raphamorim/rio, thanks!";
+    assert_eq!(
+        find_url_at_col(line, 10).as_deref(),
+        Some("https://github.com/raphamorim/rio")
+    );
+    assert_eq!(find_url_at_col(line, 1), None);
+
+    // Wide CJK chars occupy 2 display columns each: "中文 " = 5 cols, URL starts at col 5.
+    let wide_line = "中文 https://example.com/a";
+    assert_eq!(find_url_at_col(wide_line, 4), None);
+    assert_eq!(
+        find_url_at_col(wide_line, 5).as_deref(),
+        Some("https://example.com/a")
+    );
+}
+
+#[test]
+fn agent_radar_rearms_substantial_work_after_acknowledge_mid_stream() {
+    let mut t = SyncTiming::default();
+    let t0 = Instant::now();
+    t.record_output(t0, 64);
+    t.record_output(t0 + Duration::from_millis(400), 64);
+    // User focuses tab mid-stream: acknowledge resets work_started_at.
+    t.acknowledge();
+    assert!(!t.substantial_work);
+    // Output continues within WORKING_WINDOW_MS; burst must re-arm and reach substantial_work.
+    t.record_output(t0 + Duration::from_millis(500), 64);
+    t.record_output(t0 + Duration::from_millis(1_000), 64);
+    t.record_output(t0 + Duration::from_millis(1_500), 64);
+    t.record_output(t0 + Duration::from_millis(1_800), 64);
+    assert!(
+        t.substantial_work,
+        "continuous stream after acknowledge must re-arm substantial_work"
+    );
+}
+
+#[test]
+fn extract_line_trims_blank_lines_and_coalesces_styles() {
+    let cw_size = make_crosswords_size(40, 4, 320, 64, 8, 16);
+    let mut term = Crosswords::new(
+        cw_size,
+        CursorShape::Block,
+        DummyListener,
+        WindowId::from(0),
+        0,
+        100,
+    );
+    let mut parser = Processor::default();
+    parser.advance(
+        &mut term,
+        b"hello \x1b[1;31mred\x1b[0m   \r\n\x1b[42m  \x1b[0m",
+    );
+
+    // Row 0: "hello " (default) + "red" (bold red), trailing default spaces trimmed.
+    let row0 = extract_line(&term, Line(0), 40);
+    assert_eq!(row0.plain_text(), "hello red");
+    assert_eq!(row0.spans.len(), 2);
+    assert!(!row0.spans[0].bold);
+    assert!(row0.spans[1].bold);
+    assert_eq!(row0.spans[1].text, "red");
+
+    // Row 1: trailing spaces WITH green background must be preserved.
+    let row1 = extract_line(&term, Line(1), 40);
+    assert_eq!(row1.spans.len(), 1);
+    assert_eq!(row1.spans[0].text, "  ");
+    assert!(row1.spans[0].bg.is_some());
+
+    // Row 2: completely blank row produces zero spans.
+    let row2 = extract_line(&term, Line(2), 40);
+    assert!(row2.spans.is_empty());
+
+    let mut plain = String::new();
+    extract_plain_line(&term, Line(0), 40, &mut plain);
+    assert_eq!(plain, "hello red");
+}
+
+#[test]
+fn normalize_size_clamps_bounds() {
+    let (cols, rows, cw, ch, wpx, hpx) = normalize_size(2, 1, 1, 2);
+    assert_eq!((cols, rows, cw, ch, wpx, hpx), (10, 4, 4, 8, 40, 32));
+}
+
+#[test]
+fn last_work_duration_resets_cleanly_after_acknowledge() {
+    let mut t = SyncTiming::default();
+    assert_eq!(t.last_work_duration_secs(), 0);
+    let t0 = Instant::now();
+    t.record_output(t0, 64);
+    for step in 1..=6 {
+        t.record_output(t0 + Duration::from_millis(step * 400), 64);
     }
+    assert_eq!(t.last_work_duration_secs(), 2);
+    t.acknowledge();
+    assert_eq!(t.last_work_duration_secs(), 0);
+    assert!(!t.substantial_work);
+}
 
-    #[test]
-    fn extracts_url_at_column() {
-        let line = "see https://github.com/raphamorim/rio, thanks!";
-        assert_eq!(
-            find_url_at_col(line, 10).as_deref(),
-            Some("https://github.com/raphamorim/rio")
-        );
-        assert_eq!(find_url_at_col(line, 1), None);
+#[test]
+fn filter_lines_and_recent_plain_text_handle_blank_viewport_and_bounds() {
+    let cw_size = make_crosswords_size(40, 20, 320, 320, 8, 16);
+    let mut term = Crosswords::new(
+        cw_size,
+        CursorShape::Block,
+        DummyListener,
+        WindowId::from(0),
+        0,
+        100,
+    );
+    let mut parser = Processor::default();
+    parser.advance(
+        &mut term,
+        b"ERROR one\r\ninfo line\r\n\x1b[31merror two\x1b[0m\r\nError THREE",
+    );
 
-        // Wide CJK chars occupy 2 display columns each: "中文 " = 5 cols, URL starts at col 5.
-        let wide_line = "中文 https://example.com/a";
-        assert_eq!(find_url_at_col(wide_line, 4), None);
-        assert_eq!(
-            find_url_at_col(wide_line, 5).as_deref(),
-            Some("https://example.com/a")
-        );
-    }
+    // Even though rows 4..20 are blank, recent_plain_text(3) must return the last 3 non-blank lines.
+    let recent = recent_plain_text_locked(&term, 3);
+    assert_eq!(recent, "info line\nerror two\nError THREE");
 
-    #[test]
-    fn agent_radar_rearms_substantial_work_after_acknowledge_mid_stream() {
-        let mut t = SyncTiming::default();
-        let t0 = Instant::now();
-        t.record_output(t0, 64);
-        t.record_output(t0 + Duration::from_millis(400), 64);
-        // User focuses tab mid-stream: acknowledge resets work_started_at.
-        t.acknowledge();
-        assert!(!t.substantial_work);
-        // Output continues within WORKING_WINDOW_MS; burst must re-arm and reach substantial_work.
-        t.record_output(t0 + Duration::from_millis(500), 64);
-        t.record_output(t0 + Duration::from_millis(1_000), 64);
-        t.record_output(t0 + Duration::from_millis(1_500), 64);
-        t.record_output(t0 + Duration::from_millis(1_800), 64);
+    // Bounded filter_lines keeps the most recent `max_lines` matches and preserves ANSI styles.
+    let term = std::sync::Mutex::new(term);
+    let (matched, total_non_empty) = filter_lines(&term, "  ERROR ", None, 2, || false);
+    assert_eq!(total_non_empty, 4);
+    assert_eq!(matched.len(), 2);
+    assert_eq!(matched[0].plain_text(), "error two");
+    assert_eq!(matched[0].spans[0].fg, TermColor::Ansi(1));
+    assert_eq!(matched[1].plain_text(), "Error THREE");
+
+    // Regex mode supports patterns like alternation.
+    let re = regex::RegexBuilder::new("error (one|three)")
+        .case_insensitive(true)
+        .build()
+        .unwrap();
+    let (re_matched, _) = filter_lines(&term, "error (one|three)", Some(&re), 10, || false);
+    assert_eq!(re_matched.len(), 2);
+    assert_eq!(re_matched[0].plain_text(), "ERROR one");
+    assert_eq!(re_matched[1].plain_text(), "Error THREE");
+}
+
+#[test]
+fn extract_last_command_block_ignores_cleared_history_and_wrapped_clocks() {
+    // Cleared screen with only an empty prompt must NOT resurrect old scrollback commands.
+    let history = vec![
+        "> ll".to_owned(),
+        "total 100K".to_owned(),
+        "~".to_owned(),
+        "                     12:4".to_owned(),
+        "5:19".to_owned(),
+        ">".to_owned(),
+    ];
+    let cleared_screen = vec![
+        "~                     12:45:29".to_owned(),
+        ">".to_owned(),
+        String::new(),
+    ];
+    assert_eq!(
+        extract_last_command_block_from_lines(history, cleared_screen),
+        ""
+    );
+
+    // Normal screen with wrapped clock above trailing prompt strips all prompt noise.
+    let screen = vec![
+        "~                     12:45:29".to_owned(),
+        "> free".to_owned(),
+        "Mem: 100 50".to_owned(),
+        String::new(),
+        "~".to_owned(),
+        "                     12:4".to_owned(),
+        "5:36".to_owned(),
+        ">".to_owned(),
+    ];
+    assert_eq!(
+        extract_last_command_block_from_lines(Vec::new(), screen),
+        "> free\nMem: 100 50"
+    );
+}
+
+#[test]
+fn osc133_scanner_tracks_command_lifecycle_and_exit_code() {
+    let mut scanner = OscStreamScanner::default();
+    let mut st = Osc133State::default();
+    let mut prog = None;
+    let mut osc7 = None;
+    let t0 = Instant::now();
+
+    scanner.feed(
+        b"\x1b]133;A\x07prompt\x1b]133;B\x07cmd\x1b]133;C\x07",
+        &mut st,
+        &mut prog,
+        &mut osc7,
+        None,
+        t0,
+    );
+    assert!(st.command_running);
+    assert_eq!(st.last_exit_code, None);
+
+    scanner.feed(
+        b"output\r\n\x1b]133;D;127\x1b\\",
+        &mut st,
+        &mut prog,
+        &mut osc7,
+        None,
+        t0 + Duration::from_secs(2),
+    );
+    assert!(!st.command_running);
+    assert_eq!(st.last_exit_code, Some(127));
+}
+
+#[test]
+fn detects_interactive_approval_and_password_prompts() {
+    let make_line = |text: &str| TermLine {
+        spans: vec![TermSpan {
+            text: text.to_owned(),
+            fg: TermColor::DefaultFg,
+            ..Default::default()
+        }],
+    };
+
+    assert_eq!(
+        detect_needs_input(&[make_line("Do you want to continue? [Y/n]")]),
+        Some("Esperando confirmación")
+    );
+    assert_eq!(
+        detect_needs_input(&[make_line("[sudo] password for user:")]),
+        Some("Esperando contraseña")
+    );
+    assert_eq!(
+        detect_needs_input(&[make_line("total 100K"), make_line("drwxr-xr-x 2 user")]),
+        None
+    );
+}
+
+#[test]
+fn kitty_chunked_rgb24_frame_updates_and_retires_texture() {
+    let (tx, _rx) = async_channel::bounded(16);
+    let session = PtySession::spawn_virtual(
+        "arcade".to_owned(),
+        crate::pty::TerminalSize {
+            cols: 80,
+            rows: 24,
+            cell_w: 8,
+            cell_h: 16,
+        },
+        100,
+        Box::new(std::io::sink()),
+        tx,
+    )
+    .unwrap();
+    // Enter alt-screen and transmit a chunked 64x40 RGB24 frame (`edda-arcade` format).
+    session.feed_output(b"\x1b[?1049h\x1b[?25l\x1b[>11u\x1b[2J\x1b[H");
+    let build_frame = |fill: u8| -> Vec<u8> {
+        const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let rgb = vec![fill; 64 * 40 * 3];
+        let mut b64 = Vec::with_capacity((rgb.len() / 3) * 4);
+        for c in rgb.as_chunks::<3>().0 {
+            let n = (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2]);
+            b64.push(B64[((n >> 18) & 63) as usize]);
+            b64.push(B64[((n >> 12) & 63) as usize]);
+            b64.push(B64[((n >> 6) & 63) as usize]);
+            b64.push(B64[(n & 63) as usize]);
+        }
+        let mut out = b"\x1b[2;2H".to_vec();
+        let mut off = 0;
+        let mut first = true;
+        while off < b64.len() {
+            let end = (off + 4096).min(b64.len());
+            let more = u8::from(end < b64.len());
+            if first {
+                out.extend_from_slice(
+                    format!("\x1b_Ga=T,f=24,s=64,v=40,c=78,r=22,C=1,i=1,p=1,q=2,m={more};")
+                        .as_bytes(),
+                );
+                first = false;
+            } else {
+                out.extend_from_slice(format!("\x1b_Gm={more},q=2;").as_bytes());
+            }
+            out.extend_from_slice(&b64[off..end]);
+            out.extend_from_slice(b"\x1b\\");
+            off = end;
+        }
+        out
+    };
+
+    session.feed_output(&build_frame(42));
+    let snap1 = session.snapshot();
+    assert_eq!(
+        snap1.images.len(),
+        1,
+        "chunked RGB24 Kitty frame must appear in snapshot"
+    );
+    assert_eq!(snap1.images[0].col, 1);
+    assert_eq!(snap1.images[0].vis_row, 1.0);
+    assert_eq!(snap1.images[0].cols, 78.0);
+    assert_eq!(snap1.images[0].rows, 22.0);
+    let id1 = snap1.images[0].image.id;
+
+    // Second frame replaces i=1 in place; snap1 still holds id1 so retirement waits.
+    session.feed_output(&build_frame(180));
+    let snap2 = session.snapshot();
+    assert_eq!(snap2.images.len(), 1);
+    assert_ne!(snap2.images[0].image.id, id1);
+    assert!(session.drain_retired_textures().is_empty());
+
+    // Dropping snap1 frees the last external reference so VRAM cleanup drains id1.
+    drop(snap1);
+    let retired = session.drain_retired_textures();
+    assert_eq!(retired.len(), 1);
+    assert_eq!(retired[0].id, id1);
+}
+
+#[test]
+fn kitty_keyboard_flags_remain_lock_free_under_term_contention() {
+    let (tx, _rx) = async_channel::bounded(16);
+    let session = PtySession::spawn_virtual(
+        "arcade".to_owned(),
+        crate::pty::TerminalSize {
+            cols: 80,
+            rows: 24,
+            cell_w: 8,
+            cell_h: 16,
+        },
+        100,
+        Box::new(std::io::sink()),
+        tx,
+    )
+    .unwrap();
+    session.feed_output(b"\x1b[?1049h\x1b[>11u");
+
+    // Hold the terminal mutex (simulating reader thread parsing a 256 KB Kitty graphics frame).
+    let _held = session.lock_term();
+    let flags = session.kitty_keyboard_flags();
+    assert!(flags.contains(crate::keys::KittyKeyboardFlags::DISAMBIGUATE_ESC_CODES));
+    assert!(flags.contains(crate::keys::KittyKeyboardFlags::REPORT_EVENT_TYPES));
+    assert!(flags.contains(crate::keys::KittyKeyboardFlags::REPORT_ALL_KEYS_AS_ESC));
+    assert!(session.alt_screen_active());
+}
+
+#[test]
+fn search_keeps_newest_matches_in_display_order() {
+    let (tx, _) = async_channel::bounded(1);
+    let session = PtySession::spawn_virtual(
+        "search".into(),
+        crate::pty::TerminalSize {
+            cols: 160,
+            rows: 10,
+            cell_w: 8,
+            cell_h: 16,
+        },
+        5000,
+        Box::new(std::io::sink()),
+        tx,
+    )
+    .unwrap();
+    session.feed_output(format!("{}\r\n", "a".repeat(150)).repeat(5000).as_bytes());
+    let request = Arc::new(());
+    let handle = session.term_handle(&request);
+    let regex = regex::Regex::new("a").unwrap();
+    for re in [None, Some(&regex)] {
+        let hits = handle.search_all("a", false, re);
+        assert_eq!(hits.len(), 20_000);
+        assert_eq!((hits[0].abs_row, hits[0].start_col), (4866, 100));
+        assert_eq!((hits[19999].abs_row, hits[19999].start_col), (4999, 149));
         assert!(
-            t.substantial_work,
-            "continuous stream after acknowledge must re-arm substantial_work"
+            hits.windows(2)
+                .all(|p| { (p[0].abs_row, p[0].start_col) < (p[1].abs_row, p[1].start_col) })
         );
     }
+    // A superseded request must not wait for or read the grid.
+    drop(request);
+    assert!(handle.search_all("a", false, None).is_empty());
+    assert_eq!(handle.filter_lines("a", None, 10).1, 0);
+}
 
-    #[test]
-    fn extract_line_trims_blank_lines_and_coalesces_styles() {
-        let cw_size = make_crosswords_size(40, 4, 320, 64, 8, 16);
-        let mut term = Crosswords::new(
-            cw_size,
-            CursorShape::Block,
-            DummyListener,
-            WindowId::from(0),
-            0,
-            100,
-        );
-        let mut parser = Processor::default();
-        parser.advance(&mut term, b"hello \x1b[1;31mred\x1b[0m   \r\n\x1b[42m  \x1b[0m");
-
-        // Row 0: "hello " (default) + "red" (bold red), trailing default spaces trimmed.
-        let row0 = extract_line(&term, Line(0), 40);
-        assert_eq!(row0.plain_text(), "hello red");
-        assert_eq!(row0.spans.len(), 2);
-        assert!(!row0.spans[0].bold);
-        assert!(row0.spans[1].bold);
-        assert_eq!(row0.spans[1].text, "red");
-
-        // Row 1: trailing spaces WITH green background must be preserved.
-        let row1 = extract_line(&term, Line(1), 40);
-        assert_eq!(row1.spans.len(), 1);
-        assert_eq!(row1.spans[0].text, "  ");
-        assert!(row1.spans[0].bg.is_some());
-
-        // Row 2: completely blank row produces zero spans.
-        let row2 = extract_line(&term, Line(2), 40);
-        assert!(row2.spans.is_empty());
-
-        let mut plain = String::new();
-        extract_plain_line(&term, Line(0), 40, &mut plain);
-        assert_eq!(plain, "hello red");
-    }
-
-    #[test]
-    fn normalize_size_clamps_bounds() {
-        let (cols, rows, cw, ch, wpx, hpx) = normalize_size(2, 1, 1, 2);
-        assert_eq!((cols, rows, cw, ch, wpx, hpx), (10, 4, 4, 8, 40, 32));
-    }
-
-    #[test]
-    fn last_work_duration_resets_cleanly_after_acknowledge() {
-        let mut t = SyncTiming::default();
-        assert_eq!(t.last_work_duration_secs(), 0);
-        let t0 = Instant::now();
-        t.record_output(t0, 64);
-        for step in 1..=6 {
-            t.record_output(t0 + Duration::from_millis(step * 400), 64);
+#[test]
+fn scan_resumes_at_absolute_row_after_output_scrolls() {
+    use std::cell::Cell;
+    let (tx, _) = async_channel::bounded(1);
+    let session = PtySession::spawn_virtual(
+        "scroll".into(),
+        crate::pty::TerminalSize {
+            cols: 40,
+            rows: 10,
+            cell_w: 8,
+            cell_h: 16,
+        },
+        200,
+        Box::new(std::io::sink()),
+        tx,
+    )
+    .unwrap();
+    session.feed_output("hit\r\n".repeat(210).as_bytes());
+    let batches = Cell::new(0);
+    let hits = super::query::search_all(&session.term, "hit", true, None, || {
+        batches.set(batches.get() + 1);
+        if batches.get() == 2 {
+            session.feed_output("hit\r\n".repeat(10).as_bytes());
         }
-        assert_eq!(t.last_work_duration_secs(), 2);
-        t.acknowledge();
-        assert_eq!(t.last_work_duration_secs(), 0);
-        assert!(!t.substantial_work);
-    }
-
-    #[test]
-    fn filter_lines_and_recent_plain_text_handle_blank_viewport_and_bounds() {
-        let cw_size = make_crosswords_size(40, 20, 320, 320, 8, 16);
-        let mut term = Crosswords::new(
-            cw_size,
-            CursorShape::Block,
-            DummyListener,
-            WindowId::from(0),
-            0,
-            100,
-        );
-        let mut parser = Processor::default();
-        parser.advance(
-            &mut term,
-            b"ERROR one\r\ninfo line\r\n\x1b[31merror two\x1b[0m\r\nError THREE",
-        );
-
-        // Even though rows 4..20 are blank, recent_plain_text(3) must return the last 3 non-blank lines.
-        let recent = recent_plain_text_locked(&term, 3);
-        assert_eq!(recent, "info line\nerror two\nError THREE");
-
-        // Bounded filter_lines keeps the most recent `max_lines` matches and preserves ANSI styles.
-        let term = std::sync::Mutex::new(term);
-        let (matched, total_non_empty) = filter_lines(&term, "  ERROR ", None, 2, || false);
-        assert_eq!(total_non_empty, 4);
-        assert_eq!(matched.len(), 2);
-        assert_eq!(matched[0].plain_text(), "error two");
-        assert_eq!(matched[0].spans[0].fg, TermColor::Ansi(1));
-        assert_eq!(matched[1].plain_text(), "Error THREE");
-
-        // Regex mode supports patterns like alternation.
-        let re = regex::RegexBuilder::new("error (one|three)")
-            .case_insensitive(true)
-            .build()
-            .unwrap();
-        let (re_matched, _) = filter_lines(&term, "error (one|three)", Some(&re), 10, || false);
-        assert_eq!(re_matched.len(), 2);
-        assert_eq!(re_matched[0].plain_text(), "ERROR one");
-        assert_eq!(re_matched[1].plain_text(), "Error THREE");
-    }
-
-    #[test]
-    fn extract_last_command_block_ignores_cleared_history_and_wrapped_clocks() {
-        // Cleared screen with only an empty prompt must NOT resurrect old scrollback commands.
-        let history = vec![
-            "> ll".to_owned(),
-            "total 100K".to_owned(),
-            "~".to_owned(),
-            "                     12:4".to_owned(),
-            "5:19".to_owned(),
-            ">".to_owned(),
-        ];
-        let cleared_screen = vec![
-            "~                     12:45:29".to_owned(),
-            ">".to_owned(),
-            String::new(),
-        ];
-        assert_eq!(
-            extract_last_command_block_from_lines(history, cleared_screen),
-            ""
-        );
-
-        // Normal screen with wrapped clock above trailing prompt strips all prompt noise.
-        let screen = vec![
-            "~                     12:45:29".to_owned(),
-            "> free".to_owned(),
-            "Mem: 100 50".to_owned(),
-            String::new(),
-            "~".to_owned(),
-            "                     12:4".to_owned(),
-            "5:36".to_owned(),
-            ">".to_owned(),
-        ];
-        assert_eq!(
-            extract_last_command_block_from_lines(Vec::new(), screen),
-            "> free\nMem: 100 50"
-        );
-    }
-
-    #[test]
-    fn osc133_scanner_tracks_command_lifecycle_and_exit_code() {
-        let mut scanner = OscStreamScanner::default();
-        let mut st = Osc133State::default();
-        let mut prog = None;
-        let mut osc7 = None;
-        let t0 = Instant::now();
-
-        scanner.feed(
-            b"\x1b]133;A\x07prompt\x1b]133;B\x07cmd\x1b]133;C\x07",
-            &mut st,
-            &mut prog,
-            &mut osc7,
-            None,
-            t0,
-        );
-        assert!(st.command_running);
-        assert_eq!(st.last_exit_code, None);
-
-        scanner.feed(
-            b"output\r\n\x1b]133;D;127\x1b\\",
-            &mut st,
-            &mut prog,
-            &mut osc7,
-            None,
-            t0 + Duration::from_secs(2),
-        );
-        assert!(!st.command_running);
-        assert_eq!(st.last_exit_code, Some(127));
-    }
-
-    #[test]
-    fn detects_interactive_approval_and_password_prompts() {
-        let make_line = |text: &str| TermLine {
-            spans: vec![TermSpan {
-                text: text.to_owned(),
-                fg: TermColor::DefaultFg,
-                ..Default::default()
-            }],
-        };
-
-        assert_eq!(
-            detect_needs_input(&[make_line("Do you want to continue? [Y/n]")]),
-            Some("Esperando confirmación")
-        );
-        assert_eq!(
-            detect_needs_input(&[make_line("[sudo] password for user:")]),
-            Some("Esperando contraseña")
-        );
-        assert_eq!(
-            detect_needs_input(&[make_line("total 100K"), make_line("drwxr-xr-x 2 user")]),
-            None
-        );
-    }
-
-    #[test]
-    fn kitty_chunked_rgb24_frame_updates_and_retires_texture() {
-        let (tx, _rx) = async_channel::bounded(16);
-        let session = PtySession::spawn_virtual(
-            "arcade".to_owned(),
-            80,
-            24,
-            8,
-            16,
-            100,
-            Box::new(std::io::sink()),
-            tx,
-        ).unwrap();
-        // Enter alt-screen and transmit a chunked 64x40 RGB24 frame (`edda-arcade` format).
-        session.feed_output(b"\x1b[?1049h\x1b[?25l\x1b[>11u\x1b[2J\x1b[H");
-        let build_frame = |fill: u8| -> Vec<u8> {
-            const B64: &[u8; 64] =
-                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-            let rgb = vec![fill; 64 * 40 * 3];
-            let mut b64 = Vec::with_capacity((rgb.len() / 3) * 4);
-            for c in rgb.as_chunks::<3>().0 {
-                let n = (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2]);
-                b64.push(B64[((n >> 18) & 63) as usize]);
-                b64.push(B64[((n >> 12) & 63) as usize]);
-                b64.push(B64[((n >> 6) & 63) as usize]);
-                b64.push(B64[(n & 63) as usize]);
-            }
-            let mut out = b"\x1b[2;2H".to_vec();
-            let mut off = 0;
-            let mut first = true;
-            while off < b64.len() {
-                let end = (off + 4096).min(b64.len());
-                let more = u8::from(end < b64.len());
-                if first {
-                    out.extend_from_slice(
-                        format!("\x1b_Ga=T,f=24,s=64,v=40,c=78,r=22,C=1,i=1,p=1,q=2,m={more};")
-                            .as_bytes(),
-                    );
-                    first = false;
-                } else {
-                    out.extend_from_slice(format!("\x1b_Gm={more},q=2;").as_bytes());
-                }
-                out.extend_from_slice(&b64[off..end]);
-                out.extend_from_slice(b"\x1b\\");
-                off = end;
-            }
-            out
-        };
-
-        session.feed_output(&build_frame(42));
-        let snap1 = session.snapshot();
-        assert_eq!(snap1.images.len(), 1, "chunked RGB24 Kitty frame must appear in snapshot");
-        assert_eq!(snap1.images[0].col, 1);
-        assert_eq!(snap1.images[0].vis_row, 1.0);
-        assert_eq!(snap1.images[0].cols, 78.0);
-        assert_eq!(snap1.images[0].rows, 22.0);
-        let id1 = snap1.images[0].image.id;
-
-        // Second frame replaces i=1 in place; snap1 still holds id1 so retirement waits.
-        session.feed_output(&build_frame(180));
-        let snap2 = session.snapshot();
-        assert_eq!(snap2.images.len(), 1);
-        assert_ne!(snap2.images[0].image.id, id1);
-        assert!(session.drain_retired_textures().is_empty());
-
-        // Dropping snap1 frees the last external reference so VRAM cleanup drains id1.
-        drop(snap1);
-        let retired = session.drain_retired_textures();
-        assert_eq!(retired.len(), 1);
-        assert_eq!(retired[0].id, id1);
-    }
-
-    #[test]
-    fn kitty_keyboard_flags_remain_lock_free_under_term_contention() {
-        let (tx, _rx) = async_channel::bounded(16);
-        let session = PtySession::spawn_virtual(
-            "arcade".to_owned(),
-            80,
-            24,
-            8,
-            16,
-            100,
-            Box::new(std::io::sink()),
-            tx,
-        ).unwrap();
-        session.feed_output(b"\x1b[?1049h\x1b[>11u");
-
-        // Hold the terminal mutex (simulating reader thread parsing a 256 KB Kitty graphics frame).
-        let _held = session.lock_term();
-        let flags = session.kitty_keyboard_flags();
-        assert!(flags.contains(crate::keys::KittyKeyboardFlags::DISAMBIGUATE_ESC_CODES));
-        assert!(flags.contains(crate::keys::KittyKeyboardFlags::REPORT_EVENT_TYPES));
-        assert!(flags.contains(crate::keys::KittyKeyboardFlags::REPORT_ALL_KEYS_AS_ESC));
-        assert!(session.alt_screen_active());
-    }
-
-    #[test]
-    fn search_keeps_newest_matches_in_display_order() {
-        let (tx, _) = async_channel::bounded(1);
-        let session = PtySession::spawn_virtual(
-            "search".into(),
-            160,
-            10,
-            8,
-            16,
-            5000,
-            Box::new(std::io::sink()),
-            tx,
-        )
-        .unwrap();
-        session.feed_output(format!("{}\r\n", "a".repeat(150)).repeat(5000).as_bytes());
-        let request = Arc::new(());
-        let handle = session.term_handle(&request);
-        let regex = regex::Regex::new("a").unwrap();
-        for re in [None, Some(&regex)] {
-            let hits = handle.search_all("a", false, re);
-            assert_eq!(hits.len(), 20_000);
-            assert_eq!((hits[0].abs_row, hits[0].start_col), (4866, 100));
-            assert_eq!((hits[19999].abs_row, hits[19999].start_col), (4999, 149));
-            assert!(
-                hits.windows(2)
-                    .all(|p| { (p[0].abs_row, p[0].start_col) < (p[1].abs_row, p[1].start_col) })
-            );
-        }
-        // A superseded request must not wait for or read the grid.
-        drop(request);
-        assert!(handle.search_all("a", false, None).is_empty());
-        assert_eq!(handle.filter_lines("a", None, 10).1, 0);
-    }
-
-    #[test]
-    fn scan_resumes_at_absolute_row_after_output_scrolls() {
-        use std::cell::Cell;
-        let (tx, _) = async_channel::bounded(1);
-        let session = PtySession::spawn_virtual(
-            "scroll".into(),
-            40,
-            10,
-            8,
-            16,
-            200,
-            Box::new(std::io::sink()),
-            tx,
-        )
-        .unwrap();
-        session.feed_output("hit\r\n".repeat(210).as_bytes());
-        let batches = Cell::new(0);
-        let hits = super::query::search_all(&session.term, "hit", true, None, || {
-            batches.set(batches.get() + 1);
-            if batches.get() == 2 {
-                session.feed_output("hit\r\n".repeat(10).as_bytes());
-            }
-            false
-        });
-        assert!(batches.get() > 2);
-        assert_eq!(hits.last().unwrap().abs_row, 209);
-        assert!(hits.windows(2).all(|p| p[0].abs_row + 1 == p[1].abs_row));
-        assert_eq!(hits.len(), 199);
-    }
+        false
+    });
+    assert!(batches.get() > 2);
+    assert_eq!(hits.last().unwrap().abs_row, 209);
+    assert!(hits.windows(2).all(|p| p[0].abs_row + 1 == p[1].abs_row));
+    assert_eq!(hits.len(), 199);
+}
 
 fn small_terminal() -> PtySession {
     let (wake, _) = async_channel::bounded(1);
     PtySession::spawn_virtual(
-        "history".into(), 40, 4, 8, 16, 8, Box::new(std::io::sink()), wake,
-    ).unwrap()
+        "history".into(),
+        crate::pty::TerminalSize {
+            cols: 40,
+            rows: 4,
+            cell_w: 8,
+            cell_h: 16,
+        },
+        8,
+        Box::new(std::io::sink()),
+        wake,
+    )
+    .unwrap()
 }
 
 #[test]
@@ -427,7 +452,10 @@ fn redraw_after_idle_does_not_publish_a_standalone_clear() {
     assert!(session.take_ready_snapshot().is_some());
     session.timing.lock().unwrap().last_publish_at = None;
     session.feed_output(b"\x1b[H\x1b[2J");
-    assert!(session.take_ready_snapshot().is_none(), "published a blank frame");
+    assert!(
+        session.take_ready_snapshot().is_none(),
+        "published a blank frame"
+    );
     session.feed_output(b"new");
     std::thread::sleep(Duration::from_millis(BURST_SETTLE_MS + 1));
     let snap = session.take_ready_snapshot().unwrap();
@@ -446,11 +474,17 @@ fn split_redraw_keeps_previous_frame_past_the_normal_quiet_window() {
         timing.first_dirty_at = Some(clear_at);
         timing.last_write_at = Some(clear_at);
     }
-    assert!(session.take_ready_snapshot().is_none(), "blank frame between writes");
+    assert!(
+        session.take_ready_snapshot().is_none(),
+        "blank frame between writes"
+    );
     assert!(session.is_dirty());
     session.feed_output(b"replacement");
     session.timing.lock().unwrap().last_write_at = Some(clear_at);
-    assert_eq!(session.take_ready_snapshot().unwrap().lines[0].plain_text(), "replacement");
+    assert_eq!(
+        session.take_ready_snapshot().unwrap().lines[0].plain_text(),
+        "replacement"
+    );
 
     // A real clear must eventually appear even without another write.
     session.feed_output(b"\x1b[2J");
@@ -470,7 +504,10 @@ fn scrolling_does_not_publish_partial_synchronized_output() {
     std::thread::sleep(Duration::from_millis(BURST_SETTLE_MS + 1));
     let snap = session.take_ready_snapshot().unwrap();
     // Scrolling into history moves screen row zero down in the viewport.
-    assert_eq!(snap.lines[snap.display_offset].plain_text().trim_end(), "complete");
+    assert_eq!(
+        snap.lines[snap.display_offset].plain_text().trim_end(),
+        "complete"
+    );
 }
 
 #[test]
@@ -484,7 +521,10 @@ fn resizing_preserves_sync_deadline_and_completed_frame() {
     assert!(session.take_ready_snapshot().is_none());
     session.feed_output(b"\x1b[Hdone\x1b[?2026l");
     std::thread::sleep(Duration::from_millis(BURST_SETTLE_MS + 1));
-    assert_eq!(session.take_ready_snapshot().unwrap().lines[0].plain_text(), "done");
+    assert_eq!(
+        session.take_ready_snapshot().unwrap().lines[0].plain_text(),
+        "done"
+    );
 }
 
 #[test]
@@ -527,7 +567,13 @@ fn incremental_filter_matches_fresh_scan_on_edits_scroll_and_resize() {
         session.feed_output(format!("\x1b[32mhit {n}\x1b[0m\r\n\r\n").as_bytes());
         check();
     }
-    for data in ["hit", "\r\x1b[2Kmiss", "\r\nhit\r\nhit", "\x1b[2J", "\x1b[3J"] {
+    for data in [
+        "hit",
+        "\r\x1b[2Kmiss",
+        "\r\nhit\r\nhit",
+        "\x1b[2J",
+        "\x1b[3J",
+    ] {
         session.feed_output(data.as_bytes());
         check();
     }
@@ -540,7 +586,10 @@ fn hidden_pane_detects_new_prompt_without_publishing_a_frame() {
     let session = small_terminal();
     let stale = session.snapshot();
     session.feed_output(b"Proceed? [y/n]");
-    assert!(matches!(session.live_status(Some(&stale), false), PaneLiveStatus::NeedsInput { .. }));
+    assert!(matches!(
+        session.live_status(Some(&stale), false),
+        PaneLiveStatus::NeedsInput { .. }
+    ));
     assert!(session.is_dirty());
 }
 
@@ -550,14 +599,31 @@ fn device_queries_work_in_raw_mode_and_stop_after_echo_returns() {
     let (wake, _) = async_channel::bounded(1);
     let command = r#"stty raw -echo; printf '\033[c'; dd bs=1 count=16 2>/dev/null | od -An -tu1; stty sane; printf '\033[c\033[c\033[cREADY'; read line; printf 'done:%s' "$line""#;
     let session = PtySession::spawn_with_shell_integration(
-        &std::env::temp_dir(), 80, 24, 8, 16, 100, None,
-        Some(("/bin/sh", &["-c".into(), command.into()])), &[], wake, false, None,
-    ).unwrap();
+        &std::env::temp_dir(),
+        crate::pty::TerminalSize {
+            cols: 80,
+            rows: 24,
+            cell_w: 8,
+            cell_h: 16,
+        },
+        100,
+        crate::pty::ShellOptions {
+            shell_override: None,
+            command: Some(("/bin/sh", &["-c".into(), command.into()])),
+            extra_env: &[],
+            shell_integration: false,
+            wsl_cwd: None,
+        },
+        wake,
+    )
+    .unwrap();
     let wait = |marker: &str| {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             let text = session.recent_plain_text(24);
-            if text.contains(marker) { return text; }
+            if text.contains(marker) {
+                return text;
+            }
             assert!(Instant::now() < deadline, "missing {marker}: {text:?}");
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -572,10 +638,25 @@ fn device_queries_work_in_raw_mode_and_stop_after_echo_returns() {
 fn direct_command_without_children_is_a_running_job() {
     let (wake, _) = async_channel::bounded(1);
     let session = PtySession::spawn_with_shell_integration(
-        &std::env::temp_dir(), 80, 24, 8, 16, 100, None,
-        Some(("/bin/sleep", &["10".into()])), &[], wake, false, None,
-    ).unwrap();
-    assert!(session.has_running_job());
+        &std::env::temp_dir(),
+        crate::pty::TerminalSize {
+            cols: 80,
+            rows: 24,
+            cell_w: 8,
+            cell_h: 16,
+        },
+        100,
+        crate::pty::ShellOptions {
+            shell_override: None,
+            command: Some(("/bin/sleep", &["10".into()])),
+            extra_env: &[],
+            shell_integration: false,
+            wsl_cwd: None,
+        },
+        wake,
+    )
+    .unwrap();
+    assert!(session.has_running_job_with(crate::platform::has_child_process));
 }
 
 #[cfg(target_os = "linux")]
@@ -583,16 +664,31 @@ fn direct_command_without_children_is_a_running_job() {
 fn retained_local_pane_reaps_shell_and_rejects_input() {
     let (wake, _) = async_channel::bounded(1);
     let session = PtySession::spawn_with_shell_integration(
-        &std::env::temp_dir(), 80, 24, 8, 16, 100, None,
-        Some(("/bin/sh", &["-c".into(), "exit 0".into()])), &[], wake, false, None,
-    ).unwrap();
+        &std::env::temp_dir(),
+        crate::pty::TerminalSize {
+            cols: 80,
+            rows: 24,
+            cell_w: 8,
+            cell_h: 16,
+        },
+        100,
+        crate::pty::ShellOptions {
+            shell_override: None,
+            command: Some(("/bin/sh", &["-c".into(), "exit 0".into()])),
+            extra_env: &[],
+            shell_integration: false,
+            wsl_cwd: None,
+        },
+        wake,
+    )
+    .unwrap();
     let pid = session.shell_pid.unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
     while !session.is_exited() || std::path::Path::new(&format!("/proc/{pid}")).exists() {
         assert!(Instant::now() < deadline, "local child not reaped");
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(!session.has_running_job());
+    assert!(!session.has_running_job_with(crate::platform::has_child_process));
     assert!(session.try_write_input(b"lost").is_err());
 }
 
@@ -606,14 +702,32 @@ fn tab_title_ignores_background_jobs_and_tracks_foreground_command() {
         "/bin/sh"
     };
     let session = PtySession::spawn_with_shell_integration(
-        &std::env::temp_dir(), 80, 24, 8, 16, 100, None,
-        Some((shell, &["-f".into(), "-i".into()])), &[], wake, false, None,
-    ).unwrap();
+        &std::env::temp_dir(),
+        crate::pty::TerminalSize {
+            cols: 80,
+            rows: 24,
+            cell_w: 8,
+            cell_h: 16,
+        },
+        100,
+        crate::pty::ShellOptions {
+            shell_override: None,
+            command: Some((shell, &["-f".into(), "-i".into()])),
+            extra_env: &[],
+            shell_integration: false,
+            wsl_cwd: None,
+        },
+        wake,
+    )
+    .unwrap();
     let pid = session.shell_pid.unwrap();
     let wait = |condition: &dyn Fn() -> bool| {
         let deadline = Instant::now() + Duration::from_secs(3);
         while !condition() {
-            assert!(Instant::now() < deadline, "timed out waiting for shell job control");
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for shell job control"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
     };
@@ -631,16 +745,39 @@ fn tab_title_ignores_background_jobs_and_tracks_foreground_command() {
 fn interactive_shell_round_trips_input_through_native_pty() {
     // Expansion makes it impossible for local echo alone to pass this check.
     #[cfg(windows)]
-    let (shell, args, input) = ("cmd.exe", vec!["/D".into(), "/Q".into()], "echo EDDA_%EDDA_TEST_VALUE%\r");
+    let (shell, args, input) = (
+        "cmd.exe",
+        vec!["/D".into(), "/Q".into()],
+        "echo EDDA_%EDDA_TEST_VALUE%\r",
+    );
     #[cfg(target_os = "macos")]
-    let (shell, args, input) = ("/bin/zsh", vec!["-f".into(), "-i".into()], "echo EDDA_$EDDA_TEST_VALUE\r");
+    let (shell, args, input) = (
+        "/bin/zsh",
+        vec!["-f".into(), "-i".into()],
+        "echo EDDA_$EDDA_TEST_VALUE\r",
+    );
     #[cfg(not(any(windows, target_os = "macos")))]
     let (shell, args, input) = ("/bin/sh", vec!["-i".into()], "echo EDDA_$EDDA_TEST_VALUE\r");
     let (wake, _rx) = async_channel::bounded(1);
     let session = PtySession::spawn_with_shell_integration(
-        &std::env::temp_dir(), 100, 24, 8, 16, 100, None,
-        Some((shell, &args)), &[("EDDA_TEST_VALUE", "PTY_OK")], wake, false, None,
-    ).unwrap();
+        &std::env::temp_dir(),
+        crate::pty::TerminalSize {
+            cols: 100,
+            rows: 24,
+            cell_w: 8,
+            cell_h: 16,
+        },
+        100,
+        crate::pty::ShellOptions {
+            shell_override: None,
+            command: Some((shell, &args)),
+            extra_env: &[("EDDA_TEST_VALUE", "PTY_OK")],
+            shell_integration: false,
+            wsl_cwd: None,
+        },
+        wake,
+    )
+    .unwrap();
     session.write_input(input.as_bytes());
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
@@ -694,8 +831,7 @@ fn quiet_prompt_stops_sweep_until_output_resumes() {
     let session = small_terminal();
     let status = || session.title_activity(false, PaneActivity::Idle, None, None);
     session.feed_output(b"\x1b]133;C\x07Password:");
-    session.timing.lock().unwrap().last_activity_at =
-        Some(Instant::now() - Duration::from_secs(4));
+    session.timing.lock().unwrap().last_activity_at = Some(Instant::now() - Duration::from_secs(4));
     assert_eq!(status(), TitleActivity::Waiting);
     session.feed_output(b"\r\nworking");
     assert_eq!(status(), TitleActivity::Working);
@@ -711,13 +847,19 @@ fn bracketed_paste_sanitizer_strips_nested_and_start_sequences() {
         ("\x1b\x1b[201~", b"\x1b".as_slice()),
         ("\x1b[200~", b"".as_slice()),
         ("\x1b[200\x1b[201~~", b"".as_slice()),
-        ("before\x1b[20\x1b[201~1~after\x1b[200~ok", b"beforeafterok".as_slice()),
+        (
+            "before\x1b[20\x1b[201~1~after\x1b[200~ok",
+            b"beforeafterok".as_slice(),
+        ),
     ];
     for (input, expected) in cases {
         let mut out = Vec::new();
         sanitize_bracketed_paste_into(input, &mut out);
         assert_eq!(out, expected, "input={input:?}");
-        assert!(!out.windows(6).any(|w| w == b"\x1b[201~" || w == b"\x1b[200~"));
+        assert!(
+            !out.windows(6)
+                .any(|w| w == b"\x1b[201~" || w == b"\x1b[200~")
+        );
     }
 
     // End-to-end write_paste in bracketed paste mode wraps cleanly without inner ESC[200~/201~.
@@ -735,10 +877,12 @@ fn bracketed_paste_sanitizer_strips_nested_and_start_sequences() {
     let (wake, _) = async_channel::bounded(1);
     let session = PtySession::spawn_virtual(
         "paste".into(),
-        80,
-        24,
-        8,
-        16,
+        crate::pty::TerminalSize {
+            cols: 80,
+            rows: 24,
+            cell_w: 8,
+            cell_h: 16,
+        },
         10,
         Box::new(CaptureWriter(std::sync::Arc::clone(&captured))),
         wake,
@@ -751,10 +895,16 @@ fn bracketed_paste_sanitizer_strips_nested_and_start_sequences() {
         if captured.lock().unwrap().len() >= b"\x1b[200~hi!\x1b[201~".len() {
             break;
         }
-        assert!(Instant::now() < deadline, "timed out waiting for bracketed paste write");
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for bracketed paste write"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(captured.lock().unwrap().as_slice(), b"\x1b[200~hi!\x1b[201~");
+    assert_eq!(
+        captured.lock().unwrap().as_slice(),
+        b"\x1b[200~hi!\x1b[201~"
+    );
 }
 
 #[test]
@@ -865,13 +1015,7 @@ fn spawn_trims_shell_override_and_strips_vk_driver_files_when_edda_set() {
 
     let mut cmd_kept = portable_pty::CommandBuilder::new("sh");
     cmd_kept.env("VK_DRIVER_FILES", "/custom/user.json");
-    super::spawn::configure_spawn_env_with_vk_guard(
-        &mut cmd_kept,
-        Path::new("."),
-        &[],
-        &[],
-        false,
-    );
+    super::spawn::configure_spawn_env_with_vk_guard(&mut cmd_kept, Path::new("."), &[], &[], false);
     assert_eq!(
         cmd_kept.get_env("VK_DRIVER_FILES"),
         Some(OsStr::new("/custom/user.json"))
@@ -914,9 +1058,17 @@ fn shell_integration_write_if_changed_and_zsh_zdotdir_guards() {
 
     // When ZDOTDIR already equals Edda's zsh dir, EDDA_ORIG_ZDOTDIR must NOT be pushed.
     let same_plan = prepare_zsh_with_orig("/bin/zsh", &root, Some(&zsh_dir_str)).unwrap();
-    assert!(same_plan.extra_env.iter().any(|(k, v)| k == "ZDOTDIR" && v == &zsh_dir_str));
     assert!(
-        !same_plan.extra_env.iter().any(|(k, _)| k == "EDDA_ORIG_ZDOTDIR"),
+        same_plan
+            .extra_env
+            .iter()
+            .any(|(k, v)| k == "ZDOTDIR" && v == &zsh_dir_str)
+    );
+    assert!(
+        !same_plan
+            .extra_env
+            .iter()
+            .any(|(k, _)| k == "EDDA_ORIG_ZDOTDIR"),
         "must skip EDDA_ORIG_ZDOTDIR when orig == dir"
     );
 
@@ -933,8 +1085,14 @@ fn shell_integration_write_if_changed_and_zsh_zdotdir_guards() {
     let zshenv = std::fs::read_to_string(zsh_dir.join(".zshenv")).unwrap();
     let zshrc = std::fs::read_to_string(zsh_dir.join(".zshrc")).unwrap();
     let guard = format!("!= '{zsh_dir_str}'");
-    assert!(zshenv.contains(&guard), ".zshenv missing recursion guard: {zshenv}");
-    assert!(zshrc.contains(&guard), ".zshrc missing recursion guard: {zshrc}");
+    assert!(
+        zshenv.contains(&guard),
+        ".zshenv missing recursion guard: {zshenv}"
+    );
+    assert!(
+        zshrc.contains(&guard),
+        ".zshrc missing recursion guard: {zshrc}"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -946,8 +1104,7 @@ fn dirty_tail_contended_does_not_latch_stale_prompt_pending() {
     assert_eq!(session.dirty_screen_tail(16), DirtyTail::Clean);
 
     session.feed_output(b"\x1b]133;C\x07Password:");
-    session.timing.lock().unwrap().last_activity_at =
-        Some(Instant::now() - Duration::from_secs(4));
+    session.timing.lock().unwrap().last_activity_at = Some(Instant::now() - Duration::from_secs(4));
 
     let held = session.lock_term();
     assert_eq!(session.dirty_screen_tail(16), DirtyTail::Contended);
@@ -987,11 +1144,19 @@ fn graphic_to_render_image_rejects_oversized_or_mismatched_buffers() {
     };
 
     // Overflowing dimensions must return None cleanly.
-    assert!(super::radar::graphic_to_render_image(&make(usize::MAX, 2, ColorType::Rgba, vec![])).is_none());
+    assert!(
+        super::radar::graphic_to_render_image(&make(usize::MAX, 2, ColorType::Rgba, vec![]))
+            .is_none()
+    );
     // Oversized dimensions with tiny pixel buffer must return None before Vec::with_capacity.
     assert!(
-        super::radar::graphic_to_render_image(&make(100_000, 100_000, ColorType::Rgba, vec![0; 16]))
-            .is_none()
+        super::radar::graphic_to_render_image(&make(
+            100_000,
+            100_000,
+            ColorType::Rgba,
+            vec![0; 16]
+        ))
+        .is_none()
     );
     // Mismatched RGB buffer length must return None.
     assert!(
@@ -999,7 +1164,8 @@ fn graphic_to_render_image_rejects_oversized_or_mismatched_buffers() {
     );
     // Valid 2x2 RGBA buffer succeeds.
     assert!(
-        super::radar::graphic_to_render_image(&make(2, 2, ColorType::Rgba, vec![255; 16])).is_some()
+        super::radar::graphic_to_render_image(&make(2, 2, ColorType::Rgba, vec![255; 16]))
+            .is_some()
     );
 }
 
@@ -1010,10 +1176,12 @@ fn filter_cache_batches_extraction_and_respects_cancellation() {
     let (wake, _) = async_channel::bounded(1);
     let session = PtySession::spawn_virtual(
         "filter-batch".into(),
-        40,
-        10,
-        8,
-        16,
+        crate::pty::TerminalSize {
+            cols: 40,
+            rows: 10,
+            cell_w: 8,
+            cell_h: 16,
+        },
         300,
         Box::new(std::io::sink()),
         wake,
@@ -1056,6 +1224,399 @@ fn has_running_job_cached_matches_direct_command_and_child_state() {
     session.timing.lock().unwrap().cached_has_child = Some((Instant::now(), true));
     assert!(session.has_running_job_cached());
 
-    session.exited.store(true, std::sync::atomic::Ordering::Release);
+    session
+        .exited
+        .store(true, std::sync::atomic::Ordering::Release);
     assert!(!session.has_running_job_cached());
+}
+
+#[test]
+fn narrow_resize_clears_only_prompt_rows_and_cleans_orphaned_wide_spacer() {
+    use rio_vt::crosswords::grid::row::SemanticPrompt;
+    use rio_vt::crosswords::pos::Column;
+
+    let mut session = small_terminal();
+    // Row 0: normal output (SemanticPrompt::None) extending past col 12.
+    // Row 1: SemanticPrompt::Prompt with ASCII prefix + wide '中' spanning cols 11..13.
+    session.feed_output(b"0123456789ABCDEFGHIJKLMN\r\n");
+    session.feed_output(b"\x1b]133;A\x0712345678901\xe4\xb8\xadRPROMPT");
+    {
+        let guard = session.lock_term();
+        assert_eq!(guard.grid[Line(0)].semantic_prompt, SemanticPrompt::None);
+        assert_eq!(guard.grid[Line(1)].semantic_prompt, SemanticPrompt::Prompt);
+        assert!(guard.grid[Line(1)][Column(12)].is_spacer());
+    }
+    session.virtual_parser = None;
+
+    assert!(session.resize(12, 4, 8, 16));
+
+    let guard = session.lock_term();
+    // Output row 0 must NOT have been truncated before reflow.
+    let mut all_text = String::new();
+    for r in -(guard.history_size() as i32)..(guard.screen_lines() as i32) {
+        let mut buf = String::new();
+        extract_plain_line(&guard, Line(r), guard.columns(), &mut buf);
+        all_text.push_str(&buf);
+    }
+    assert!(
+        all_text.contains("ABCDEFGHIJKLMN"),
+        "output row must not be truncated on narrow resize: {all_text:?}"
+    );
+    // On the prompt row, the orphaned Wide char at col 11 and right-edge RPROMPT must be gone.
+    assert!(
+        !all_text.contains("RPROMPT"),
+        "prompt right-edge should be cleared: {all_text:?}"
+    );
+    assert!(
+        !all_text.contains('中'),
+        "orphaned wide char at new_cols-1 must be cleared: {all_text:?}"
+    );
+}
+
+#[test]
+fn continuous_resizes_publish_intermediate_snapshot_within_grace_cap() {
+    let mut session = small_terminal();
+    session.feed_output(b"hello");
+    assert!(session.take_ready_snapshot().is_some());
+
+    let mut published = 0usize;
+    for step in 0..12 {
+        let cols = 30 + (step % 2) as u16;
+        assert!(session.resize(cols, 4, 8, 16));
+        std::thread::sleep(Duration::from_millis(10));
+        if session.take_ready_snapshot().is_some() {
+            published += 1;
+        }
+    }
+    assert!(
+        published >= 1,
+        "continuous 10 ms resizes must still publish an intermediate snapshot within REDRAW_GRACE_MS * 2"
+    );
+}
+
+#[test]
+fn csi_3j_compacts_scrollback_storage_capacity() {
+    let (wake, _) = async_channel::bounded(1);
+    let session = PtySession::spawn_virtual(
+        "compact".into(),
+        crate::pty::TerminalSize {
+            cols: 80,
+            rows: 24,
+            cell_w: 8,
+            cell_h: 16,
+        },
+        4096,
+        Box::new(std::io::sink()),
+        wake,
+    )
+    .unwrap();
+    let payload = "scrollback line payload\r\n".repeat(2200);
+    session.feed_output(payload.as_bytes());
+    let cap_before = {
+        let mut g = session.lock_term();
+        assert!(g.history_size() >= 2048);
+        let rows = g.grid.raw.take_all();
+        let cap = rows.capacity();
+        g.grid.raw.replace_inner(rows);
+        cap
+    };
+    assert!(cap_before >= 2048);
+
+    session.clear_screen();
+
+    let cap_after = {
+        let mut g = session.lock_term();
+        assert_eq!(g.history_size(), 0);
+        let rows = g.grid.raw.take_all();
+        let cap = rows.capacity();
+        g.grid.raw.replace_inner(rows);
+        cap
+    };
+    assert!(
+        cap_after <= 64,
+        "scrollback capacity should shrink after clear_screen (before={cap_before}, after={cap_after})"
+    );
+}
+
+#[test]
+fn filter_cache_resets_after_clear_screen_and_csi_3j_even_when_history_regrows() {
+    let (wake, _) = async_channel::bounded(1);
+    let session = PtySession::spawn_virtual(
+        "epoch".into(),
+        crate::pty::TerminalSize {
+            cols: 80,
+            rows: 10,
+            cell_w: 8,
+            cell_h: 16,
+        },
+        500,
+        Box::new(std::io::sink()),
+        wake,
+    )
+    .unwrap();
+    let req = std::sync::Arc::new(());
+    let handle = session.term_handle(&req);
+    let mut cache = FilterCache::default();
+
+    session.feed_output("hit line\r\n".repeat(30).as_bytes());
+    let (hits, _) = handle.update_filter(&mut cache, "hit", None, 100);
+    assert_eq!(hits.len(), 30);
+
+    session.feed_output(b"\x1b[H\x1b[J");
+    session.clear_screen();
+    session.feed_output("miss line\r\n".repeat(50).as_bytes());
+    let (after_clear, _) = handle.update_filter(&mut cache, "hit", None, 100);
+    assert!(
+        after_clear.is_empty(),
+        "FilterCache must not return stale hits after clear_screen + regrow"
+    );
+
+    session.feed_output("hit line\r\n".repeat(30).as_bytes());
+    let (hits2, _) = handle.update_filter(&mut cache, "hit", None, 100);
+    assert_eq!(hits2.len(), 30);
+
+    session.feed_output(b"\x1b[H\x1b[2J\x1b[3J");
+    session.feed_output("miss line\r\n".repeat(50).as_bytes());
+    let (after_csi3j, _) = handle.update_filter(&mut cache, "hit", None, 100);
+    assert!(
+        after_csi3j.is_empty(),
+        "FilterCache must not return stale hits after CSI 3J + regrow"
+    );
+}
+
+#[test]
+fn current_cwd_ignores_shell_pid_after_exit() {
+    let mut session = small_terminal();
+    session.shell_pid = Some(std::process::id());
+    session
+        .exited
+        .store(true, std::sync::atomic::Ordering::Release);
+    assert_eq!(session.current_cwd(), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn extended_device_queries_work_in_raw_mode_and_stop_after_echo_returns() {
+    let (wake, _) = async_channel::bounded(1);
+    let command = r#"stty raw -echo; printf '\033[?u\033[?2026$p'; dd bs=1 count=16 2>/dev/null | od -An -tu1; stty sane; printf '\033[?u\033[?2026$p\033[>0qREADY'; read line; printf 'done:%s' "$line""#;
+    let session = PtySession::spawn_with_shell_integration(
+        &std::env::temp_dir(),
+        crate::pty::TerminalSize {
+            cols: 80,
+            rows: 24,
+            cell_w: 8,
+            cell_h: 16,
+        },
+        100,
+        crate::pty::ShellOptions {
+            shell_override: None,
+            command: Some(("/bin/sh", &["-c".into(), command.into()])),
+            extra_env: &[],
+            shell_integration: false,
+            wsl_cwd: None,
+        },
+        wake,
+    )
+    .unwrap();
+    let wait = |marker: &str| {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let text = session.recent_plain_text(24);
+            if text.contains(marker) {
+                return text;
+            }
+            assert!(Instant::now() < deadline, "missing {marker}: {text:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    assert!(wait("READY").contains("27"));
+    session.write_input(b"ok\n");
+    let done = wait("done:ok");
+    assert!(!done.contains("$y") && !done.contains("?0u") && !done.contains(">|"));
+}
+
+#[cfg(unix)]
+#[test]
+fn dropped_daemon_session_falls_back_to_sync_kill_after_writer_broken_pipe() {
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let (client, srv) = UnixStream::pair().unwrap();
+    let writer_stream = Arc::new(Mutex::new(client.try_clone().unwrap()));
+    let writer = super::writer::PtyWriter::for_remote(
+        Box::new(crate::daemon::client::DaemonPtyWriter::new(Arc::clone(
+            &writer_stream,
+        ))),
+        async_channel::unbounded().0,
+        None,
+    )
+    .unwrap();
+
+    // Break the remote pipe and trigger a write so writer.failed becomes true.
+    drop(srv);
+    session_trigger_broken_pipe(&writer);
+
+    let kill_calls = Arc::new(AtomicUsize::new(0));
+    let kill_calls_cb = Arc::clone(&kill_calls);
+    let session = make_test_daemon_session(
+        99,
+        writer,
+        writer_stream,
+        false,
+        Arc::new(move |id, _timeout| {
+            assert_eq!(id, 99);
+            kill_calls_cb.fetch_add(1, Ordering::AcqRel);
+        }),
+    );
+    drop(session);
+    assert_eq!(
+        kill_calls.load(Ordering::Acquire),
+        1,
+        "Drop must fall back to kill_pane_sync when writer has failed"
+    );
+
+    // mark_killed_on_drop() skips both writer.control and kill_pane_sync.
+    let (client2, srv2) = UnixStream::pair().unwrap();
+    let writer_stream2 = Arc::new(Mutex::new(client2.try_clone().unwrap()));
+    let writer2 = super::writer::PtyWriter::for_remote(
+        Box::new(crate::daemon::client::DaemonPtyWriter::new(Arc::clone(
+            &writer_stream2,
+        ))),
+        async_channel::unbounded().0,
+        None,
+    )
+    .unwrap();
+    drop(srv2);
+    session_trigger_broken_pipe(&writer2);
+    let kill_calls2 = Arc::new(AtomicUsize::new(0));
+    let kill_calls2_cb = Arc::clone(&kill_calls2);
+    let session2 = make_test_daemon_session(
+        100,
+        writer2,
+        writer_stream2,
+        false,
+        Arc::new(move |_, _| {
+            kill_calls2_cb.fetch_add(1, Ordering::AcqRel);
+        }),
+    );
+    session2.mark_killed_on_drop();
+    drop(session2);
+    assert_eq!(kill_calls2.load(Ordering::Acquire), 0);
+}
+
+#[cfg(unix)]
+fn session_trigger_broken_pipe(writer: &super::writer::PtyWriter) {
+    let _ = writer.input(b"x".as_slice().into());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !writer.take_failure() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for BrokenPipe failure"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+        let _ = writer.input(b"x".as_slice().into());
+    }
+    // Wait until control() returns false (writer saw failure and set failed flag;
+    // take_failure() cleared it, so send one more input on the shut-down socket).
+    let _ = writer.input(b"x".as_slice().into());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while writer.control(|| {}) {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for writer.control to reject"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+        let _ = writer.input(b"x".as_slice().into());
+    }
+}
+
+#[cfg(unix)]
+fn make_test_daemon_session(
+    id: u64,
+    writer: super::writer::PtyWriter,
+    stream: std::sync::Arc<std::sync::Mutex<std::os::unix::net::UnixStream>>,
+    detach: bool,
+    hook: std::sync::Arc<dyn Fn(u64, Duration) + Send + Sync>,
+) -> PtySession {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    let (wake_tx, _) = async_channel::bounded(1);
+    let dirty = Arc::new(AtomicBool::new(false));
+    let bell = Arc::new(AtomicBool::new(false));
+    let osc52_clipboard = Arc::new(Mutex::new(None));
+    let exited = Arc::new(AtomicBool::new(false));
+    let timing = Arc::new(Mutex::new(SyncTiming::default()));
+    let osc133 = Arc::new(Mutex::new(Osc133State::default()));
+    let progress = Arc::new(Mutex::new(None));
+    let osc7 = Arc::new(Mutex::new(None));
+    let tmux_events = Arc::new(Mutex::new(Vec::new()));
+    let has_tmux_events = Arc::new(AtomicBool::new(false));
+    let textures = Arc::new(Mutex::new(HashMap::new()));
+    let retired_textures = Arc::new(Mutex::new(Vec::new()));
+    let has_retired_textures = Arc::new(AtomicBool::new(false));
+    let listener = super::radar::EddaEventListener {
+        writer: writer.clone(),
+        textures: Arc::clone(&textures),
+        retired_textures: Arc::clone(&retired_textures),
+        has_retired_textures: Arc::clone(&has_retired_textures),
+        dirty: Arc::clone(&dirty),
+        bell: Arc::clone(&bell),
+        replaying: Arc::new(AtomicBool::new(false)),
+        osc52_clipboard: Arc::clone(&osc52_clipboard),
+        wake_tx: wake_tx.clone(),
+        pending_pty_writes: Arc::new(Mutex::new(Vec::new())),
+        pending_graphics: Arc::new(Mutex::new(Vec::new())),
+    };
+    let cw = Crosswords::new(
+        make_crosswords_size(80, 24, 640, 384, 8, 16),
+        CursorShape::Block,
+        listener.clone(),
+        WindowId::from(0),
+        0,
+        100,
+    );
+    let cached_mode = Arc::new(AtomicU32::new(cw.mode().bits()));
+    PtySession {
+        profile: None,
+        title: "test".to_owned(),
+        term: Arc::new(Mutex::new(cw)),
+        listener,
+        cached_mode,
+        history_epoch: Arc::new(AtomicU64::new(0)),
+        textures,
+        retired_textures,
+        has_retired_textures,
+        dirty,
+        bell,
+        osc52_clipboard,
+        exited,
+        timing,
+        osc133,
+        progress,
+        osc7,
+        local_host: None,
+        tmux_events,
+        has_tmux_events,
+        tmux_cmd_queue: crate::tmux::TmuxCmdQueue::new(),
+        tmux_gateway_sink: OnceLock::new(),
+        virtual_parser: None,
+        wake_tx,
+        writer,
+        master: None,
+        child: None,
+        daemon_handle: Some(super::session::DaemonHandle {
+            id,
+            stream,
+            detach: Arc::new(AtomicBool::new(detach)),
+            killed: Arc::new(AtomicBool::new(false)),
+            kill_sync_hook: Some(hook),
+        }),
+        last_size: (80, 24, 8, 16),
+        shell_pid: None,
+        direct_command: false,
+        wsl_distro: None,
+    }
 }

@@ -167,10 +167,31 @@ pub(crate) struct PreviewHistory {
     pub(super) lines: Vec<TermLine>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PreviewShapeKey {
+    pub generation: u64,
+    pub history_end: Option<i64>,
+    pub compact: bool,
+    pub theme_id: &'static str,
+    pub font_family: gpui::SharedString,
+    pub ligatures: bool,
+    pub width_bits: u32,
+    pub rows: usize,
+    pub cursor: Option<(usize, usize)>,
+}
+
+pub(crate) struct PreviewShapeCache {
+    pub key: PreviewShapeKey,
+    pub shaped: std::rc::Rc<Vec<Option<(gpui::ShapedLine, gpui::Pixels)>>>,
+}
+
 #[derive(Default)]
 pub struct MissionControlState {
     pub preview_panes: Vec<PaneId>,
     pub(crate) history: std::collections::HashMap<PaneId, PreviewHistory>,
+    pub(crate) home_dir: std::cell::OnceCell<Option<String>>,
+    pub(crate) shape_cache:
+        std::rc::Rc<std::cell::RefCell<std::collections::HashMap<PaneId, PreviewShapeCache>>>,
     pub(super) wheel: Wheel,
     pub filter: TextInput,
     pub filter_focused: bool,
@@ -289,9 +310,16 @@ impl MissionControlState {
         }
     }
 
+    pub(crate) fn cached_home_dir(&self) -> Option<&str> {
+        self.home_dir
+            .get_or_init(|| crate::platform::home_dir().and_then(|p| p.to_str().map(str::to_owned)))
+            .as_deref()
+    }
+
     pub(crate) fn remove_pane(&mut self, pane: PaneId) {
         self.pane_telemetry.remove(&pane);
         self.history.remove(&pane);
+        self.shape_cache.borrow_mut().remove(&pane);
         self.preview_panes.retain(|id| *id != pane);
         self.pinned_panes.retain(|id| *id != pane);
         self.focus_mode &= !self.pinned_panes.is_empty();
@@ -443,6 +471,8 @@ pub struct MissionCard {
     pub progress: Option<ProgressStatus>,
     pub preview: Vec<TermLine>,
     pub cursor: Option<(usize, usize)>,
+    pub generation: u64,
+    pub history_end: Option<i64>,
     pub process_badge: Option<(String, bool)>,
     pub memory_bytes: u64,
 }
@@ -468,11 +498,9 @@ fn shorten_path_tail(display: &str) -> String {
     }
 }
 
-/// Shortens an absolute directory path for compact display inside a Mission Control card.
-pub fn shorten_cwd(path: &std::path::Path) -> String {
+pub(super) fn shorten_cwd_with_home(path: &std::path::Path, home: Option<&str>) -> String {
     let raw = path.to_string_lossy();
-    let home = crate::platform::home_dir().and_then(|p| p.to_str().map(str::to_owned));
-    let display = if let Some(h) = home.as_deref()
+    let display = if let Some(h) = home
         && !h.is_empty()
         && let Some(rest) = raw.strip_prefix(h)
     {
@@ -490,9 +518,14 @@ pub fn shorten_cwd(path: &std::path::Path) -> String {
     shorten_path_tail(&display)
 }
 
-/// Shortens a local path or remote `host:path` string (from `PtySession::display_cwd`)
-/// while preserving any remote host prefix.
-pub fn shorten_display_cwd(raw: &str) -> String {
+/// Shortens an absolute directory path for compact display inside a Mission Control card.
+#[cfg(test)]
+pub fn shorten_cwd(path: &std::path::Path) -> String {
+    let home = crate::platform::home_dir().and_then(|p| p.to_str().map(str::to_owned));
+    shorten_cwd_with_home(path, home.as_deref())
+}
+
+pub(super) fn shorten_display_cwd_with_home(raw: &str, home: Option<&str>) -> String {
     if let Some((host, path)) = raw.split_once(':')
         && !host.is_empty()
         && !host.contains(['/', '\\'])
@@ -500,7 +533,15 @@ pub fn shorten_display_cwd(raw: &str) -> String {
     {
         return format!("{host}:{}", shorten_path_tail(path));
     }
-    shorten_cwd(std::path::Path::new(raw))
+    shorten_cwd_with_home(std::path::Path::new(raw), home)
+}
+
+/// Shortens a local path or remote `host:path` string (from `PtySession::display_cwd`)
+/// while preserving any remote host prefix.
+#[cfg(test)]
+pub fn shorten_display_cwd(raw: &str) -> String {
+    let home = crate::platform::home_dir().and_then(|p| p.to_str().map(str::to_owned));
+    shorten_display_cwd_with_home(raw, home.as_deref())
 }
 
 pub(super) fn resolve_card_progress(
@@ -621,6 +662,7 @@ pub fn collect_mission_cards_with_counts(
         .count();
     let effective_focus = state.focus_mode && active_pins > 0;
     let max_lines = preview_max_lines(app, state);
+    let home = state.cached_home_dir();
     let mut base_cards = Vec::new();
     let mut counts = MissionCounts::default();
 
@@ -677,7 +719,7 @@ pub fn collect_mission_cards_with_counts(
             let is_tmux = session.is_some_and(|s| s.is_virtual());
             let cwd = session
                 .and_then(PtySession::display_cwd)
-                .map(|raw| shorten_display_cwd(&raw));
+                .map(|raw| shorten_display_cwd_with_home(&raw, home));
             let grant_scope = app.pane_grant_scope(pane_id);
             let owner_name = app.pane_owner_name(pane_id).map(str::to_owned);
             let proposal = app.pending_proposals.get(&pane_id).cloned();
@@ -768,6 +810,8 @@ pub fn collect_mission_cards_with_counts(
                 progress,
                 preview,
                 cursor,
+                generation: 0,
+                history_end: None,
                 process_badge,
                 memory_bytes,
             });
@@ -804,6 +848,8 @@ pub(super) fn populate_card_previews(
         if let Some(history) = state.history.get(&card.pane_id) {
             card.preview = history.lines.clone();
             card.cursor = None;
+            card.generation = 0;
+            card.history_end = Some(history.end);
             continue;
         }
         let snap = app.snapshots.get(&card.pane_id).map(|s| s.as_ref());
@@ -815,6 +861,8 @@ pub(super) fn populate_card_previews(
         );
         card.preview = preview;
         card.cursor = cursor;
+        card.generation = snap.map_or(0, |s| s.generation);
+        card.history_end = None;
     }
 }
 

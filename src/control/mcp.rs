@@ -6,7 +6,6 @@ use serde_json::Value;
 
 use super::default_socket_path;
 
-
 fn mcp_authorize(
     _svc: &tieline::HubService,
     req: &tieline::Request,
@@ -58,7 +57,38 @@ mod tests {
     use crate::control::protocol::{
         ControlRequest, ControlResponse, PendingControlRequest, edda_manifest,
     };
-    use crate::control::server::{ControlServer, send_request};
+    use crate::control::server::{
+        ControlServer, call_session_retry_eintr, connect_session_retry_eintr, is_eintr,
+        send_request,
+    };
+
+    fn read_frame_retry_eintr(
+        session: &mut tieline::Session,
+    ) -> Result<Option<tieline::StreamFrame>, tieline::TransportError> {
+        for _ in 0..16 {
+            match session.read_frame() {
+                Ok(frame) => return Ok(frame),
+                Err(err) if is_eintr(&err) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        session.read_frame()
+    }
+
+    fn subscribe_retry_eintr(
+        session: &mut tieline::Session,
+        topics: &[&str],
+    ) -> Result<u64, tieline::TransportError> {
+        let req = tieline::Request::new("subscribe", json!({ "topics": topics })).with_id(99);
+        let resp = call_session_retry_eintr(session, &req, Duration::from_secs(5), |_| {})?;
+        assert!(resp.ok, "subscribe should succeed: {resp:?}");
+        Ok(resp
+            .data
+            .as_ref()
+            .and_then(|d| d.get("subscription_id"))
+            .and_then(Value::as_u64)
+            .unwrap())
+    }
 
     #[test]
     fn parses_ctl_subcommands() {
@@ -85,7 +115,8 @@ mod tests {
             } if g == "Agentes" && c == "cargo test"
         ));
 
-        let read = parse_ctl_request("read", &["42".into(), "--lines".into(), "50".into()]).unwrap();
+        let read =
+            parse_ctl_request("read", &["42".into(), "--lines".into(), "50".into()]).unwrap();
         assert!(matches!(
             read,
             ControlRequest::Read {
@@ -203,13 +234,13 @@ mod tests {
         }
 
         // 3. Verify `EventBus` pub-sub fan-out and subscriber_count.
-        let mut session = tieline::Client::new(&sock_path).connect_session().unwrap();
-        let sub_id = session.subscribe(&["pane.*"]).unwrap();
+        let mut session = connect_session_retry_eintr(&sock_path, Duration::from_secs(5)).unwrap();
+        let sub_id = subscribe_retry_eintr(&mut session, &["pane.*"]).unwrap();
         assert!(sub_id > 0);
         assert_eq!(server.subscriber_count(), 1);
         let delivered = server.publish_event("pane.proposal", json!({ "pane_id": 1 }));
         assert_eq!(delivered, 1);
-        let frame = session.read_frame().unwrap().unwrap();
+        let frame = read_frame_retry_eintr(&mut session).unwrap().unwrap();
         assert!(matches!(
             frame,
             tieline::StreamFrame::Event(ev) if ev.event == "pane.proposal"
@@ -217,17 +248,17 @@ mod tests {
 
         // 4. Verify `wait` streams live `progress` events before completing.
         let mut saw_progress = false;
-        let wait_resp = session
-            .call_with_events(
-                &tieline::Request::new("wait", json!({ "pane_id": 1, "until": "idle", "timeout_secs": 5 }))
-                    .with_id(42),
-                Duration::from_secs(5),
-                |ev| {
-                    if ev.event == "progress" {
-                        saw_progress = true;
-                    }
-                },
-            )
+        let wait_req = tieline::Request::new(
+            "wait",
+            json!({ "pane_id": 1, "until": "idle", "timeout_secs": 5 }),
+        )
+        .with_id(42);
+        let wait_resp =
+            call_session_retry_eintr(&mut session, &wait_req, Duration::from_secs(5), |ev| {
+                if ev.event == "progress" {
+                    saw_progress = true;
+                }
+            })
             .unwrap();
         assert!(wait_resp.ok);
         assert!(saw_progress, "wait should emit at least one progress event");
@@ -255,6 +286,86 @@ mod tests {
         assert!(!link_path.exists(), "symlink should be removed on drop");
 
         let _ = responder.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_includes_color_and_share_for_spawn_tab_and_split() {
+        let m = edda_manifest(None);
+        let spawn_tab = m.ops.iter().find(|o| o.op == "spawn_tab").unwrap();
+        let tab_props = spawn_tab
+            .params_schema
+            .as_ref()
+            .and_then(|s| s.get("properties"))
+            .unwrap();
+        assert!(tab_props.get("color").is_some(), "spawn_tab missing color");
+        assert!(tab_props.get("share").is_some(), "spawn_tab missing share");
+
+        let spawn_split = m.ops.iter().find(|o| o.op == "spawn_split").unwrap();
+        let split_props = spawn_split
+            .params_schema
+            .as_ref()
+            .and_then(|s| s.get("properties"))
+            .unwrap();
+        assert!(
+            split_props.get("share").is_some(),
+            "spawn_split missing share"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_second_control_server_keeps_edda_symlink_reaching_first() {
+        let dir = std::env::temp_dir().join(format!("edda-ctrl-multi-test-{}", std::process::id()));
+        let tieline_dir = dir.join("tieline");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (tx1, rx1) = async_channel::unbounded::<PendingControlRequest>();
+        let r1 = thread::spawn(move || {
+            while let Ok(pending) = rx1.recv_blocking() {
+                let _ = pending
+                    .reply
+                    .send(ControlResponse::ok(json!({ "server": 1 })));
+            }
+        });
+
+        let (tx2, rx2) = async_channel::unbounded::<PendingControlRequest>();
+        let r2 = thread::spawn(move || {
+            while let Ok(pending) = rx2.recv_blocking() {
+                let _ = pending
+                    .reply
+                    .send(ControlResponse::ok(json!({ "server": 2 })));
+            }
+        });
+
+        let srv1 = ControlServer::start_in_dir(&dir, &tieline_dir, tx1).unwrap();
+        let srv2 = ControlServer::start_in_dir(&dir, &tieline_dir, tx2).unwrap();
+        let link_path = dir.join("edda.sock");
+
+        match send_request(&link_path, &ControlRequest::List).unwrap() {
+            ControlResponse::Ok { data, .. } => assert_eq!(data["server"], 2),
+            other => panic!("expected server 2 ok, got {other:?}"),
+        }
+
+        // Drop the second server; `edda.sock` must be repaired to still reach the first server.
+        drop(srv2);
+        assert!(
+            link_path.exists(),
+            "edda.sock should remain alive for surviving server"
+        );
+        match send_request(&link_path, &ControlRequest::List).unwrap() {
+            ControlResponse::Ok { data, .. } => assert_eq!(data["server"], 1),
+            other => panic!("expected server 1 ok after srv2 drop, got {other:?}"),
+        }
+
+        drop(srv1);
+        assert!(
+            !link_path.exists(),
+            "edda.sock should be removed after last server drops"
+        );
+        let _ = r1.join();
+        let _ = r2.join();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

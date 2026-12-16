@@ -18,8 +18,9 @@ pub fn tab_group_color(color_idx: u8, t: Theme) -> Hsla {
 }
 
 /// Color value stored in a terminal cell snapshot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum TermColor {
+    #[default]
     DefaultFg,
     DefaultBg,
     Ansi(u8),
@@ -270,19 +271,29 @@ impl Theme {
     }
 
     pub fn success_hsla(&self) -> Hsla {
-        rgb(self.ansi[2]).into()
+        self.semantic_hsla(self.ansi[2])
     }
 
     pub fn warning_hsla(&self) -> Hsla {
-        rgb(self.ansi[3]).into()
+        self.semantic_hsla(self.ansi[3])
     }
 
     pub fn info_hsla(&self) -> Hsla {
-        rgb(self.ansi[6]).into()
+        self.semantic_hsla(self.ansi[6])
     }
 
     pub fn error_hsla(&self) -> Hsla {
-        rgb(self.ansi[1]).into()
+        self.semantic_hsla(self.ansi[1])
+    }
+
+    fn semantic_hsla(&self, hex: u32) -> Hsla {
+        rgb(ensure_contrast_pill_rgb(
+            hex,
+            self.tab_active,
+            0.20,
+            MIN_CONTRAST_RATIO_EXPLICIT_BG,
+        ))
+        .into()
     }
 
     pub fn cursor_hsla(&self) -> Hsla {
@@ -427,7 +438,11 @@ fn srgb_lut() -> &'static [f32; 256] {
 
 #[inline]
 fn unpack_rgb(hex: u32) -> (u8, u8, u8) {
-    (((hex >> 16) & 0xFF) as u8, ((hex >> 8) & 0xFF) as u8, (hex & 0xFF) as u8)
+    (
+        ((hex >> 16) & 0xFF) as u8,
+        ((hex >> 8) & 0xFF) as u8,
+        (hex & 0xFF) as u8,
+    )
 }
 
 #[inline]
@@ -441,6 +456,59 @@ fn rel_luminance_u8(r: u8, g: u8, b: u8) -> f32 {
     0.2126 * lut[usize::from(r)] + 0.7152 * lut[usize::from(g)] + 0.0722 * lut[usize::from(b)]
 }
 
+#[inline]
+fn mix_rgb(bg_hex: u32, fg_hex: u32, alpha: f32) -> u32 {
+    let (br, bg, bb) = unpack_rgb(bg_hex);
+    let (fr, fg, fb) = unpack_rgb(fg_hex);
+    let lerp = |b: u8, f: u8| -> u8 {
+        (f32::from(b) * (1.0 - alpha) + f32::from(f) * alpha)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    pack_rgb(lerp(br, fr), lerp(bg, fg), lerp(bb, fb))
+}
+
+fn ensure_contrast_pill_rgb(fg_hex: u32, bg_hex: u32, pill_alpha: f32, min_ratio: f32) -> u32 {
+    let (fr, fg, fb) = unpack_rgb(fg_hex);
+    let (br, bg, bb) = unpack_rgb(bg_hex);
+    let bg_lum = rel_luminance_u8(br, bg, bb);
+    let meets_both = |candidate_hex: u32| -> bool {
+        let (cr, cg, cb) = unpack_rgb(candidate_hex);
+        let fg_lum = rel_luminance_u8(cr, cg, cb);
+        if contrast_ratio(fg_lum, bg_lum) < min_ratio {
+            return false;
+        }
+        let (pr, pg, pb) = unpack_rgb(mix_rgb(bg_hex, candidate_hex, pill_alpha));
+        contrast_ratio(fg_lum, rel_luminance_u8(pr, pg, pb)) >= min_ratio
+    };
+    if meets_both(fg_hex) {
+        return fg_hex;
+    }
+
+    let (mut r, mut g, mut b) = (
+        f32::from(fr) / 255.0,
+        f32::from(fg) / 255.0,
+        f32::from(fb) / 255.0,
+    );
+    let lighten = bg_lum <= 0.179;
+    for _ in 0..24 {
+        if lighten {
+            r += (1.0 - r) * 0.20;
+            g += (1.0 - g) * 0.20;
+            b += (1.0 - b) * 0.20;
+        } else {
+            r *= 0.78;
+            g *= 0.78;
+            b *= 0.78;
+        }
+        let candidate = pack_rgb(to_u8(r), to_u8(g), to_u8(b));
+        if meets_both(candidate) {
+            return candidate;
+        }
+    }
+    if lighten { 0xFFFFFF } else { 0x000000 }
+}
+
 fn ensure_contrast_rgb(fg_hex: u32, bg_hex: u32, min_ratio: f32) -> u32 {
     let (fr, fg, fb) = unpack_rgb(fg_hex);
     let (br, bg, bb) = unpack_rgb(bg_hex);
@@ -450,7 +518,11 @@ fn ensure_contrast_rgb(fg_hex: u32, bg_hex: u32, min_ratio: f32) -> u32 {
         return fg_hex;
     }
 
-    let (mut r, mut g, mut b) = (f32::from(fr) / 255.0, f32::from(fg) / 255.0, f32::from(fb) / 255.0);
+    let (mut r, mut g, mut b) = (
+        f32::from(fr) / 255.0,
+        f32::from(fg) / 255.0,
+        f32::from(fb) / 255.0,
+    );
     let lighten = bg_lum <= 0.179;
     for _ in 0..18 {
         if lighten {
@@ -523,10 +595,17 @@ mod tests {
     fn harmonizes_xterm_grays_with_theme_tint() {
         let mocha = THEMES[0];
         let (r, g, b) = unpack_rgb(mocha.themed_xterm_gray(237));
-        assert!(b > r && b > g, "mocha gray 237 should keep cool blue tint: ({r},{g},{b})");
+        assert!(
+            b > r && b > g,
+            "mocha gray 237 should keep cool blue tint: ({r},{g},{b})"
+        );
         let vesper = THEMES.iter().find(|t| t.id == "vesper").expect("vesper");
         let (vr, vg, vb) = unpack_rgb(vesper.themed_xterm_gray(237));
-        assert_eq!((vr, vg, vb), (58, 58, 58), "neutral theme stays neutral gray");
+        assert_eq!(
+            (vr, vg, vb),
+            (58, 58, 58),
+            "neutral theme stays neutral gray"
+        );
     }
 
     #[test]
@@ -555,6 +634,18 @@ mod tests {
             ] {
                 let ratio = contrast_ratio(luminance(fg), luminance(bg));
                 assert!(ratio >= 4.5, "{}: {ratio} ({fg:?} on {bg:?})", t.id);
+            }
+            for (name, semantic) in [
+                ("success", t.success_hsla()),
+                ("warning", t.warning_hsla()),
+                ("info", t.info_hsla()),
+                ("error", t.error_hsla()),
+            ] {
+                let on_panel = contrast_ratio(luminance(semantic), luminance(panel));
+                assert!(on_panel >= 4.5, "{} {name} on panel: {on_panel}", t.id);
+                let pill_bg = panel.blend(semantic.opacity(0.20));
+                let on_pill = contrast_ratio(luminance(semantic), luminance(pill_bg));
+                assert!(on_pill >= 4.5, "{} {name} on 20% pill: {on_pill}", t.id);
             }
         }
     }
@@ -590,10 +681,7 @@ mod tests {
         let safe_fg = ensure_contrast_rgb(0x808080, bg, MIN_CONTRAST_RATIO_EXPLICIT_BG);
         let (fr, fg, fb) = unpack_rgb(safe_fg);
         let (br, bg_g, bb) = unpack_rgb(bg);
-        let ratio = contrast_ratio(
-            rel_luminance_u8(fr, fg, fb),
-            rel_luminance_u8(br, bg_g, bb),
-        );
+        let ratio = contrast_ratio(rel_luminance_u8(fr, fg, fb), rel_luminance_u8(br, bg_g, bb));
         assert!(
             ratio >= MIN_CONTRAST_RATIO_EXPLICIT_BG,
             "expected >= 4.5 on mid-luminance bg, got {ratio} (fg=#{safe_fg:06x})"

@@ -13,13 +13,6 @@ use super::{HeadlessConnection, LinuxKeyboardLayout};
 
 /// Returns the display server `environment` selects among the windowed modes in `modes`:
 /// Wayland, then X11.
-#[cfg_attr(
-    not(any(feature = "wayland", feature = "x11")),
-    allow(
-        unused_variables,
-        reason = "no windowed modes without a display backend"
-    )
-)]
 pub(crate) fn select_backend(
     modes: WindowingModes,
     environment: &GraphicalEnvironment,
@@ -88,13 +81,6 @@ macro_rules! dispatch {
     };
 }
 
-#[cfg_attr(
-    not(any(feature = "wayland", feature = "x11")),
-    allow(
-        unused_variables,
-        reason = "only headless mode exists without a display backend"
-    )
-)]
 impl DisplayConnection {
     pub(crate) fn is_headless(&self) -> bool {
         matches!(self, DisplayConnection::Headless(_))

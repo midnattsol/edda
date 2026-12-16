@@ -1,6 +1,7 @@
 //! Character-accurate terminal text selection (half-open `[start, end)` cell ranges).
 
-use unicode_width::UnicodeWidthChar;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use crate::pane::PaneId;
 use crate::pty::TermSnapshot;
@@ -61,7 +62,10 @@ impl TextSelection {
             return None;
         }
         let (sr, er) = if self.rectangular {
-            (self.anchor.0.min(self.head.0), self.anchor.0.max(self.head.0))
+            (
+                self.anchor.0.min(self.head.0),
+                self.anchor.0.max(self.head.0),
+            )
         } else {
             let ((sr, _), (er, _)) = self.ordered();
             (sr, er)
@@ -82,17 +86,17 @@ impl TextSelection {
             let mut col = 0usize;
             let mut prev_included = false;
             for span in &line.spans {
-                for ch in span.text.chars() {
-                    let w = ch.width().unwrap_or(1);
+                for cluster in span.text.graphemes(true) {
+                    let w = cluster.width();
                     if w == 0 {
                         if prev_included {
-                            out.push(ch);
+                            out.push_str(cluster);
                         }
                         continue;
                     }
-                    let include = col >= sc && col < ec;
+                    let include = col < ec && col + w > sc;
                     if include {
-                        out.push(ch);
+                        out.push_str(cluster);
                     }
                     prev_included = include;
                     col += w;
@@ -107,30 +111,36 @@ impl TextSelection {
 
 /// Finds the half-open `[start_col, end_col)` word bounds around `target_col`.
 pub fn word_bounds_at(line: &str, target_col: usize) -> Option<(usize, usize)> {
-    let mut chars = Vec::new();
+    let mut clusters = Vec::new();
     let mut col = 0usize;
-    for ch in line.chars() {
-        let w = ch.width().unwrap_or(1);
-        chars.push((col, w, ch));
+    for cluster in line.graphemes(true) {
+        let w = cluster.width();
+        let is_word = !cluster.chars().all(char::is_whitespace);
+        if w == 0 {
+            if let Some((_, _, prev_word)) = clusters.last_mut() {
+                *prev_word |= is_word;
+            }
+            continue;
+        }
+        clusters.push((col, w, is_word));
         col += w;
     }
-    if chars.is_empty() {
+    if clusters.is_empty() {
         return None;
     }
-    let idx = chars.iter().position(|&(c, w, _)| c + w > target_col)?;
-    let is_word = |ch: char| !ch.is_whitespace();
-    if !is_word(chars[idx].2) {
+    let idx = clusters.iter().position(|&(c, w, _)| c + w > target_col)?;
+    if !clusters[idx].2 {
         return None;
     }
     let mut start = idx;
-    while start > 0 && is_word(chars[start - 1].2) {
+    while start > 0 && clusters[start - 1].2 {
         start -= 1;
     }
     let mut end = idx;
-    while end + 1 < chars.len() && is_word(chars[end + 1].2) {
+    while end + 1 < clusters.len() && clusters[end + 1].2 {
         end += 1;
     }
-    Some((chars[start].0, chars[end].0 + chars[end].1))
+    Some((clusters[start].0, clusters[end].0 + clusters[end].1))
 }
 
 #[cfg(test)]
@@ -210,7 +220,10 @@ mod tests {
             dragging: false,
             rectangular: false,
         };
-        assert_eq!(first_cell.extract_text(&combining).as_deref(), Some("e\u{0301}"));
+        assert_eq!(
+            first_cell.extract_text(&combining).as_deref(),
+            Some("e\u{0301}")
+        );
         let second_cell = TextSelection {
             pane_id: PaneId(1),
             anchor: (0, 1),
@@ -230,6 +243,62 @@ mod tests {
             rectangular: true,
         };
         assert_eq!(rect.row_range(1), Some((5, 9)));
-        assert_eq!(rect.extract_text(&table).as_deref(), Some("NAME\nbash\nnvim"));
+        assert_eq!(
+            rect.extract_text(&table).as_deref(),
+            Some("NAME\nbash\nnvim")
+        );
+    }
+
+    #[test]
+    fn grapheme_clusters_and_wide_second_cell_selection_stay_aligned() {
+        for (emoji, sample) in [("👨‍💻", "👨‍💻 abc"), ("👍🏽", "👍🏽 abc"), ("❤️", "❤️ abc")]
+        {
+            let snap = snap_with_lines(&[sample]);
+            let emoji_w = emoji.width();
+            let abc_start = emoji_w + 1;
+            let abc_end = abc_start + 3;
+
+            let sel_abc = TextSelection {
+                pane_id: PaneId(1),
+                anchor: (0, abc_start),
+                head: (0, abc_end),
+                dragging: false,
+                rectangular: false,
+            };
+            assert_eq!(
+                sel_abc.extract_text(&snap).as_deref(),
+                Some("abc"),
+                "extract_text misaligned after {sample:?}"
+            );
+            assert_eq!(
+                word_bounds_at(sample, abc_start),
+                Some((abc_start, abc_end)),
+                "word_bounds_at misaligned after {sample:?}"
+            );
+            assert_eq!(
+                word_bounds_at(sample, 0),
+                Some((0, emoji_w)),
+                "word_bounds_at failed on cluster {sample:?}"
+            );
+        }
+
+        // Starting selection in the 2nd cell of a wide CJK character includes that character.
+        let wide = snap_with_lines(&["中x"]);
+        let from_second_cell = TextSelection {
+            pane_id: PaneId(1),
+            anchor: (0, 1),
+            head: (0, 3),
+            dragging: false,
+            rectangular: false,
+        };
+        assert_eq!(from_second_cell.extract_text(&wide).as_deref(), Some("中x"));
+        let only_second_cell = TextSelection {
+            pane_id: PaneId(1),
+            anchor: (0, 1),
+            head: (0, 2),
+            dragging: false,
+            rectangular: false,
+        };
+        assert_eq!(only_second_cell.extract_text(&wide).as_deref(), Some("中"));
     }
 }

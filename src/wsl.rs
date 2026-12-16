@@ -62,7 +62,10 @@ pub fn parse_wsl_list_output(raw: &[u8]) -> Vec<String> {
         .lines()
         .map(|l| l.trim().trim_matches('\0').trim())
         .filter(|l| !l.is_empty())
-        .filter(|l| !l.eq_ignore_ascii_case("docker-desktop") && !l.eq_ignore_ascii_case("docker-desktop-data"))
+        .filter(|l| {
+            !l.eq_ignore_ascii_case("docker-desktop")
+                && !l.eq_ignore_ascii_case("docker-desktop-data")
+        })
         .map(str::to_owned)
         .collect()
 }
@@ -187,7 +190,8 @@ pub fn append_wsl_cd_arg(program: &str, args: &mut Vec<String>, linux_cwd: Optio
     if !is_wsl_executable(program) {
         return;
     }
-    let Some(dir) = linux_cwd.filter(|d| d.starts_with('/')) else {
+    let Some(dir) = linux_cwd.filter(|d| d.starts_with('/') || *d == "~" || d.starts_with("~/"))
+    else {
         return;
     };
 
@@ -222,10 +226,7 @@ pub fn append_wsl_cd_arg(program: &str, args: &mut Vec<String>, linux_cwd: Optio
     }
 
     if !has_cd {
-        args.splice(
-            insert_idx..insert_idx,
-            ["--cd".to_owned(), dir.to_owned()],
-        );
+        args.splice(insert_idx..insert_idx, ["--cd".to_owned(), dir.to_owned()]);
     }
 }
 
@@ -242,7 +243,6 @@ pub fn wsl_linux_to_windows_unc(distro: &str, linux_path: &str) -> PathBuf {
 
 /// Parses a Windows WSL UNC path (`\\wsl.localhost\<distro>\...` or `\\wsl$\<distro>\...`) into
 /// `(distro, linux_path)`.
-#[cfg(test)]
 pub fn windows_unc_to_wsl_linux(path: &str) -> Option<(String, String)> {
     let rest = path
         .strip_prefix("\\\\wsl.localhost\\")
@@ -285,13 +285,21 @@ mod tests {
     fn parses_shell_specs_and_injects_wsl_cd() {
         assert_eq!(
             parse_shell_spec("wsl:Ubuntu-24.04"),
-            ("wsl.exe".to_owned(), vec!["-d".to_owned(), "Ubuntu-24.04".to_owned()])
+            (
+                "wsl.exe".to_owned(),
+                vec!["-d".to_owned(), "Ubuntu-24.04".to_owned()]
+            )
         );
         assert_eq!(
             parse_shell_spec("wsl.exe -d Debian --user alice"),
             (
                 "wsl.exe".to_owned(),
-                vec!["-d".to_owned(), "Debian".to_owned(), "--user".to_owned(), "alice".to_owned()]
+                vec![
+                    "-d".to_owned(),
+                    "Debian".to_owned(),
+                    "--user".to_owned(),
+                    "alice".to_owned()
+                ]
             )
         );
         assert_eq!(
@@ -379,5 +387,36 @@ mod tests {
         ];
         append_wsl_cd_arg("wsl.exe", &mut with_cd, Some("/other"));
         assert_eq!(with_cd, vec!["--cd", "/existing", "--", "bash"]);
+
+        // `~` and `~/...` paths are supported and placed before exec boundaries.
+        let mut tilde_args = vec![
+            "-d".to_owned(),
+            "Ubuntu".to_owned(),
+            "--exec".to_owned(),
+            "bash".to_owned(),
+        ];
+        append_wsl_cd_arg("wsl.exe", &mut tilde_args, Some("~"));
+        assert_eq!(
+            tilde_args,
+            vec!["-d", "Ubuntu", "--cd", "~", "--exec", "bash"]
+        );
+
+        let mut tilde_sub = vec![
+            "-d".to_owned(),
+            "Ubuntu".to_owned(),
+            "--".to_owned(),
+            "zsh".to_owned(),
+        ];
+        append_wsl_cd_arg("wsl.exe", &mut tilde_sub, Some("~/code/edda"));
+        assert_eq!(
+            tilde_sub,
+            vec!["-d", "Ubuntu", "--cd", "~/code/edda", "--", "zsh"]
+        );
+
+        // Relative or Windows paths are not injected as `--cd`.
+        let mut win_args = vec!["-d".to_owned(), "Ubuntu".to_owned()];
+        append_wsl_cd_arg("wsl.exe", &mut win_args, Some("C:\\work"));
+        append_wsl_cd_arg("wsl.exe", &mut win_args, Some("~otheruser"));
+        assert_eq!(win_args, vec!["-d", "Ubuntu"]);
     }
 }

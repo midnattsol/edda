@@ -115,7 +115,12 @@ mod tests {
     #[test]
     fn respects_each_user_override_without_mutating_the_process_environment() {
         assert!(!super::has_user_gpu_override(|_| false));
-        for key in ["VK_DRIVER_FILES", "VK_ICD_FILENAMES", "__NV_PRIME_RENDER_OFFLOAD", "EDDA_USE_DGPU"] {
+        for key in [
+            "VK_DRIVER_FILES",
+            "VK_ICD_FILENAMES",
+            "__NV_PRIME_RENDER_OFFLOAD",
+            "EDDA_USE_DGPU",
+        ] {
             assert!(super::has_user_gpu_override(|name| name == key));
         }
     }

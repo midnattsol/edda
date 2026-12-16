@@ -1,25 +1,33 @@
 //! Mission Control pane card contextual footer and terminal preview line renderer.
 
 use gpui::{
-    Context, Div, FontWeight, Hsla, InteractiveElement, MouseButton, ParentElement, SharedString,
-    Styled, div, px,
+    Context, Div, Hsla, InteractiveElement, MouseButton, ParentElement, SharedString, Styled, div,
+    px,
 };
 
 use crate::app::EddaApp;
 use crate::i18n::{Language, strings};
+use crate::pane::PaneId;
 use crate::pty::{PaneLiveStatus, TermLine};
 use crate::theme::Theme;
 use crate::ui::ds;
 use crate::ui::text_input::TextInput;
 
-use super::state::MissionCard;
+use super::state::{MissionCard, PreviewShapeCache, PreviewShapeKey};
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct ReplyState<'a> {
+    pub(super) is_live: bool,
+    pub(super) is_replying: bool,
+    pub(super) reply_input: &'a TextInput,
+}
+
 pub(super) fn render_card_footer(
     card: &MissionCard,
-    is_live: bool,
-    is_replying: bool,
-    reply_input: &TextInput,
+    ReplyState {
+        is_live,
+        is_replying,
+        reply_input,
+    }: ReplyState<'_>,
     terminal_bg: Hsla,
     lang: Language,
     t: Theme,
@@ -27,77 +35,30 @@ pub(super) fn render_card_footer(
 ) -> Option<Div> {
     let s = strings(lang);
     let pane_id = card.pane_id;
-    let green = t.success_hsla();
     let amber = t.warning_hsla();
-    let red = t.error_hsla();
-    let quick_btn = |id_tag: &'static str,
-                     label: &'static str,
-                     bytes: &'static [u8],
-                     color: Hsla,
-                     subtle: bool| {
-        div()
-            .id((id_tag, pane_id.0))
-            .px(ds::space::md())
-            .py(ds::space::xxs())
-            .rounded(ds::radius::md())
-            .bg(if subtle {
-                t.fg_hsla().opacity(0.05)
-            } else {
-                color.opacity(0.14)
-            })
-            .border_1()
-            .border_color(if subtle {
-                t.border_hsla().opacity(0.45)
-            } else {
-                color.opacity(0.38)
-            })
-            .hover(move |s| {
-                s.bg(if subtle {
-                    t.fg_hsla().opacity(0.11)
-                } else {
-                    color.opacity(0.24)
-                })
-                .border_color(if subtle {
-                    t.border_hsla().opacity(0.75)
-                } else {
-                    color.opacity(0.65)
-                })
-            })
-            .cursor_pointer()
-            .text_size(ds::text::xs())
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(if subtle {
-                t.fg_hsla().opacity(0.85)
-            } else {
-                color
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    if let Some(session) = this.panes.get(&pane_id) {
-                        session.write_input(bytes);
-                    }
-                    cx.notify();
-                }),
-            )
-            .child(label)
-    };
+    let quick_btn =
+        |id_tag: &'static str, label: &'static str, bytes: &'static [u8], tone: ds::ButtonTone| {
+            ds::compact_button((id_tag, pane_id.0), label, tone, t)
+                .py(ds::space::xxs())
+                .text_size(ds::text::xs())
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(session) = this.panes.get(&pane_id) {
+                            session.write_input(bytes);
+                        }
+                        cx.notify();
+                    }),
+                )
+        };
 
-    let llm_btn = |accent: Hsla, label: &'static str| {
-        div()
-            .id(("mc-llm", pane_id.0))
-            .px(ds::space::md())
+    let llm_btn = |label: &'static str| {
+        ds::compact_button(("mc-llm", pane_id.0), label, ds::ButtonTone::Danger, t)
             .py(ds::space::xxs())
-            .rounded(ds::radius::md())
-            .bg(accent.opacity(0.12))
-            .border_1()
-            .border_color(accent.opacity(0.32))
-            .hover(move |s| s.bg(accent.opacity(0.22)).border_color(accent.opacity(0.6)))
-            .cursor_pointer()
             .text_size(ds::text::xs())
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(accent)
+            .font_weight(gpui::FontWeight::MEDIUM)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -105,7 +66,6 @@ pub(super) fn render_card_footer(
                     this.copy_pane_for_llm(pane_id, cx);
                 }),
             )
-            .child(label)
     };
 
     // Only show a contextual footer when the card has an active prompt, proposal, running job,
@@ -125,7 +85,12 @@ pub(super) fn render_card_footer(
                 .items_center()
                 .text_size(ds::text::xs())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(reply_input.render_styled(Some(s.mc_reply_placeholder), false, t)),
+                .child(reply_input.render_scrollable(
+                    ("mc-reply-input", pane_id.0),
+                    Some(s.mc_reply_placeholder),
+                    true,
+                    t,
+                )),
         )
     } else if let Some(proposal) = &card.proposal {
         let who = proposal.agent_name.as_deref().unwrap_or(s.agent_fallback);
@@ -147,10 +112,9 @@ pub(super) fn render_card_footer(
                     div()
                         .flex_1()
                         .min_w(px(0.0))
+                        .truncate()
                         .text_size(ds::text::xs())
                         .text_color(t.fg_hsla())
-                        .whitespace_nowrap()
-                        .overflow_hidden()
                         .child(SharedString::from(format!(
                             "⚡ {who}: {}",
                             proposal.text.trim()
@@ -163,49 +127,39 @@ pub(super) fn render_card_footer(
                         .items_center()
                         .gap(ds::space::xs())
                         .child(
-                            div()
-                                .id(("mc-prop-ok", pane_id.0))
-                                .px(ds::space::md())
-                                .py(ds::space::xxs())
-                                .rounded(ds::radius::md())
-                                .bg(green.opacity(0.20))
-                                .border_1()
-                                .border_color(green.opacity(0.55))
-                                .hover(move |s| s.bg(green.opacity(0.30)))
-                                .cursor_pointer()
-                                .text_size(ds::text::xxs())
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(green)
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.approve_pane_proposal(pane_id, cx);
-                                    }),
-                                )
-                                .child(s.proposal_run_btn),
+                            ds::compact_button(
+                                ("mc-prop-ok", pane_id.0),
+                                s.proposal_run_btn,
+                                ds::ButtonTone::Success,
+                                t,
+                            )
+                            .py(ds::space::xxs())
+                            .text_size(ds::text::xxs())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.approve_pane_proposal(pane_id, cx);
+                                }),
+                            ),
                         )
                         .child(
-                            div()
-                                .id(("mc-prop-no", pane_id.0))
-                                .px(ds::space::sm())
-                                .py(ds::space::xxs())
-                                .rounded(ds::radius::md())
-                                .bg(red.opacity(0.12))
-                                .border_1()
-                                .border_color(red.opacity(0.40))
-                                .hover(move |s| s.bg(red.opacity(0.24)))
-                                .cursor_pointer()
-                                .text_size(ds::text::xxs())
-                                .text_color(red)
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.reject_pane_proposal(pane_id, cx);
-                                    }),
-                                )
-                                .child("×"),
+                            ds::compact_button(
+                                ("mc-prop-no", pane_id.0),
+                                "×",
+                                ds::ButtonTone::Danger,
+                                t,
+                            )
+                            .px(ds::space::sm())
+                            .py(ds::space::xxs())
+                            .text_size(ds::text::xxs())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.reject_pane_proposal(pane_id, cx);
+                                }),
+                            ),
                         ),
                 ),
         )
@@ -216,10 +170,10 @@ pub(super) fn render_card_footer(
                 .flex()
                 .items_center()
                 .gap(ds::space::xs())
-                .child(quick_btn("mc-yes", "y ↵", b"y\r", green, false))
-                .child(quick_btn("mc-no", "n ↵", b"n\r", amber, false))
-                .child(quick_btn("mc-enter", "↵", b"\r", t.fg_hsla(), true))
-                .child(quick_btn("mc-ctrlc", "^C", b"\x03", red, false)),
+                .child(quick_btn("mc-yes", "y ↵", b"y\r", ds::ButtonTone::Success))
+                .child(quick_btn("mc-no", "n ↵", b"n\r", ds::ButtonTone::Warning))
+                .child(quick_btn("mc-enter", "↵", b"\r", ds::ButtonTone::Neutral))
+                .child(quick_btn("mc-ctrlc", "^C", b"\x03", ds::ButtonTone::Danger)),
         )
     // PTY echo can look like work. Live cards already forward Ctrl+C directly.
     } else if !is_live && matches!(card.status, PaneLiveStatus::Working { .. }) {
@@ -229,7 +183,12 @@ pub(super) fn render_card_footer(
                 .flex()
                 .items_center()
                 .gap(ds::space::xs())
-                .child(quick_btn("mc-ctrlc", s.mc_stop_ctrlc, b"\x03", red, false)),
+                .child(quick_btn(
+                    "mc-ctrlc",
+                    s.mc_stop_ctrlc,
+                    b"\x03",
+                    ds::ButtonTone::Danger,
+                )),
         )
     } else if matches!(card.status, PaneLiveStatus::Failed { .. }) {
         Some(
@@ -238,20 +197,36 @@ pub(super) fn render_card_footer(
                 .flex()
                 .items_center()
                 .gap(ds::space::xs())
-                .child(llm_btn(red, s.mc_copy_error_llm)),
+                .child(llm_btn(s.mc_copy_error_llm)),
         )
     } else {
         None
     }
 }
 
+pub(super) struct PreviewContent {
+    pub(super) pane_id: PaneId,
+    pub(super) lines: Vec<TermLine>,
+    pub(super) generation: u64,
+    pub(super) history_end: Option<i64>,
+    pub(super) capacity: std::rc::Rc<std::cell::Cell<usize>>,
+    pub(super) shape_cache:
+        std::rc::Rc<std::cell::RefCell<std::collections::HashMap<PaneId, PreviewShapeCache>>>,
+    pub(super) cursor: Option<(usize, usize)>,
+}
+
 /// Renders all preview lines of a Mission Control card in a single GPUI `canvas`, replacing
 /// hundreds of per-span `div()` flexbox nodes with direct `shape_line` + GPU painting.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn render_preview_canvas(
-    lines: Vec<TermLine>,
-    capacity: std::rc::Rc<std::cell::Cell<usize>>,
-    cursor: Option<(usize, usize)>,
+    PreviewContent {
+        pane_id,
+        lines,
+        generation,
+        history_end,
+        capacity,
+        shape_cache,
+        cursor,
+    }: PreviewContent,
     font_family: SharedString,
     ligatures: bool,
     compact: bool,
@@ -259,18 +234,34 @@ pub(super) fn render_preview_canvas(
 ) -> gpui::AnyElement {
     use crate::ui::terminal_view::build_line_text_and_runs;
     use gpui::{Bounds, FontFeatures, IntoElement, Pixels, TextAlign, canvas, font, point};
+    use std::rc::Rc;
 
     let (font_size_px, line_h) = if compact { (10.5, 15.) } else { (11.5, 16.5) };
     canvas(
         move |bounds: Bounds<Pixels>, window, _| {
             let rows = ((f32::from(bounds.size.height) / line_h) as usize).max(1);
             capacity.set(rows.min(capacity.get()));
+            let key = PreviewShapeKey {
+                generation,
+                history_end,
+                compact,
+                theme_id: t.id,
+                font_family: font_family.clone(),
+                ligatures,
+                width_bits: f32::from(bounds.size.width).to_bits(),
+                rows,
+                cursor,
+            };
+            if let Some(hit) = shape_cache.borrow().get(&pane_id).filter(|c| c.key == key) {
+                return hit.shaped.clone();
+            }
+
             let skip = super::state::preview_start(lines.len(), rows, cursor);
             let mut base_font = font(font_family.clone());
             if !ligatures {
                 base_font.features = FontFeatures::disable_ligatures();
             }
-            let mut shaped = Vec::with_capacity(lines.len());
+            let mut shaped = Vec::with_capacity(lines.len().min(rows));
             for (row_idx, line) in lines.iter().enumerate().skip(skip).take(rows) {
                 let cursor_col = cursor.and_then(|(cr, cc)| (cr == row_idx).then_some(cc));
                 if line.spans.is_empty() && cursor_col.is_none() {
@@ -298,16 +289,24 @@ pub(super) fn render_preview_canvas(
                     shaped.push(Some((line, offset)));
                 }
             }
+            let shaped = Rc::new(shaped);
+            shape_cache.borrow_mut().insert(
+                pane_id,
+                PreviewShapeCache {
+                    key,
+                    shaped: shaped.clone(),
+                },
+            );
             shaped
         },
         move |bounds: Bounds<Pixels>, shaped_lines, window, cx| {
             let line_h_px = px(line_h);
-            for (row_idx, line_opt) in shaped_lines.into_iter().enumerate() {
+            for (row_idx, line_opt) in shaped_lines.iter().enumerate() {
                 let Some((shaped, offset)) = line_opt else {
                     continue;
                 };
                 let origin = point(
-                    bounds.origin.x - offset,
+                    bounds.origin.x - *offset,
                     bounds.origin.y + px(row_idx as f32 * line_h),
                 );
                 let _ =

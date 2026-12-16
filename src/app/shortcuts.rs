@@ -1,14 +1,19 @@
 //! Global keyboard shortcut resolution and primary `handle_key_down` router.
 
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
-use gpui::{ClipboardItem, Context, KeyDownEvent, KeyUpEvent, Window};
+use gpui::{
+    Bounds, ClipboardItem, Context, EntityInputHandler, KeyDownEvent, KeyUpEvent, Pixels, Point,
+    Size, UTF16Selection, Window, px,
+};
 
 use crate::config::matches_shortcut;
 use crate::keys::{KittyKeyboardFlags, key_event_to_bytes_for_mode, key_up_event_to_bytes};
 use crate::pane::{Direction, SplitAxis};
 use crate::pty::PtySession;
 
+use super::state::PanePaintedLayout;
 use super::{BroadcastMode, EddaApp};
 use crate::pane::PaneId;
 use smallvec::SmallVec;
@@ -58,7 +63,10 @@ impl TerminalKeys {
     ) -> bool {
         // Only a separate, immediate confirmation Space can reach here with
         // tilde_at set. Skip registration too, so Kitty gets no orphan release.
-        if self.tilde_at.take().is_some_and(|at| at.elapsed() < Duration::from_millis(500))
+        if self
+            .tilde_at
+            .take()
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(500))
             && self.target == Some(target)
         {
             return false;
@@ -73,14 +81,23 @@ impl TerminalKeys {
     }
 
     fn remove(&mut self, key: &str) -> bool {
-        if let Some(i) = self.down.iter().position(|k| k.as_slice() == key.as_bytes()) {
+        if let Some(i) = self
+            .down
+            .iter()
+            .position(|k| k.as_slice() == key.as_bytes())
+        {
             self.down.swap_remove(i);
             return true;
         }
         false
     }
 
-    pub(super) fn press(&mut self, key: &str, held: bool, target: (PaneId, BroadcastMode, bool)) -> bool {
+    pub(super) fn press(
+        &mut self,
+        key: &str,
+        held: bool,
+        target: (PaneId, BroadcastMode, bool),
+    ) -> bool {
         if self.target != Some(target) {
             self.clear();
             self.target = Some(target);
@@ -103,16 +120,21 @@ impl EddaApp {
         if !self.terminal_keys.remove(&event.keystroke.key) || !window.is_window_active() {
             return;
         }
-        let Some((id, mode, live)) = self.terminal_keys.target else { return };
+        let Some((id, mode, live)) = self.terminal_keys.target else {
+            return;
+        };
         if live {
             if !self.mission_control.as_ref().is_some_and(|mc| {
                 mc.interactive_pane == Some(id) && mc.card_menu.is_none() && !mc.more_open
-            })
-                || self.pending_close.is_some() || self.context_menu.is_some()
+            }) || self.pending_close.is_some()
+                || self.context_menu.is_some()
             {
                 return;
             }
-        } else if self.has_active_overlay() || self.active_pane_id() != Some(id) || self.broadcast != mode {
+        } else if self.has_active_overlay()
+            || self.active_pane_id() != Some(id)
+            || self.broadcast != mode
+        {
             return;
         }
         let Some(session) = self.panes.get(&id) else {
@@ -134,10 +156,21 @@ impl EddaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.handle_key_down_inner(event, window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    fn handle_key_down_inner(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         // Check the window at dispatch time, before any overlay can forward
         // a key to a live PTY. The last painted frame may predate a focus change.
         if !window.is_window_active() {
-            return;
+            return false;
         }
         self.terminal_keys.begin_key(event);
         let clicked_tab_id = self.clicked_tab_id.take();
@@ -145,6 +178,7 @@ impl EddaApp {
             match event.keystroke.key.as_str() {
                 "escape" => {
                     self.pending_close = None;
+                    self.prune_exited_panes(window, cx);
                     cx.notify();
                 }
                 "enter" if !event.is_held => {
@@ -152,7 +186,7 @@ impl EddaApp {
                 }
                 _ => {}
             }
-            return;
+            return true;
         }
 
         // An open menu owns the keyboard even before its first item gets focus.
@@ -164,7 +198,11 @@ impl EddaApp {
         {
             match event.keystroke.key.as_str() {
                 "escape" => {
-                    if !self.context_menu.as_mut().is_some_and(|menu| menu.go_back()) {
+                    if !self
+                        .context_menu
+                        .as_mut()
+                        .is_some_and(|menu| menu.go_back())
+                    {
                         self.context_menu = None;
                     }
                     if let Some(mc) = self.mission_control.as_mut() {
@@ -176,22 +214,27 @@ impl EddaApp {
                 "up" | "left" => window.focus_prev(cx),
                 "tab" if event.keystroke.modifiers.shift => window.focus_prev(cx),
                 "down" | "right" | "tab" => window.focus_next(cx),
-                _ => return,
+                _ => return true,
             }
             if let Some(menu) = &self.context_menu {
-                crate::ui::ds::surface::follow_focus(&menu.scroll, window, cx);
+                let scroll = if menu.has_submenu() {
+                    &menu.submenu_scroll
+                } else {
+                    &menu.scroll
+                };
+                crate::ui::ds::surface::follow_focus(scroll, window, cx);
             } else if let Some(mc) = &self.mission_control {
                 crate::ui::ds::surface::follow_focus(&mc.menu_scroll, window, cx);
             }
-            return;
+            return true;
         }
 
         if self.handle_mission_control_key(event, window, cx) {
-            return;
+            return true;
         }
 
         if self.handle_ssh_key(event, window, cx) {
-            return;
+            return true;
         }
 
         if self.diff_modal.is_some() {
@@ -200,7 +243,7 @@ impl EddaApp {
             {
                 self.diff_modal = None;
                 cx.notify();
-                return;
+                return true;
             }
             if let Some(diff) = self.diff_modal.as_mut() {
                 let moved = match event.keystroke.key.as_str() {
@@ -225,49 +268,49 @@ impl EddaApp {
                     cx.notify();
                 }
             }
-            return;
+            return true;
         }
 
         if self.handle_tab_rename_key(event, cx) {
-            return;
+            return true;
         }
 
         if matches_shortcut(event, &self.config.keybindings.open_settings) {
             window.focus(&self.focus, cx);
             self.toggle_settings(cx);
-            return;
+            return true;
         }
 
         if self.handle_settings_key(event, window, cx) {
-            return;
+            return true;
         }
 
         if matches_shortcut(event, &self.config.keybindings.command_palette) {
             self.toggle_palette(false, cx);
-            return;
+            return true;
         }
 
         if matches_shortcut(event, &self.config.keybindings.snippets) {
             self.toggle_palette(true, cx);
-            return;
+            return true;
         }
 
         if matches_shortcut(event, &self.config.keybindings.mission_control) {
             self.toggle_mission_control(cx);
-            return;
+            return true;
         }
 
         if matches_shortcut(event, &self.config.keybindings.ssh_connect) {
             self.open_ssh_overlay(cx);
-            return;
+            return true;
         }
 
         if self.handle_palette_key(event, window, cx) {
-            return;
+            return true;
         }
 
         if self.handle_history_key(event, window, cx) {
-            return;
+            return true;
         }
 
         if matches_shortcut(event, &self.config.keybindings.history_search) {
@@ -277,7 +320,7 @@ impl EddaApp {
                 .is_some_and(PtySession::alt_screen_active);
             if !in_alt_screen {
                 self.open_history(cx);
-                return;
+                return true;
             }
         }
 
@@ -286,43 +329,46 @@ impl EddaApp {
                 .active_pane_id()
                 .and_then(|id| self.panes.get(&id))
                 .is_some_and(PtySession::alt_screen_active);
-            let clicked_active_tab = clicked_tab_id
-                .is_some_and(|id| self.tabs.get(self.active_tab).is_some_and(|tab| tab.id == id));
+            let clicked_active_tab = clicked_tab_id.is_some_and(|id| {
+                self.tabs
+                    .get(self.active_tab)
+                    .is_some_and(|tab| tab.id == id)
+            });
             if !in_alt_screen || clicked_active_tab {
                 self.start_tab_rename(self.active_tab, cx);
-                return;
+                return true;
             }
         }
 
         if matches_shortcut(event, &self.config.keybindings.live_filter) {
             self.open_live_filter(cx);
-            return;
+            return true;
         }
 
         if matches_shortcut(event, &self.config.keybindings.toggle_diff) {
             self.toggle_diff_smart(cx);
-            return;
+            return true;
         }
 
         if self.handle_live_filter_key(event, cx) {
-            return;
+            return true;
         }
 
         if matches_shortcut(event, &self.config.keybindings.search) {
             self.open_search(cx);
-            return;
+            return true;
         }
 
         if self.handle_search_key(event, cx) {
-            return;
+            return true;
         }
 
         if let Some(action) = resolve_shortcut(event, &self.config.keybindings) {
             if event.is_held && matches!(action, ShortcutAction::ToggleBroadcast) {
-                return;
+                return true;
             }
             self.perform_shortcut(action, window, cx);
-            return;
+            return true;
         }
 
         let ks = &event.keystroke;
@@ -330,13 +376,16 @@ impl EddaApp {
         let shift = ks.modifiers.shift;
         let alt = ks.modifiers.alt;
 
-        if self.tabs.is_empty() && !self.has_active_overlay()
-            && !shift && !alt && !event.is_held
+        if self.tabs.is_empty()
+            && !self.has_active_overlay()
+            && !shift
+            && !alt
+            && !event.is_held
             && ((ks.key == "enter" && !ctrl && !ks.modifiers.platform)
                 || (ks.key == "n" && ctrl && !ks.modifiers.platform))
         {
             self.new_tab(window, cx);
-            return;
+            return true;
         }
 
         // Reopen last closed tab (Ctrl+Shift+U on Linux/Windows, Cmd+Shift+U on macOS)
@@ -347,7 +396,7 @@ impl EddaApp {
         };
         if primary_mod && shift && !alt && ks.key.eq_ignore_ascii_case("u") {
             self.reopen_closed_tab(window, cx);
-            return;
+            return true;
         }
 
         // Resize active split with Alt+Shift+Arrow (5% increments)
@@ -365,7 +414,7 @@ impl EddaApp {
                 && tab.root.adjust_split_near(tab.focused_pane, axis, delta)
             {
                 self.commit_layout_change(window, cx);
-                return;
+                return true;
             }
         }
 
@@ -380,7 +429,7 @@ impl EddaApp {
                         self.snapshots.insert(id, std::sync::Arc::new(snap));
                         cx.notify();
                     }
-                    return;
+                    return true;
                 }
                 "down" => {
                     if let Some(id) = self.active_pane_id()
@@ -390,15 +439,15 @@ impl EddaApp {
                         self.snapshots.insert(id, std::sync::Arc::new(snap));
                         cx.notify();
                     }
-                    return;
+                    return true;
                 }
                 "pageup" => {
                     self.move_active_tab(-1, cx);
-                    return;
+                    return true;
                 }
                 "pagedown" => {
                     self.move_active_tab(1, cx);
-                    return;
+                    return true;
                 }
                 _ => {}
             }
@@ -408,11 +457,11 @@ impl EddaApp {
             match ks.key.as_str() {
                 "pageup" => {
                     self.select_tab_relative(-1, window, cx);
-                    return;
+                    return true;
                 }
                 "pagedown" => {
                     self.select_tab_relative(1, window, cx);
-                    return;
+                    return true;
                 }
                 _ => {}
             }
@@ -423,16 +472,16 @@ impl EddaApp {
             match ks.key.as_str() {
                 "=" | "+" => {
                     self.adjust_font_size(1.0, window, cx);
-                    return;
+                    return true;
                 }
                 "-" => {
                     self.adjust_font_size(-1.0, window, cx);
-                    return;
+                    return true;
                 }
                 "0" => {
                     let default_size = self.config.font.size;
                     self.set_font_size(default_size, window, cx);
-                    return;
+                    return true;
                 }
                 _ => {}
             }
@@ -452,7 +501,7 @@ impl EddaApp {
                 if target < self.tabs.len() {
                     self.select_tab(target, window, cx);
                 }
-                return;
+                return true;
             }
         }
 
@@ -466,29 +515,35 @@ impl EddaApp {
                             self.paste_primary(id, cx);
                         }
                     }
-                    return;
+                    return true;
                 }
                 "pageup" => {
                     if let Some(id) = self.active_pane_id() {
                         self.scroll_pane_page(id, true, cx);
                     }
-                    return;
+                    return true;
                 }
                 "pagedown" => {
                     if let Some(id) = self.active_pane_id() {
                         self.scroll_pane_page(id, false, cx);
                     }
-                    return;
+                    return true;
                 }
                 _ => {}
             }
+        }
+
+        if event.keystroke.key_char.is_some() && self.ime_marked_text.take().is_some() {
+            cx.notify();
         }
 
         if let Some(id) = self.active_pane_id() {
             let (kitty_flags, app_cursor) = self
                 .panes
                 .get(&id)
-                .map_or((KittyKeyboardFlags::NONE, false), |p| (p.kitty_keyboard_flags(), p.app_cursor_mode()));
+                .map_or((KittyKeyboardFlags::NONE, false), |p| {
+                    (p.kitty_keyboard_flags(), p.app_cursor_mode())
+                });
             if let Some(bytes) = key_event_to_bytes_for_mode(event, kitty_flags, app_cursor) {
                 if self.selection.take().is_some() {
                     cx.notify();
@@ -499,12 +554,17 @@ impl EddaApp {
                     } else {
                         self.close_pane(id, window, cx);
                     }
-                } else if self.terminal_keys.press_event(event, (id, self.broadcast, false), &bytes) {
+                } else if self
+                    .terminal_keys
+                    .press_event(event, (id, self.broadcast, false), &bytes)
+                {
                     self.write_to_active_targets(&bytes);
                     self.reset_cursor_blink(cx);
                 }
+                return true;
             }
         }
+        false
     }
 
     pub(super) fn perform_shortcut(
@@ -575,7 +635,6 @@ impl EddaApp {
             ShortcutAction::CycleTheme => self.cycle_theme(cx),
         }
     }
-
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -636,6 +695,255 @@ fn resolve_shortcut(
     None
 }
 
+pub(crate) fn utf16_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+pub(crate) fn utf16_range_to_byte_range(s: &str, range: Range<usize>) -> Range<usize> {
+    let mut utf16_offset = 0usize;
+    let mut start_byte = None;
+    let mut end_byte = None;
+    for (byte_idx, ch) in s.char_indices() {
+        if start_byte.is_none() && utf16_offset >= range.start {
+            start_byte = Some(byte_idx);
+        }
+        if end_byte.is_none() && utf16_offset >= range.end {
+            end_byte = Some(byte_idx);
+        }
+        utf16_offset += ch.len_utf16();
+    }
+    let start = start_byte.unwrap_or(s.len());
+    let end = end_byte.unwrap_or(s.len()).max(start);
+    start..end
+}
+
+pub(crate) fn ime_marked_range_utf16(marked: Option<&str>) -> Option<Range<usize>> {
+    marked.filter(|s| !s.is_empty()).map(|s| 0..utf16_len(s))
+}
+
+pub(crate) fn ime_text_for_range(
+    marked: Option<&str>,
+    range_utf16: Range<usize>,
+    adjusted_range: &mut Option<Range<usize>>,
+) -> Option<String> {
+    let cur = marked?;
+    let max_utf16 = utf16_len(cur);
+    let start = range_utf16.start.min(max_utf16);
+    let end = range_utf16.end.clamp(start, max_utf16);
+    let bytes = utf16_range_to_byte_range(cur, start..end);
+    *adjusted_range = Some(start..end);
+    Some(cur[bytes].to_string())
+}
+
+pub(crate) fn apply_ime_replace_text(
+    marked: &mut Option<String>,
+    range_utf16: Option<Range<usize>>,
+    text: &str,
+) -> Option<String> {
+    let committed = match (marked.take(), range_utf16) {
+        (Some(mut cur), Some(r)) => {
+            let bytes = utf16_range_to_byte_range(&cur, r);
+            cur.replace_range(bytes, text);
+            cur
+        }
+        _ => text.to_string(),
+    };
+    if committed.is_empty() {
+        None
+    } else {
+        Some(committed)
+    }
+}
+
+pub(crate) fn apply_ime_marked_text(
+    marked: &mut Option<String>,
+    range_utf16: Option<Range<usize>>,
+    new_text: &str,
+) {
+    if new_text.is_empty() && range_utf16.is_none() {
+        *marked = None;
+        return;
+    }
+    if let (Some(r), Some(cur)) = (range_utf16, marked.as_mut()) {
+        let bytes = utf16_range_to_byte_range(cur, r);
+        cur.replace_range(bytes, new_text);
+        if cur.is_empty() {
+            *marked = None;
+        }
+    } else if new_text.is_empty() {
+        *marked = None;
+    } else {
+        *marked = Some(new_text.to_string());
+    }
+}
+
+pub(crate) fn ime_cursor_cell_bounds(
+    pane_rect: Option<Bounds<Pixels>>,
+    painted: Option<&PanePaintedLayout>,
+    cursor_col: usize,
+    cursor_row: usize,
+    fallback_cell_w: f32,
+    fallback_line_h: f32,
+) -> Bounds<Pixels> {
+    let (origin_x, origin_y, cell_w, line_h) = if let Some(p) = painted.filter(|p| p.line_h > 0.0) {
+        (
+            p.origin_x,
+            p.origin_y,
+            p.cell_w.unwrap_or(fallback_cell_w).max(1.0),
+            p.line_h.max(1.0),
+        )
+    } else {
+        let origin = pane_rect.map_or(Point::default(), |r| r.origin);
+        (
+            f32::from(origin.x),
+            f32::from(origin.y),
+            fallback_cell_w.max(1.0),
+            fallback_line_h.max(1.0),
+        )
+    };
+    let x = origin_x + cursor_col as f32 * cell_w;
+    let y = origin_y + cursor_row as f32 * line_h;
+    Bounds::new(Point::new(px(x), px(y)), Size::new(px(cell_w), px(line_h)))
+}
+
+impl EddaApp {
+    fn active_ime_pane(&self) -> Option<PaneId> {
+        if self.has_active_overlay() || self.renaming.is_some() {
+            return None;
+        }
+        let id = self.active_pane_id()?;
+        if self.panes.get(&id).is_some_and(PtySession::is_exited) {
+            return None;
+        }
+        Some(id)
+    }
+}
+
+impl EntityInputHandler for EddaApp {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        ime_text_for_range(self.ime_marked_text.as_deref(), range_utf16, adjusted_range)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        self.active_ime_pane()?;
+        let len = self.ime_marked_text.as_deref().map_or(0, utf16_len);
+        Some(UTF16Selection {
+            range: len..len,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        self.active_ime_pane()?;
+        ime_marked_range_utf16(self.ime_marked_text.as_deref())
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.ime_marked_text.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let had_marked = self.ime_marked_text.is_some();
+        let committed = apply_ime_replace_text(&mut self.ime_marked_text, range_utf16, text);
+        if let Some(committed) = committed
+            && self.active_ime_pane().is_some()
+        {
+            self.selection.take();
+            self.write_to_active_targets(committed.as_bytes());
+            self.reset_cursor_blink(cx);
+            cx.notify();
+        } else if had_marked {
+            cx.notify();
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_ime_pane().is_none() {
+            return;
+        }
+        let prev = self.ime_marked_text.clone();
+        apply_ime_marked_text(&mut self.ime_marked_text, range_utf16, new_text);
+        if self.ime_marked_text != prev {
+            cx.notify();
+        }
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let id = self.active_ime_pane()?;
+        let snap = self.snapshots.get(&id)?;
+        let font_size_px = self.font_size * super::layout::PT_TO_PX;
+        let cell_w = super::layout::measure_cell_width(self.font_family.as_ref(), font_size_px, cx);
+        let line_h = (font_size_px * self.config.font.line_height)
+            .round()
+            .max(1.0);
+        let _ = window;
+        let rect = self
+            .pane_rects
+            .get(&id)
+            .map(|&(x, y, w, h)| Bounds::new(Point::new(px(x), px(y)), Size::new(px(w), px(h))))
+            .or(Some(element_bounds));
+        let painted = self.painted_layouts.borrow();
+        Some(ime_cursor_cell_bounds(
+            rect,
+            painted.get(&id),
+            snap.cursor_col,
+            snap.cursor_row,
+            cell_w,
+            line_h,
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        self.active_ime_pane()?;
+        Some(self.ime_marked_text.as_deref().map_or(0, utf16_len))
+    }
+
+    fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
+        self.active_ime_pane().is_some()
+    }
+}
+
 #[cfg(test)]
 mod key_tests {
     use super::*;
@@ -653,7 +961,14 @@ mod key_tests {
             is_held: false,
             prefer_character_input: false,
         };
-        let cmd = event("ñ", None, Modifiers { platform: true, ..plain });
+        let cmd = event(
+            "ñ",
+            None,
+            Modifiers {
+                platform: true,
+                ..plain
+            },
+        );
         let option = event("ñ", Some("~"), Modifiers { alt: true, ..plain });
         let space = event("space", Some(" "), plain);
         let slash = event("/", Some("/"), plain);
@@ -680,7 +995,12 @@ mod key_tests {
         keys.tilde_at = Some(Instant::now() - Duration::from_secs(1));
         assert!(send(&mut keys, &space, b" ", target));
         assert!(send(&mut keys, &cmd, b"~", target));
-        assert!(send(&mut keys, &space, b" ", (PaneId(2), BroadcastMode::Off, false)));
+        assert!(send(
+            &mut keys,
+            &space,
+            b" ",
+            (PaneId(2), BroadcastMode::Off, false)
+        ));
         keys.begin_key(&option);
         assert!(keys.press_for_platform(&option, target, b"~", false));
         assert!(send(&mut keys, &space, b" ", target));
@@ -713,5 +1033,79 @@ mod key_tests {
         keys.clear();
         assert!(!keys.remove("b"));
         assert!(!keys.press("b", true, target));
+    }
+
+    #[test]
+    fn ime_utf8_commit_clears_marked_text_and_handles_delete_text() {
+        let mut marked = Some("nihao".to_string());
+        // Direct CommitString without range replaces preedit and commits UTF-8 text.
+        let committed = apply_ime_replace_text(&mut marked, None, "你好世界");
+        assert_eq!(committed.as_deref(), Some("你好世界"));
+        assert_eq!(marked, None);
+
+        // Wayland ImeInput::DeleteText sends replace_text_in_range(Some(marked_range), "").
+        let mut marked = Some("nihao".to_string());
+        let range = ime_marked_range_utf16(marked.as_deref()).unwrap();
+        assert_eq!(range, 0..5);
+        let committed = apply_ime_replace_text(&mut marked, Some(range), "");
+        assert_eq!(committed, None);
+        assert_eq!(marked, None);
+    }
+
+    #[test]
+    fn ime_marked_text_lifecycle_and_utf16_ranges() {
+        let mut marked = None;
+        // Surrogate-pair emoji (2 UTF-16 code units, 4 UTF-8 bytes) + CJK char (1 UTF-16 unit, 3 bytes).
+        apply_ime_marked_text(&mut marked, None, "😀中");
+        assert_eq!(marked.as_deref(), Some("😀中"));
+        assert_eq!(ime_marked_range_utf16(marked.as_deref()), Some(0..3));
+
+        let mut adjusted = None;
+        assert_eq!(
+            ime_text_for_range(marked.as_deref(), 0..2, &mut adjusted).as_deref(),
+            Some("😀")
+        );
+        assert_eq!(adjusted, Some(0..2));
+        assert_eq!(
+            ime_text_for_range(marked.as_deref(), 2..3, &mut adjusted).as_deref(),
+            Some("中")
+        );
+        assert_eq!(adjusted, Some(2..3));
+
+        // Partial update via range replaces only the addressed UTF-16 slice.
+        apply_ime_marked_text(&mut marked, Some(2..3), "文");
+        assert_eq!(marked.as_deref(), Some("😀文"));
+
+        // Empty replacement clears preedit cleanly.
+        apply_ime_marked_text(&mut marked, None, "");
+        assert_eq!(marked, None);
+        assert_eq!(ime_marked_range_utf16(marked.as_deref()), None);
+    }
+
+    #[test]
+    fn ime_cursor_cell_bounds_uses_cursor_and_cell_metrics() {
+        let rect = Bounds::new(
+            Point::new(px(100.0), px(50.0)),
+            Size::new(px(800.0), px(480.0)),
+        );
+        let painted = PanePaintedLayout {
+            origin_x: 112.0,
+            origin_y: 58.0,
+            cell_w: Some(9.5),
+            line_h: 19.0,
+            row_count: 24,
+        };
+        let bounds = ime_cursor_cell_bounds(Some(rect), Some(&painted), 4, 2, 8.0, 16.0);
+        assert_eq!(bounds.origin.x, px(112.0 + 4.0 * 9.5));
+        assert_eq!(bounds.origin.y, px(58.0 + 2.0 * 19.0));
+        assert_eq!(bounds.size.width, px(9.5));
+        assert_eq!(bounds.size.height, px(19.0));
+
+        // Without painted layout, falls back cleanly to pane_rect + fallback metrics.
+        let fallback = ime_cursor_cell_bounds(Some(rect), None, 4, 2, 8.0, 16.0);
+        assert_eq!(fallback.origin.x, px(100.0 + 4.0 * 8.0));
+        assert_eq!(fallback.origin.y, px(50.0 + 2.0 * 16.0));
+        assert_eq!(fallback.size.width, px(8.0));
+        assert_eq!(fallback.size.height, px(16.0));
     }
 }

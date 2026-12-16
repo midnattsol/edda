@@ -74,7 +74,9 @@ pub fn parse_tmux_layout(layout: &str) -> Option<TmuxLayoutNode> {
 }
 
 fn parse_layout_node<'a>(
-    s: &'a str, depth: usize, remaining: &mut usize,
+    s: &'a str,
+    depth: usize,
+    remaining: &mut usize,
 ) -> Option<(TmuxLayoutNode, &'a str)> {
     *remaining = remaining.checked_sub(1)?;
     if depth >= MAX_LAYOUT_DEPTH {
@@ -158,7 +160,6 @@ fn parse_u64_prefix(s: &str) -> Option<(u64, &str)> {
     let val = s[..end].parse::<u64>().ok()?;
     Some((val, &s[end..]))
 }
-
 
 #[cfg(test)]
 mod tests {

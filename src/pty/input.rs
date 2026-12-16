@@ -5,10 +5,11 @@ use std::io::{Cursor, Write};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use rio_vt::crosswords::Mode;
 use rio_vt::crosswords::grid::Scroll;
+use rio_vt::crosswords::{Crosswords, Mode};
 
 use super::TermSnapshot;
+use super::radar::EddaEventListener;
 use super::session::PtySession;
 
 const BRACKETED_PASTE_START: &[u8] = b"\x1b[200~";
@@ -136,7 +137,6 @@ impl PtySession {
     }
 
     /// Encodes and forwards a mouse press/release/motion/wheel event to the PTY (SGR 1006 or X10).
-    #[allow(clippy::too_many_arguments)]
     pub fn send_mouse_event(
         &self,
         button: u8,
@@ -144,9 +144,7 @@ impl PtySession {
         row: usize,
         pressed: bool,
         motion: bool,
-        shift: bool,
-        alt: bool,
-        ctrl: bool,
+        crate::pty::MouseModifiers { shift, alt, ctrl }: crate::pty::MouseModifiers,
     ) {
         if self.exited.load(Ordering::Acquire) {
             return;
@@ -236,14 +234,18 @@ impl PtySession {
     }
 
     pub fn scroll_page(&self, up: bool) -> Option<TermSnapshot> {
-        self.lock_term().scroll_display(if up { Scroll::PageUp } else { Scroll::PageDown });
+        self.lock_term()
+            .scroll_display(if up { Scroll::PageUp } else { Scroll::PageDown });
         self.snapshot_after_scroll()
     }
 
     pub fn clear_screen(&self) {
         {
             let mut guard = self.lock_term();
+            let prev_history = guard.history_size();
             guard.clear_saved_history();
+            self.history_epoch.fetch_add(1, Ordering::AcqRel);
+            compact_cleared_scrollback(&mut guard, prev_history);
             guard.graphics.clear_all_kitty_state();
             guard.graphics.atlas_placements.clear();
             guard.send_graphics_updates();
@@ -263,5 +265,22 @@ impl PtySession {
         }
         self.arm_redraw_grace();
         self.write_input(b"\x0c");
+    }
+}
+
+pub(super) fn compact_cleared_scrollback(
+    guard: &mut Crosswords<EddaEventListener>,
+    prev_history: usize,
+) {
+    if prev_history > 512 && guard.history_size() == 0 {
+        let mut rows = guard.grid.raw.take_all();
+        rows.shrink_to_fit();
+        guard.grid.raw.replace_inner(rows);
+        #[cfg(target_os = "linux")]
+        if prev_history >= 2048 {
+            unsafe {
+                libc::malloc_trim(0);
+            }
+        }
     }
 }

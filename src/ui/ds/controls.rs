@@ -184,11 +184,14 @@ pub(crate) fn color_swatch(
         .id(id)
         .size(px(30.))
         .rounded(radius::md())
+        .border_1()
+        .border_color(backdrop::transparent())
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
         .hover(move |s| s.bg(t.row_hover_hsla()))
+        .focus(move |s| s.border_color(t.accent_hsla()))
         .child(
             div()
                 .size(px(16.))
@@ -247,13 +250,20 @@ pub(crate) fn row_shell(
     is_last: bool,
     t: Theme,
 ) -> Div {
-    let mut left = div().min_w_0().flex().flex_col().gap(space::xxs()).child(
-        div()
-            .text_size(text::lg())
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(t.fg_hsla())
-            .child(label),
-    );
+    let mut left = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(space::xxs())
+        .child(
+            div()
+                .min_w_0()
+                .text_size(text::lg())
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.fg_hsla())
+                .child(label),
+        );
     if let Some(sub) = hint {
         left = left.child(
             div()
@@ -340,7 +350,7 @@ pub(crate) fn disclosure(
 pub(crate) fn disclosure_row(
     id: impl Into<gpui::ElementId>,
     open: bool,
-    row: Div,
+    row: impl Styled + IntoElement,
 ) -> impl IntoElement {
     div()
         .flex_shrink_0()

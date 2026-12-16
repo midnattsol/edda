@@ -12,8 +12,6 @@ mod mission_control_input;
 mod overlays;
 mod panes;
 mod profiles;
-mod tmux_gateway;
-mod workspace_launch;
 mod render;
 mod session_io;
 mod settings;
@@ -22,6 +20,8 @@ mod state;
 mod tab_groups;
 #[cfg(test)]
 mod tests;
+mod tmux_gateway;
+mod workspace_launch;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -30,7 +30,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{App, ClipboardItem, Context, FocusHandle, MouseUpEvent, Pixels, Point, SharedString, Window};
+use gpui::{
+    App, AppContext, ClipboardItem, Context, FocusHandle, MouseUpEvent, Pixels, Point,
+    SharedString, Window,
+};
 
 use crate::config::{EddaConfig, MAX_FONT_SIZE, MIN_FONT_SIZE};
 use crate::control::ControlServer;
@@ -51,18 +54,18 @@ use crate::ui::ssh::SshOverlayState;
 use crate::ui::terminal_view::TerminalRenderCaches;
 use crate::ui::text_input::TextInput;
 
+pub use crate::theme::{TAB_GROUP_COLOR_COUNT, group_color, tab_group_color};
 pub use agent_tools::{AgentAuditEntry, SendTarget};
 pub(crate) use hover::is_primary_cmd_modifier;
-pub use crate::theme::{TAB_GROUP_COLOR_COUNT, group_color, tab_group_color};
-pub(crate) use tab_groups::TabDrop;
+use layout::{PT_TO_PX, measure_cell_width};
 pub use state::{
     BroadcastMode, ClosedTabRecord, DIFF_MODAL_VISIBLE_ROWS, DetachedSessionInfo, DiffModalState,
     DiffRow, HoveredLink, LaunchArgs, PanePaintedLayout, PaneProposal, PendingClose, RenameTarget,
     ScrollbarDragState, SplitDragState, Tab, TabGroup, TabGroupId,
 };
 use state::{TmuxGatewayState, TmuxPendingCmd};
-use layout::{PT_TO_PX, measure_cell_width};
 use tab_groups::next_tab_index;
+pub(crate) use tab_groups::{TabDrop, TabSlot};
 
 pub const TITLEBAR_HEIGHT: f32 = DS_TITLEBAR_HEIGHT;
 const TITLEBAR_DRAG_SLOP: f32 = 4.0;
@@ -78,15 +81,11 @@ pub struct EddaApp {
     pub font_size: f32,
     cell_width: f32,
     pub tabs: Vec<Tab>,
-    restored_session: Option<crate::session::SavedSession>,
+    session_meta: session_io::WindowSessionMeta,
+    restored_session: Option<crate::session::SavedWindow>,
     pub tab_groups: Vec<TabGroup>,
     pub active_tab: usize,
-    pub tab_scroll: gpui::ScrollHandle,
-    pub(crate) sweep_start: Instant,
-    sweep_pending: bool,
-    pub hovered_tab: Option<u64>,
-    pub tab_drop_hint: Option<(u64, TabDrop)>,
-    pub last_visible_tab: Option<(u64, usize, u32)>,
+    pub titlebar: gpui::Entity<crate::ui::titlebar::TitlebarView>,
     pub panes: HashMap<PaneId, PtySession>,
     pub snapshots: HashMap<PaneId, Arc<TermSnapshot>>,
     pub pane_groups: HashMap<PaneId, u8>,
@@ -105,7 +104,8 @@ pub struct EddaApp {
     pub render_caches: TerminalRenderCaches,
     split_rects: HashMap<SplitId, (f32, f32, f32, f32)>,
     layout_version: u64,
-    last_synced_layout: Option<(u64, u32, u32, bool)>,
+    last_synced_layout: Option<(u64, u32, u32, bool, u32)>,
+    pub(crate) needs_focus_on_render: bool,
     pub split_drag: Option<SplitDragState>,
     pub scrollbar_drag: Option<ScrollbarDragState>,
     pub closed_tabs: Vec<ClosedTabRecord>,
@@ -118,6 +118,7 @@ pub struct EddaApp {
     last_hover_cell: Option<(PaneId, usize, usize, u64)>,
     cursor_blink_on: bool,
     cursor_blink_gen: u64,
+    cursor_blink_deadline: Instant,
     cursor_blink_task_active: bool,
     cursor_blink_task: Option<gpui::Task<()>>,
     config_save_task: Option<gpui::Task<()>>,
@@ -159,6 +160,7 @@ pub struct EddaApp {
     last_tmux_client_size: (u16, u16),
     pub toast: Option<(String, Instant)>,
     pub renaming: Option<(RenameTarget, TextInput)>,
+    pub(crate) ime_marked_text: Option<String>,
     last_primary: Option<String>,
     wake_tx: async_channel::Sender<()>,
     next_id: u64,
@@ -168,16 +170,36 @@ pub struct EddaApp {
     pub titlebar_drag_origin: Option<Point<Pixels>>,
 }
 
+pub(super) fn resolve_cli_profile_launch(
+    profile_id: &str,
+    spawn_profile: impl FnOnce(&str) -> Result<(), String>,
+) -> (bool, Option<String>) {
+    match spawn_profile(profile_id) {
+        Ok(()) => (true, None),
+        Err(err) => (false, Some(err)),
+    }
+}
+
 impl EddaApp {
-    pub fn new(config: EddaConfig, launch: LaunchArgs, restore_on_open: bool, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        config: EddaConfig,
+        launch: LaunchArgs,
+        restore: Option<crate::session::SavedWindow>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let theme_idx = Theme::index_by_name(&config.theme);
         let language = config.language;
         let font_family = layout::terminal_font(&config.font.family, cx);
         let available_fonts = Vec::new();
         let font_size = config.font.size;
+        let blink_interval = Duration::from_millis(config.terminal.cursor_blink_interval_ms);
         let cell_width = measure_cell_width(&font_family, (font_size * PT_TO_PX).round(), cx);
         let focus = cx.focus_handle();
         let (wake_tx, wake_rx) = async_channel::bounded::<()>(1);
+        let app_entity_id = cx.entity_id();
+        let weak_self = cx.weak_entity();
+        let titlebar = cx.new(|_| crate::ui::titlebar::TitlebarView::new(weak_self, app_entity_id));
 
         let mut app = Self {
             config,
@@ -188,15 +210,11 @@ impl EddaApp {
             font_size,
             cell_width,
             tabs: Vec::new(),
+            session_meta: session_io::window_session_meta(),
             restored_session: None,
             tab_groups: Vec::new(),
             active_tab: 0,
-            tab_scroll: gpui::ScrollHandle::new(),
-            sweep_start: Instant::now(),
-            sweep_pending: false,
-            hovered_tab: None,
-            tab_drop_hint: None,
-            last_visible_tab: None,
+            titlebar,
             panes: HashMap::new(),
             snapshots: HashMap::new(),
             pane_groups: HashMap::new(),
@@ -216,6 +234,7 @@ impl EddaApp {
             split_rects: HashMap::new(),
             layout_version: 1,
             last_synced_layout: None,
+            needs_focus_on_render: false,
             split_drag: None,
             scrollbar_drag: None,
             closed_tabs: Vec::new(),
@@ -228,6 +247,7 @@ impl EddaApp {
             last_hover_cell: None,
             cursor_blink_on: true,
             cursor_blink_gen: 0,
+            cursor_blink_deadline: Instant::now() + blink_interval,
             cursor_blink_task_active: false,
             cursor_blink_task: None,
             config_save_task: None,
@@ -269,6 +289,7 @@ impl EddaApp {
             last_tmux_client_size: (0, 0),
             toast: None,
             renaming: None,
+            ime_marked_text: None,
             last_primary: None,
             wake_tx,
             next_id: 1,
@@ -287,22 +308,51 @@ impl EddaApp {
             .or_else(|| std::env::current_dir().ok())
             .or_else(crate::platform::home_dir)
             .unwrap_or_else(|| PathBuf::from("/"));
-        let launched = if let Some(id) = launch.profile.as_deref() {
-            app.spawn_profile_tab(id, &start_dir, None, cx);
-            true
-        } else if let Some(ws_name) = launch.workspace.as_deref() {
-            app.launch_workspace(ws_name, &start_dir)
-        } else {
-            restore_on_open && app.try_restore_workspace_session(&start_dir)
-        };
-        if !launched {
-            let cmd_ref = launch
-                .command
-                .as_ref()
-                .map(|(prog, args)| (prog.as_str(), args.as_slice()));
-            app.spawn_tab_with_command(&start_dir, cmd_ref, cx);
+        let mut ids = Vec::new();
+        if let Some(id) = &launch.profile {
+            ids.push(id.clone());
+        } else if let Some(name) = &launch.workspace {
+            if let Some(ws) = app.config.workspaces.get(name) {
+                ids.extend(ws.tabs.iter().filter_map(|tab| tab.profile.clone()));
+            }
+        } else if let Some(saved) = &restore {
+            for tab in &saved.tabs {
+                tab.root.collect_profiles(&mut ids);
+            }
         }
-        app.ensure_cursor_blink_task(cx);
+        app.prepare_profiles(ids, window, cx, move |app, _, cx, prepared| {
+            let launched = if let Some(id) = launch.profile.as_deref() {
+                let (ok, err) = resolve_cli_profile_launch(id, |pid| {
+                    if app.spawn_profile_tab(prepared, pid, &start_dir, None, cx) {
+                        Ok(())
+                    } else {
+                        Err(app.toast.as_ref().map_or_else(
+                            || "profile launch failed".to_owned(),
+                            |(msg, _)| msg.clone(),
+                        ))
+                    }
+                });
+                if let Some(err) = err {
+                    eprintln!("edda: {err}");
+                }
+                ok
+            } else if let Some(ws_name) = launch.workspace.as_deref() {
+                app.launch_workspace(ws_name, &start_dir, prepared)
+            } else {
+                restore
+                    .is_some_and(|win| app.try_restore_workspace_session(win, prepared, &start_dir))
+            };
+            if !launched {
+                let cmd_ref = launch
+                    .command
+                    .as_ref()
+                    .map(|(prog, args)| (prog.as_str(), args.as_slice()));
+                app.spawn_tab_with_command(&start_dir, cmd_ref, cx);
+            }
+            app.ensure_cursor_blink_task(cx);
+            app.sync_titlebar(cx);
+            cx.notify();
+        });
 
         let (radar_tx, radar_rx) = async_channel::bounded::<()>(1);
 
@@ -312,13 +362,23 @@ impl EddaApp {
             while wake_rx.recv().await.is_ok() {
                 loop {
                     let res = this.update(cx, |app, cx| {
-                        let (published, still_pending, radar_active) = app.publish_ready_snapshots(cx);
-                        if published { cx.notify(); }
-                        if radar_active { let _ = radar_kick.try_send(()); }
+                        let (published, still_pending, radar_active) =
+                            app.publish_ready_snapshots(cx);
+                        let pruned = app.prune_exited_panes_headless(cx);
+                        if published || pruned {
+                            cx.notify();
+                        }
+                        if radar_active {
+                            let _ = radar_kick.try_send(());
+                        }
                         still_pending
                     });
                     match res {
-                        Ok(true) => cx.background_executor().timer(Duration::from_millis(COALESCE_TICK_MS)).await,
+                        Ok(true) => {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(COALESCE_TICK_MS))
+                                .await
+                        }
                         Ok(false) => break,
                         Err(_) => return,
                     }
@@ -331,10 +391,14 @@ impl EddaApp {
         cx.spawn(async move |this, cx| {
             while radar_rx.recv().await.is_ok() {
                 loop {
-                    cx.background_executor().timer(Duration::from_millis(750)).await;
+                    cx.background_executor()
+                        .timer(Duration::from_millis(750))
+                        .await;
                     let res = this.update(cx, |app, cx| {
                         let (published, _, radar_active) = app.publish_ready_snapshots(cx);
-                        if published { cx.notify(); }
+                        if published {
+                            cx.notify();
+                        }
                         radar_active
                     });
                     match res {
@@ -351,31 +415,31 @@ impl EddaApp {
         app
     }
 
-    pub(crate) fn schedule_tab_sweep(&mut self, delay: Duration, cx: &mut Context<Self>) {
-        if self.sweep_pending || !self.window_active {
-            return;
-        }
-        self.sweep_pending = true;
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(delay).await;
-            let _ = this.update(cx, |app, cx| {
-                app.sweep_pending = false;
-                if app.window_active {
-                    cx.notify();
-                }
-            });
-        }).detach();
+    pub(crate) fn sync_titlebar(&self, cx: &mut Context<Self>) {
+        let next = crate::ui::titlebar::TitlebarSnapshot::from_app(self, cx);
+        self.titlebar
+            .update(cx, |tb, cx| tb.apply_snapshot(next, cx));
+    }
+
+    pub(crate) fn is_window_active(&self) -> bool {
+        self.window_active
+    }
+
+    pub(crate) fn prefers_ime_for_printable_keys(&self) -> bool {
+        self.has_active_overlay() || self.renaming.is_some()
     }
 
     pub(crate) fn watch_keyboard_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         cx.observe_window_activation(window, |app, window, cx| {
             app.window_active = window.is_window_active();
-            cx.notify();
             if !window.is_window_active() {
                 app.terminal_keys.clear();
                 app.clicked_tab_id = None;
             }
-        }).detach();
+            app.sync_titlebar(cx);
+            cx.notify();
+        })
+        .detach();
     }
 
     pub fn focus_handle(&self) -> FocusHandle {
@@ -428,6 +492,7 @@ impl EddaApp {
             self.theme_idx = idx;
             self.config.theme = theme.id.to_owned();
             self.save_config_debounced(cx);
+            self.sync_titlebar(cx);
             cx.notify();
         }
     }
@@ -465,7 +530,12 @@ impl EddaApp {
         self.write_llm_clipboard(pane_id, &raw, cx);
     }
 
-    pub(super) fn write_llm_clipboard(&mut self, pane_id: PaneId, raw: &str, cx: &mut Context<Self>) {
+    pub(super) fn write_llm_clipboard(
+        &mut self,
+        pane_id: PaneId,
+        raw: &str,
+        cx: &mut Context<Self>,
+    ) {
         let s = strings(self.language());
         if raw.trim().is_empty() {
             self.show_toast(s.toast_nothing_to_copy.to_owned(), cx);
@@ -476,9 +546,15 @@ impl EddaApp {
         let (md, redacted) = format_for_llm(cwd.as_deref(), raw);
         cx.write_to_clipboard(ClipboardItem::new_string(md));
         let msg = if redacted > 0 {
-            format!("{} · {line_count} {} · {redacted} {}", s.toast_copied_llm, s.toast_lines_word, s.toast_secrets_redacted)
+            format!(
+                "{} · {line_count} {} · {redacted} {}",
+                s.toast_copied_llm, s.toast_lines_word, s.toast_secrets_redacted
+            )
         } else {
-            format!("{} · {line_count} {}", s.toast_copied_llm, s.toast_lines_word)
+            format!(
+                "{} · {line_count} {}",
+                s.toast_copied_llm, s.toast_lines_word
+            )
         };
         self.show_toast(msg, cx);
     }
@@ -546,6 +622,7 @@ impl EddaApp {
         for session in self.panes.values() {
             session.set_scrollback_lines(effective_sb);
         }
+        self.reconcile_group_profiles_against(&cfg.profiles);
         self.config = cfg;
         window.set_background_appearance(self.window_background_appearance());
         if control_enabled {
@@ -578,6 +655,7 @@ impl EddaApp {
             && let Some(next) = tab.root.navigate(tab.focused_pane, dir)
         {
             tab.focused_pane = next;
+            self.ime_marked_text = None;
             if self.live_filter.as_ref().is_some_and(|f| f.pane_id != next) {
                 self.clear_live_filter();
             }
@@ -585,6 +663,7 @@ impl EddaApp {
                 self.refresh_search(cx);
             }
             self.reset_cursor_blink(cx);
+            self.sync_titlebar(cx);
         }
     }
 
@@ -692,7 +771,18 @@ impl EddaApp {
             && let Some((row, col)) = self.point_to_cell_click(pane_id, event.position)
         {
             let m = &event.modifiers;
-            session.send_mouse_event(btn, col, row, false, false, m.shift, m.alt, m.control);
+            session.send_mouse_event(
+                btn,
+                col,
+                row,
+                false,
+                false,
+                crate::pty::MouseModifiers {
+                    shift: m.shift,
+                    alt: m.alt,
+                    ctrl: m.control,
+                },
+            );
         }
     }
 }

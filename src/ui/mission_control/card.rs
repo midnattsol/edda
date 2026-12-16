@@ -1,8 +1,8 @@
 //! Mission Control individual pane card shell and live terminal preview body.
 
 use gpui::{
-    Context, Div, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, Styled, div, px, relative,
+    Context, Div, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
+    Styled, div, px, relative,
 };
 
 use crate::app::EddaApp;
@@ -15,7 +15,7 @@ use crate::ui::text_input::TextInput;
 
 use super::card_footer::{render_card_footer, render_preview_canvas};
 use super::card_header::render_card_header;
-use super::state::{GridDensity, MissionCard, MissionCardMenu};
+use super::state::{GridDensity, MissionCard, MissionCardMenu, PreviewShapeCache};
 
 pub(super) fn card_status_pill(
     status: &PaneLiveStatus,
@@ -76,23 +76,45 @@ fn render_card_progress_bar(prog: ProgressStatus, t: Theme) -> Div {
     bar
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct CardView<'a> {
+    pub(super) global_idx: usize,
+    pub(super) total: usize,
+    pub(super) browsing: bool,
+    pub(super) is_selected: bool,
+    pub(super) is_live: bool,
+    pub(super) is_pinned: bool,
+    pub(super) is_replying: bool,
+    pub(super) density: GridDensity,
+    pub(super) has_groups: bool,
+    pub(super) reply_input: &'a TextInput,
+    pub(super) mono_font: SharedString,
+    pub(super) ligatures: bool,
+    pub(super) terminal_bg: Hsla,
+    pub(super) shape_cache: &'a std::rc::Rc<
+        std::cell::RefCell<std::collections::HashMap<crate::pane::PaneId, PreviewShapeCache>>,
+    >,
+    pub(super) lang: Language,
+}
+
 pub(super) fn render_pane_card(
     card: &mut MissionCard,
-    global_idx: usize,
-    total: usize,
-    browsing: bool,
-    is_selected: bool,
-    is_live: bool,
-    is_pinned: bool,
-    is_replying: bool,
-    density: GridDensity,
-    has_groups: bool,
-    reply_input: &TextInput,
-    mono_font: SharedString,
-    ligatures: bool,
-    terminal_bg: Hsla,
-    lang: Language,
+    CardView {
+        global_idx,
+        total,
+        browsing,
+        is_selected,
+        is_live,
+        is_pinned,
+        is_replying,
+        density,
+        has_groups,
+        reply_input,
+        mono_font,
+        ligatures,
+        terminal_bg,
+        shape_cache,
+        lang,
+    }: CardView<'_>,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> impl IntoElement {
@@ -141,16 +163,18 @@ pub(super) fn render_pane_card(
     let tab_idx = card.tab_idx;
     let card_header = render_card_header(
         card,
-        global_idx,
-        card_num,
-        is_selected,
-        is_live,
-        is_pinned,
-        compact,
-        has_groups,
-        header_tint,
-        status_pill,
-        lang,
+        super::card_header::HeaderState {
+            global_idx,
+            card_num,
+            is_selected,
+            is_live,
+            is_pinned,
+            compact,
+            has_groups,
+            header_tint,
+            status_pill,
+            lang,
+        },
         t,
         cx,
     );
@@ -236,9 +260,15 @@ pub(super) fn render_pane_card(
         }
     } else {
         preview_box = preview_box.child(render_preview_canvas(
-            std::mem::take(&mut card.preview),
-            capacity,
-            if is_live { card.cursor } else { None },
+            super::card_footer::PreviewContent {
+                pane_id,
+                lines: std::mem::take(&mut card.preview),
+                generation: card.generation,
+                history_end: card.history_end,
+                capacity,
+                shape_cache: shape_cache.clone(),
+                cursor: if is_live { card.cursor } else { None },
+            },
             mono_font.clone(),
             ligatures,
             compact,
@@ -278,9 +308,11 @@ pub(super) fn render_pane_card(
 
     let footer = render_card_footer(
         card,
-        is_live,
-        is_replying,
-        reply_input,
+        super::card_footer::ReplyState {
+            is_live,
+            is_replying,
+            reply_input,
+        },
         terminal_bg,
         lang,
         t,

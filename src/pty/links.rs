@@ -2,10 +2,10 @@
 
 use rio_vt::crosswords::pos::{Column, Line};
 
+use super::DetectedLink;
 use super::extract::display_width;
 use super::query::extract_plain_line;
 use super::session::PtySession;
-use super::DetectedLink;
 
 impl PtySession {
     /// Resolves a clickable link (OSC 8 hyperlink, `http(s)://` URL, or `file:line(:col)`) at
@@ -115,8 +115,14 @@ fn find_url_span_at_col(line: &str, target_col: usize) -> Option<(String, usize,
         let col_end = col_start + display_width(candidate);
         // A trailing editor line number is not part of a local file URL.
         let location = prefix == "file:///"
-            && candidate.rsplit_once(':').is_some_and(|(_, suffix)| parse_positive_usize(suffix).is_some());
-        if !location && target_col >= col_start && target_col < col_end && candidate.len() > prefix.len() {
+            && candidate
+                .rsplit_once(':')
+                .is_some_and(|(_, suffix)| parse_positive_usize(suffix).is_some());
+        if !location
+            && target_col >= col_start
+            && target_col < col_end
+            && candidate.len() > prefix.len()
+        {
             return Some((candidate.to_owned(), col_start, col_end));
         }
         scan = byte_start + byte_len.max(1);
@@ -183,14 +189,14 @@ fn parse_file_line_token(tok: &str) -> Option<(&str, usize, Option<usize>)> {
     let (before_last, last_str) = tok.rsplit_once(':')?;
     let last_num = parse_positive_usize(last_str)?;
 
-    let (path, line_num, col_num) =
-        if let Some((before_prev, prev_str)) = before_last.rsplit_once(':')
-            && let Some(prev_num) = parse_positive_usize(prev_str)
-        {
-            (before_prev, prev_num, Some(last_num))
-        } else {
-            (before_last, last_num, None)
-        };
+    let (path, line_num, col_num) = if let Some((before_prev, prev_str)) =
+        before_last.rsplit_once(':')
+        && let Some(prev_num) = parse_positive_usize(prev_str)
+    {
+        (before_prev, prev_num, Some(last_num))
+    } else {
+        (before_last, last_num, None)
+    };
 
     if !is_plausible_file_path(path) {
         return None;

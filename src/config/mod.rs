@@ -56,7 +56,11 @@ impl<'de> Deserialize<'de> for CursorBlinkConfig {
                 f.write_str("bool or \"auto\"|\"on\"|\"off\"")
             }
             fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
-                Ok(if v { CursorBlinkConfig::On } else { CursorBlinkConfig::Off })
+                Ok(if v {
+                    CursorBlinkConfig::On
+                } else {
+                    CursorBlinkConfig::Off
+                })
             }
             fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
                 match v.trim().to_ascii_lowercase().as_str() {
@@ -141,7 +145,12 @@ pub struct ControlConfig {
 
 impl Default for ControlConfig {
     fn default() -> Self {
-        Self { enabled: false, allow_spawn: true, allow_read: ControlScope::Shared, allow_send: ControlScope::Shared }
+        Self {
+            enabled: false,
+            allow_spawn: true,
+            allow_read: ControlScope::Shared,
+            allow_send: ControlScope::Shared,
+        }
     }
 }
 
@@ -174,7 +183,9 @@ impl SessionPersistence {
     }
 }
 
-fn deserialize_persistence<'de, D: Deserializer<'de>>(d: D) -> Result<SessionPersistence, D::Error> {
+fn deserialize_persistence<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<SessionPersistence, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Setting {
@@ -262,13 +273,30 @@ pub struct KeybindingsConfig {
 
 impl Default for FontConfig {
     fn default() -> Self {
-        Self { family: "MesloLGS NF".to_owned(), size: 14.0, line_height: 1.18, ligatures: true }
+        Self {
+            family: "MesloLGS NF".to_owned(),
+            size: 14.0,
+            line_height: 1.18,
+            ligatures: true,
+        }
     }
 }
 
 impl Default for WindowConfig {
     fn default() -> Self {
-        Self { width: 1180.0, height: 760.0, padding_x: 12.0, padding_y: 8.0, opacity: 1.0, blur: false, confirm_close_running: true, close_on_exit: true, restore_session: false, persist_sessions: SessionPersistence::Selected, daemon_detached_ttl_days: 30 }
+        Self {
+            width: 1180.0,
+            height: 760.0,
+            padding_x: 12.0,
+            padding_y: 8.0,
+            opacity: 1.0,
+            blur: false,
+            confirm_close_running: true,
+            close_on_exit: true,
+            restore_session: false,
+            persist_sessions: SessionPersistence::Selected,
+            daemon_detached_ttl_days: 30,
+        }
     }
 }
 
@@ -285,7 +313,14 @@ impl TerminalConfig {
 
 impl Default for TerminalConfig {
     fn default() -> Self {
-        Self { scrollback_lines: 5_000, shell: None, notify_long_command_secs: 0, cursor_blink: CursorBlinkConfig::Auto, cursor_blink_interval_ms: DEFAULT_CURSOR_BLINK_INTERVAL_MS, shell_integration: false }
+        Self {
+            scrollback_lines: 5_000,
+            shell: None,
+            notify_long_command_secs: 0,
+            cursor_blink: CursorBlinkConfig::Auto,
+            cursor_blink_interval_ms: DEFAULT_CURSOR_BLINK_INTERVAL_MS,
+            shell_integration: false,
+        }
     }
 }
 
@@ -352,28 +387,55 @@ impl Default for EddaConfig {
     }
 }
 
+static CONFIG_SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 impl EddaConfig {
     pub fn config_path() -> Option<PathBuf> {
         crate::platform::config_dir().map(|d| d.join("config.toml"))
     }
 
     pub fn load_or_create() -> Self {
-        let Some(path) = Self::config_path() else { return Self::default(); };
+        let Some(path) = Self::config_path() else {
+            return Self::default();
+        };
         Self::load_or_create_at(&path)
+    }
+
+    /// Reads an existing configuration file without creating `config.toml` if missing.
+    pub fn load_existing() -> Self {
+        let Some(path) = Self::config_path() else {
+            return Self::default();
+        };
+        Self::load_existing_at(&path)
+    }
+
+    fn parse_config_str(raw: &str, path: &Path) -> Self {
+        match toml::from_str::<Self>(raw) {
+            Ok(mut cfg) => {
+                cfg.clamp();
+                cfg
+            }
+            Err(err) => {
+                eprintln!("edda: invalid config at {}: {err}", path.display());
+                Self::default()
+            }
+        }
+    }
+
+    pub(crate) fn load_existing_at(path: &Path) -> Self {
+        match std::fs::read_to_string(path) {
+            Ok(raw) => Self::parse_config_str(&raw, path),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(err) => {
+                eprintln!("edda: failed to read config at {}: {err}", path.display());
+                Self::default()
+            }
+        }
     }
 
     pub(crate) fn load_or_create_at(path: &Path) -> Self {
         match std::fs::read_to_string(path) {
-            Ok(raw) => match toml::from_str::<Self>(&raw) {
-                Ok(mut cfg) => {
-                    cfg.clamp();
-                    cfg
-                }
-                Err(err) => {
-                    eprintln!("edda: invalid config at {}: {err}", path.display());
-                    Self::default()
-                }
-            },
+            Ok(raw) => Self::parse_config_str(&raw, path),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 let default = Self::default();
                 let _ = crate::platform::atomic_write(path, default.to_commented_toml().as_bytes());
@@ -387,10 +449,11 @@ impl EddaConfig {
     }
 
     pub fn save_to(&self, path: &std::path::Path) -> Result<(), String> {
+        let _guard = CONFIG_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut copy = self.clone();
         copy.clamp();
-        let rendered = toml::to_string_pretty(&copy)
-            .map_err(|err| format!("serialize config: {err}"))?;
+        let rendered =
+            toml::to_string_pretty(&copy).map_err(|err| format!("serialize config: {err}"))?;
         crate::platform::atomic_write(path, rendered.as_bytes())
     }
 
@@ -421,15 +484,31 @@ impl EddaConfig {
     pub fn load_window_size(&self) -> (f32, f32) {
         if let Some(st) = Self::load_state() {
             return (
-                clamp_finite(st.width, MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH, self.window.width),
-                clamp_finite(st.height, MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT, self.window.height),
+                clamp_finite(
+                    st.width,
+                    MIN_WINDOW_WIDTH,
+                    MAX_WINDOW_WIDTH,
+                    self.window.width,
+                ),
+                clamp_finite(
+                    st.height,
+                    MIN_WINDOW_HEIGHT,
+                    MAX_WINDOW_HEIGHT,
+                    self.window.height,
+                ),
             );
         }
         (self.window.width, self.window.height)
     }
 
     pub fn save_window_size(width: f32, height: f32) {
-        if !width.is_finite() || !height.is_finite() || width < MIN_WINDOW_WIDTH || height < MIN_WINDOW_HEIGHT { return; }
+        if !width.is_finite()
+            || !height.is_finite()
+            || width < MIN_WINDOW_WIDTH
+            || height < MIN_WINDOW_HEIGHT
+        {
+            return;
+        }
         let st = WindowState {
             width: width.round(),
             height: height.round(),
@@ -442,7 +521,9 @@ impl EddaConfig {
     }
 
     fn write_state(st: &WindowState) {
-        let Some(path) = Self::state_path() else { return; };
+        let Some(path) = Self::state_path() else {
+            return;
+        };
         Self::write_state_at(&path, st);
     }
 
@@ -467,17 +548,40 @@ impl EddaConfig {
     pub(crate) fn clamp(&mut self) {
         let (df, dw) = (FontConfig::default(), WindowConfig::default());
         self.font.size = clamp_finite(self.font.size, MIN_FONT_SIZE, MAX_FONT_SIZE, df.size);
-        self.font.line_height = clamp_finite(self.font.line_height, MIN_LINE_HEIGHT, MAX_LINE_HEIGHT, df.line_height);
+        self.font.line_height = clamp_finite(
+            self.font.line_height,
+            MIN_LINE_HEIGHT,
+            MAX_LINE_HEIGHT,
+            df.line_height,
+        );
         if self.terminal.scrollback_lines != 0 {
             self.terminal.scrollback_lines = self.terminal.scrollback_lines.clamp(100, 100_000);
         }
         self.terminal.notify_long_command_secs = self.terminal.notify_long_command_secs.min(86_400);
-        self.terminal.cursor_blink_interval_ms = self.terminal.cursor_blink_interval_ms.clamp(MIN_CURSOR_BLINK_INTERVAL_MS, MAX_CURSOR_BLINK_INTERVAL_MS);
+        self.terminal.cursor_blink_interval_ms = self
+            .terminal
+            .cursor_blink_interval_ms
+            .clamp(MIN_CURSOR_BLINK_INTERVAL_MS, MAX_CURSOR_BLINK_INTERVAL_MS);
         self.window.padding_x = clamp_finite(self.window.padding_x, 0.0, 64.0, dw.padding_x);
         self.window.padding_y = clamp_finite(self.window.padding_y, 0.0, 64.0, dw.padding_y);
-        self.window.opacity = clamp_finite(self.window.opacity, MIN_WINDOW_OPACITY, MAX_WINDOW_OPACITY, dw.opacity);
-        self.window.width = clamp_finite(self.window.width, MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH, dw.width);
-        self.window.height = clamp_finite(self.window.height, MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT, dw.height);
+        self.window.opacity = clamp_finite(
+            self.window.opacity,
+            MIN_WINDOW_OPACITY,
+            MAX_WINDOW_OPACITY,
+            dw.opacity,
+        );
+        self.window.width = clamp_finite(
+            self.window.width,
+            MIN_WINDOW_WIDTH,
+            MAX_WINDOW_WIDTH,
+            dw.width,
+        );
+        self.window.height = clamp_finite(
+            self.window.height,
+            MIN_WINDOW_HEIGHT,
+            MAX_WINDOW_HEIGHT,
+            dw.height,
+        );
     }
 }
 
@@ -520,7 +624,11 @@ fn load_snippets_from_dir(dir: &std::path::Path) -> Vec<SnippetConfig> {
 
 #[inline]
 fn clamp_finite(val: f32, min: f32, max: f32, fallback: f32) -> f32 {
-    if val.is_finite() { val.clamp(min, max) } else { fallback }
+    if val.is_finite() {
+        val.clamp(min, max)
+    } else {
+        fallback
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -537,10 +645,14 @@ mod tests {
     fn persistence_modes_and_legacy_settings() {
         use SessionPersistence::*;
         for (value, mode) in [
-            ("true", Always), ("false", Never), ("\"selected\"", Selected),
-            ("\"never\"", Never), ("\"always\"", Always),
+            ("true", Always),
+            ("false", Never),
+            ("\"selected\"", Selected),
+            ("\"never\"", Never),
+            ("\"always\"", Always),
         ] {
-            let config: WindowConfig = toml::from_str(&format!("persist_sessions = {value}")).unwrap();
+            let config: WindowConfig =
+                toml::from_str(&format!("persist_sessions = {value}")).unwrap();
             assert_eq!(config.persist_sessions, mode);
         }
         let empty: WindowConfig = toml::from_str("").unwrap();
@@ -552,7 +664,8 @@ mod tests {
 
     #[test]
     fn parses_default_toml_clamps_values_and_keeps_security_defaults() {
-        let parsed: EddaConfig = toml::from_str(&EddaConfig::default().to_commented_toml()).expect("valid toml");
+        let parsed: EddaConfig =
+            toml::from_str(&EddaConfig::default().to_commented_toml()).expect("valid toml");
         assert_eq!(parsed.theme, "carbon");
         assert_eq!(parsed.font.family, "MesloLGS NF");
         assert!(parsed.font.ligatures);
@@ -596,15 +709,35 @@ mod tests {
 
     #[test]
     fn backwards_compatible_with_legacy_config_and_parses_blink_and_lang() {
-        let mut cfg: EddaConfig = toml::from_str("theme = \"nord\"\n[window]\nwidth = 1024.0\n[terminal]\nscrollback_lines = 8000\n").unwrap();
+        let mut cfg: EddaConfig = toml::from_str(
+            "theme = \"nord\"\n[window]\nwidth = 1024.0\n[terminal]\nscrollback_lines = 8000\n",
+        )
+        .unwrap();
         cfg.clamp();
-        assert_eq!((cfg.theme.as_str(), cfg.language, cfg.window.opacity), ("nord", Language::Es, 1.0));
-        assert_eq!((cfg.terminal.cursor_blink, cfg.terminal.cursor_blink_interval_ms, cfg.terminal.shell_integration), (CursorBlinkConfig::Auto, 530, false));
+        assert_eq!(
+            (cfg.theme.as_str(), cfg.language, cfg.window.opacity),
+            ("nord", Language::Es, 1.0)
+        );
+        assert_eq!(
+            (
+                cfg.terminal.cursor_blink,
+                cfg.terminal.cursor_blink_interval_ms,
+                cfg.terminal.shell_integration
+            ),
+            (CursorBlinkConfig::Auto, 530, false)
+        );
         assert!(cfg.workspaces.is_empty());
 
         let mut custom: EddaConfig = toml::from_str("language = \"en\"\n[window]\nopacity = 0.85\n[terminal]\ncursor_blink = true\nshell_integration = true\n").unwrap();
         custom.clamp();
-        assert_eq!((custom.language, custom.terminal.cursor_blink, custom.terminal.shell_integration), (Language::En, CursorBlinkConfig::On, true));
+        assert_eq!(
+            (
+                custom.language,
+                custom.terminal.cursor_blink,
+                custom.terminal.shell_integration
+            ),
+            (Language::En, CursorBlinkConfig::On, true)
+        );
         assert!((custom.window.opacity - 0.85).abs() < 1e-6);
 
         let off_cfg: EddaConfig = toml::from_str("[terminal]\ncursor_blink = false\n").unwrap();
@@ -711,6 +844,38 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
             .collect();
         assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+
+        // 6. load_existing_at reads existing files without creating missing files.
+        let uncreated_cfg = root.join("never_created").join("config.toml");
+        let cfg_missing = EddaConfig::load_existing_at(&uncreated_cfg);
+        assert_eq!(cfg_missing.theme, EddaConfig::default().theme);
+        assert!(!uncreated_cfg.exists());
+        let existing_cfg = root.join("existing.toml");
+        std::fs::write(&existing_cfg, "theme = \"nord\"\n").unwrap();
+        let cfg_loaded = EddaConfig::load_existing_at(&existing_cfg);
+        assert_eq!(cfg_loaded.theme, "nord");
+
+        // 7. Concurrent save_to calls remain serialized and produce valid TOML.
+        let concurrent_cfg = root.join("concurrent.toml");
+        std::thread::scope(|s| {
+            for idx in 0..8usize {
+                let path = &concurrent_cfg;
+                s.spawn(move || {
+                    let cfg = EddaConfig {
+                        theme: if idx.is_multiple_of(2) {
+                            "nord"
+                        } else {
+                            "vesper"
+                        }
+                        .to_owned(),
+                        ..Default::default()
+                    };
+                    cfg.save_to(path).unwrap();
+                });
+            }
+        });
+        let final_cfg = EddaConfig::load_existing_at(&concurrent_cfg);
+        assert!(final_cfg.theme == "nord" || final_cfg.theme == "vesper");
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -22,7 +22,9 @@ impl ReplyRoute {
             Self::Local(master) => {
                 // Check at delivery time. A TUI may already have restored the shell's
                 // echo mode while its last device queries were still queued.
-                let Some(master) = master.upgrade() else { return Ok(()) };
+                let Some(master) = master.upgrade() else {
+                    return Ok(());
+                };
                 if let Ok(pty) = master.lock()
                     && let Some(attrs) = pty.get_termios()
                     && attrs.local_flags.bits() & libc::ECHO != 0
@@ -32,9 +34,15 @@ impl ReplyRoute {
             }
             Self::Remote(stream) => {
                 use crate::daemon::protocol::{ClientReq, write_json};
-                let mut stream = stream.lock().map_err(|_| io::Error::other("daemon writer poisoned"))?;
+                let mut stream = stream
+                    .lock()
+                    .map_err(|_| io::Error::other("daemon writer poisoned"))?;
                 let text = String::from_utf8_lossy(bytes).into_owned();
-                return write_json(&mut *stream, &ClientReq::DeviceReply { text });
+                let res = write_json(&mut *stream, &ClientReq::DeviceReply { text });
+                if res.is_err() {
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                }
+                return res;
             }
             Self::Direct => {}
         }
@@ -46,6 +54,8 @@ enum Request {
     Input(Arc<[u8]>, bool),
     #[cfg(unix)]
     Control(Box<dyn FnOnce() + Send>),
+    #[cfg(unix)]
+    Close,
 }
 
 #[derive(Clone)]
@@ -54,6 +64,8 @@ pub(crate) struct PtyWriter {
     pending: Arc<AtomicUsize>,
     failed: Arc<AtomicBool>,
     wake: Option<async_channel::Sender<()>>,
+    #[cfg(unix)]
+    remote_closed: Option<Arc<AtomicBool>>,
 }
 
 // Account for tiny key events too. Reserve room for keys while the worker wakes
@@ -69,7 +81,7 @@ impl PtyWriter {
         sink: Box<dyn Write + Send>,
         wake: async_channel::Sender<()>,
     ) -> Result<Self, String> {
-        Self::start_worker(sink, Some(wake), ReplyRoute::Direct)
+        Self::start_worker(sink, Some(wake), ReplyRoute::Direct, false)
     }
 
     pub(crate) fn for_master(
@@ -80,8 +92,11 @@ impl PtyWriter {
         #[cfg(unix)]
         let route = ReplyRoute::Local(Arc::downgrade(master));
         #[cfg(not(unix))]
-        let route = { let _ = master; ReplyRoute::Direct };
-        Self::start_worker(sink, wake, route)
+        let route = {
+            let _ = master;
+            ReplyRoute::Direct
+        };
+        Self::start_worker(sink, wake, route, false)
     }
 
     #[cfg(unix)]
@@ -91,20 +106,27 @@ impl PtyWriter {
         stream: Option<Remote>,
     ) -> Result<Self, String> {
         let route = stream.map_or(ReplyRoute::Direct, ReplyRoute::Remote);
-        Self::start_worker(sink, Some(wake), route)
+        Self::start_worker(sink, Some(wake), route, true)
     }
 
     fn start_worker(
         mut sink: Box<dyn Write + Send>,
         wake: Option<async_channel::Sender<()>>,
         replies: ReplyRoute,
+        is_remote: bool,
     ) -> Result<Self, String> {
         let (tx, rx) = mpsc::channel();
+        #[cfg(unix)]
+        let remote_closed = is_remote.then(|| Arc::new(AtomicBool::new(false)));
+        #[cfg(not(unix))]
+        let _ = is_remote;
         let writer = Self {
             tx,
             pending: Arc::default(),
             failed: Arc::default(),
             wake,
+            #[cfg(unix)]
+            remote_closed: remote_closed.clone(),
         };
         let pending = writer.pending.clone();
         let failed = writer.failed.clone();
@@ -121,17 +143,28 @@ impl PtyWriter {
                                 replies.send(&mut sink, &bytes)
                             } else {
                                 sink.write_all(&bytes)
-                            }.and_then(|_| sink.flush());
+                            }
+                            .and_then(|_| sink.flush());
                             if result.is_err() {
                                 failed.store(true, Ordering::Release);
                                 if let Some(notify) = &notify {
                                     let _ = notify.try_send(());
+                                }
+                                #[cfg(unix)]
+                                if is_remote
+                                    && remote_closed
+                                        .as_ref()
+                                        .is_some_and(|c| !c.load(Ordering::Acquire))
+                                {
+                                    continue;
                                 }
                                 break;
                             }
                         }
                         #[cfg(unix)]
                         Request::Control(run) => run(),
+                        #[cfg(unix)]
+                        Request::Close => break,
                     }
                 }
             })
@@ -172,8 +205,24 @@ impl PtyWriter {
     }
 
     #[cfg(unix)]
-    pub fn control(&self, run: impl FnOnce() + Send + 'static) {
-        let _ = self.tx.send(Request::Control(Box::new(run)));
+    pub(crate) fn clear_failure(&self) {
+        self.failed.store(false, Ordering::Release);
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn close_remote(&self) {
+        if let Some(closed) = &self.remote_closed {
+            closed.store(true, Ordering::Release);
+            let _ = self.tx.send(Request::Close);
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn control(&self, run: impl FnOnce() + Send + 'static) -> bool {
+        if self.failed.load(Ordering::Acquire) {
+            return false;
+        }
+        self.tx.send(Request::Control(Box::new(run))).is_ok()
     }
 }
 
@@ -220,6 +269,8 @@ mod tests {
             pending: Arc::new(AtomicUsize::new(QUEUE_BYTES - 256)),
             failed: Arc::default(),
             wake: Some(wake),
+            #[cfg(unix)]
+            remote_closed: None,
         };
         assert!(writer.input(vec![1; 257].into()).is_err());
         assert!(events.try_recv().is_ok());
@@ -237,16 +288,40 @@ mod tests {
         let (wake, _) = async_channel::bounded(1);
         let sink = PausedSink { release, output };
         let session = crate::pty::PtySession::spawn_virtual(
-            "mouse".into(), 27, 12, 8, 16, 100, Box::new(sink), wake,
-        ).unwrap();
+            "mouse".into(),
+            crate::pty::TerminalSize {
+                cols: 27,
+                rows: 12,
+                cell_w: 8,
+                cell_h: 16,
+            },
+            100,
+            Box::new(sink),
+            wake,
+        )
+        .unwrap();
         session.feed_output(b"\x1b[?1002h\x1b[?1006h");
         assert!(!session.mouse_motion_active());
         session.feed_output(b"\x1b[?1003h");
         assert!(session.mouse_motion_active());
         for (button, expected) in [(3, b"\x1b[<35;27;12M"), (0, b"\x1b[<32;27;12M")] {
-            session.send_mouse_event(button, 45, 99, true, true, false, false, false);
+            session.send_mouse_event(
+                button,
+                45,
+                99,
+                true,
+                true,
+                crate::pty::MouseModifiers {
+                    shift: false,
+                    alt: false,
+                    ctrl: false,
+                },
+            );
             resume.send(()).unwrap();
-            assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), expected);
+            assert_eq!(
+                received.recv_timeout(Duration::from_secs(2)).unwrap(),
+                expected
+            );
         }
     }
 
@@ -258,10 +333,12 @@ mod tests {
         let sink = PausedSink { release, output };
         let session = crate::pty::PtySession::spawn_virtual(
             "writer".into(),
-            80,
-            24,
-            8,
-            16,
+            crate::pty::TerminalSize {
+                cols: 80,
+                rows: 24,
+                cell_w: 8,
+                cell_h: 16,
+            },
             100,
             Box::new(sink),
             wake,
@@ -279,5 +356,34 @@ mod tests {
             format!("\x1b[200~{text}\x1b[201~").as_bytes()
         );
         assert_eq!(received.recv_timeout(timeout).unwrap(), b"b");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_reply_route_shuts_down_stream_on_write_error() {
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+        use std::sync::Mutex;
+
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_millis(5)))
+            .unwrap();
+        let shared = Arc::new(Mutex::new(client));
+        {
+            let mut guard = shared.lock().unwrap();
+            let chunk = [b'x'; 32 * 1024];
+            while guard.write(&chunk).is_ok() {}
+        }
+
+        let route = ReplyRoute::Remote(Arc::clone(&shared));
+        let mut sink = io::sink();
+        assert!(route.send(&mut sink, b"\x1b[?62c").is_err());
+
+        let mut drained = Vec::new();
+        peer.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        peer.read_to_end(&mut drained).unwrap();
+        assert!(shared.lock().unwrap().write(b"after").is_err());
     }
 }

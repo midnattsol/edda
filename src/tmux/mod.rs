@@ -3,6 +3,7 @@
 mod layout;
 mod parser;
 
+use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 
@@ -50,17 +51,95 @@ pub fn encode_tmux_send_keys(tmux_pane_id: u64, bytes: &[u8]) -> String {
     out
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TmuxCmdSource {
+    Gateway,
+    PaneWrite,
+}
+
+#[derive(Clone, Default)]
+pub struct TmuxCmdQueue(Arc<Mutex<VecDeque<TmuxCmdSource>>>);
+
+impl TmuxCmdQueue {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push_gateway(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back(TmuxCmdSource::Gateway);
+    }
+
+    pub fn push_pane_write(&self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let mut q = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for _ in 0..count {
+            q.push_back(TmuxCmdSource::PaneWrite);
+        }
+    }
+
+    pub fn pop_front(&self) -> Option<TmuxCmdSource> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front()
+    }
+
+    pub fn clear(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+}
+
+pub struct TmuxGatewaySink {
+    writer: Box<dyn Write + Send>,
+    queue: TmuxCmdQueue,
+}
+
+impl TmuxGatewaySink {
+    pub fn new(writer: Box<dyn Write + Send>, queue: TmuxCmdQueue) -> Self {
+        Self { writer, queue }
+    }
+
+    pub fn send_gateway_cmd(&mut self, cmd: &[u8]) -> io::Result<()> {
+        self.writer.write_all(cmd)?;
+        self.writer.flush()?;
+        self.queue.push_gateway();
+        Ok(())
+    }
+
+    pub fn send_pane_write(&mut self, cmd: &[u8], line_count: usize) -> io::Result<()> {
+        self.writer.write_all(cmd)?;
+        self.writer.flush()?;
+        self.queue.push_pane_write(line_count);
+        Ok(())
+    }
+
+    pub fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
+
 /// `Write` sink attached to a virtual `PtySession` that forwards keystrokes to a `tmux -CC` gateway.
 pub struct TmuxPaneWriter {
     tmux_pane_id: u64,
-    gateway_writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    gateway_sink: Arc<Mutex<TmuxGatewaySink>>,
 }
 
 impl TmuxPaneWriter {
-    pub fn new(tmux_pane_id: u64, gateway_writer: Arc<Mutex<Box<dyn Write + Send>>>) -> Self {
+    pub fn new(tmux_pane_id: u64, gateway_sink: Arc<Mutex<TmuxGatewaySink>>) -> Self {
         Self {
             tmux_pane_id,
-            gateway_writer,
+            gateway_sink,
         }
     }
 }
@@ -71,21 +150,20 @@ impl Write for TmuxPaneWriter {
             return Ok(0);
         }
         let cmd = encode_tmux_send_keys(self.tmux_pane_id, buf);
-        let mut w = self
-            .gateway_writer
+        let lines = cmd.bytes().filter(|&b| b == b'\n').count();
+        let mut sink = self
+            .gateway_sink
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        w.write_all(cmd.as_bytes())?;
-        w.flush()?;
+        sink.send_pane_write(cmd.as_bytes(), lines)?;
         Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        let mut w = self
-            .gateway_writer
+        let mut sink = self
+            .gateway_sink
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        w.flush()
+        sink.flush()
     }
 }
-

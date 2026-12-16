@@ -26,18 +26,33 @@ impl KittyKeyboardFlags {
 }
 
 /// Converts a GPUI [`KeyDownEvent`] into legacy VT/ANSI bytes for the PTY stdin.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn key_event_to_bytes(event: &KeyDownEvent) -> Option<Vec<u8>> {
     key_event_to_bytes_with_kitty(event, KittyKeyboardFlags::NONE)
 }
 
 // GPUI resolves macOS dead keys using a synthetic Space. Some layouts
 // include that space (or Option+Space) in the same event as the tilde.
-fn printable_text(event: &KeyDownEvent) -> Option<&str> {
-    match event.keystroke.key_char.as_deref() {
+fn normalize_printable_text(key_char: Option<&str>) -> Option<&str> {
+    match key_char {
         Some("~ " | "~\u{a0}") => Some("~"),
         text => text,
     }
+}
+
+fn printable_text(event: &KeyDownEvent) -> Option<&str> {
+    normalize_printable_text(event.keystroke.key_char.as_deref())
+}
+
+fn is_altgr_composed(ks: &gpui::Keystroke, prefer_character_input: bool) -> bool {
+    prefer_character_input
+        || (ks.modifiers.alt
+            && !ks.modifiers.platform
+            && normalize_printable_text(ks.key_char.as_deref()).is_some_and(|t| {
+                !t.is_empty()
+                    && t.chars().all(|c| !c.is_control())
+                    && !t.eq_ignore_ascii_case(&ks.key)
+            }))
 }
 
 // Command suppresses key_char in GPUI on macOS.
@@ -51,12 +66,16 @@ fn command_tilde(ks: &gpui::Keystroke) -> bool {
 pub(crate) fn mac_tilde_chord(ks: &gpui::Keystroke) -> bool {
     let m = ks.modifiers;
     command_tilde(ks)
-        || (m.alt && !m.control && !m.platform && !m.function && !m.shift
-            && ks.key == "ñ" && ks.key_char.as_deref() == Some("~"))
+        || (m.alt
+            && !m.control
+            && !m.platform
+            && !m.function
+            && !m.shift
+            && ks.key == "ñ"
+            && ks.key_char.as_deref() == Some("~"))
 }
 
 /// Converts a GPUI [`KeyDownEvent`] into VT/ANSI or Kitty Keyboard Protocol (`CSI u`) bytes.
-#[allow(dead_code)]
 pub fn key_event_to_bytes_with_kitty(
     event: &KeyDownEvent,
     flags: KittyKeyboardFlags,
@@ -83,7 +102,7 @@ pub fn key_event_to_bytes_for_mode(
 }
 
 /// Converts a GPUI [`KeyUpEvent`] into a Kitty Keyboard Protocol release (`:3`) escape sequence
-/// when `REPORT_EVENT_TYPES` is active on the terminal.
+/// when `REPORT_EVENT_TYPES` is active on the terminal and the matching `KeyDown` was Kitty-encoded.
 pub fn key_up_event_to_bytes(event: &KeyUpEvent, flags: KittyKeyboardFlags) -> Option<Vec<u8>> {
     if !flags.contains(KittyKeyboardFlags::REPORT_EVENT_TYPES)
         || (cfg!(target_os = "macos") && command_tilde(&event.keystroke))
@@ -97,11 +116,22 @@ pub fn key_up_event_to_bytes(event: &KeyUpEvent, flags: KittyKeyboardFlags) -> O
         ks.modifiers.control,
         ks.modifiers.platform,
     );
+    let disambiguate = flags.contains(KittyKeyboardFlags::DISAMBIGUATE_ESC_CODES);
+    let report_all = flags.contains(KittyKeyboardFlags::REPORT_ALL_KEYS_AS_ESC);
+    let report_alt = flags.contains(KittyKeyboardFlags::REPORT_ALTERNATE_KEYS);
+
+    let special_code: Option<(u32, bool)> = match ks.key.as_str() {
+        "escape" => Some((27, disambiguate || report_all)),
+        "enter" => Some((13, report_all || (disambiguate && m > 1))),
+        "tab" => Some((9, report_all || (disambiguate && m > 1))),
+        "backspace" => Some((127, report_all || (disambiguate && m > 1))),
+        _ => None,
+    };
+    if let Some((cp, use_csi_u)) = special_code {
+        return use_csi_u.then(|| format_csi_u(cp, None, m, Some(3), None));
+    }
+
     match ks.key.as_str() {
-        "escape" => return Some(format!("\x1b[27;{m}:3u").into_bytes()),
-        "enter" => return Some(format!("\x1b[13;{m}:3u").into_bytes()),
-        "tab" => return Some(format!("\x1b[9;{m}:3u").into_bytes()),
-        "backspace" => return Some(format!("\x1b[127;{m}:3u").into_bytes()),
         "up" => return Some(format!("\x1b[1;{m}:3A").into_bytes()),
         "down" => return Some(format!("\x1b[1;{m}:3B").into_bytes()),
         "right" => return Some(format!("\x1b[1;{m}:3C").into_bytes()),
@@ -124,14 +154,15 @@ pub fn key_up_event_to_bytes(event: &KeyUpEvent, flags: KittyKeyboardFlags) -> O
         "f10" => return Some(format!("\x1b[21;{m}:3~").into_bytes()),
         "f11" => return Some(format!("\x1b[23;{m}:3~").into_bytes()),
         "f12" => return Some(format!("\x1b[24;{m}:3~").into_bytes()),
-        "space" => return Some(format!("\x1b[32;{m}:3u").into_bytes()),
         _ => {}
     }
-    if ks.key.chars().count() == 1
-        && let Some(ch) = ks.key.chars().next()
-    {
-        let cp = ch.to_ascii_lowercase() as u32;
-        return Some(format!("\x1b[{cp};{m}:3u").into_bytes());
+
+    if let Some((cp, alternate)) = kitty_printable_codes(ks, report_alt) {
+        let has_non_shift_mod = ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform;
+        let is_altgr = !report_all && is_altgr_composed(ks, false);
+        if !is_altgr && (report_all || (disambiguate && has_non_shift_mod)) {
+            return Some(format_csi_u(cp, alternate, m, Some(3), None));
+        }
     }
     None
 }
@@ -140,22 +171,99 @@ fn kitty_modifier_param(shift: bool, alt: bool, ctrl: bool, platform: bool) -> u
     1 + u8::from(shift) + (u8::from(alt) << 1) + (u8::from(ctrl) << 2) + (u8::from(platform) << 3)
 }
 
+#[derive(Clone, Copy)]
+struct KittyAlternateCodes {
+    shifted: Option<u32>,
+    base_layout: Option<u32>,
+}
+
+fn single_char(text: &str) -> Option<char> {
+    let mut chars = text.chars();
+    let first = chars.next()?;
+    chars.next().is_none().then_some(first)
+}
+
+fn kitty_printable_codes(
+    ks: &gpui::Keystroke,
+    report_alt: bool,
+) -> Option<(u32, Option<KittyAlternateCodes>)> {
+    if ks.key == "space" {
+        return Some((32, None));
+    }
+    let key_ch = single_char(&ks.key)?;
+    let key_lower = key_ch.to_lowercase().next().unwrap_or(key_ch);
+    let text_ch = normalize_printable_text(ks.key_char.as_deref())
+        .and_then(single_char)
+        .filter(|c| !c.is_control());
+
+    let (codepoint, base_layout) = if key_ch.is_ascii()
+        && !ks.modifiers.alt
+        && let Some(tc) = text_ch
+        && !tc.is_ascii()
+    {
+        let tc_lower = tc.to_lowercase().next().unwrap_or(tc);
+        (
+            tc_lower as u32,
+            Some(key_lower as u32).filter(|&b| b != tc_lower as u32),
+        )
+    } else {
+        (key_lower as u32, None)
+    };
+
+    let alternate = if report_alt {
+        let shifted = if ks.modifiers.shift {
+            text_ch
+                .map(|c| c as u32)
+                .filter(|&s| s != codepoint)
+                .or_else(|| {
+                    let upper = key_ch.to_uppercase().next().unwrap_or(key_ch) as u32;
+                    (upper != codepoint).then_some(upper)
+                })
+        } else {
+            None
+        };
+        Some(KittyAlternateCodes {
+            shifted,
+            base_layout,
+        })
+    } else {
+        None
+    };
+
+    Some((codepoint, alternate))
+}
+
 fn format_csi_u(
     codepoint: u32,
+    alternate: Option<KittyAlternateCodes>,
     modifier: u8,
-    is_repeat: bool,
-    report_events: bool,
+    event_type: Option<u8>,
     associated_text: Option<&str>,
 ) -> Vec<u8> {
-    let mut out = format!("\x1b[{codepoint}");
-    let need_event = report_events && is_repeat;
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(24);
+    let _ = write!(out, "\x1b[{codepoint}");
+    if let Some(alt_codes) = alternate {
+        match (alt_codes.shifted, alt_codes.base_layout) {
+            (Some(s), Some(b)) => {
+                let _ = write!(out, ":{s}:{b}");
+            }
+            (Some(s), None) => {
+                let _ = write!(out, ":{s}");
+            }
+            (None, Some(b)) => {
+                let _ = write!(out, "::{b}");
+            }
+            (None, None) => {}
+        }
+    }
     let has_text = associated_text.is_some_and(|t| !t.is_empty());
 
-    if modifier > 1 || need_event || has_text {
-        out.push(';');
-        out.push_str(&modifier.to_string());
-        if need_event {
-            out.push_str(":2");
+    if modifier > 1 || event_type.is_some() || has_text {
+        let _ = write!(out, ";{modifier}");
+        if let Some(ev) = event_type {
+            let _ = write!(out, ":{ev}");
         }
     }
     if let Some(text) = associated_text
@@ -166,7 +274,7 @@ fn format_csi_u(
             if i > 0 {
                 out.push(':');
             }
-            out.push_str(&(ch as u32).to_string());
+            let _ = write!(out, "{}", ch as u32);
         }
     }
     out.push('u');
@@ -187,7 +295,9 @@ fn encode_kitty_key(
     let disambiguate = flags.contains(KittyKeyboardFlags::DISAMBIGUATE_ESC_CODES);
     let report_all = flags.contains(KittyKeyboardFlags::REPORT_ALL_KEYS_AS_ESC);
     let report_events = flags.contains(KittyKeyboardFlags::REPORT_EVENT_TYPES);
+    let report_alt = flags.contains(KittyKeyboardFlags::REPORT_ALTERNATE_KEYS);
     let report_text = flags.contains(KittyKeyboardFlags::REPORT_ASSOCIATED_TEXT);
+    let down_event = (report_events && event.is_held).then_some(2);
 
     // Special functional keys with CSI u codepoints
     let special_code: Option<(u32, bool)> = match ks.key.as_str() {
@@ -202,7 +312,7 @@ fn encode_kitty_key(
     if let Some((cp, use_csi_u)) = special_code
         && use_csi_u
     {
-        return Some(format_csi_u(cp, modifier, event.is_held, report_events, None));
+        return Some(format_csi_u(cp, None, modifier, down_event, None));
     }
 
     // Cursor & navigation keys with optional repeat event type
@@ -282,35 +392,19 @@ fn encode_kitty_key(
     }
 
     // Printable / space keys: disambiguate when Ctrl/Alt/Super is held or report_all is set
-    let base_cp: Option<u32> = if ks.key == "space" {
-        Some(32)
-    } else if ks.key.chars().count() == 1 {
-        ks.key.chars().next().map(|c| c.to_ascii_lowercase() as u32)
-    } else {
-        None
-    };
-
-    if let Some(cp) = base_cp {
+    if let Some((cp, alternate)) = kitty_printable_codes(ks, report_alt) {
         let has_non_shift_mod = ctrl || alt || platform;
         // Preserve composed Option/AltGr characters (e.g. Option+2 -> '@' on macOS Spanish,
         // or Ctrl+Alt -> '@' on Windows/Linux) unless report_all is explicitly requested.
-        let is_altgr_char = alt
-            && !platform
-            && !report_all
-            && printable_text(event).is_some_and(|t| {
-                !t.is_empty()
-                    && t.chars().all(|c| !c.is_control())
-                    && !t.eq_ignore_ascii_case(&ks.key)
-            });
+        let is_altgr_char = !report_all && is_altgr_composed(ks, false);
 
         if !is_altgr_char && (report_all || (disambiguate && has_non_shift_mod)) {
             let assoc = if report_text {
-                printable_text(event)
-                    .filter(|t| !t.is_empty() && !t.chars().any(char::is_control))
+                printable_text(event).filter(|t| !t.is_empty() && !t.chars().any(char::is_control))
             } else {
                 None
             };
-            return Some(format_csi_u(cp, modifier, event.is_held, report_events, assoc));
+            return Some(format_csi_u(cp, alternate, modifier, down_event, assoc));
         }
     }
 
@@ -323,25 +417,31 @@ fn encode_legacy_key(event: &KeyDownEvent, app_cursor: bool) -> Option<Vec<u8>> 
     let alt = ks.modifiers.alt;
     let shift = ks.modifiers.shift;
     let platform = ks.modifiers.platform;
+    let altgr_composed = is_altgr_composed(ks, event.prefer_character_input);
 
-    if ctrl && !alt && !platform {
-        if ks.key == "space" {
-            return Some(vec![0x00]);
-        }
-        if ks.key.len() == 1 {
+    if ctrl && !platform && (!alt || !altgr_composed) {
+        let ctrl_byte = if ks.key == "space" {
+            Some(0x00)
+        } else if ks.key.len() == 1 {
             let ch = ks.key.as_bytes()[0].to_ascii_lowercase();
             if ch.is_ascii_lowercase() {
-                return Some(vec![ch - b'a' + 1]);
+                Some(ch - b'a' + 1)
+            } else {
+                match ch {
+                    b'@' | b' ' => Some(0x00),
+                    b'[' => Some(0x1b),
+                    b'\\' => Some(0x1c),
+                    b']' => Some(0x1d),
+                    b'^' | b'6' => Some(0x1e),
+                    b'_' | b'-' => Some(0x1f),
+                    _ => None,
+                }
             }
-            match ch {
-                b'@' | b' ' => return Some(vec![0x00]),
-                b'[' => return Some(vec![0x1b]),
-                b'\\' => return Some(vec![0x1c]),
-                b']' => return Some(vec![0x1d]),
-                b'^' | b'6' => return Some(vec![0x1e]),
-                b'_' | b'-' => return Some(vec![0x1f]),
-                _ => {}
-            }
+        } else {
+            None
+        };
+        if let Some(byte) = ctrl_byte {
+            return Some(if alt { vec![0x1b, byte] } else { vec![byte] });
         }
     }
 
@@ -356,7 +456,13 @@ fn encode_legacy_key(event: &KeyDownEvent, app_cursor: bool) -> Option<Vec<u8>> 
                 vec![0x7f]
             });
         }
-        "tab" => return Some(if shift { b"\x1b[Z".to_vec() } else { vec![b'\t'] }),
+        "tab" => {
+            return Some(if shift {
+                b"\x1b[Z".to_vec()
+            } else {
+                vec![b'\t']
+            });
+        }
         "escape" => return Some(vec![0x1b]),
         "up" => return Some(csi_cursor(b'A', shift, alt, ctrl, app_cursor)),
         "down" => return Some(csi_cursor(b'B', shift, alt, ctrl, app_cursor)),
@@ -402,7 +508,7 @@ fn encode_legacy_key(event: &KeyDownEvent, app_cursor: bool) -> Option<Vec<u8>> 
             out.extend_from_slice(text.as_bytes());
             return Some(out);
         }
-        if !ctrl || alt || event.prefer_character_input {
+        if !ctrl || altgr_composed {
             return Some(text.as_bytes().to_vec());
         }
     }
@@ -457,25 +563,45 @@ mod tests {
 
     #[test]
     fn composed_tilde_drops_only_the_synthetic_space() {
-        let alt = Modifiers { alt: true, ..Default::default() };
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
         for text in ["~", "~ ", "~\u{a0}"] {
             let event = mk("ñ", Some(text), alt);
             assert_eq!(key_event_to_bytes(&event), Some(vec![b'~']));
             let flags = KittyKeyboardFlags(KittyKeyboardFlags::DISAMBIGUATE_ESC_CODES);
-            assert_eq!(key_event_to_bytes_with_kitty(&event, flags), Some(vec![b'~']));
+            assert_eq!(
+                key_event_to_bytes_with_kitty(&event, flags),
+                Some(vec![b'~'])
+            );
         }
         let plain = Modifiers::default();
-        assert_eq!(key_event_to_bytes(&mk("space", Some(" "), plain)), Some(vec![b' ']));
-        assert_eq!(key_event_to_bytes(&mk("ñ", Some("ñ"), plain)), Some("ñ".as_bytes().to_vec()));
+        assert_eq!(
+            key_event_to_bytes(&mk("space", Some(" "), plain)),
+            Some(vec![b' '])
+        );
+        assert_eq!(
+            key_event_to_bytes(&mk("ñ", Some("ñ"), plain)),
+            Some("ñ".as_bytes().to_vec())
+        );
     }
 
     #[test]
     fn command_tilde_matches_only_the_unshifted_shortcut() {
-        let cmd = Modifiers { platform: true, ..Default::default() };
+        let cmd = Modifiers {
+            platform: true,
+            ..Default::default()
+        };
         let event = mk("ñ", None, cmd);
         assert!(command_tilde(&event.keystroke));
-        assert_eq!(key_event_to_bytes(&event), cfg!(target_os = "macos").then_some(vec![b'~']));
-        assert!(!command_tilde(&mk("ñ", None, Modifiers { shift: true, ..cmd }).keystroke));
+        assert_eq!(
+            key_event_to_bytes(&event),
+            cfg!(target_os = "macos").then_some(vec![b'~'])
+        );
+        assert!(!command_tilde(
+            &mk("ñ", None, Modifiers { shift: true, ..cmd }).keystroke
+        ));
         assert!(!command_tilde(&mk("n", None, cmd).keystroke));
     }
 
@@ -533,13 +659,26 @@ mod tests {
 
         // macOS / Spanish Option composed ASCII ('@', '|') must NOT be ESC-prefixed,
         // while readline Meta keys (Alt+b) still send ESC+b.
-        assert_eq!(key_event_to_bytes(&mk("2", Some("@"), alt)), Some(b"@".to_vec()));
-        assert_eq!(key_event_to_bytes(&mk("1", Some("|"), alt)), Some(b"|".to_vec()));
-        assert_eq!(key_event_to_bytes(&mk("b", Some("b"), alt)), Some(b"\x1bb".to_vec()));
+        assert_eq!(
+            key_event_to_bytes(&mk("2", Some("@"), alt)),
+            Some(b"@".to_vec())
+        );
+        assert_eq!(
+            key_event_to_bytes(&mk("1", Some("|"), alt)),
+            Some(b"|".to_vec())
+        );
+        assert_eq!(
+            key_event_to_bytes(&mk("b", Some("b"), alt)),
+            Some(b"\x1bb".to_vec())
+        );
 
         // DECCKM (Mode::APP_CURSOR) emits SS3 for unmodified cursor keys, CSI for modified
         assert_eq!(
-            key_event_to_bytes_for_mode(&mk("up", None, Modifiers::default()), KittyKeyboardFlags::NONE, true),
+            key_event_to_bytes_for_mode(
+                &mk("up", None, Modifiers::default()),
+                KittyKeyboardFlags::NONE,
+                true
+            ),
             Some(b"\x1bOA".to_vec())
         );
         assert_eq!(
@@ -548,9 +687,18 @@ mod tests {
         );
 
         // Modified F1..F12 in legacy mode preserve Shift/Ctrl modifiers
-        assert_eq!(key_event_to_bytes(&mk("f1", None, shift_up)), Some(b"\x1b[1;2P".to_vec()));
-        assert_eq!(key_event_to_bytes(&mk("f5", None, ctrl)), Some(b"\x1b[15;5~".to_vec()));
-        assert_eq!(key_event_to_bytes(&mk("f12", None, shift_up)), Some(b"\x1b[24;2~".to_vec()));
+        assert_eq!(
+            key_event_to_bytes(&mk("f1", None, shift_up)),
+            Some(b"\x1b[1;2P".to_vec())
+        );
+        assert_eq!(
+            key_event_to_bytes(&mk("f5", None, ctrl)),
+            Some(b"\x1b[15;5~".to_vec())
+        );
+        assert_eq!(
+            key_event_to_bytes(&mk("f12", None, shift_up)),
+            Some(b"\x1b[24;2~".to_vec())
+        );
     }
 
     #[test]
@@ -617,9 +765,131 @@ mod tests {
             },
         };
         let events_flag = KittyKeyboardFlags(KittyKeyboardFlags::REPORT_EVENT_TYPES);
+        let events_disambig = KittyKeyboardFlags(
+            KittyKeyboardFlags::DISAMBIGUATE_ESC_CODES | KittyKeyboardFlags::REPORT_EVENT_TYPES,
+        );
+        let events_all = KittyKeyboardFlags(
+            KittyKeyboardFlags::REPORT_ALL_KEYS_AS_ESC | KittyKeyboardFlags::REPORT_EVENT_TYPES,
+        );
         assert_eq!(key_up_event_to_bytes(&mk_up("right"), disambig), None);
-        assert_eq!(key_up_event_to_bytes(&mk_up("right"), events_flag), Some(b"\x1b[1;1:3C".to_vec()));
-        assert_eq!(key_up_event_to_bytes(&mk_up("z"), events_flag), Some(b"\x1b[122;1:3u".to_vec()));
-        assert_eq!(key_up_event_to_bytes(&mk_up("space"), events_flag), Some(b"\x1b[32;1:3u".to_vec()));
+        assert_eq!(
+            key_up_event_to_bytes(&mk_up("right"), events_flag),
+            Some(b"\x1b[1;1:3C".to_vec())
+        );
+        // Unmodified printable/space/enter/tab/backspace do NOT emit :3u unless REPORT_ALL_KEYS_AS_ESC is active.
+        assert_eq!(key_up_event_to_bytes(&mk_up("z"), events_flag), None);
+        assert_eq!(key_up_event_to_bytes(&mk_up("z"), events_disambig), None);
+        assert_eq!(
+            key_up_event_to_bytes(&mk_up("space"), events_disambig),
+            None
+        );
+        assert_eq!(
+            key_up_event_to_bytes(&mk_up("enter"), events_disambig),
+            None
+        );
+        assert_eq!(key_up_event_to_bytes(&mk_up("tab"), events_disambig), None);
+        assert_eq!(
+            key_up_event_to_bytes(&mk_up("backspace"), events_disambig),
+            None
+        );
+        assert_eq!(key_up_event_to_bytes(&mk_up("escape"), events_flag), None);
+        assert_eq!(
+            key_up_event_to_bytes(&mk_up("escape"), events_disambig),
+            Some(b"\x1b[27;1:3u".to_vec())
+        );
+        assert_eq!(
+            key_up_event_to_bytes(&mk_up("z"), events_all),
+            Some(b"\x1b[122;1:3u".to_vec())
+        );
+        assert_eq!(
+            key_up_event_to_bytes(&mk_up("space"), events_all),
+            Some(b"\x1b[32;1:3u".to_vec())
+        );
+        assert_eq!(
+            key_up_event_to_bytes(&mk_up("enter"), events_all),
+            Some(b"\x1b[13;1:3u".to_vec())
+        );
+        assert_eq!(
+            key_up_event_to_bytes(
+                &KeyUpEvent {
+                    keystroke: Keystroke {
+                        modifiers: ctrl,
+                        key: "z".to_owned(),
+                        key_char: Some("z".to_owned()),
+                    },
+                },
+                events_disambig,
+            ),
+            Some(b"\x1b[122;5:3u".to_vec())
+        );
+    }
+
+    #[test]
+    fn kitty_alternate_keys_and_legacy_ctrl_alt_letter() {
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let ctrl_shift = Modifiers {
+            control: true,
+            shift: true,
+            ..Default::default()
+        };
+        let ctrl_alt = Modifiers {
+            control: true,
+            alt: true,
+            ..Default::default()
+        };
+
+        // REPORT_ALTERNATE_KEYS emits :shifted_key and :base_layout_key.
+        let alt_all = KittyKeyboardFlags(
+            KittyKeyboardFlags::REPORT_ALL_KEYS_AS_ESC
+                | KittyKeyboardFlags::REPORT_ALTERNATE_KEYS
+                | KittyKeyboardFlags::REPORT_EVENT_TYPES,
+        );
+        assert_eq!(
+            key_event_to_bytes_with_kitty(&mk("a", Some("A"), shift), alt_all),
+            Some(b"\x1b[97:65;2u".to_vec())
+        );
+        assert_eq!(
+            key_event_to_bytes_with_kitty(&mk("2", Some("@"), shift), alt_all),
+            Some(b"\x1b[50:64;2u".to_vec())
+        );
+        assert_eq!(
+            key_event_to_bytes_with_kitty(&mk("q", Some("й"), Modifiers::default()), alt_all),
+            Some(b"\x1b[1081::113u".to_vec())
+        );
+        assert_eq!(
+            key_event_to_bytes_with_kitty(&mk("q", Some("Й"), shift), alt_all),
+            Some(b"\x1b[1081:1049:113;2u".to_vec())
+        );
+        assert_eq!(
+            key_up_event_to_bytes(
+                &KeyUpEvent {
+                    keystroke: Keystroke {
+                        modifiers: ctrl_shift,
+                        key: "a".to_owned(),
+                        key_char: Some("A".to_owned()),
+                    },
+                },
+                alt_all,
+            ),
+            Some(b"\x1b[97:65;6:3u".to_vec())
+        );
+
+        // Legacy Ctrl+Alt+<letter> sends ESC + control byte when not AltGr-composed,
+        // while AltGr-composed symbols (like Ctrl+Alt+2 -> '@') still pass through.
+        assert_eq!(
+            key_event_to_bytes(&mk("a", Some("a"), ctrl_alt)),
+            Some(vec![0x1b, 0x01])
+        );
+        assert_eq!(
+            key_event_to_bytes(&mk("c", None, ctrl_alt)),
+            Some(vec![0x1b, 0x03])
+        );
+        assert_eq!(
+            key_event_to_bytes(&mk("2", Some("@"), ctrl_alt)),
+            Some(b"@".to_vec())
+        );
     }
 }

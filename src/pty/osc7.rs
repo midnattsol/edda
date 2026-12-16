@@ -54,7 +54,9 @@ pub fn parse_osc7_payload(payload: &str, local_host: Option<&str>) -> Option<Opt
 
 fn strip_scheme_ci<'a>(s: &'a str, scheme: &str) -> Option<&'a str> {
     let prefix = s.get(..scheme.len())?;
-    prefix.eq_ignore_ascii_case(scheme).then(|| &s[scheme.len()..])
+    prefix
+        .eq_ignore_ascii_case(scheme)
+        .then(|| &s[scheme.len()..])
 }
 
 fn is_windows_drive_path(path: &str) -> bool {

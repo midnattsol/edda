@@ -334,6 +334,29 @@ fn macos_osascript_args<'a>(title: &'a str, body: &'a str) -> [&'a str; 5] {
     ]
 }
 
+#[cfg(any(target_os = "windows", test))]
+const WINDOWS_TOAST_SCRIPT: &str = "\
+[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; \
+[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null; \
+$t = [System.Security.SecurityElement]::Escape($env:EDDA_NOTIFY_TITLE); \
+$b = [System.Security.SecurityElement]::Escape($env:EDDA_NOTIFY_BODY); \
+$xml = New-Object Windows.Data.Xml.Dom.XmlDocument; \
+$xml.LoadXml(\"<toast><visual><binding template='ToastText02'><text id='1'>$t</text><text id='2'>$b</text></binding></visual></toast>\"); \
+$toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe').Show($toast)";
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_powershell_toast_args() -> [&'static str; 6] {
+    [
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-ExecutionPolicy",
+        "Bypass",
+    ]
+}
+
 /// Sends a best-effort native desktop notification without blocking the UI thread.
 pub fn send_desktop_notification(title: &str, body: &str) {
     let title = title.to_owned();
@@ -351,7 +374,19 @@ pub fn send_desktop_notification(title: &str, body: &str) {
 
         #[cfg(target_os = "windows")]
         {
-            let _ = (title, body);
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let _ = std::process::Command::new("powershell.exe")
+                .args(windows_powershell_toast_args())
+                .arg("-Command")
+                .arg(WINDOWS_TOAST_SCRIPT)
+                .env("EDDA_NOTIFY_TITLE", &title)
+                .env("EDDA_NOTIFY_BODY", &body)
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
         }
     });
 }
@@ -406,12 +441,18 @@ pub fn process_name(pid: u32) -> Option<String> {
 /// Returns the live current working directory of process `pid` (Linux fast path, macOS/Windows via `sysinfo`).
 pub fn process_cwd(pid: u32) -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
-    { std::fs::read_link(format!("/proc/{pid}/cwd")).ok() }
+    {
+        std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+    }
     #[cfg(not(target_os = "linux"))]
     {
         let mut sys = sysinfo::System::new();
         let target = sysinfo::Pid::from_u32(pid);
-        sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::Some(&[target]), true, sysinfo::ProcessRefreshKind::nothing().with_cwd(sysinfo::UpdateKind::Always));
+        sys.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::Some(&[target]),
+            true,
+            sysinfo::ProcessRefreshKind::nothing().with_cwd(sysinfo::UpdateKind::Always),
+        );
         sys.process(target)?.cwd().map(Path::to_path_buf)
     }
 }
@@ -444,26 +485,78 @@ pub(crate) fn close_child_check() -> impl FnMut(u32) -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn has_child_process_in(proc_root: &Path, pid: u32) -> bool {
+    let pid_dir = proc_root.join(pid.to_string());
+    let task_dir = pid_dir.join("task");
+    let pid_str = pid.to_string();
+    let mut saw_children_file = false;
+    if let Ok(children) = std::fs::read_to_string(task_dir.join(&pid_str).join("children")) {
+        saw_children_file = true;
+        if !children.trim().is_empty() {
+            return true;
+        }
+    }
+    if let Ok(tasks) = std::fs::read_dir(&task_dir) {
+        for entry in tasks.flatten() {
+            if entry.file_name().to_string_lossy() == pid_str {
+                continue;
+            }
+            if let Ok(children) = std::fs::read_to_string(entry.path().join("children")) {
+                saw_children_file = true;
+                if !children.trim().is_empty() {
+                    return true;
+                }
+            }
+        }
+    }
+    if saw_children_file {
+        return false;
+    }
+    if pid_dir.exists()
+        && let Ok(entries) = std::fs::read_dir(proc_root)
+    {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !name.to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            if let Ok(stat) = std::fs::read_to_string(entry.path().join("stat"))
+                && let Some(ppid) = stat
+                    .rsplit_once(')')
+                    .and_then(|(_, rest)| rest.split_whitespace().nth(1))
+                    .and_then(|s| s.parse::<u32>().ok())
+                && ppid == pid
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Returns `true` if process `pid` currently has at least one direct child process.
 pub fn has_child_process(pid: u32) -> bool {
     #[cfg(target_os = "linux")]
     {
-        // O(1) fast path for PTY sync hot loop on Linux
-        std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
-            .ok()
-            .is_some_and(|children| !children.trim().is_empty())
+        has_child_process_in(Path::new("/proc"), pid)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        static CACHE: std::sync::Mutex<Option<(std::time::Instant, std::collections::HashSet<u32>)>> =
-            std::sync::Mutex::new(None);
+        static CACHE: std::sync::Mutex<
+            Option<(std::time::Instant, std::collections::HashSet<u32>)>,
+        > = std::sync::Mutex::new(None);
         let now = std::time::Instant::now();
         if let Ok(mut guard) = CACHE.lock() {
-            let stale = guard.as_ref().is_none_or(|(at, _)| now.duration_since(*at).as_millis() >= 500);
+            let stale = guard
+                .as_ref()
+                .is_none_or(|(at, _)| now.duration_since(*at).as_millis() >= 500);
             if stale {
                 *guard = Some((now, parent_pids()));
             }
-            return guard.as_ref().is_some_and(|(_, parents)| parents.contains(&pid));
+            return guard
+                .as_ref()
+                .is_some_and(|(_, parents)| parents.contains(&pid));
         }
         false
     }
@@ -471,6 +564,7 @@ pub fn has_child_process(pid: u32) -> bool {
 
 /// One-shot cross-platform snapshot of the OS process tree (built via `sysinfo`) for walking
 /// descendant processes, active child names, and subtree memory of multiple panes in one pass.
+#[derive(Clone)]
 pub struct ProcessTreeSnapshot {
     children: std::collections::HashMap<u32, Vec<u32>>,
     names: std::collections::HashMap<u32, String>,
@@ -478,15 +572,47 @@ pub struct ProcessTreeSnapshot {
     memory_bytes: std::collections::HashMap<u32, u64>,
 }
 
+struct CachedProcessTree {
+    sys: sysinfo::System,
+    snapshot: Option<(std::time::Instant, ProcessTreeSnapshot)>,
+}
+
 impl ProcessTreeSnapshot {
     pub fn capture() -> Self {
-        // Reuse a persistent `sysinfo::System` across captures, but always refresh command lines so
-        // processes that `fork` and `exec` reflect their post-`exec` cmdline instead of stale data.
-        static SYS: std::sync::Mutex<Option<sysinfo::System>> = std::sync::Mutex::new(None);
-        let mut guard = SYS
+        Self::capture_with_ttl(std::time::Duration::from_millis(500))
+    }
+
+    fn capture_with_ttl(ttl: std::time::Duration) -> Self {
+        // Reuse a persistent `sysinfo::System` across captures, caching results for a short TTL
+        // to avoid global mutex contention across simultaneous readers.
+        static SYS: std::sync::Mutex<Option<CachedProcessTree>> = std::sync::Mutex::new(None);
+        Self::capture_in(&SYS, ttl)
+    }
+
+    fn capture_in(
+        cache_mutex: &std::sync::Mutex<Option<CachedProcessTree>>,
+        ttl: std::time::Duration,
+    ) -> Self {
+        let now = std::time::Instant::now();
+        let mut guard = cache_mutex
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let sys = guard.get_or_insert_with(sysinfo::System::new);
+        let cache = guard.get_or_insert_with(|| CachedProcessTree {
+            sys: sysinfo::System::new(),
+            snapshot: None,
+        });
+        if !ttl.is_zero()
+            && let Some((at, ref snap)) = cache.snapshot
+            && now.saturating_duration_since(at) < ttl
+        {
+            return snap.clone();
+        }
+        let snap = Self::build_from_sys(&mut cache.sys);
+        cache.snapshot = Some((now, snap.clone()));
+        snap
+    }
+
+    fn build_from_sys(sys: &mut sysinfo::System) -> Self {
         sys.refresh_processes_specifics(
             sysinfo::ProcessesToUpdate::All,
             true,
@@ -522,19 +648,28 @@ impl ProcessTreeSnapshot {
             commands.insert(pid_u32, label);
             memory_bytes.insert(pid_u32, proc_.memory());
         }
-        Self { children, names, commands, memory_bytes }
+        Self {
+            children,
+            names,
+            commands,
+            memory_bytes,
+        }
     }
 
     fn descendant_pids(&self, root_pid: u32) -> Vec<u32> {
         let mut out = Vec::new();
         let mut queue = std::collections::VecDeque::from([(root_pid, 0u8)]);
         while let Some((pid, depth)) = queue.pop_front() {
-            if depth >= 6 || out.len() >= 64 { break; }
+            if depth >= 6 || out.len() >= 64 {
+                break;
+            }
             if let Some(kids) = self.children.get(&pid) {
                 for &kid in kids {
                     out.push(kid);
                     queue.push_back((kid, depth + 1));
-                    if out.len() >= 64 { break; }
+                    if out.len() >= 64 {
+                        break;
+                    }
                 }
             }
         }
@@ -543,19 +678,28 @@ impl ProcessTreeSnapshot {
 
     /// Returns `"<name> <cmdline>"` for all descendant processes of `root_pid` (BFS, depth <= 6).
     pub fn descendant_commands(&self, root_pid: u32) -> Vec<&str> {
-        self.descendant_pids(root_pid).into_iter().filter_map(|p| self.commands.get(&p).map(String::as_str)).collect()
+        self.descendant_pids(root_pid)
+            .into_iter()
+            .filter_map(|p| self.commands.get(&p).map(String::as_str))
+            .collect()
     }
 
     #[cfg(unix)]
     pub fn process_name(&self, pid: u32) -> Option<&str> {
-        self.names.get(&pid).map(String::as_str).filter(|name| !name.is_empty())
+        self.names
+            .get(&pid)
+            .map(String::as_str)
+            .filter(|name| !name.is_empty())
     }
 
     /// Returns deduplicated executable names of direct child processes of `root_pid`.
     pub fn direct_child_names(&self, root_pid: u32) -> Vec<&str> {
         let mut out = Vec::new();
         for &kid in self.children.get(&root_pid).into_iter().flatten() {
-            if let Some(name) = self.names.get(&kid) && !name.is_empty() && !out.contains(&name.as_str()) {
+            if let Some(name) = self.names.get(&kid)
+                && !name.is_empty()
+                && !out.contains(&name.as_str())
+            {
                 out.push(name.as_str());
             }
         }
@@ -565,9 +709,11 @@ impl ProcessTreeSnapshot {
     /// Sums RSS memory (bytes) of `root_pid` and all its descendants (bounded BFS).
     pub fn subtree_memory_bytes(&self, root_pid: u32) -> u64 {
         let root_mem = self.memory_bytes.get(&root_pid).copied().unwrap_or(0);
-        self.descendant_pids(root_pid).into_iter().fold(root_mem, |acc, p| {
-            acc.saturating_add(self.memory_bytes.get(&p).copied().unwrap_or(0))
-        })
+        self.descendant_pids(root_pid)
+            .into_iter()
+            .fold(root_mem, |acc, p| {
+                acc.saturating_add(self.memory_bytes.get(&p).copied().unwrap_or(0))
+            })
     }
 }
 
@@ -785,7 +931,7 @@ mod tests {
         stdout.read_line(&mut line).expect("read pre-exec marker");
         assert_eq!(line.trim(), "PRE_EXEC");
 
-        let snap_before = ProcessTreeSnapshot::capture();
+        let snap_before = ProcessTreeSnapshot::capture_with_ttl(std::time::Duration::ZERO);
         let cmd_before = snap_before
             .commands
             .get(&pid)
@@ -802,7 +948,7 @@ mod tests {
         stdout.read_line(&mut line).expect("read post-exec marker");
         assert_eq!(line.trim(), "POST_EXEC");
 
-        let snap_after = ProcessTreeSnapshot::capture();
+        let snap_after = ProcessTreeSnapshot::capture_with_ttl(std::time::Duration::ZERO);
         let cmd_after = snap_after
             .commands
             .get(&pid)
@@ -815,5 +961,92 @@ mod tests {
         let _ = writeln!(stdin, "stop");
         drop(stdin);
         let _ = child.wait();
+    }
+
+    #[test]
+    fn process_tree_snapshot_caches_within_ttl_window() {
+        let cache_mutex = std::sync::Mutex::new(None);
+        let mut child = std::process::Command::new(if cfg!(windows) { "cmd" } else { "sleep" })
+            .args(if cfg!(windows) {
+                ["/C", "ping -n 5 127.0.0.1 > nul"].as_slice()
+            } else {
+                ["5"].as_slice()
+            })
+            .spawn()
+            .expect("spawn child");
+        let pid = child.id();
+        assert!(matches!(child.try_wait(), Ok(None)));
+
+        let fresh =
+            ProcessTreeSnapshot::capture_in(&cache_mutex, std::time::Duration::from_millis(500));
+        assert!(fresh.names.contains_key(&pid));
+
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let cached =
+            ProcessTreeSnapshot::capture_in(&cache_mutex, std::time::Duration::from_millis(500));
+        assert!(
+            cached.names.contains_key(&pid),
+            "capture within 500 ms TTL must return cached snapshot"
+        );
+
+        let refreshed = ProcessTreeSnapshot::capture_in(&cache_mutex, std::time::Duration::ZERO);
+        assert!(!refreshed.names.contains_key(&pid));
+    }
+
+    #[test]
+    fn windows_toast_args_and_script_use_env_vars_and_hidden_window() {
+        let args = windows_powershell_toast_args();
+        assert!(args.contains(&"-NonInteractive"));
+        assert!(args.contains(&"Hidden"));
+        assert!(WINDOWS_TOAST_SCRIPT.contains("EDDA_NOTIFY_TITLE"));
+        assert!(WINDOWS_TOAST_SCRIPT.contains("EDDA_NOTIFY_BODY"));
+        assert!(WINDOWS_TOAST_SCRIPT.contains("SecurityElement]::Escape"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_has_child_process_detects_secondary_thread_children() {
+        // 1. Deterministic /proc task-children fallback check.
+        let dir = std::env::temp_dir().join(format!("edda-proc-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("100/task/100")).unwrap();
+        std::fs::create_dir_all(dir.join("100/task/101")).unwrap();
+        std::fs::write(dir.join("100/task/100/children"), "").unwrap();
+        assert!(!has_child_process_in(&dir, 100));
+        std::fs::write(dir.join("100/task/101/children"), "200\n").unwrap();
+        assert!(has_child_process_in(&dir, 100));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 2. Real Linux kernel check when python3 spawns a child from a secondary thread.
+        let py_script = [
+            "import threading, subprocess, time",
+            "def worker():",
+            "    p = subprocess.Popen(['sleep', '5'])",
+            "    print('READY', flush=True)",
+            "    time.sleep(5)",
+            "t = threading.Thread(target=worker, daemon=True)",
+            "t.start()",
+            "t.join()",
+        ]
+        .join("\n");
+        if let Ok(mut py) = std::process::Command::new("python3")
+            .args(["-c", &py_script])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+        {
+            use std::io::{BufRead, BufReader};
+            let mut reader = BufReader::new(py.stdout.take().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), "READY");
+            assert!(
+                has_child_process(py.id()),
+                "has_child_process must detect child forked from secondary thread"
+            );
+            let _ = py.kill();
+            let _ = py.wait();
+        }
     }
 }

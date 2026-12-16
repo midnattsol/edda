@@ -9,7 +9,7 @@ use crate::ui::ds;
 use crate::ui::ds::{status_dot, text};
 
 use super::controls::{
-    dropdown_control, dropdown_option, plain_label, row_shell, seg_btn, seg_group, checkbox,
+    checkbox, dropdown_control, dropdown_option, plain_label, row_shell, seg_btn, seg_group,
 };
 use super::{SettingsDropdown, SettingsOverlayState};
 
@@ -65,9 +65,11 @@ pub(super) fn render_appearance(
         Vec::new()
     };
     let theme_control = dropdown_control(
-        0,
-        "settings-theme-dropdown",
-        "settings-theme-menu",
+        super::controls::DropdownIds {
+            row: 0,
+            trigger_id: "settings-theme-dropdown",
+            menu_id: "settings-theme-menu",
+        },
         state,
         SettingsDropdown::Theme,
         plain_label(current_theme.label, FontWeight::MEDIUM, t.fg_hsla()),
@@ -98,9 +100,11 @@ pub(super) fn render_appearance(
         Vec::new()
     };
     let lang_control = dropdown_control(
-        1,
-        "settings-lang-dropdown",
-        "settings-lang-menu",
+        super::controls::DropdownIds {
+            row: 1,
+            trigger_id: "settings-lang-dropdown",
+            menu_id: "settings-lang-menu",
+        },
         state,
         SettingsDropdown::Language,
         plain_label(lang_label(lang), FontWeight::MEDIUM, t.fg_hsla()),
@@ -129,9 +133,11 @@ pub(super) fn render_appearance(
         Vec::new()
     };
     let font_family_control = dropdown_control(
-        2,
-        "settings-font-fam-dropdown",
-        "settings-font-fam-menu",
+        super::controls::DropdownIds {
+            row: 2,
+            trigger_id: "settings-font-fam-dropdown",
+            menu_id: "settings-font-fam-menu",
+        },
         state,
         SettingsDropdown::FontFamily,
         plain_label(cur_font.to_owned(), FontWeight::MEDIUM, t.fg_hsla()),
@@ -243,9 +249,11 @@ pub(super) fn render_appearance(
         Vec::new()
     };
     let op_control = dropdown_control(
-        6,
-        "settings-op-dropdown",
-        "settings-op-menu",
+        super::controls::DropdownIds {
+            row: 6,
+            trigger_id: "settings-op-dropdown",
+            menu_id: "settings-op-menu",
+        },
         state,
         SettingsDropdown::Opacity,
         plain_label(op_label(cur_op), FontWeight::MEDIUM, t.fg_hsla()),

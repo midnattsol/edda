@@ -16,7 +16,7 @@ use crate::app::EddaApp;
 use crate::config::{ControlScope, CursorBlinkConfig, EddaConfig};
 use crate::i18n::Language;
 use crate::theme::Theme;
-use crate::ui::ds::{TITLEBAR_HEIGHT, button, backdrop, radius, space, text, tooltip};
+use crate::ui::ds::{TITLEBAR_HEIGHT, backdrop, button, radius, space, text, tooltip};
 
 use agents_shortcuts::{render_agents, render_shortcuts};
 use sections::render_appearance;
@@ -114,6 +114,12 @@ pub struct SettingsOverlayState {
     pub open_dropdown: Option<SettingsDropdown>,
 }
 
+impl SettingsOverlayState {
+    pub(crate) fn is_saving(&self) -> bool {
+        self.draft.as_ref().is_some_and(|d| d.saving)
+    }
+}
+
 pub fn render_settings_overlay(
     app: &EddaApp,
     state: &SettingsOverlayState,
@@ -129,21 +135,43 @@ pub fn render_settings_overlay(
         Language::Es => ("AJUSTES", "← Volver", "Abrir config.toml"),
     };
 
+    let saving = state.is_saving();
+
     // Left-anchored subtle sidebar with hairline right divider
     let mut nav_list = div().flex().flex_col().gap(space::xxs());
     for tab in SettingsTab::ALL {
         let active = state.active_tab == tab;
-        nav_list = nav_list.child(
-            div()
-                .id(("settings-tab", tab as usize))
-                .h(px(32.0))
-                .px(space::md())
-                .rounded(radius::md())
-                .bg(if active {
-                    t.fg_hsla().opacity(0.08)
-                } else {
-                    backdrop::transparent()
-                })
+        let tab_item = div()
+            .id(("settings-tab", tab as usize))
+            .h(px(32.0))
+            .px(space::md())
+            .rounded(radius::md())
+            .bg(if active {
+                t.fg_hsla().opacity(0.08)
+            } else {
+                backdrop::transparent()
+            })
+            .flex()
+            .items_center()
+            .text_size(text::lg())
+            .font_weight(if active {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            })
+            .text_color(if active {
+                t.fg_hsla()
+            } else {
+                t.fg_hsla().opacity(0.72)
+            });
+        let tab_item = if saving {
+            if active {
+                tab_item.cursor_default()
+            } else {
+                tab_item.opacity(0.45).cursor_default()
+            }
+        } else {
+            tab_item
                 .hover(move |s| {
                     if active {
                         s
@@ -152,25 +180,15 @@ pub fn render_settings_overlay(
                     }
                 })
                 .cursor_pointer()
-                .flex()
-                .items_center()
-                .text_size(text::lg())
-                .font_weight(if active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(if active {
-                    t.fg_hsla()
-                } else {
-                    t.fg_hsla().opacity(0.72)
-                })
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         window.focus(&this.focus, cx);
                         if let Some(st) = this.settings_overlay.as_mut() {
+                            if st.is_saving() {
+                                return;
+                            }
                             st.page_scroll.set_offset(Default::default());
                             st.active_tab = tab;
                             st.open_dropdown = None;
@@ -178,8 +196,8 @@ pub fn render_settings_overlay(
                         }
                     }),
                 )
-                .child(tab.label(lang)),
-        );
+        };
+        nav_list = nav_list.child(tab_item.child(tab.label(lang)));
     }
 
     let sidebar = div()
@@ -199,21 +217,33 @@ pub fn render_settings_overlay(
                 .flex()
                 .flex_col()
                 .gap(if narrow { space::xs() } else { space::xl() })
-                .child(
-                    button::sidebar_action("settings-back", t)
+                .child({
+                    let back_btn = button::sidebar_action("settings-back", t)
                         .gap(space::sm())
-                        .text_size(text::lg())
-                        .on_mouse_down(
+                        .text_size(text::lg());
+                    let back_btn = if saving {
+                        back_btn.opacity(0.45).cursor_default()
+                    } else {
+                        back_btn.on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
                                 cx.stop_propagation();
+                                if this
+                                    .settings_overlay
+                                    .as_ref()
+                                    .is_some_and(SettingsOverlayState::is_saving)
+                                {
+                                    return;
+                                }
                                 this.settings_overlay = None;
+                                this.sync_titlebar(cx);
                                 window.focus(&this.focus, cx);
                                 cx.notify();
                             }),
                         )
-                        .child(back_lbl),
-                )
+                    };
+                    back_btn.child(back_lbl)
+                })
                 .child(
                     div()
                         .flex()
@@ -267,18 +297,22 @@ pub fn render_settings_overlay(
         .border_color(t.border_hsla().opacity(0.45))
         .flex()
         .items_center()
+        .gap(space::md())
         .child(
             div()
+                .flex_shrink_0()
                 .text_size(text::heading())
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(t.fg_hsla())
                 .child(state.active_tab.label(lang)),
         )
-        .child(div().flex_1())
         .child(if state.active_tab == SettingsTab::Profiles {
-            profiles::header(state, lang, t, cx)
+            profiles::header(state, lang, t, cx).flex_1().min_w_0()
         } else {
             div()
+                .flex_1()
+                .flex()
+                .justify_end()
                 .text_size(text::xs())
                 .text_color(t.muted_hsla())
                 .child(if lang == Language::En {

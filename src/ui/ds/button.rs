@@ -15,6 +15,7 @@ pub enum ButtonTone {
     Neutral,
     Accent,
     Success,
+    Warning,
     Danger,
     DangerSolid,
 }
@@ -49,6 +50,16 @@ pub fn action_button(
                 green,
                 green.opacity(0.32),
                 FontWeight::BOLD,
+            )
+        }
+        ButtonTone::Warning => {
+            let amber = t.warning_hsla();
+            (
+                amber.opacity(0.14),
+                amber.opacity(0.38),
+                amber,
+                amber.opacity(0.24),
+                FontWeight::MEDIUM,
             )
         }
         ButtonTone::Danger => {
@@ -148,4 +159,22 @@ pub fn quiet_action(id: impl Into<ElementId>, t: Theme) -> Stateful<gpui::Div> {
         .items_center()
         .font_weight(FontWeight::MEDIUM)
         .text_color(t.fg_hsla().opacity(0.9))
+}
+
+/// Secondary action button that preserves an explicit resting and hover hue (e.g. accent or danger).
+pub fn quiet_action_tone(id: impl Into<ElementId>, tone: Hsla) -> Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .h(px(30.))
+        .text_size(text::base())
+        .px(space::md())
+        .rounded(radius::md())
+        .border_1()
+        .border_color(super::backdrop::transparent())
+        .hover(move |s| s.bg(tone.opacity(0.10)).text_color(tone))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(tone)
 }

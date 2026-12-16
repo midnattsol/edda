@@ -1,5 +1,5 @@
 //! Searchable command, snippet, history and host pickers.
-use super::{backdrop, controls, modal_shell, radius, space, text};
+use super::{controls, modal_shell, radius, space, text};
 use crate::theme::Theme;
 use gpui::{
     AnimationExt, Div, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement,
@@ -16,10 +16,7 @@ pub fn backdrop(id: &'static str, top: Pixels) -> Stateful<Div> {
 }
 
 pub fn panel(id: &'static str, width: Pixels, t: Theme) -> Stateful<Div> {
-    modal_shell(id, width, t)
-        .p(space::md())
-        .border_color(backdrop::transparent())
-        .gap(space::md())
+    modal_shell(id, width, t).p(space::md()).gap(space::md())
 }
 
 pub fn search(t: Theme) -> Div {

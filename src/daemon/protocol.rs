@@ -55,7 +55,9 @@ pub const TAG_RESIZE: u8 = 3;
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ClientReq {
     Ping,
-    RetireWhenIdle { replacement: DaemonInfo },
+    RetireWhenIdle {
+        replacement: DaemonInfo,
+    },
     List,
     Spawn {
         cwd: PathBuf,
@@ -69,7 +71,9 @@ pub enum ClientReq {
         args: Vec<String>,
         env: Vec<(String, String)>,
     },
-    DeviceReply { text: String },
+    DeviceReply {
+        text: String,
+    },
     Attach {
         #[serde(default)]
         shared: bool,
@@ -129,6 +133,9 @@ pub enum DaemonResp {
         #[serde(default)]
         device_replies: bool,
         replay_len: usize,
+        /// Absolute PTY byte offset at the snapshot/live boundary (absent on older daemons).
+        #[serde(default)]
+        replay_end: Option<u64>,
     },
     Exited {
         id: u64,
@@ -181,8 +188,8 @@ pub fn write_frame<W: Write>(w: &mut W, tag: u8, payload: &[u8]) -> io::Result<(
 }
 
 pub fn write_json<W: Write, T: Serialize>(w: &mut W, value: &T) -> io::Result<()> {
-    let bytes = serde_json::to_vec(value)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let bytes =
+        serde_json::to_vec(value).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     write_frame(w, TAG_JSON, &bytes)
 }
 
@@ -303,5 +310,19 @@ mod tests {
                 height_px: 640,
             }
         );
+    }
+
+    #[test]
+    fn build_id_is_numeric_u64_and_orders_builds() {
+        let current = DaemonInfo::current();
+        let parsed = current
+            .build_id
+            .parse::<u64>()
+            .expect("EDDA_BUILD_ID must be numeric u64");
+        assert!(parsed > 0);
+        let mut newer = current.clone();
+        newer.build_id = parsed.saturating_add(1).to_string();
+        assert!(current.older_than(&newer));
+        assert!(!newer.older_than(&current));
     }
 }

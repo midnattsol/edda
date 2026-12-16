@@ -1285,11 +1285,12 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 name = "edda"
 version = "0.1.0"
 dependencies = [
+ "apple-native-keyring-store",
  "async-channel",
  "gpui-pre",
  "gpui-pre-platform",
  "image",
- "keyring",
+ "keyring-core",
  "libc",
  "portable-pty",
  "regex",
@@ -1303,6 +1304,8 @@ dependencies = [
  "toml 0.8.23",
  "unicode-segmentation",
  "unicode-width",
+ "windows-native-keyring-store",
+ "zbus-secret-service-keyring-store",
 ]
 
 [[package]]
@@ -2810,18 +2813,6 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "keyring"
-version = "4.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2270074a3d26bcac93c1dc5d2845eb4c089e8d761ccf6e0ea266a16004640627"
-dependencies = [
- "apple-native-keyring-store",
- "keyring-core",
- "windows-native-keyring-store",
- "zbus-secret-service-keyring-store",
 ]
 
 [[package]]

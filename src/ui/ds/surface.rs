@@ -175,15 +175,23 @@ pub enum MenuTrigger {
     Activate,
 }
 
+pub(crate) struct SubmenuLabel {
+    pub(crate) id: &'static str,
+    pub(crate) label: &'static str,
+    pub(crate) value: String,
+    pub(crate) open: bool,
+}
+
 /// A cascading menu trigger. Pointer entry and keyboard/click activation
 /// open the same submenu. Only its child rows perform actions.
-#[allow(clippy::too_many_arguments)]
 pub fn submenu_row<V: 'static>(
     index: isize,
-    id: &'static str,
-    label: &'static str,
-    value: String,
-    open: bool,
+    SubmenuLabel {
+        id,
+        label,
+        value,
+        open,
+    }: SubmenuLabel,
     t: Theme,
     cx: &mut Context<V>,
     trigger: impl Fn(&mut V, MenuTrigger, &mut Context<V>) + Copy + 'static,
@@ -199,7 +207,14 @@ pub fn submenu_row<V: 'static>(
                 .items_center()
                 .gap(space::md())
                 .flex_shrink_0()
-                .child(div().text_size(text::base()).opacity(0.75).max_w(px(112.)).truncate().child(value))
+                .child(
+                    div()
+                        .text_size(text::base())
+                        .opacity(0.75)
+                        .max_w(px(112.))
+                        .truncate()
+                        .child(value),
+                )
                 .child(div().text_size(text::lg()).opacity(0.8).child("›")),
         )
         .on_hover(cx.listener(move |view, &inside, _, cx| {

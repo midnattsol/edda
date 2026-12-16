@@ -8,22 +8,36 @@ use gpui::{App, ClipboardItem, Context, Pixels, Point, SharedString, Window, fon
 use crate::pane::{PaneId, PaneNode, SplitAxis, SplitId};
 use crate::pty::{PaneActivity, ProgressStatus, PtySession};
 
-use super::{EddaApp, TITLEBAR_HEIGHT, TmuxPendingCmd};
+use super::{EddaApp, TITLEBAR_HEIGHT, Tab, TabGroup, TmuxPendingCmd};
 
 pub(super) const PT_TO_PX: f32 = 96.0 / 72.0;
+const MAX_IDLE_TITLE_SCANS: usize = 8;
 
 pub(super) fn terminal_font(requested: &str, cx: &App) -> SharedString {
     choose_font(requested, &cx.text_system().all_font_names()).into()
 }
 
 fn choose_font(requested: &str, installed: &[String]) -> String {
-    [requested, "Menlo", "Cascadia Mono", "Consolas", "DejaVu Sans Mono",
-        "Liberation Mono", "Noto Sans Mono", "Ubuntu Mono", "Courier New"]
-        .into_iter()
-        .find_map(|name| installed.iter().find(|f| f.eq_ignore_ascii_case(name)))
-        .or_else(|| installed.iter().find(|f| f.to_ascii_lowercase().contains("mono")))
-        .cloned()
-        .unwrap_or_else(|| "monospace".to_owned())
+    [
+        requested,
+        "Menlo",
+        "Cascadia Mono",
+        "Consolas",
+        "DejaVu Sans Mono",
+        "Liberation Mono",
+        "Noto Sans Mono",
+        "Ubuntu Mono",
+        "Courier New",
+    ]
+    .into_iter()
+    .find_map(|name| installed.iter().find(|f| f.eq_ignore_ascii_case(name)))
+    .or_else(|| {
+        installed
+            .iter()
+            .find(|f| f.to_ascii_lowercase().contains("mono"))
+    })
+    .cloned()
+    .unwrap_or_else(|| "monospace".to_owned())
 }
 
 pub(super) fn measure_cell_width(family: &str, size_px: f32, cx: &App) -> f32 {
@@ -31,7 +45,11 @@ pub(super) fn measure_cell_width(family: &str, size_px: f32, cx: &App) -> f32 {
         .text_system()
         .resolve_font(&font(SharedString::from(family.to_owned())));
     let width = f32::from(cx.text_system().layout_width(font_id, px(size_px), '0'));
-    if width > 3.0 && width < 60.0 { width } else { size_px * 0.6 }
+    if width > 3.0 && width < 60.0 {
+        width
+    } else {
+        size_px * 0.6
+    }
 }
 
 /// Each window owns its throttle. A job can finish during a slow OS scan.
@@ -40,6 +58,84 @@ pub(super) struct ProcessScan {
     last: Option<Instant>,
     running: bool,
     pending: bool,
+    cursor: usize,
+}
+
+pub(super) fn make_sync_key(
+    layout_version: u64,
+    vp_w: f32,
+    vp_h: f32,
+    is_max: bool,
+    scale_factor: f32,
+) -> (u64, u32, u32, bool, u32) {
+    (
+        layout_version,
+        vp_w.to_bits(),
+        vp_h.to_bits(),
+        is_max,
+        scale_factor.to_bits(),
+    )
+}
+
+pub(super) fn select_process_scan_indices(
+    tabs: &[Tab],
+    active_tab: usize,
+    tab_groups: &[TabGroup],
+    mission_control_open: bool,
+    cursor: &mut usize,
+) -> Vec<usize> {
+    let len = tabs.len();
+    if len == 0 {
+        *cursor = 0;
+        return Vec::new();
+    }
+    let is_collapsed = |tab: &Tab| -> bool {
+        tab.group_id
+            .and_then(|gid| tab_groups.iter().find(|g| g.id == gid))
+            .is_some_and(|g| g.collapsed)
+    };
+    let mut selected = Vec::new();
+    let mut seen = vec![false; len];
+
+    for (idx, tab) in tabs.iter().enumerate() {
+        if tab.custom_title.is_some() {
+            continue;
+        }
+        let is_priority = idx == active_tab
+            || tab.is_working
+            || tab.title_activity != crate::pty::TitleActivity::Idle
+            || tab.progress.is_some()
+            || tab.needs_attention
+            || tab.active_process.is_some()
+            || mission_control_open;
+        if is_priority {
+            selected.push(idx);
+            seen[idx] = true;
+        }
+    }
+
+    if !mission_control_open {
+        let start = *cursor % len;
+        let mut scanned_idle = 0usize;
+        let mut offset = 0usize;
+        while offset < len && scanned_idle < MAX_IDLE_TITLE_SCANS {
+            let idx = (start + offset) % len;
+            offset += 1;
+            if seen[idx] {
+                continue;
+            }
+            let tab = &tabs[idx];
+            if tab.custom_title.is_some() || is_collapsed(tab) {
+                continue;
+            }
+            selected.push(idx);
+            seen[idx] = true;
+            scanned_idle += 1;
+        }
+        *cursor = (start + offset) % len;
+    }
+
+    selected
 }
 
 impl ProcessScan {
@@ -87,20 +183,29 @@ impl EddaApp {
     }
 
     fn scan_process_titles(&mut self, cx: &mut Context<Self>) {
+        let indices = select_process_scan_indices(
+            &self.tabs,
+            self.active_tab,
+            &self.tab_groups,
+            self.mission_control.is_some(),
+            &mut self.proc_scan.cursor,
+        );
         #[cfg(target_os = "linux")]
-        let targets: Vec<(usize, PaneId, Option<u32>)> = self
-            .tabs
-            .iter()
-            .enumerate()
-            .filter(|(_, tab)| tab.custom_title.is_none())
-            .map(|(idx, tab)| {
-                let pid = self
-                    .panes
-                    .get(&tab.focused_pane)
-                    .and_then(|s| s.shell_pid());
-                (idx, tab.focused_pane, pid)
+        let targets: Vec<(usize, PaneId, Option<u32>)> = indices
+            .into_iter()
+            .filter_map(|idx| {
+                let tab = self.tabs.get(idx)?;
+                (tab.custom_title.is_none()).then(|| {
+                    let pid = self
+                        .panes
+                        .get(&tab.focused_pane)
+                        .and_then(|s| s.shell_pid());
+                    (idx, tab.focused_pane, pid)
+                })
             })
             .collect();
+        #[cfg(not(target_os = "linux"))]
+        let selected_indices = indices;
         cx.spawn(async move |this, cx| {
             let results = cx
                 .background_executor()
@@ -149,11 +254,12 @@ impl EddaApp {
                 #[cfg(not(target_os = "linux"))]
                 {
                     let tree = results;
-                    let updates: Vec<Option<String>> = app
-                        .tabs
-                        .iter()
-                        .map(|tab| {
-                            tab.custom_title
+                    let updates: Vec<(usize, PaneId, Option<String>)> = selected_indices
+                        .into_iter()
+                        .filter_map(|idx| {
+                            let tab = app.tabs.get(idx)?;
+                            let next = tab
+                                .custom_title
                                 .is_none()
                                 .then(|| {
                                     app.detect_pane_process(tab.focused_pane, None, &tree)
@@ -162,17 +268,22 @@ impl EddaApp {
                                         })
                                         .map(|(name, _)| name)
                                 })
-                                .flatten()
+                                .flatten();
+                            Some((idx, tab.focused_pane, next))
                         })
                         .collect();
-                    for (tab, next) in app.tabs.iter_mut().zip(updates) {
-                        if tab.active_process != next {
+                    for (idx, pane_id, next) in updates {
+                        if let Some(tab) = app.tabs.get_mut(idx)
+                            && tab.focused_pane == pane_id
+                            && tab.active_process != next
+                        {
                             tab.active_process = next;
                             changed = true;
                         }
                     }
                 }
                 if changed {
+                    app.sync_titlebar(cx);
                     cx.notify();
                 }
             });
@@ -183,11 +294,13 @@ impl EddaApp {
     /// Publish only the visible terminal panes or Mission Control cards.
     pub(super) fn publish_ready_snapshots(&mut self, cx: &mut Context<Self>) -> (bool, bool, bool) {
         let mut published = false;
+        let mut titlebar_dirty = false;
         let mut still_pending = false;
         let mut any_working = false;
 
         if self.process_tmux_events(cx) {
             published = true;
+            titlebar_dirty = true;
         }
 
         if let Some((_, expires)) = &self.toast
@@ -202,9 +315,15 @@ impl EddaApp {
         let mut osc52_payload: Option<String> = None;
 
         let active_id = self.active_pane_id();
-        let prev_cursor = active_id
-            .and_then(|id| self.snapshots.get(&id))
-            .map(|s| (s.cursor_visible, s.cursor_shape, s.cursor_blinking, s.cursor_row, s.cursor_col));
+        let prev_cursor = active_id.and_then(|id| self.snapshots.get(&id)).map(|s| {
+            (
+                s.cursor_visible,
+                s.cursor_shape,
+                s.cursor_blinking,
+                s.cursor_row,
+                s.cursor_col,
+            )
+        });
 
         let mut input_failed = false;
         let mut working_changed = false;
@@ -224,7 +343,9 @@ impl EddaApp {
                     tab_progress = merge_progress(tab_progress, progress);
                     let activity = session.activity_state();
                     title_activity = title_activity.max(session.title_activity(
-                        tab_idx == active_tab, activity, progress,
+                        tab_idx == active_tab,
+                        activity,
+                        progress,
                         self.snapshots.get(&pane_id).map(|s| s.as_ref()),
                     ));
                     if let Some(clip) = session.take_osc52_clipboard() {
@@ -270,7 +391,8 @@ impl EddaApp {
                     .unwrap_or_else(|| "Edda".to_owned());
                 pending_notifications.push((label, max_work_secs));
             }
-            any_working |= tab_idx != active_tab && title_activity == crate::pty::TitleActivity::Working;
+            any_working |=
+                tab_idx != active_tab && title_activity == crate::pty::TitleActivity::Working;
             if tab.title_activity != title_activity
                 || tab.is_working != tab_working
                 || tab.needs_attention != tab_attention
@@ -284,6 +406,7 @@ impl EddaApp {
                 tab.needs_attention = tab_attention;
                 tab.progress = tab_progress;
                 published = true;
+                titlebar_dirty = true;
             }
         }
 
@@ -306,7 +429,10 @@ impl EddaApp {
             for (label, secs) in pending_notifications {
                 crate::platform::send_desktop_notification(
                     "Edda",
-                    &format!("{} «{label}» {} ({secs}s)", s.notify_tab_prefix, s.notify_tab_finished),
+                    &format!(
+                        "{} «{label}» {} ({secs}s)",
+                        s.notify_tab_prefix, s.notify_tab_finished
+                    ),
                 );
             }
         }
@@ -317,10 +443,20 @@ impl EddaApp {
             .filter(|f| !f.input.text.trim().is_empty())
             .map(|f| f.pane_id);
         let mut filter_pane_updated = false;
+        let active_pane = self.active_pane_id();
         if let Some(mc) = &self.mission_control {
             for &id in &mc.preview_panes {
-                let Some(session) = self.panes.get(&id) else { continue };
+                let Some(session) = self.panes.get(&id) else {
+                    continue;
+                };
                 if let Some(snap) = session.take_ready_snapshot() {
+                    if active_pane == Some(id) {
+                        titlebar_dirty |= self.snapshots.get(&id).is_none_or(|old| {
+                            old.title != snap.title
+                                || old.last_exit_code != snap.last_exit_code
+                                || old.exited != snap.exited
+                        });
+                    }
                     self.snapshots.insert(id, std::sync::Arc::new(snap));
                     published = true;
                 } else if session.is_dirty() {
@@ -328,17 +464,26 @@ impl EddaApp {
                 }
             }
         } else if let Some(tab) = self.tabs.get(self.active_tab) {
+            let focused_pane = tab.focused_pane;
             let panes = &self.panes;
             let snapshots = &mut self.snapshots;
             let mut publish_one = |id: PaneId| {
                 if let Some(session) = panes.get(&id) {
                     if let Some(snap) = session.take_ready_snapshot() {
+                        if id == focused_pane {
+                            titlebar_dirty |= snapshots.get(&id).is_none_or(|old| {
+                                old.title != snap.title
+                                    || old.last_exit_code != snap.last_exit_code
+                                    || old.exited != snap.exited
+                            });
+                        }
                         // The live filter replaces the terminal canvas. Repaint only
                         // when its results or visible metadata actually change.
                         if filter_pane_id == Some(id) {
                             filter_pane_updated = true;
                             published |= snapshots.get(&id).is_none_or(|old| {
-                                old.title != snap.title || old.exited != snap.exited
+                                old.title != snap.title
+                                    || old.exited != snap.exited
                                     || old.lines.len() != snap.lines.len()
                             });
                         } else {
@@ -388,19 +533,35 @@ impl EddaApp {
         }
 
         if published {
-            let next_cursor = active_id
-                .and_then(|id| self.snapshots.get(&id))
-                .map(|s| (s.cursor_visible, s.cursor_shape, s.cursor_blinking, s.cursor_row, s.cursor_col));
+            let next_cursor = active_id.and_then(|id| self.snapshots.get(&id)).map(|s| {
+                (
+                    s.cursor_visible,
+                    s.cursor_shape,
+                    s.cursor_blinking,
+                    s.cursor_row,
+                    s.cursor_col,
+                )
+            });
             if prev_cursor != next_cursor {
                 self.reset_cursor_blink(cx);
             }
         }
 
-        if (published || filter_pane_updated) && let Some(srv) = &self.control_server {
+        if titlebar_dirty {
+            self.sync_titlebar(cx);
+        }
+
+        if (published || filter_pane_updated)
+            && let Some(srv) = &self.control_server
+        {
             srv.notify_state_changed();
             self.publish_pane_status_events();
         }
-        (published, still_pending, any_working || self.toast.is_some())
+        (
+            published,
+            still_pending,
+            any_working || self.toast.is_some(),
+        )
     }
 
     pub(super) fn publish_pane_status_events(&mut self) {
@@ -462,7 +623,13 @@ impl EddaApp {
         let vp_w = f32::from(vp.width);
         let vp_h = f32::from(vp.height);
         let is_max = window.is_maximized();
-        let sync_key = (self.layout_version, vp_w.to_bits(), vp_h.to_bits(), is_max);
+        let sync_key = make_sync_key(
+            self.layout_version,
+            vp_w,
+            vp_h,
+            is_max,
+            window.scale_factor(),
+        );
         if self.last_synced_layout == Some(sync_key) {
             return false;
         }
@@ -501,31 +668,39 @@ impl EddaApp {
         if tab.zoomed {
             resize_leaf_into(
                 tab.focused_pane,
-                border,
-                TITLEBAR_HEIGHT + border,
-                avail_w,
-                avail_h,
+                PaneBounds {
+                    x: border,
+                    y: TITLEBAR_HEIGHT + border,
+                    w: avail_w,
+                    h: avail_h,
+                },
                 &mut self.pane_rects,
                 &mut self.panes,
-                pad_x,
-                pad_y,
-                cell_w,
-                cell_h,
+                GridMetrics {
+                    pad_x,
+                    pad_y,
+                    cell_w,
+                    cell_h,
+                },
             )
         } else {
             resize_node_into(
                 &tab.root,
-                border,
-                TITLEBAR_HEIGHT + border,
-                avail_w,
-                avail_h,
+                PaneBounds {
+                    x: border,
+                    y: TITLEBAR_HEIGHT + border,
+                    w: avail_w,
+                    h: avail_h,
+                },
                 &mut self.pane_rects,
                 &mut self.split_rects,
                 &mut self.panes,
-                pad_x,
-                pad_y,
-                cell_w,
-                cell_h,
+                GridMetrics {
+                    pad_x,
+                    pad_y,
+                    cell_w,
+                    cell_h,
+                },
             )
         }
     }
@@ -560,7 +735,10 @@ impl EddaApp {
         if let Some(layout) = painted.get(&pane_id)
             && let Some(row) = layout.row_at_y(f32::from(pos.y))
         {
-            let cell_w = layout.cell_w.unwrap_or_else(|| self.cell_width_px()).max(4.0);
+            let cell_w = layout
+                .cell_w
+                .unwrap_or_else(|| self.cell_width_px())
+                .max(4.0);
             let rel_x = (f32::from(pos.x) - layout.origin_x).max(0.0);
             let col = if round_col {
                 (rel_x / cell_w).round() as usize
@@ -584,22 +762,33 @@ impl EddaApp {
         let row = ((rel_y / cell_h).floor() as usize).min(max_row);
         Some((row, col))
     }
-
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct PaneBounds {
+    pub(super) x: f32,
+    pub(super) y: f32,
+    pub(super) w: f32,
+    pub(super) h: f32,
+}
+
+pub(super) struct GridMetrics {
+    pub(super) pad_x: f32,
+    pub(super) pad_y: f32,
+    pub(super) cell_w: f32,
+    pub(super) cell_h: f32,
+}
+
 pub(super) fn resize_leaf_into(
     id: PaneId,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
+    PaneBounds { x, y, w, h }: PaneBounds,
     pane_rects: &mut HashMap<PaneId, (f32, f32, f32, f32)>,
     panes: &mut HashMap<PaneId, PtySession>,
-    pad_x: f32,
-    pad_y: f32,
-    cell_w: f32,
-    cell_h: f32,
+    GridMetrics {
+        pad_x,
+        pad_y,
+        cell_w,
+        cell_h,
+    }: GridMetrics,
 ) -> bool {
     pane_rects.insert(id, (x, y, w, h));
     let inner_w = (w - pad_x * 2.0).max(40.0);
@@ -613,24 +802,31 @@ pub(super) fn resize_leaf_into(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn resize_node_into(
     node: &PaneNode,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
+    PaneBounds { x, y, w, h }: PaneBounds,
     pane_rects: &mut HashMap<PaneId, (f32, f32, f32, f32)>,
     split_rects: &mut HashMap<SplitId, (f32, f32, f32, f32)>,
     panes: &mut HashMap<PaneId, PtySession>,
-    pad_x: f32,
-    pad_y: f32,
-    cell_w: f32,
-    cell_h: f32,
+    GridMetrics {
+        pad_x,
+        pad_y,
+        cell_w,
+        cell_h,
+    }: GridMetrics,
 ) -> bool {
     match node {
         PaneNode::Leaf(id) => resize_leaf_into(
-            *id, x, y, w, h, pane_rects, panes, pad_x, pad_y, cell_w, cell_h,
+            *id,
+            PaneBounds { x, y, w, h },
+            pane_rects,
+            panes,
+            GridMetrics {
+                pad_x,
+                pad_y,
+                cell_w,
+                cell_h,
+            },
         ),
         PaneNode::Split {
             id,
@@ -647,22 +843,35 @@ pub(super) fn resize_node_into(
                     let w1 = usable * r;
                     let w2 = usable - w1;
                     let a = resize_node_into(
-                        first, x, y, w1, h, pane_rects, split_rects, panes, pad_x, pad_y, cell_w,
-                        cell_h,
-                    );
-                    let b = resize_node_into(
-                        second,
-                        x + w1 + 5.0,
-                        y,
-                        w2,
-                        h,
+                        first,
+                        PaneBounds { x, y, w: w1, h },
                         pane_rects,
                         split_rects,
                         panes,
-                        pad_x,
-                        pad_y,
-                        cell_w,
-                        cell_h,
+                        GridMetrics {
+                            pad_x,
+                            pad_y,
+                            cell_w,
+                            cell_h,
+                        },
+                    );
+                    let b = resize_node_into(
+                        second,
+                        PaneBounds {
+                            x: x + w1 + 5.0,
+                            y,
+                            w: w2,
+                            h,
+                        },
+                        pane_rects,
+                        split_rects,
+                        panes,
+                        GridMetrics {
+                            pad_x,
+                            pad_y,
+                            cell_w,
+                            cell_h,
+                        },
                     );
                     a || b
                 }
@@ -671,22 +880,35 @@ pub(super) fn resize_node_into(
                     let h1 = usable * r;
                     let h2 = usable - h1;
                     let a = resize_node_into(
-                        first, x, y, w, h1, pane_rects, split_rects, panes, pad_x, pad_y, cell_w,
-                        cell_h,
-                    );
-                    let b = resize_node_into(
-                        second,
-                        x,
-                        y + h1 + 5.0,
-                        w,
-                        h2,
+                        first,
+                        PaneBounds { x, y, w, h: h1 },
                         pane_rects,
                         split_rects,
                         panes,
-                        pad_x,
-                        pad_y,
-                        cell_w,
-                        cell_h,
+                        GridMetrics {
+                            pad_x,
+                            pad_y,
+                            cell_w,
+                            cell_h,
+                        },
+                    );
+                    let b = resize_node_into(
+                        second,
+                        PaneBounds {
+                            x,
+                            y: y + h1 + 5.0,
+                            w,
+                            h: h2,
+                        },
+                        pane_rects,
+                        split_rects,
+                        panes,
+                        GridMetrics {
+                            pad_x,
+                            pad_y,
+                            cell_w,
+                            cell_h,
+                        },
                     );
                     a || b
                 }
@@ -723,7 +945,26 @@ pub(super) fn merge_progress(
 
 #[cfg(test)]
 mod tests {
-    use super::{choose_font, Instant, ProcessScan};
+    use super::{Instant, ProcessScan, choose_font, make_sync_key, select_process_scan_indices};
+    use crate::app::{Tab, TabGroup};
+    use crate::pane::{PaneId, PaneNode};
+
+    fn test_tab(id: u64, group_id: Option<u64>) -> Tab {
+        Tab {
+            keep_alive: false,
+            id,
+            root: PaneNode::Leaf(PaneId(id)),
+            focused_pane: PaneId(id),
+            zoomed: false,
+            is_working: false,
+            title_activity: Default::default(),
+            needs_attention: false,
+            progress: None,
+            custom_title: None,
+            active_process: None,
+            group_id,
+        }
+    }
 
     #[test]
     fn title_scans_coalesce_job_changes_without_throttling_other_windows() {
@@ -746,5 +987,42 @@ mod tests {
         let installed = ["Arial".into(), "DejaVu Sans Mono".into(), "Iosevka".into()];
         assert_eq!(choose_font("MesloLGS NF", &installed), "DejaVu Sans Mono");
         assert_eq!(choose_font("iosevka", &installed), "Iosevka");
+    }
+
+    #[test]
+    fn sync_key_invalidates_when_scale_factor_changes() {
+        let k1 = make_sync_key(1, 1200.0, 800.0, false, 1.0);
+        let k2 = make_sync_key(1, 1200.0, 800.0, false, 1.25);
+        let k3 = make_sync_key(1, 1200.0, 800.0, false, 1.5);
+        assert_ne!(k1, k2);
+        assert_ne!(k2, k3);
+        assert_eq!(k2, make_sync_key(1, 1200.0, 800.0, false, 1.25));
+    }
+
+    #[test]
+    fn scan_process_titles_prioritizes_active_and_working_over_100_idle_tabs() {
+        let mut tabs: Vec<Tab> = (0..100).map(|i| test_tab(i as u64 + 1, None)).collect();
+        let groups = vec![TabGroup {
+            profile: None,
+            id: 99,
+            name: "Collapsed".to_owned(),
+            color_idx: 0,
+            collapsed: true,
+        }];
+        tabs[50].is_working = true;
+        tabs[75].active_process = Some("nvim".to_owned());
+        tabs[90].group_id = Some(99);
+        let mut cursor = 0;
+
+        let batch = select_process_scan_indices(&tabs, 0, &groups, false, &mut cursor);
+        assert!(batch.contains(&0));
+        assert!(batch.contains(&50));
+        assert!(batch.contains(&75));
+        assert!(!batch.contains(&90));
+        assert!(
+            batch.len() <= 11,
+            "expected bounded scan, got {}",
+            batch.len()
+        );
     }
 }

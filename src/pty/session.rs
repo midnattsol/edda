@@ -1,16 +1,16 @@
 //! `PtySession` lifecycle: spawning real/virtual PTYs, reader thread, I/O, resize, and activity.
 
-use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui::RenderImage;
 use portable_pty::{Child, MasterPty, PtySize};
+use rio_vt::ansi::mode::{NamedPrivateMode, PrivateMode};
+use rio_vt::crosswords::grid::row::SemanticPrompt;
 use rio_vt::crosswords::pos::{Column, Line};
 use rio_vt::crosswords::square::Square;
 use rio_vt::crosswords::{Crosswords, Mode};
-use rio_vt::ansi::mode::{NamedPrivateMode, PrivateMode};
 use rio_vt::performer::handler::{Handler, Processor};
 
 use crate::tmux::TmuxEvent;
@@ -26,12 +26,37 @@ use super::{
     TermSnapshot,
 };
 
+#[cfg(unix)]
+pub(super) struct DaemonHandle {
+    pub(super) id: u64,
+    pub(super) stream: Arc<Mutex<std::os::unix::net::UnixStream>>,
+    pub(super) detach: Arc<AtomicBool>,
+    pub(super) killed: Arc<AtomicBool>,
+    #[cfg(test)]
+    pub(super) kill_sync_hook: Option<Arc<dyn Fn(u64, Duration) + Send + Sync>>,
+}
+
+#[cfg(unix)]
+fn run_kill_sync(
+    id: u64,
+    timeout: Duration,
+    #[cfg(test)] hook: Option<&Arc<dyn Fn(u64, Duration) + Send + Sync>>,
+) {
+    #[cfg(test)]
+    if let Some(f) = hook {
+        f(id, timeout);
+        return;
+    }
+    crate::daemon::client::kill_pane_sync(id, timeout);
+}
+
 pub struct PtySession {
     pub(crate) profile: Option<String>,
     pub(super) title: String,
     pub(super) term: Arc<Mutex<Crosswords<EddaEventListener>>>,
     pub(super) listener: EddaEventListener,
     pub(super) cached_mode: Arc<AtomicU32>,
+    pub(super) history_epoch: Arc<AtomicU64>,
     pub(super) textures: TextureMap,
     pub(super) retired_textures: Arc<Mutex<Vec<Arc<RenderImage>>>>,
     pub(super) has_retired_textures: Arc<AtomicBool>,
@@ -46,14 +71,15 @@ pub struct PtySession {
     pub(super) local_host: Option<String>,
     pub(super) tmux_events: Arc<Mutex<Vec<TmuxEvent>>>,
     pub(super) has_tmux_events: Arc<AtomicBool>,
+    pub(super) tmux_cmd_queue: crate::tmux::TmuxCmdQueue,
+    pub(super) tmux_gateway_sink: OnceLock<Arc<Mutex<crate::tmux::TmuxGatewaySink>>>,
     pub(super) virtual_parser: Option<Mutex<(Processor, OscStreamScanner)>>,
     pub(super) wake_tx: async_channel::Sender<()>,
     pub(super) writer: super::writer::PtyWriter,
     pub(super) master: Option<Arc<Mutex<Box<dyn MasterPty + Send>>>>,
     pub(super) child: Option<Arc<Mutex<Box<dyn Child + Send + Sync>>>>,
     #[cfg(unix)]
-    pub(super) daemon_handle:
-        Option<(u64, Arc<Mutex<std::os::unix::net::UnixStream>>, Arc<AtomicBool>)>,
+    pub(super) daemon_handle: Option<DaemonHandle>,
     pub(super) last_size: (u16, u16, u16, u16),
     pub(super) shell_pid: Option<u32>,
     pub(super) direct_command: bool,
@@ -65,6 +91,7 @@ pub struct PtySession {
 pub struct PtyTermHandle {
     request: std::sync::Weak<()>,
     term: Arc<Mutex<Crosswords<EddaEventListener>>>,
+    history_epoch: Arc<AtomicU64>,
 }
 
 impl PtyTermHandle {
@@ -75,7 +102,14 @@ impl PtyTermHandle {
         regex: Option<&regex::Regex>,
         max_lines: usize,
     ) -> (Vec<TermLine>, usize) {
-        cache.update(&self.term, query, regex, max_lines, || self.request.strong_count() == 0)
+        cache.update_with_epoch(
+            &self.term,
+            &self.history_epoch,
+            query,
+            regex,
+            max_lines,
+            || self.request.strong_count() == 0,
+        )
     }
 
     #[cfg(test)]
@@ -85,7 +119,9 @@ impl PtyTermHandle {
         regex: Option<&regex::Regex>,
         max_lines: usize,
     ) -> (Vec<TermLine>, usize) {
-        super::query::filter_lines(&self.term, query, regex, max_lines, || self.request.strong_count() == 0)
+        super::query::filter_lines(&self.term, query, regex, max_lines, || {
+            self.request.strong_count() == 0
+        })
     }
 
     pub fn search_all(
@@ -94,7 +130,9 @@ impl PtyTermHandle {
         case_sensitive: bool,
         regex: Option<&regex::Regex>,
     ) -> Vec<super::SearchMatch> {
-        super::query::search_all(&self.term, query, case_sensitive, regex, || self.request.strong_count() == 0)
+        super::query::search_all(&self.term, query, case_sensitive, regex, || {
+            self.request.strong_count() == 0
+        })
     }
 }
 
@@ -103,6 +141,7 @@ impl PtySession {
         PtyTermHandle {
             request: Arc::downgrade(request),
             term: Arc::clone(&self.term),
+            history_epoch: Arc::clone(&self.history_epoch),
         }
     }
 }
@@ -110,15 +149,51 @@ impl PtySession {
 impl Drop for PtySession {
     fn drop(&mut self) {
         #[cfg(unix)]
-        if let Some((id, stream, detach)) = &self.daemon_handle {
-            let (id, stream, detach) = (*id, stream.clone(), detach.load(Ordering::Acquire));
-            self.writer.control(move || {
+        if let Some(handle) = &self.daemon_handle {
+            if handle.killed.load(Ordering::Acquire) {
+                return;
+            }
+            let id = handle.id;
+            let stream = handle.stream.clone();
+            let detach = handle.detach.load(Ordering::Acquire);
+            #[cfg(test)]
+            let hook = handle.kill_sync_hook.clone();
+            if !detach && stream.try_lock().is_err() {
+                run_kill_sync(
+                    id,
+                    Duration::from_millis(200),
+                    #[cfg(test)]
+                    hook.as_ref(),
+                );
+                return;
+            }
+            let stream_bg = stream.clone();
+            #[cfg(test)]
+            let hook_bg = hook.clone();
+            let enqueued = self.writer.control(move || {
                 if detach {
-                    crate::daemon::client::send_daemon_detach(&stream, id);
+                    crate::daemon::client::send_daemon_detach(&stream_bg, id);
                 } else {
-                    crate::daemon::client::send_daemon_kill(&stream, id);
+                    crate::daemon::client::send_daemon_kill(&stream_bg, id);
+                    let broken = stream_bg.lock().ok().is_none_or(|s| s.peer_addr().is_err());
+                    if broken {
+                        run_kill_sync(
+                            id,
+                            Duration::from_millis(200),
+                            #[cfg(test)]
+                            hook_bg.as_ref(),
+                        );
+                    }
                 }
             });
+            if !enqueued && !detach {
+                run_kill_sync(
+                    id,
+                    Duration::from_millis(200),
+                    #[cfg(test)]
+                    hook.as_ref(),
+                );
+            }
             return;
         }
         let master = self.master.take();
@@ -141,8 +216,10 @@ impl Drop for PtySession {
     }
 }
 
-fn terminate_and_reap(child: &Mutex<Box<dyn Child + Send + Sync>>) {
-    let mut child = child.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+pub(super) fn terminate_and_reap(child: &Mutex<Box<dyn Child + Send + Sync>>) {
+    let mut child = child
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if matches!(child.try_wait(), Ok(None)) {
         let _ = child.kill();
         let _ = child.wait();
@@ -150,7 +227,6 @@ fn terminate_and_reap(child: &Mutex<Box<dyn Child + Send + Sync>>) {
 }
 
 impl PtySession {
-    #[allow(clippy::too_many_arguments)]
     pub fn is_virtual(&self) -> bool {
         self.virtual_parser.is_some()
     }
@@ -159,7 +235,7 @@ impl PtySession {
     pub fn daemon_pane_id(&self) -> Option<u64> {
         #[cfg(unix)]
         {
-            self.daemon_handle.as_ref().map(|(id, _, _)| *id)
+            self.daemon_handle.as_ref().map(|h| h.id)
         }
         #[cfg(not(unix))]
         {
@@ -170,15 +246,24 @@ impl PtySession {
     /// Marks this session to detach (keeping its shell/agent alive in `edda daemon`) when dropped.
     pub fn mark_detach_on_drop(&self) {
         #[cfg(unix)]
-        if let Some((_, _, detach)) = &self.daemon_handle {
-            detach.store(true, Ordering::Release);
+        if let Some(h) = &self.daemon_handle {
+            h.detach.store(true, Ordering::Release);
+        }
+    }
+
+    /// Marks this session as already killed synchronously (so `Drop` skips sending `Kill`/`Detach`).
+    #[cfg(unix)]
+    pub fn mark_killed_on_drop(&self) {
+        if let Some(h) = &self.daemon_handle {
+            h.killed.store(true, Ordering::Release);
         }
     }
 
     #[cfg(unix)]
     pub(crate) fn claim_reattached_session(&self) {
-        if let Some((_, _, detach)) = &self.daemon_handle {
-            detach.store(false, Ordering::Release);
+        if let Some(h) = &self.daemon_handle {
+            h.detach.store(false, Ordering::Release);
+            h.killed.store(false, Ordering::Release);
         }
     }
 
@@ -195,8 +280,17 @@ impl PtySession {
             .filter(|p| p.starts_with('/'))
     }
 
-    pub fn writer_handle(&self) -> Arc<Mutex<Box<dyn Write + Send>>> {
-        Arc::new(Mutex::new(Box::new(self.writer.clone())))
+    pub(crate) fn tmux_cmd_queue(&self) -> crate::tmux::TmuxCmdQueue {
+        self.tmux_cmd_queue.clone()
+    }
+
+    pub(crate) fn tmux_gateway_sink(&self) -> Arc<Mutex<crate::tmux::TmuxGatewaySink>> {
+        Arc::clone(self.tmux_gateway_sink.get_or_init(|| {
+            Arc::new(Mutex::new(crate::tmux::TmuxGatewaySink::new(
+                Box::new(self.writer.clone()),
+                self.tmux_cmd_queue.clone(),
+            )))
+        }))
     }
 
     /// Drains replaced/evicted `RenderImage` handles that are no longer referenced by any live
@@ -229,7 +323,10 @@ impl PtySession {
     pub fn drain_all_textures(&self) -> Vec<Arc<RenderImage>> {
         let mut all = Vec::new();
         if let Ok(mut live) = self.textures.lock() {
-            all.extend(live.drain().filter_map(|(_, (img, exposed))| exposed.then_some(img)));
+            all.extend(
+                live.drain()
+                    .filter_map(|(_, (img, exposed))| exposed.then_some(img)),
+            );
         }
         if let Ok(mut retired) = self.retired_textures.lock() {
             all.extend(retired.drain(..));
@@ -248,7 +345,13 @@ impl PtySession {
         }
         self.tmux_events
             .lock()
-            .map(|mut q| if q.is_empty() { Vec::new() } else { std::mem::take(&mut *q) })
+            .map(|mut q| {
+                if q.is_empty() {
+                    Vec::new()
+                } else {
+                    std::mem::take(&mut *q)
+                }
+            })
             .unwrap_or_default()
     }
 
@@ -273,10 +376,18 @@ impl PtySession {
             }
             let new_burst = {
                 let mut guard = self.lock_term();
+                let prev_history = guard.history_size();
                 parser.advance(&mut *guard, bytes);
-                self.cached_mode.store(guard.mode().bits(), Ordering::Release);
+                if prev_history > 0 && guard.history_size() == 0 {
+                    self.history_epoch.fetch_add(1, Ordering::AcqRel);
+                    super::input::compact_cleared_scrollback(&mut guard, prev_history);
+                }
+                self.cached_mode
+                    .store(guard.mode().bits(), Ordering::Release);
                 guard.send_graphics_updates();
-                self.timing.lock().is_ok_and(|mut t| t.record_frame_chunk(bytes))
+                self.timing
+                    .lock()
+                    .is_ok_and(|mut t| t.record_frame_chunk(bytes))
             };
             self.listener.flush_deferred();
             new_burst
@@ -374,8 +485,13 @@ impl PtySession {
         let old_cols = self.last_size.0;
         self.last_size = (cols, rows, cell_w, cell_h);
 
-        let shrinking_at_prompt =
-            cols < old_cols && !self.is_virtual() && !self.has_running_job_cached();
+        let command_running = self.osc133.lock().is_ok_and(|s| s.command_running);
+        let shrinking_at_prompt = cols < old_cols
+            && !self.is_virtual()
+            && !self.is_exited()
+            && !self.direct_command
+            && !command_running
+            && !self.has_running_child();
         {
             let mut guard = self.lock_term();
             // Prevent multi-line shell prompts with right-prompts (e.g. Starship / Powerlevel10k)
@@ -388,7 +504,13 @@ impl PtySession {
                 let start_row = (cursor_row - 1).max(0);
                 for r in start_row..=cursor_row {
                     let row = &mut guard.grid[Line(r)];
+                    if row.semantic_prompt != SemanticPrompt::Prompt {
+                        continue;
+                    }
                     let len = row.len();
+                    if new_cols > 0 && new_cols < len && row[Column(new_cols)].is_spacer() {
+                        row[Column(new_cols - 1)] = blank;
+                    }
                     for c in new_cols..len {
                         row[Column(c)] = blank;
                     }
@@ -416,9 +538,9 @@ impl PtySession {
             });
         }
         #[cfg(unix)]
-        if let Some((_, stream, _)) = &self.daemon_handle {
-            let stream = stream.clone();
-            self.writer.control(move || {
+        if let Some(handle) = &self.daemon_handle {
+            let stream = handle.stream.clone();
+            let _ = self.writer.control(move || {
                 crate::daemon::client::send_daemon_resize(&stream, cols, rows, width_px, height_px);
             });
         }
@@ -448,15 +570,23 @@ impl PtySession {
                 return None;
             }
             guard.end_sync_update();
-            self.cached_mode.store(guard.mode().bits(), Ordering::Release);
+            self.cached_mode
+                .store(guard.mode().bits(), Ordering::Release);
         }
-        let mut t = self.timing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut t = self
+            .timing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !exited {
             if let Some(until) = t.hold_until {
                 let settled = t.last_write_at.is_some_and(|w| {
                     now.saturating_duration_since(w) >= Duration::from_millis(BURST_SETTLE_MS)
                 });
-                if now < until && !settled {
+                let capped = t.first_dirty_at.is_some_and(|first| {
+                    now.saturating_duration_since(first)
+                        >= Duration::from_millis(REDRAW_GRACE_MS * 2)
+                });
+                if now < until && !settled && !capped {
                     return None;
                 }
             } else {
@@ -514,16 +644,12 @@ impl PtySession {
         if self.is_exited() {
             return false;
         }
-        self.shell_pid.is_some_and(crate::platform::has_child_process)
+        self.shell_pid
+            .is_some_and(crate::platform::has_child_process)
     }
 
-    /// An explicit command is itself the job, even when it has no children.
-    #[allow(dead_code)]
-    pub fn has_running_job(&self) -> bool {
-        self.has_running_job_with(crate::platform::has_child_process)
-    }
-
-    /// Cached variant of `has_running_job` for hot UI paths like resize.
+    /// Cached variant of `has_running_job_with` for hot UI paths like resize.
+    #[cfg(test)]
     pub fn has_running_job_cached(&self) -> bool {
         !self.is_exited() && (self.direct_command || self.has_running_child_cached())
     }

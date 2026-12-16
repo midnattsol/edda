@@ -60,6 +60,7 @@ impl EddaApp {
         if let Some(pane_id) = live_pane {
             if matches_shortcut(event, &self.config.keybindings.mission_control) {
                 self.mission_control = None;
+                self.sync_titlebar(cx);
                 window.focus(&self.focus, cx);
                 cx.notify();
                 return true;
@@ -289,6 +290,7 @@ impl EddaApp {
 
         if matches_shortcut(event, &self.config.keybindings.mission_control) {
             self.mission_control = None;
+            self.sync_titlebar(cx);
             window.focus(&self.focus, cx);
             cx.notify();
             return true;
@@ -310,6 +312,7 @@ impl EddaApp {
                 }
             }
             self.mission_control = None;
+            self.sync_titlebar(cx);
             window.focus(&self.focus, cx);
             cx.notify();
             return true;
@@ -474,6 +477,7 @@ impl EddaApp {
             && event.keystroke.modifiers.alt
             && !event.keystroke.modifiers.control
             && !event.keystroke.modifiers.platform
+            && !event.prefer_character_input
         {
             let target = match key {
                 "0" => Some(StatusFilter::All),

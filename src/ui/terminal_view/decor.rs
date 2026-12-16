@@ -1,6 +1,8 @@
 //! Terminal canvas overlay decorations: dotted/dashed/double underlines, hover links, and cursor shapes.
 
-use gpui::{BorderStyle, Bounds, Edges, Hsla, Pixels, Point, Window, fill, outline, point, px, size};
+use gpui::{
+    BorderStyle, Bounds, Edges, Hsla, Pixels, Point, Window, fill, outline, point, px, size,
+};
 
 use crate::pty::{TermCursorShape, TermUnderline};
 
@@ -162,10 +164,7 @@ pub(super) fn paint_hover_underline(
     let x = row_origin.x + px(start_col as f32 * cell_w);
     let y = row_origin.y + px((line_h - 2.0).max(0.0));
     let width = px((end_col - start_col) as f32 * cell_w);
-    window.paint_quad(fill(
-        Bounds::new(point(x, y), size(width, px(1.0))),
-        color,
-    ));
+    window.paint_quad(fill(Bounds::new(point(x, y), size(width, px(1.0))), color));
 }
 
 pub(super) fn paint_cursor(
@@ -195,10 +194,7 @@ pub(super) fn paint_cursor(
         }
         CursorPaintKind::Underline => {
             let uy = y + px((line_h - 2.0).max(0.0));
-            window.paint_quad(fill(
-                Bounds::new(point(x, uy), size(px(w), px(2.0))),
-                color,
-            ));
+            window.paint_quad(fill(Bounds::new(point(x, uy), size(px(w), px(2.0))), color));
         }
         CursorPaintKind::HollowBlock => {
             let bounds = Bounds::new(point(x, y), size(px(w), px(line_h)));

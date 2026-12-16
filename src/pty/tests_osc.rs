@@ -22,7 +22,19 @@ impl EventListener for DummyListener {
 
 fn spawn_test_virtual() -> PtySession {
     let (tx, _rx) = async_channel::unbounded();
-    PtySession::spawn_virtual("test".to_owned(), 80, 10, 8, 16, 100, Box::new(sink()), tx).unwrap()
+    PtySession::spawn_virtual(
+        "test".to_owned(),
+        crate::pty::TerminalSize {
+            cols: 80,
+            rows: 10,
+            cell_w: 8,
+            cell_h: 16,
+        },
+        100,
+        Box::new(sink()),
+        tx,
+    )
+    .unwrap()
 }
 
 #[test]
@@ -70,7 +82,10 @@ fn extract_line_preserves_underline_kinds_sgr58_colors_and_trailing_spaces() {
     assert_eq!(row0.spans[0].underline_color, None);
     assert_eq!(row0.spans[1].underline, TermUnderline::Double);
     assert_eq!(row0.spans[2].underline, TermUnderline::Curly);
-    assert_eq!(row0.spans[2].underline_color, Some(TermColor::Rgb(255, 10, 20)));
+    assert_eq!(
+        row0.spans[2].underline_color,
+        Some(TermColor::Rgb(255, 10, 20))
+    );
     assert_eq!(row0.spans[3].underline, TermUnderline::Dotted);
     assert_eq!(row0.spans[3].underline_color, Some(TermColor::Ansi(214)));
     assert_eq!(row0.spans[4].underline, TermUnderline::Dashed);
@@ -82,7 +97,10 @@ fn extract_line_preserves_underline_kinds_sgr58_colors_and_trailing_spaces() {
     assert_eq!(row1.spans.len(), 2);
     assert_eq!(row1.spans[1].text, "   ");
     assert_eq!(row1.spans[1].underline, TermUnderline::Curly);
-    assert_eq!(row1.spans[1].underline_color, Some(TermColor::Rgb(255, 0, 0)));
+    assert_eq!(
+        row1.spans[1].underline_color,
+        Some(TermColor::Rgb(255, 0, 0))
+    );
 }
 
 #[test]
@@ -90,11 +108,11 @@ fn osc7_tracks_local_windows_and_remote_ssh_in_session() {
     let session = spawn_test_virtual();
 
     session.feed_output(b"\x1b]7;file://localhost/tmp/my%20workspace\x07");
-    assert_eq!(session.current_cwd(), Some(PathBuf::from("/tmp/my workspace")));
     assert_eq!(
-        session.display_cwd().as_deref(),
-        Some("/tmp/my workspace")
+        session.current_cwd(),
+        Some(PathBuf::from("/tmp/my workspace"))
     );
+    assert_eq!(session.display_cwd().as_deref(), Some("/tmp/my workspace"));
     let snap = session.snapshot();
     assert_eq!(snap.title, "my workspace");
     assert_eq!(
@@ -190,7 +208,14 @@ fn osc_scanner_enforces_4k_cap_without_corrupting_stream() {
     payload.push(0x07);
     payload.extend_from_slice(b"\x1b]9;4;1;77\x07");
 
-    scanner.feed(&payload, &mut st, &mut prog, &mut osc7, None, Instant::now());
+    scanner.feed(
+        &payload,
+        &mut st,
+        &mut prog,
+        &mut osc7,
+        None,
+        Instant::now(),
+    );
     assert_eq!(osc7, None, "oversized OSC payload must be discarded");
     assert_eq!(prog, Some(ProgressStatus::Set(77)));
 }
@@ -201,8 +226,14 @@ fn local_mockup_links_support_osc8_labels_and_plain_file_urls() {
     session.feed_output(
         b"\x1b]8;id=demo;file:///tmp/Cynamon.html\x1b\\Abrir mockup\x1b]8;;\x1b\\\r\nfile:///tmp/My%20Mockup.html",
     );
-    assert_eq!(session.url_at(0, 7).as_deref(), Some("file:///tmp/Cynamon.html"));
-    assert_eq!(session.url_at(1, 10).as_deref(), Some("file:///tmp/My%20Mockup.html"));
+    assert_eq!(
+        session.url_at(0, 7).as_deref(),
+        Some("file:///tmp/Cynamon.html")
+    );
+    assert_eq!(
+        session.url_at(1, 10).as_deref(),
+        Some("file:///tmp/My%20Mockup.html")
+    );
     assert_eq!(session.url_at(0, 13), None);
 }
 
@@ -223,7 +254,10 @@ fn link_at_detects_osc8_urls_and_file_line_cols() {
             end_col: 8,
         })
     );
-    assert_eq!(session.url_at(0, 5).as_deref(), Some("https://edda.dev/docs"));
+    assert_eq!(
+        session.url_at(0, 5).as_deref(),
+        Some("https://edda.dev/docs")
+    );
 
     // FileLine `src/pty/links.rs:42:5` starts at col 13 ("see docs and " = 13).
     assert_eq!(
@@ -278,5 +312,55 @@ fn link_at_detects_osc8_urls_and_file_line_cols() {
     assert_eq!(
         session2.current_cwd(),
         Some(PathBuf::from("/tmp/a b%#?dir"))
+    );
+}
+
+#[test]
+fn zwj_and_vs16_emojis_keep_link_at_and_search_all_columns_aligned() {
+    use unicode_width::UnicodeWidthStr;
+
+    let session = spawn_test_virtual();
+    session.feed_output("\x1b[?2027h👨‍👩‍👧‍👦 https://edda.dev\r\n❤️ src/main.rs:10".as_bytes());
+
+    let zwj_prefix_w = "👨‍👩‍👧‍👦 ".width();
+    let url_end = zwj_prefix_w + "https://edda.dev".len();
+    assert_eq!(
+        session.link_at(0, zwj_prefix_w + 2),
+        Some(DetectedLink::Url {
+            url: "https://edda.dev".to_owned(),
+            start_col: zwj_prefix_w,
+            end_col: url_end,
+        })
+    );
+
+    let vs16_prefix_w = "❤️ ".width();
+    let file_end = vs16_prefix_w + "src/main.rs:10".len();
+    assert_eq!(
+        session.link_at(1, vs16_prefix_w + 2),
+        Some(DetectedLink::FileLine {
+            path: "src/main.rs".to_owned(),
+            line: 10,
+            col: None,
+            start_col: vs16_prefix_w,
+            end_col: file_end,
+        })
+    );
+
+    let req = std::sync::Arc::new(());
+    let handle = session.term_handle(&req);
+    let url_hits = handle.search_all("edda", true, None);
+    let edda_start = zwj_prefix_w + "https://".len();
+    assert_eq!(url_hits.len(), 1);
+    assert_eq!(
+        (url_hits[0].start_col, url_hits[0].end_col),
+        (edda_start, edda_start + 4)
+    );
+
+    let file_hits = handle.search_all("main.rs", true, None);
+    let main_start = vs16_prefix_w + "src/".len();
+    assert_eq!(file_hits.len(), 1);
+    assert_eq!(
+        (file_hits[0].start_col, file_hits[0].end_col),
+        (main_start, main_start + 7)
     );
 }

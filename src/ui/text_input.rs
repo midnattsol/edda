@@ -1,15 +1,19 @@
 //! Reusable UTF-8-safe inline text input model with cursor navigation, word jumps,
 //! selection (`Shift+Arrows`, `Shift+Home/End`, `Ctrl+A`), and clipboard editing.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::{Arc, Weak};
 
 use gpui::{
-    ClipboardItem, Context, Div, HighlightStyle, KeyDownEvent, ParentElement, SharedString, Styled,
+    ClipboardItem, Context, Div, ElementId, HighlightStyle, InteractiveElement, KeyDownEvent,
+    ParentElement, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled,
     StyledText, div, px,
 };
 
-use crate::ui::ds;
 use crate::theme::Theme;
+use crate::ui::ds;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextInputOutcome {
@@ -26,13 +30,53 @@ impl TextInputOutcome {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct TextInput {
     pub text: String,
     /// Cursor position in Unicode scalar values (`0..=char_len`).
     pub cursor: usize,
     /// Selection anchor in Unicode scalar values when a selection is active.
     pub anchor: Option<usize>,
+    /// Stable identity token (`Send + Sync`) indexing a main-thread `ScrollHandle`.
+    scroll_key: Arc<()>,
+}
+
+impl Default for TextInput {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            cursor: 0,
+            anchor: None,
+            scroll_key: Arc::new(()),
+        }
+    }
+}
+
+impl PartialEq for TextInput {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text && self.cursor == other.cursor && self.anchor == other.anchor
+    }
+}
+
+impl Eq for TextInput {}
+
+fn scroll_handle_for(token: &Arc<()>) -> ScrollHandle {
+    thread_local! {
+        static HANDLES: RefCell<HashMap<usize, (Weak<()>, ScrollHandle)>> = RefCell::new(HashMap::new());
+    }
+    let key = Arc::as_ptr(token) as usize;
+    HANDLES.with(|map| {
+        let mut map = map.borrow_mut();
+        if let Some((weak, handle)) = map.get(&key)
+            && weak.strong_count() > 0
+        {
+            return handle.clone();
+        }
+        map.retain(|_, (weak, _)| weak.strong_count() > 0);
+        let handle = ScrollHandle::default();
+        map.insert(key, (Arc::downgrade(token), handle.clone()));
+        handle
+    })
 }
 
 impl TextInput {
@@ -44,6 +88,7 @@ impl TextInput {
             text,
             cursor: len,
             anchor: if select_all && len > 0 { Some(0) } else { None },
+            scroll_key: Arc::new(()),
         }
     }
 
@@ -369,6 +414,28 @@ impl TextInput {
         self.render_styled_with_caret(placeholder, centered, true, t)
     }
 
+    /// Renders a left-aligned single-line input inside an `overflow_x_scroll` container
+    /// that automatically scrolls to keep the caret visible as text grows.
+    pub fn render_scrollable(
+        &self,
+        id: impl Into<ElementId>,
+        placeholder: Option<&str>,
+        show_caret: bool,
+        t: Theme,
+    ) -> Stateful<Div> {
+        let scroll = scroll_handle_for(&self.scroll_key);
+        if show_caret {
+            // `render_styled_with_caret` places the caret immediately after `before`.
+            scroll.scroll_to_item(usize::from(self.cursor > 0 && !self.text.is_empty()));
+        }
+        self.render_styled_with_caret(placeholder, false, show_caret, t)
+            .id(id)
+            .w_full()
+            .min_w_0()
+            .overflow_x_scroll()
+            .track_scroll(&scroll)
+    }
+
     pub fn render_styled_with_caret(
         &self,
         placeholder: Option<&str>,
@@ -564,10 +631,23 @@ mod tests {
             is_held: false,
             prefer_character_input: false,
         };
-        let altgr = gpui::Modifiers { control: true, alt: true, ..Default::default() };
-        let opt = gpui::Modifiers { alt: true, ..Default::default() };
-        let ctrl = gpui::Modifiers { control: true, ..Default::default() };
-        let cmd = gpui::Modifiers { platform: true, ..Default::default() };
+        let altgr = gpui::Modifiers {
+            control: true,
+            alt: true,
+            ..Default::default()
+        };
+        let opt = gpui::Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let ctrl = gpui::Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        let cmd = gpui::Modifiers {
+            platform: true,
+            ..Default::default()
+        };
 
         assert_eq!(printable_input_char(&mk("2", Some("@"), altgr)), Some("@"));
         assert_eq!(printable_input_char(&mk("1", Some("|"), altgr)), Some("|"));

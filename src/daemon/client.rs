@@ -24,6 +24,7 @@ pub struct DaemonAttachment {
     pub alive: bool,
     pub device_replies: bool,
     pub replay: Vec<u8>,
+    pub replay_end: Option<u64>,
     pub reader: UnixStream,
     pub writer: Arc<Mutex<UnixStream>>,
 }
@@ -72,9 +73,24 @@ pub fn send_daemon_resize(
     width_px: u16,
     height_px: u16,
 ) {
-    if let Ok(mut s) = stream.lock() {
-        let _ = write_resize(&mut *s, cols, rows, width_px, height_px);
+    if let Ok(mut s) = stream.lock()
+        && write_resize(&mut *s, cols, rows, width_px, height_px).is_err()
+    {
+        let _ = s.shutdown(std::net::Shutdown::Both);
     }
+}
+
+/// Kills a daemon PTY synchronously over a fresh control socket connection.
+pub fn kill_pane_sync(id: u64, timeout: Duration) {
+    let _ = kill_pane_on_socket(&daemon_socket_path(), id, timeout);
+}
+
+pub(crate) fn kill_pane_on_socket(sock: &Path, id: u64, timeout: Duration) -> Result<(), String> {
+    let mut stream = UnixStream::connect(sock).map_err(|e| e.to_string())?;
+    let t = Some(timeout.max(Duration::from_millis(1)));
+    let _ = stream.set_read_timeout(t);
+    let _ = stream.set_write_timeout(t);
+    expect_ok(&mut stream, &ClientReq::Kill { id })
 }
 
 /// Detaches from a daemon PTY (leaving the shell/agent alive in the background).
@@ -331,13 +347,47 @@ pub fn stop_daemon() -> Result<(), String> {
 /// A local fallback is safe only while no Spawn frame could have been sent.
 pub fn connect_for_spawn(detached_ttl_days: u64) -> Option<UnixStream> {
     let sock = daemon_socket_path();
-    // Only retry before submitting Spawn, after a confirmed idle retirement.
-    for _ in 0..2 {
-        let mut stream = UnixStream::connect(&sock)
-            .ok()
-            .or_else(|| UnixStream::connect(ensure_daemon_running(detached_ttl_days)?).ok())?;
-        if negotiate(&mut stream).ok()? != DaemonStatus::Offline {
-            return Some(stream);
+    connect_for_spawn_with(&sock, || ensure_daemon_running(detached_ttl_days))
+}
+
+pub(crate) fn connect_for_spawn_with(
+    sock: &Path,
+    mut ensure_running: impl FnMut() -> Option<PathBuf>,
+) -> Option<UnixStream> {
+    // Only retry before submitting Spawn, after a confirmed idle retirement or transient
+    // handshake failure while an existing daemon is concurrently shutting down.
+    const MAX_ATTEMPTS: usize = 4;
+    for attempt in 0..MAX_ATTEMPTS {
+        let mut stream = match UnixStream::connect(sock) {
+            Ok(s) => s,
+            Err(_) => {
+                let Some(ensured) = ensure_running() else {
+                    if attempt + 1 < MAX_ATTEMPTS {
+                        thread::sleep(Duration::from_millis(30));
+                        continue;
+                    }
+                    return None;
+                };
+                match UnixStream::connect(ensured) {
+                    Ok(s) => s,
+                    Err(_) => {
+                        if attempt + 1 < MAX_ATTEMPTS {
+                            thread::sleep(Duration::from_millis(30));
+                            continue;
+                        }
+                        return None;
+                    }
+                }
+            }
+        };
+        match negotiate(&mut stream) {
+            Ok(DaemonStatus::Offline) => continue,
+            Ok(_) => return Some(stream),
+            Err(_) => {
+                if attempt + 1 < MAX_ATTEMPTS {
+                    thread::sleep(Duration::from_millis(30));
+                }
+            }
         }
     }
     None
@@ -362,17 +412,38 @@ pub fn attach_on_daemon(
     width_px: u16,
     height_px: u16,
 ) -> Result<DaemonAttachment, String> {
-    let mut stream = UnixStream::connect(daemon_socket_path()).map_err(|e| e.to_string())?;
+    attach_on_socket(&daemon_socket_path(), id, cols, rows, width_px, height_px)
+}
+
+pub(crate) fn attach_on_socket(
+    sock: &Path,
+    id: u64,
+    cols: u16,
+    rows: u16,
+    width_px: u16,
+    height_px: u16,
+) -> Result<DaemonAttachment, String> {
+    let mut stream = UnixStream::connect(sock).map_err(|e| e.to_string())?;
     if negotiate(&mut stream).map_err(|e| format!("daemon handshake: {e:?}"))?
         == DaemonStatus::Offline
     {
         return Err("daemon retired".into());
     }
-    if !list_on(&mut stream)?
-        .iter()
-        .any(|p| p.id == id && p.alive && p.attached_clients == Some(0))
-    {
-        return Err(format!("pane {id} is not confirmed detached"));
+    for attempt in 0..4 {
+        let panes = list_on(&mut stream)?;
+        match panes.iter().find(|p| p.id == id) {
+            None => return Err(format!("pane {id} not found or exited")),
+            Some(p) if !p.alive => return Err(format!("pane {id} not found or exited")),
+            Some(p) if p.attached_clients == Some(0) => break,
+            Some(p) if p.attached_clients > Some(0) => {
+                if attempt < 3 {
+                    thread::sleep(Duration::from_millis(30));
+                    continue;
+                }
+                return Err(format!("pane {id} is already attached"));
+            }
+            Some(_) => return Err(format!("pane {id} is not confirmed detached")),
+        }
     }
     write_json(
         &mut stream,
@@ -405,6 +476,7 @@ fn finish_attach(mut stream: UnixStream) -> Result<DaemonAttachment, String> {
         alive,
         device_replies,
         replay_len,
+        replay_end,
     } = resp
     else {
         return Err(match resp {
@@ -413,10 +485,16 @@ fn finish_attach(mut stream: UnixStream) -> Result<DaemonAttachment, String> {
         });
     };
 
+    let mut replay_end = replay_end;
     let replay = if replay_len > 0 {
         match read_frame(&mut stream) {
-            Ok(Frame::Data(bytes)) => bytes,
-            Ok(_) => Vec::new(),
+            Ok(Frame::Data(bytes)) if bytes.len() >= replay_len => {
+                // Outbox can coalesce the first live bytes with the replay frame.
+                replay_end =
+                    replay_end.map(|end| end.saturating_add((bytes.len() - replay_len) as u64));
+                bytes
+            }
+            Ok(_) => return Err("invalid daemon replay".into()),
             Err(e) => return Err(format!("daemon replay read failed: {e}")),
         }
     } else {
@@ -436,6 +514,7 @@ fn finish_attach(mut stream: UnixStream) -> Result<DaemonAttachment, String> {
         alive,
         device_replies,
         replay,
+        replay_end,
         reader: stream,
         writer: Arc::new(Mutex::new(write_clone)),
     })
@@ -533,4 +612,52 @@ mod compatibility_tests {
         drop(stream);
         peer.join().unwrap();
     }
+
+    #[test]
+    fn send_daemon_resize_shuts_down_stream_on_write_error() {
+        use std::io::Read;
+
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_millis(5)))
+            .unwrap();
+        let shared = Arc::new(Mutex::new(client));
+        {
+            let mut guard = shared.lock().unwrap();
+            let chunk = [b'x'; 32 * 1024];
+            while guard.write(&chunk).is_ok() {}
+        }
+
+        // Write fails with WouldBlock/TimedOut; must shut down the socket to avoid partial frames.
+        send_daemon_resize(&shared, 120, 40, 960, 640);
+
+        let mut sink = Vec::new();
+        peer.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        peer.read_to_end(&mut sink).unwrap();
+        assert!(write_data(&mut *shared.lock().unwrap(), b"after").is_err());
+    }
+}
+
+#[test]
+fn attach_counts_live_bytes_coalesced_with_history() {
+    let (client, mut server) = UnixStream::pair().unwrap();
+    write_json(
+        &mut server,
+        &DaemonResp::Attached {
+            id: 1,
+            shell_pid: None,
+            profile: None,
+            direct_command: false,
+            alive: true,
+            device_replies: true,
+            replay_len: 3,
+            replay_end: Some(100),
+        },
+    )
+    .unwrap();
+    write_data(&mut server, b"oldlive").unwrap();
+    let attached = finish_attach(client).unwrap();
+    assert_eq!(attached.replay, b"oldlive");
+    assert_eq!(attached.replay_end, Some(104));
 }

@@ -869,14 +869,16 @@ impl WaylandWindow {
             target_output,
         )?;
 
-        if let Some(fractional_scale_manager) = globals.fractional_scale_manager.as_ref() {
-            fractional_scale_manager.get_fractional_scale(&surface, &globals.qh, surface.id());
-        }
-
         let viewport = globals
             .viewporter
             .as_ref()
             .map(|viewporter| viewporter.get_viewport(&surface, &globals.qh, ()));
+
+        if viewport.is_some()
+            && let Some(fractional_scale_manager) = globals.fractional_scale_manager.as_ref()
+        {
+            fractional_scale_manager.get_fractional_scale(&surface, &globals.qh, surface.id());
+        }
 
         let frame_ping = globals.frame_ping.clone();
         let this = Self(WaylandWindowStatePtr {
@@ -1182,13 +1184,8 @@ impl WaylandWindowStatePtr {
             let state = self.state.borrow_mut();
             state.surface_state.ack_configure(serial);
 
-            let window_geometry = inset_by_tiling(
-                state.bounds.map_origin(|_| px(0.0)),
-                state.inset(),
-                state.tiling,
-            )
-            .map(|v| f32::from(v) as i32)
-            .map_size(|v| if v <= 0 { 1 } else { v });
+            let window_geometry =
+                rounded_window_geometry(state.bounds, state.inset(), state.tiling);
 
             state.surface_state.set_geometry(
                 window_geometry.origin.x,
@@ -1243,6 +1240,9 @@ impl WaylandWindowStatePtr {
 
     pub fn handle_fractional_scale_event(&self, event: wp_fractional_scale_v1::Event) {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            if self.state.borrow().viewport.is_none() {
+                return;
+            }
             self.rescale(scale as f32 / 120.0);
             self.request_redraw();
         }
@@ -1430,7 +1430,6 @@ impl WaylandWindowStatePtr {
         }
     }
 
-    #[allow(clippy::mutable_key_type)]
     pub fn handle_surface_event(
         &self,
         event: wl_surface::Event,
@@ -1490,8 +1489,12 @@ impl WaylandWindowStatePtr {
                 self.request_redraw();
             }
             wl_surface::Event::PreferredBufferScale { factor } => {
-                // We use `WpFractionalScale` instead to set the scale if it's available
-                if state.globals.fractional_scale_manager.is_none() {
+                // We use `WpFractionalScale` instead to set the scale when both
+                // fractional scale and viewporter are available.
+                if should_apply_preferred_buffer_scale(
+                    state.globals.fractional_scale_manager.is_some(),
+                    state.viewport.is_some(),
+                ) {
                     state.surface.set_buffer_scale(factor);
                     drop(state);
                     self.rescale(factor as f32);
@@ -1569,7 +1572,8 @@ impl WaylandWindowStatePtr {
 
         let state = self.state.borrow_mut();
         if let Some(viewport) = &state.viewport {
-            viewport.set_destination(f32::from(size.width) as i32, f32::from(size.height) as i32);
+            let destination = rounded_viewport_destination(size);
+            viewport.set_destination(destination.width, destination.height);
         }
         update_window(state);
     }
@@ -1818,16 +1822,14 @@ impl PlatformWindow for WaylandWindow {
         // Keep window geometry consistent with configure handling. On Wayland, window geometry is
         // surface-local: resizing should not attempt to translate the window; the compositor
         // controls placement. We also account for client-side decoration insets and tiling.
-        let window_geometry = inset_by_tiling(
+        let window_geometry = rounded_window_geometry(
             Bounds {
                 origin: Point::default(),
                 size,
             },
             state.inset(),
             state.tiling,
-        )
-        .map(|v| f32::from(v) as i32)
-        .map_size(|v| if v <= 0 { 1 } else { v });
+        );
 
         state.surface_state.set_geometry(
             window_geometry.origin.x,
@@ -2122,8 +2124,10 @@ impl PlatformWindow for WaylandWindow {
 
     fn show_window_menu(&self, position: Point<Pixels>) {
         let state = self.borrow();
-        let serial = state.client.get_serial(SerialKind::MousePress);
-        if let Some(toplevel) = state.surface_state.toplevel() {
+        if let (Some(toplevel), Some(serial)) = (
+            state.surface_state.toplevel(),
+            state.client.get_serial(SerialKind::MousePress),
+        ) {
             toplevel.show_window_menu(
                 &state.globals.seat,
                 serial.as_raw(),
@@ -2135,8 +2139,10 @@ impl PlatformWindow for WaylandWindow {
 
     fn start_window_move(&self) {
         let state = self.borrow();
-        let serial = state.client.get_serial(SerialKind::MousePress);
-        if let Some(toplevel) = state.surface_state.toplevel() {
+        if let (Some(toplevel), Some(serial)) = (
+            state.surface_state.toplevel(),
+            state.client.get_serial(SerialKind::MousePress),
+        ) {
             toplevel._move(&state.globals.seat, serial.as_raw());
         }
     }
@@ -2152,12 +2158,11 @@ impl PlatformWindow for WaylandWindow {
 
     fn start_window_resize(&self, edge: gpui::ResizeEdge) {
         let state = self.borrow();
-        if let Some(toplevel) = state.surface_state.toplevel() {
-            toplevel.resize(
-                &state.globals.seat,
-                state.client.get_serial(SerialKind::MousePress).as_raw(),
-                edge.to_xdg(),
-            )
+        if let (Some(toplevel), Some(serial)) = (
+            state.surface_state.toplevel(),
+            state.client.get_serial(SerialKind::MousePress),
+        ) {
+            toplevel.resize(&state.globals.seat, serial.as_raw(), edge.to_xdg());
         }
     }
 
@@ -2628,11 +2633,40 @@ mod restore_tests {
     fn drag_from_maximized_uses_compositor_geometry_before_cached_size() {
         let cached = Some(size(px(1280.), px(768.)));
         let requested = Some(size(px(960.), px(576.)));
-        assert_eq!(compute_outer_size(px(0.), requested, Tiling::default(), cached), requested);
+        assert_eq!(
+            compute_outer_size(px(0.), requested, Tiling::default(), cached),
+            requested
+        );
         // Cached sizes already include decorations, even with no compositor suggestion.
-        assert_eq!(compute_outer_size(px(6.), None, Tiling::default(), cached), cached);
-        assert_eq!(compute_outer_size(px(6.), None, Tiling::default(), None), None);
+        assert_eq!(
+            compute_outer_size(px(6.), None, Tiling::default(), cached),
+            cached
+        );
+        assert_eq!(
+            compute_outer_size(px(6.), None, Tiling::default(), None),
+            None
+        );
     }
+}
+
+fn rounded_viewport_destination(size: Size<Pixels>) -> Size<i32> {
+    Size {
+        width: (f32::from(size.width).round() as i32).max(1),
+        height: (f32::from(size.height).round() as i32).max(1),
+    }
+}
+
+fn rounded_window_geometry(bounds: Bounds<Pixels>, inset: Pixels, tiling: Tiling) -> Bounds<i32> {
+    inset_by_tiling(bounds.map_origin(|_| px(0.0)), inset, tiling)
+        .map(|v| f32::from(v).round() as i32)
+        .map_size(|v| if v <= 0 { 1 } else { v })
+}
+
+fn should_apply_preferred_buffer_scale(
+    has_fractional_scale_manager: bool,
+    has_viewport: bool,
+) -> bool {
+    !has_fractional_scale_manager || !has_viewport
 }
 
 fn inset_by_tiling(mut bounds: Bounds<Pixels>, inset: Pixels, tiling: Tiling) -> Bounds<Pixels> {
@@ -2652,4 +2686,51 @@ fn inset_by_tiling(mut bounds: Bounds<Pixels>, inset: Pixels, tiling: Tiling) ->
     }
 
     bounds
+}
+
+#[cfg(test)]
+mod hidpi_tests {
+    use super::{
+        Bounds, Point, Size, Tiling, px, rounded_viewport_destination, rounded_window_geometry,
+        should_apply_preferred_buffer_scale, size,
+    };
+
+    #[test]
+    fn viewport_and_geometry_round_fractional_sizes_instead_of_truncating() {
+        assert_eq!(
+            rounded_viewport_destination(size(px(853.6), px(480.4))),
+            Size {
+                width: 854,
+                height: 480
+            }
+        );
+        assert_eq!(
+            rounded_viewport_destination(size(px(0.2), px(0.0))),
+            Size {
+                width: 1,
+                height: 1
+            }
+        );
+
+        let geometry = rounded_window_geometry(
+            Bounds {
+                origin: Point::default(),
+                size: size(px(1000.8), px(600.6)),
+            },
+            px(5.6),
+            Tiling::default(),
+        );
+        assert_eq!(geometry.origin.x, 6);
+        assert_eq!(geometry.origin.y, 6);
+        assert_eq!(geometry.size.width, 990);
+        assert_eq!(geometry.size.height, 589);
+    }
+
+    #[test]
+    fn preferred_buffer_scale_falls_back_when_viewport_is_missing() {
+        assert!(should_apply_preferred_buffer_scale(false, false));
+        assert!(should_apply_preferred_buffer_scale(false, true));
+        assert!(should_apply_preferred_buffer_scale(true, false));
+        assert!(!should_apply_preferred_buffer_scale(true, true));
+    }
 }

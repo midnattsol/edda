@@ -116,7 +116,6 @@ fn shortcut_popover(
         .overflow_y_scroll()
         .on_scroll(|_, _, cx| cx.stop_propagation())
         .p(ds::space::xl())
-        .border_color(ds::backdrop::transparent())
         .child(groups.flex_shrink_0());
     div()
         .absolute()
@@ -193,16 +192,9 @@ pub(super) fn render_footer_and_drawer(
         hints = hints.child(shortcut_hint(key, label, t));
     }
 
-    let help_toggle = div()
-        .id("mc-shortcuts-toggle")
-        .flex_shrink_0()
+    let help_toggle = ds::button::quiet_action("mc-shortcuts-toggle", t)
         .h(px(28.))
-        .px(ds::space::md())
-        .rounded(ds::radius::md())
-        .hover(move |style| style.bg(t.row_hover_hsla()).text_color(t.fg_hsla()))
-        .cursor_pointer()
-        .flex()
-        .items_center()
+        .flex_shrink_0()
         .gap(ds::space::sm())
         .text_size(ds::text::xs())
         .text_color(if shortcuts_open {

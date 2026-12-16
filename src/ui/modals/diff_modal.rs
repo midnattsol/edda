@@ -155,5 +155,13 @@ pub fn render_diff_modal(
                 cx.notify();
             }),
         )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _, window, cx| {
+                this.diff_modal = None;
+                window.focus(&this.focus, cx);
+                cx.notify();
+            }),
+        )
         .child(dialog)
 }

@@ -178,7 +178,8 @@ pub fn edda_manifest(workspace: Option<String>) -> tieline::Manifest {
             },
             tieline::OpSpec {
                 op: "spawn_tab".to_owned(),
-                usage: "spawn_tab [--group G] [--cwd D] [--cmd C]".to_owned(),
+                usage: "spawn_tab [--group G] [--color 0..5] [--cwd D] [--cmd C] [--private]"
+                    .to_owned(),
                 summary: "Open a new terminal tab (auto-bound to caller PID)".to_owned(),
                 requires_write: true,
                 effect: tieline::OpEffect::Write,
@@ -187,14 +188,17 @@ pub fn edda_manifest(workspace: Option<String>) -> tieline::Manifest {
                     "type": "object",
                     "properties": {
                         "group": { "type": "string" },
+                        "color": { "type": "integer", "minimum": 0, "maximum": 5 },
                         "cwd": { "type": "string" },
-                        "cmd": { "type": "string" }
+                        "cmd": { "type": "string" },
+                        "share": { "type": "boolean" }
                     }
                 })),
             },
             tieline::OpSpec {
                 op: "spawn_split".to_owned(),
-                usage: "spawn_split <right|down> [--pane ID] [--cwd D] [--cmd C]".to_owned(),
+                usage: "spawn_split <right|down> [--pane ID] [--cwd D] [--cmd C] [--private]"
+                    .to_owned(),
                 summary: "Split an existing pane (auto-bound to caller PID)".to_owned(),
                 requires_write: true,
                 effect: tieline::OpEffect::Write,
@@ -205,7 +209,8 @@ pub fn edda_manifest(workspace: Option<String>) -> tieline::Manifest {
                         "axis": { "type": "string", "enum": ["right", "down"] },
                         "pane_id": { "type": "integer" },
                         "cwd": { "type": "string" },
-                        "cmd": { "type": "string" }
+                        "cmd": { "type": "string" },
+                        "share": { "type": "boolean" }
                     }
                 })),
             },
@@ -292,10 +297,14 @@ pub(super) fn tieline_to_control_request(req: &tieline::Request) -> Result<Contr
                 .and_then(Value::as_u64)
                 .map_or(120, |n| n.clamp(1, 500) as usize),
             redact: p.get("redact").and_then(Value::as_bool).unwrap_or(true),
-            cursor: req.cursor.or_else(|| p.get("cursor").and_then(Value::as_u64)),
-            max_bytes: req
-                .max_bytes
-                .or_else(|| p.get("max_bytes").and_then(Value::as_u64).map(|n| n as usize)),
+            cursor: req
+                .cursor
+                .or_else(|| p.get("cursor").and_then(Value::as_u64)),
+            max_bytes: req.max_bytes.or_else(|| {
+                p.get("max_bytes")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize)
+            }),
         }),
         "status" => Ok(ControlRequest::Status {
             pane_id: p.get("pane_id").and_then(Value::as_u64),
@@ -335,10 +344,7 @@ pub(super) fn tieline_to_control_request(req: &tieline::Request) -> Result<Contr
                 .and_then(Value::as_str)
                 .ok_or_else(|| "missing string text".to_owned())?
                 .to_owned();
-            let reason = p
-                .get("reason")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+            let reason = p.get("reason").and_then(Value::as_str).map(str::to_owned);
             Ok(ControlRequest::ProposeSend {
                 pane_id,
                 text,
@@ -459,14 +465,16 @@ pub(super) fn control_request_to_tieline(req: &ControlRequest) -> tieline::Reque
                 "share": share,
             }),
         ),
-        ControlRequest::Notify { pane_id, message } => tieline::Request::new(
-            "notify",
-            json!({ "pane_id": pane_id, "message": message }),
-        ),
+        ControlRequest::Notify { pane_id, message } => {
+            tieline::Request::new("notify", json!({ "pane_id": pane_id, "message": message }))
+        }
     }
 }
 
-pub(super) fn control_to_tieline_response(resp: ControlResponse, req_id: Option<u64>) -> tieline::Response {
+pub(super) fn control_to_tieline_response(
+    resp: ControlResponse,
+    req_id: Option<u64>,
+) -> tieline::Response {
     match resp {
         ControlResponse::Ok { data, .. } => {
             let cursor = data.get("cursor").and_then(Value::as_u64);
@@ -492,4 +500,3 @@ pub(super) fn control_to_tieline_response(resp: ControlResponse, req_id: Option<
         }
     }
 }
-

@@ -151,6 +151,15 @@ pub(super) struct EddaEventListener {
     pub(super) pending_graphics: Arc<Mutex<Vec<UpdateQueues>>>,
 }
 
+fn is_device_reply(text: &str) -> bool {
+    (text.ends_with('c') && (text.starts_with("\x1b[?") || text.starts_with("\x1b[>")))
+        || (text.starts_with("\x1b[") && text.ends_with("$y"))
+        || (text.starts_with("\x1b[?") && text.ends_with('u'))
+        || text.starts_with("\x1bP>|")
+        || text.starts_with("\x1b]10;")
+        || text.starts_with("\x1b]11;")
+}
+
 impl EddaEventListener {
     /// Executes staged `PtyWrite` responses and `UpdateGraphics` pixel conversions outside the
     /// `term` mutex so UI snapshots/resizes are never blocked by RGBA->BGRA swizzling or PTY writes.
@@ -158,11 +167,18 @@ impl EddaEventListener {
         let writes = self
             .pending_pty_writes
             .lock()
-            .map(|mut q| if q.is_empty() { Vec::new() } else { std::mem::take(&mut *q) })
+            .map(|mut q| {
+                if q.is_empty() {
+                    Vec::new()
+                } else {
+                    std::mem::take(&mut *q)
+                }
+            })
             .unwrap_or_default();
         for text in writes {
-            // Keep device attributes distinct from keyboard/paste data until PTY delivery.
-            if text.ends_with('c') && (text.starts_with("\x1b[?") || text.starts_with("\x1b[>")) {
+            // Keep device query replies distinct from keyboard/paste data until PTY delivery
+            // so stale replies are suppressed if a TUI exited and restored shell ECHO.
+            if is_device_reply(&text) {
                 let _ = self.writer.device_reply(text.as_bytes().into());
             } else {
                 let _ = self.writer.input(text.as_bytes().into());
@@ -172,7 +188,13 @@ impl EddaEventListener {
         let graphics = self
             .pending_graphics
             .lock()
-            .map(|mut q| if q.is_empty() { Vec::new() } else { std::mem::take(&mut *q) })
+            .map(|mut q| {
+                if q.is_empty() {
+                    Vec::new()
+                } else {
+                    std::mem::take(&mut *q)
+                }
+            })
             .unwrap_or_default();
         if graphics.is_empty() {
             return;
@@ -305,7 +327,8 @@ impl super::session::PtySession {
         let now = Instant::now();
         if let Ok(t) = self.timing.lock()
             && let Some((at, val)) = t.cached_has_child
-            && now.saturating_duration_since(at) < Duration::from_millis(super::CHILD_CHECK_CACHE_MS)
+            && now.saturating_duration_since(at)
+                < Duration::from_millis(super::CHILD_CHECK_CACHE_MS)
         {
             return val;
         }
@@ -381,7 +404,11 @@ impl super::session::PtySession {
         let editing = last_edit.is_some_and(|at| {
             now.saturating_duration_since(at) < Duration::from_millis(WORKING_WINDOW_MS + 150)
         });
-        let activity = if editing && !osc_running && !self.direct_command && !self.has_running_child_cached() {
+        let activity = if editing
+            && !osc_running
+            && !self.direct_command
+            && !self.has_running_child_cached()
+        {
             super::PaneActivity::Idle
         } else {
             self.activity_state()
@@ -414,8 +441,8 @@ impl super::session::PtySession {
         }
 
         if osc_running {
-            let elapsed_secs = osc_started
-                .map_or(0, |start| now.saturating_duration_since(start).as_secs());
+            let elapsed_secs =
+                osc_started.map_or(0, |start| now.saturating_duration_since(start).as_secs());
             return super::PaneLiveStatus::Working { elapsed_secs };
         }
 
@@ -449,7 +476,9 @@ impl super::session::PtySession {
         snap: Option<&super::TermSnapshot>,
     ) -> super::TitleActivity {
         use super::{PaneActivity, ProgressStatus, TitleActivity::*};
-        let Ok(mut osc) = self.osc133.lock() else { return Idle };
+        let Ok(mut osc) = self.osc133.lock() else {
+            return Idle;
+        };
         if active {
             osc.pending_exit = None;
         }
@@ -475,9 +504,13 @@ impl super::session::PtySession {
         }
         if !active && running {
             // Inspect the tail once per quiet period. New bytes invalidate the result.
-            let (cached, last) = self.timing.lock().map(|t| (t.prompt_pending, t.last_activity_at))
+            let (cached, last) = self
+                .timing
+                .lock()
+                .map(|t| (t.prompt_pending, t.last_activity_at))
                 .unwrap_or_default();
-            if last.is_some_and(|at| at.elapsed() >= Duration::from_millis(super::WORKING_WINDOW_MS))
+            if last
+                .is_some_and(|at| at.elapsed() >= Duration::from_millis(super::WORKING_WINDOW_MS))
                 && cached.unwrap_or_else(|| {
                     let (waiting, cacheable) = match self.dirty_screen_tail(16) {
                         super::DirtyTail::Dirty(lines) => (
@@ -524,3 +557,20 @@ impl super::session::PtySession {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::is_device_reply;
+
+    #[test]
+    fn device_reply_classifier_covers_all_query_responses_and_skips_cpr() {
+        assert!(is_device_reply("\x1b[?62;4c"));
+        assert!(is_device_reply("\x1b[>0;100;1c"));
+        assert!(is_device_reply("\x1b[?2026;2$y"));
+        assert!(is_device_reply("\x1b[20;2$y"));
+        assert!(is_device_reply("\x1b[?3u"));
+        assert!(is_device_reply("\x1bP>|Rio 0.5.32\x1b\\"));
+        assert!(is_device_reply("\x1b]10;rgb:ffff/ffff/ffff\x07"));
+        assert!(is_device_reply("\x1b]11;rgb:0000/0000/0000\x1b\\"));
+        assert!(!is_device_reply("\x1b[12;34R"));
+    }
+}

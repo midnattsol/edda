@@ -13,6 +13,27 @@ use crate::theme::TAB_GROUP_COLOR_COUNT;
 
 use super::{EddaApp, PaneProposal, Tab, TabGroup};
 
+fn redact_proposal_payload(text: &str, reason: Option<&str>) -> (String, Option<String>) {
+    let (redacted_text, _) = redact_secrets(text);
+    let redacted_reason = reason.map(|r| redact_secrets(r).0);
+    (redacted_text, redacted_reason)
+}
+
+fn check_pane_ownership_then_access(
+    pane_exists: bool,
+    access_allowed: bool,
+    pane_id: u64,
+    private_msg: impl FnOnce() -> String,
+) -> Result<(), ControlResponse> {
+    if !pane_exists {
+        return Err(ControlResponse::err(format!("pane {pane_id} not found")));
+    }
+    if !access_allowed {
+        return Err(ControlResponse::err(private_msg()));
+    }
+    Ok(())
+}
+
 impl EddaApp {
     pub(super) fn start_control_server(&mut self, cx: &mut Context<Self>) {
         if self.control_server.is_some() {
@@ -122,13 +143,14 @@ impl EddaApp {
                             .get(&pane_id)
                             .and_then(PtySession::current_cwd)
                             .map(|p| p.to_string_lossy().into_owned());
-                        let activity = self.panes.get(&pane_id).map_or("idle", |s| {
-                            match s.activity_state() {
-                                PaneActivity::Idle => "idle",
-                                PaneActivity::Working => "working",
-                                PaneActivity::NeedsAttention => "needs_attention",
-                            }
-                        });
+                        let activity =
+                            self.panes
+                                .get(&pane_id)
+                                .map_or("idle", |s| match s.activity_state() {
+                                    PaneActivity::Idle => "idle",
+                                    PaneActivity::Working => "working",
+                                    PaneActivity::NeedsAttention => "needs_attention",
+                                });
                         accessible.push(json!({
                             "pane_id": pane_id.0,
                             "tab_index": tab_idx,
@@ -157,13 +179,20 @@ impl EddaApp {
                 let Some(target) = pane_id.map(PaneId).or_else(|| self.active_pane_id()) else {
                     return ControlResponse::err("no active pane");
                 };
-                if !self.can_read_pane_for(target, peer_pid) {
-                    let hint = crate::i18n::strings(self.language()).ctl_mcp_disabled_hint;
-                    return ControlResponse::err(format!("pane {} is private ({hint})", target.0));
-                }
                 let Some(session) = self.panes.get(&target) else {
                     return ControlResponse::err(format!("pane {} not found", target.0));
                 };
+                if let Err(resp) = check_pane_ownership_then_access(
+                    true,
+                    self.can_read_pane_for(target, peer_pid),
+                    target.0,
+                    || {
+                        let hint = crate::i18n::strings(self.language()).ctl_mcp_disabled_hint;
+                        format!("pane {} is private ({hint})", target.0)
+                    },
+                ) {
+                    return resp;
+                }
                 let (raw, base_cursor) = session.recent_text_with_cursor(lines);
                 let raw_lines: Vec<String> = raw.lines().map(str::to_owned).collect();
                 let delta = tieline::slice_delta_lines(
@@ -177,11 +206,7 @@ impl EddaApp {
                 } else {
                     (delta.text, 0)
                 };
-                self.record_agent_audit(
-                    peer_pid,
-                    "read",
-                    format!("pane #{} ({lines}L)", target.0),
-                );
+                self.record_agent_audit(peer_pid, "read", format!("pane #{} ({lines}L)", target.0));
                 ControlResponse::ok(json!({
                     "pane_id": target.0,
                     "text": text,
@@ -194,12 +219,17 @@ impl EddaApp {
                 let Some(target) = pane_id.map(PaneId).or_else(|| self.active_pane_id()) else {
                     return ControlResponse::err("no active pane");
                 };
-                if !self.can_read_pane_for(target, peer_pid) {
-                    return ControlResponse::err(format!("pane {} is private", target.0));
-                }
                 let Some(session) = self.panes.get(&target) else {
                     return ControlResponse::err(format!("pane {} not found", target.0));
                 };
+                if let Err(resp) = check_pane_ownership_then_access(
+                    true,
+                    self.can_read_pane_for(target, peer_pid),
+                    target.0,
+                    || format!("pane {} is private", target.0),
+                ) {
+                    return resp;
+                }
                 let snap = self.snapshots.get(&target).map(|s| s.as_ref());
                 let live = session.live_status(snap, false);
                 let status_str = match live {
@@ -221,13 +251,20 @@ impl EddaApp {
             }
             ControlRequest::Send { pane_id, text } => {
                 let target = PaneId(pane_id);
-                if !self.can_send_pane_for(target, peer_pid) {
-                    let hint = crate::i18n::strings(self.language()).ctl_mcp_disabled_hint;
-                    return ControlResponse::err(format!("pane {} is private ({hint})", target.0));
-                }
                 let Some(session) = self.panes.get(&target) else {
                     return ControlResponse::err(format!("pane {} not found", target.0));
                 };
+                if let Err(resp) = check_pane_ownership_then_access(
+                    true,
+                    self.can_send_pane_for(target, peer_pid),
+                    target.0,
+                    || {
+                        let hint = crate::i18n::strings(self.language()).ctl_mcp_disabled_hint;
+                        format!("pane {} is private ({hint})", target.0)
+                    },
+                ) {
+                    return resp;
+                }
                 if let Err(error) = session.try_write_input(text.as_bytes()) {
                     return ControlResponse::err(format!("pane {}: {error}", target.0));
                 }
@@ -244,24 +281,29 @@ impl EddaApp {
                 reason,
             } => {
                 let target = PaneId(pane_id);
-                if !self.can_read_pane_for(target, peer_pid)
-                    && !self.can_send_pane_for(target, peer_pid)
-                {
-                    return ControlResponse::err(format!(
-                        "pane {} is private (share pane as ReadOnly or ReadWrite to propose commands)",
-                        target.0
-                    ));
-                }
-                if !self.panes.contains_key(&target) {
-                    return ControlResponse::err(format!("pane {} not found", target.0));
+                if let Err(resp) = check_pane_ownership_then_access(
+                    self.panes.contains_key(&target),
+                    self.can_read_pane_for(target, peer_pid)
+                        || self.can_send_pane_for(target, peer_pid),
+                    target.0,
+                    || {
+                        format!(
+                            "pane {} is private (share pane as ReadOnly or ReadWrite to propose commands)",
+                            target.0
+                        )
+                    },
+                ) {
+                    return resp;
                 }
                 let agent_name = peer_pid.and_then(crate::control::resolve_peer_name);
-                let preview = text.trim().to_owned();
+                let (redacted_text, redacted_reason) =
+                    redact_proposal_payload(&text, reason.as_deref());
+                let preview = redacted_text.trim().to_owned();
                 self.pending_proposals.insert(
                     target,
                     PaneProposal {
-                        text: text.clone(),
-                        reason: reason.clone(),
+                        text,
+                        reason,
                         agent_name: agent_name.clone(),
                     },
                 );
@@ -279,19 +321,21 @@ impl EddaApp {
                         "pane.proposal",
                         json!({
                             "pane_id": target.0,
-                            "text": text,
-                            "reason": reason,
+                            "text": redacted_text,
+                            "reason": redacted_reason,
                             "agent": agent_name,
                         }),
                     );
                 }
                 let s = crate::i18n::strings(self.language());
                 let who = agent_name.as_deref().unwrap_or(s.agent_fallback);
-                self.record_agent_audit(
-                    peer_pid,
-                    "propose",
-                    format!("pane #{}: {preview}", target.0),
-                );
+                let audit_detail = match redacted_reason.as_deref() {
+                    Some(r) if !r.trim().is_empty() => {
+                        format!("pane #{}: {preview} ({})", target.0, r.trim())
+                    }
+                    _ => format!("pane #{}: {preview}", target.0),
+                };
+                self.record_agent_audit(peer_pid, "propose", audit_detail);
                 self.show_toast(format!("⚡ {} ({who}): {preview}", s.proposal_prefix), cx);
                 ControlResponse::ok(json!({
                     "pane_id": target.0,
@@ -394,6 +438,7 @@ impl EddaApp {
                     format!("pane #{} (tab {})", pane_id.0, insert_at + 1),
                 );
                 self.bump_layout_version();
+                self.sync_titlebar(cx);
                 cx.notify();
                 ControlResponse::ok(json!({
                     "pane_id": pane_id.0,
@@ -441,17 +486,14 @@ impl EddaApp {
                     self.pane_grants.set(new_pane.0.to_string(), grant);
                     self.has_pane_grants = true;
                 }
-                let split_ok = self
-                    .tabs
-                    .get_mut(tab_idx)
-                    .is_some_and(|tab| {
-                        if tab.root.split(target, split_axis, split_id, new_pane) {
-                            tab.zoomed = false;
-                            true
-                        } else {
-                            false
-                        }
-                    });
+                let split_ok = self.tabs.get_mut(tab_idx).is_some_and(|tab| {
+                    if tab.root.split(target, split_axis, split_id, new_pane) {
+                        tab.zoomed = false;
+                        true
+                    } else {
+                        false
+                    }
+                });
                 if !split_ok {
                     self.cleanup_pane(new_pane);
                     return ControlResponse::err(format!("failed to split pane {}", target.0));
@@ -472,6 +514,7 @@ impl EddaApp {
                     format!("pane #{} ← #{}", new_pane.0, target.0),
                 );
                 self.bump_layout_version();
+                self.sync_titlebar(cx);
                 cx.notify();
                 ControlResponse::ok(json!({
                     "pane_id": new_pane.0,
@@ -489,11 +532,58 @@ impl EddaApp {
                     && idx != self.active_tab
                 {
                     tab.needs_attention = true;
+                    self.sync_titlebar(cx);
                 }
                 self.show_toast(message, cx);
                 ControlResponse::ok(json!({ "notified": true }))
             }
         }
     }
+}
 
+#[cfg(test)]
+mod tests {
+    use super::{check_pane_ownership_then_access, redact_proposal_payload};
+    use crate::control::ControlResponse;
+
+    #[test]
+    fn propose_send_redacts_secrets_from_text_and_reason() {
+        let (text, reason) = redact_proposal_payload(
+            "export AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            Some("Using SECRET_KEY=supersecretvalue123"),
+        );
+        assert!(!text.contains("wJalrXUtnFEMI"));
+        assert!(text.contains("AWS_SECRET_ACCESS_KEY=[REDACTED]"));
+        let reason = reason.unwrap();
+        assert!(!reason.contains("supersecretvalue123"));
+        assert!(reason.contains("SECRET_KEY=[REDACTED]"));
+    }
+
+    #[test]
+    fn foreign_pane_returns_not_found_before_private_check() {
+        // Window 1 does not own pane 2 -> must report `not found`, never `is private`,
+        // even when ControlScope::Shared denies access to ungranted pane 2.
+        let err =
+            check_pane_ownership_then_access(false, false, 2, || "pane 2 is private".to_owned())
+                .unwrap_err();
+        assert!(matches!(
+            err,
+            ControlResponse::Error { ref error, .. } if error == "pane 2 not found"
+        ));
+
+        // Owned ungranted pane 1 still reports `is private`.
+        let err =
+            check_pane_ownership_then_access(true, false, 1, || "pane 1 is private".to_owned())
+                .unwrap_err();
+        assert!(matches!(
+            err,
+            ControlResponse::Error { ref error, .. } if error == "pane 1 is private"
+        ));
+
+        // Owned granted pane 2 passes.
+        assert!(
+            check_pane_ownership_then_access(true, true, 2, || "pane 2 is private".to_owned())
+                .is_ok()
+        );
+    }
 }

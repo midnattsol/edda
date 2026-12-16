@@ -40,15 +40,14 @@ curl -fsSL https://github.com/midnattsol/edda/releases/latest/download/uninstall
 
 ### Build from Source
 
-On Debian/Ubuntu, install the required development libraries:
+On Linux, Edda uses the **Wayland** display backend (set `ZED_HEADLESS=1` for headless testing). On Debian/Ubuntu, install the required development libraries:
 
 ```sh
 sudo apt-get update
 sudo apt-get install -y \
-  libxkbcommon-dev libxkbcommon-x11-dev \
+  libxkbcommon-dev \
   libwayland-dev libvulkan-dev \
   libfontconfig1-dev libfreetype6-dev \
-  libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
   pkg-config
 ```
 

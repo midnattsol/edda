@@ -281,16 +281,16 @@ pub fn render(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .overflow_hidden()
                         .font_family(mono_font.clone())
                         .text_size(text::lg())
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(t.fg_hsla())
-                        .child(
-                            state
-                                .input
-                                .render_styled(Some(s.hist_placeholder), false, t),
-                        ),
+                        .child(state.input.render_scrollable(
+                            "history-input",
+                            Some(s.hist_placeholder),
+                            true,
+                            t,
+                        )),
                 )
                 .child(ds::shortcut_badge(count_badge, mono_font, true, t)),
         )

@@ -4,16 +4,18 @@ mod pane_menu;
 mod send_submenu;
 mod tab_menu;
 
+use std::cell::Cell;
+
 use gpui::{
-    Context, Div, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Point,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, px,
+    Context, Div, FocusHandle, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
+    Point, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use crate::app::{BroadcastMode, EddaApp, SendTarget, TabGroupId};
+use crate::app::{BroadcastMode, EddaApp, SendTarget, Tab, TabGroupId};
 use crate::pane::{PaneId, PaneNode};
 use crate::theme::Theme;
 use crate::ui::ds;
-use crate::ui::ds::{TITLEBAR_HEIGHT, divider, popover_shell, space};
+use crate::ui::ds::{TITLEBAR_HEIGHT, popover_shell, space};
 
 pub(super) type MenuAction = Box<dyn Fn(&mut EddaApp, &mut Window, &mut Context<EddaApp>)>;
 
@@ -96,22 +98,33 @@ fn navigation_row(
         Page::Profiles => "ctx-grp-profile",
         Page::Access => "ctx-access",
     };
-    ds::submenu_row(
+    let row = ds::submenu_row(
         index,
-        id,
-        label,
-        value,
-        menu.page() == Some(page),
+        ds::surface::SubmenuLabel {
+            id,
+            label,
+            value,
+            open: menu.page() == Some(page),
+        },
         t,
         cx,
         move |app, event, cx| trigger_row(app, id, Some((page, index as usize)), event, cx),
-    )
+    );
+    if parent_row_tab_stop(menu.has_submenu()) {
+        row
+    } else {
+        row.tab_stop(false)
+    }
 }
 
-#[derive(Debug, Clone, Copy)]
+pub(super) fn parent_row_tab_stop(submenu_open: bool) -> bool {
+    !submenu_open
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextMenuTarget {
     Pane(PaneId),
-    Tab(usize),
+    Tab(u64),
     TabGroup(TabGroupId),
 }
 
@@ -119,6 +132,9 @@ pub struct ContextMenuState {
     pub target: ContextMenuTarget,
     pub position: Point<Pixels>,
     pub scroll: gpui::ScrollHandle,
+    pub submenu_scroll: gpui::ScrollHandle,
+    pub submenu_focus: Option<FocusHandle>,
+    submenu_needs_focus: Cell<bool>,
     pub link: Option<crate::pty::DetectedLink>,
     submenu: Option<(Page, usize)>,
     hover_task: Option<(&'static str, gpui::Task<()>)>,
@@ -128,6 +144,10 @@ pub struct ContextMenuState {
 }
 
 impl ContextMenuState {
+    pub(crate) fn has_submenu(&self) -> bool {
+        self.submenu.is_some()
+    }
+
     fn page(&self) -> Option<Page> {
         self.submenu.map(|(page, _)| page)
     }
@@ -135,11 +155,14 @@ impl ContextMenuState {
     fn show_page(&mut self, page: Page, index: usize) {
         self.submenu = Some((page, index));
         self.hovered_send_target = None;
+        self.submenu_scroll = gpui::ScrollHandle::new();
+        self.submenu_needs_focus.set(true);
     }
 
     pub fn go_back(&mut self) -> bool {
         self.hover_task = None;
         self.hovered_send_target = None;
+        self.submenu_needs_focus.set(false);
         self.submenu.take().is_some()
     }
 
@@ -148,6 +171,9 @@ impl ContextMenuState {
             target,
             position,
             scroll: gpui::ScrollHandle::new(),
+            submenu_scroll: gpui::ScrollHandle::new(),
+            submenu_focus: None,
+            submenu_needs_focus: Cell::new(false),
             link: None,
             submenu: None,
             hover_task: None,
@@ -156,17 +182,32 @@ impl ContextMenuState {
             send_request: None,
         }
     }
+
+    pub fn with_submenu_focus(mut self, handle: FocusHandle) -> Self {
+        self.submenu_focus = Some(handle);
+        self
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct MenuEntry {
+    pub(super) id: &'static str,
+    pub(super) label: SharedString,
+    pub(super) shortcut: String,
+    pub(super) enabled: bool,
+    pub(super) danger: bool,
+    pub(super) auto_notify: bool,
+}
+
 pub(super) fn menu_item(
     index: isize,
-    id: &'static str,
-    label: SharedString,
-    shortcut: String,
-    enabled: bool,
-    danger: bool,
-    auto_notify: bool,
+    MenuEntry {
+        id,
+        label,
+        shortcut,
+        enabled,
+        danger,
+        auto_notify,
+    }: MenuEntry,
     mono_font: SharedString,
     t: Theme,
     cx: &mut Context<EddaApp>,
@@ -199,15 +240,11 @@ pub(super) fn menu_item(
     row
 }
 
-pub(super) fn menu_sep(t: Theme) -> Div {
-    divider(t)
-}
-
 pub fn render(
     app: &EddaApp,
     menu: &ContextMenuState,
     t: Theme,
-    window: &Window,
+    window: &mut Window,
     cx: &mut Context<EddaApp>,
 ) -> impl IntoElement {
     let vp = window.viewport_size();
@@ -243,8 +280,9 @@ pub fn render(
             }
             (276.0f32, 14.0 + rows as f32 * 29.0 + 3.0 * 9.0)
         }
-        ContextMenuTarget::Tab(tab_idx) => {
-            let Some(tab) = app.tabs.get(tab_idx) else {
+        ContextMenuTarget::Tab(tab_id) => {
+            let Some(tab) = Tab::index_by_id(&app.tabs, tab_id).and_then(|i| app.tabs.get(i))
+            else {
                 return div().id("edda-context-backdrop");
             };
             let leave_row = usize::from(tab.group_id.is_some());
@@ -277,8 +315,8 @@ pub fn render(
 
     let mono_font = app.font_family.clone();
     popup = match menu.target {
-        ContextMenuTarget::Tab(tab_idx) => {
-            tab_menu::populate_tab_menu(popup, app, menu, tab_idx, mono_font, t, cx)
+        ContextMenuTarget::Tab(tab_id) => {
+            tab_menu::populate_tab_menu(popup, app, menu, tab_id, mono_font, t, cx)
         }
         ContextMenuTarget::TabGroup(group_id) => {
             tab_menu::populate_tab_group_menu(popup, app, menu, group_id, mono_font, t, cx)
@@ -336,19 +374,35 @@ pub fn render(
             if let ContextMenuTarget::Pane(source) = menu.target
                 && !menu.send_targets.is_empty()
             {
+                if menu.submenu_needs_focus.replace(false)
+                    && let Some(handle) = menu.submenu_focus.as_ref()
+                {
+                    window.focus(handle, cx);
+                }
                 backdrop = backdrop.child(send_submenu::render_send_to_submenu(
                     app,
                     source,
                     &menu.send_targets,
-                    sub_x,
-                    sub_y,
-                    sub_w,
-                    max_height,
+                    send_submenu::SubmenuNavigation {
+                        submenu_scroll: &menu.submenu_scroll,
+                        first_focus: menu.submenu_focus.as_ref(),
+                    },
+                    send_submenu::SubmenuBounds {
+                        x: sub_x,
+                        y: sub_y,
+                        w: sub_w,
+                        height: max_height,
+                    },
                     t,
                     cx,
                 ));
             }
         } else {
+            if menu.submenu_needs_focus.replace(false)
+                && let Some(handle) = menu.submenu_focus.as_ref()
+            {
+                window.focus(handle, cx);
+            }
             let child = popover_shell("edda-pane-submenu", t)
                 .absolute()
                 .left(px(sub_x))
@@ -356,15 +410,19 @@ pub fn render(
                 .w(px(sub_w))
                 .max_h(px(max_height))
                 .overflow_y_scroll()
+                .track_scroll(&menu.submenu_scroll)
                 .p(space::sm())
                 .gap(space::hairline());
+            let first_focus = menu.submenu_focus.as_ref();
             backdrop = backdrop.child(match menu.target {
                 ContextMenuTarget::Pane(source) => {
-                    pane_menu::populate_submenu(child, app, page, source, t, cx)
+                    pane_menu::populate_submenu(child, app, page, source, first_focus, t, cx)
                 }
-                ContextMenuTarget::Tab(idx) => tab_menu::groups_submenu(child, app, idx, t, cx),
+                ContextMenuTarget::Tab(tab_id) => {
+                    tab_menu::groups_submenu(child, app, tab_id, first_focus, t, cx)
+                }
                 ContextMenuTarget::TabGroup(gid) => {
-                    tab_menu::profiles_submenu(child, app, gid, t, cx)
+                    tab_menu::profiles_submenu(child, app, gid, first_focus, t, cx)
                 }
             });
         }
@@ -414,11 +472,39 @@ mod tests {
     fn submenu_clears_send_preview_and_escape_returns_to_main_menu_once() {
         let mut menu = ContextMenuState::new(ContextMenuTarget::Pane(PaneId(1)), Point::default());
         menu.show_page(Page::Send, 4);
+        assert!(menu.has_submenu());
+        assert!(menu.submenu_needs_focus.get());
         menu.hovered_send_target = Some(PaneId(2));
         menu.show_page(Page::Split, 9);
         assert_eq!(menu.page(), Some(Page::Split));
         assert!(menu.hovered_send_target.is_none());
         assert!(menu.go_back());
+        assert!(!menu.submenu_needs_focus.get());
         assert!(!menu.go_back());
+    }
+
+    #[test]
+    fn parent_tab_stops_disabled_when_submenu_open_and_send_submenu_indices_sequential() {
+        assert!(parent_row_tab_stop(false));
+        assert!(!parent_row_tab_stop(true));
+
+        let indices = send_submenu::compute_send_submenu_tab_indices(2, 3);
+        // Child 0: AI AGENTS header -> agents at child 1, 2
+        // Child 3: separator -> Child 4: OTHER PANES header -> others at child 5, 6, 7
+        assert_eq!(indices, vec![1, 2, 5, 6, 7]);
+        for pair in indices.windows(2) {
+            assert!(pair[0] < pair[1]);
+        }
+
+        // Only others (no agents): header at 0 -> items at 1, 2
+        assert_eq!(
+            send_submenu::compute_send_submenu_tab_indices(0, 2),
+            vec![1, 2]
+        );
+        // Only agents (no others): header at 0 -> items at 1, 2
+        assert_eq!(
+            send_submenu::compute_send_submenu_tab_indices(2, 0),
+            vec![1, 2]
+        );
     }
 }

@@ -1,8 +1,8 @@
 //! Mission Control secondary bars: tab-group filter strip and broadcast command bar.
 
 use gpui::{
-    Context, Div, FontWeight, Hsla, InteractiveElement, MouseButton, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, px,
+    Context, Div, Hsla, InteractiveElement, MouseButton, ParentElement, StatefulInteractiveElement,
+    Styled, div, px,
 };
 
 use crate::app::EddaApp;
@@ -113,31 +113,19 @@ pub(super) fn render_secondary_bars(
                 .gap(ds::space::md())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
-                    div()
-                        .flex_shrink_0()
-                        .px(ds::space::md())
-                        .py(ds::space::xxs())
-                        .rounded(ds::radius::md())
-                        .bg(t.accent_hsla().opacity(0.2))
-                        .text_size(ds::text::xs())
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(t.accent_hsla())
+                    ds::tinted_badge(label, t.accent_hsla())
                         .id("mc-recipients")
-                        .tooltip(ds::tooltip(destinations, t))
-                        .child(SharedString::from(label)),
+                        .flex_shrink_0()
+                        .tooltip(ds::tooltip(destinations, t)),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .text_size(ds::text::base())
-                        .child(state.broadcast_input.render_styled(
-                            Some(s.mc_broadcast_placeholder),
-                            false,
-                            t,
-                        )),
-                ),
+                .child(div().flex_1().min_w_0().text_size(ds::text::base()).child(
+                    state.broadcast_input.render_scrollable(
+                        "mc-broadcast-input",
+                        Some(s.mc_broadcast_placeholder),
+                        true,
+                        t,
+                    ),
+                )),
         )
     } else {
         None

@@ -10,14 +10,14 @@ pub struct JoypadState {
     pub down: bool,
     pub left: bool,
     pub right: bool,
-    pub btn_b: bool,     // Z / J (Fire / Jump / Rotate CCW)
-    pub space: bool,     // Space (Fire / Hard Drop)
-    pub btn_a: bool,     // X / K
-    pub btn_y: bool,     // A / U
-    pub btn_x: bool,     // S / I
-    pub start: bool,     // Enter
-    pub select: bool,    // Tab / 5 / Coin
-    pub quit: bool,      // Esc / Q / Ctrl+C
+    pub btn_b: bool,  // Z / J (Fire / Jump / Rotate CCW)
+    pub space: bool,  // Space (Fire / Hard Drop)
+    pub btn_a: bool,  // X / K
+    pub btn_y: bool,  // A / U
+    pub btn_x: bool,  // S / I
+    pub start: bool,  // Enter
+    pub select: bool, // Tab / 5 / Coin
+    pub quit: bool,   // Esc / Q / Ctrl+C
     // Fallback auto-release timestamps if a terminal doesn't send Kitty KeyUp (:3)
     pub saw_release: bool,
     last_up: Option<Instant>,
@@ -202,9 +202,9 @@ impl InputParser {
     /// Flushes a standalone legacy ESC byte if no CSI/SS3 continuation arrived within 25ms.
     pub fn flush_stale_esc(&mut self, pad: &mut JoypadState, now: Instant) {
         if self.pending == [0x1b]
-            && self
-                .esc_since
-                .is_some_and(|at| now.saturating_duration_since(at) >= std::time::Duration::from_millis(25))
+            && self.esc_since.is_some_and(|at| {
+                now.saturating_duration_since(at) >= std::time::Duration::from_millis(25)
+            })
         {
             self.pending.clear();
             self.esc_since = None;

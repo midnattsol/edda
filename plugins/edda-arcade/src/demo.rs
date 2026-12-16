@@ -83,7 +83,10 @@ impl ArcadeDemo {
     }
 
     fn rand_u32(&mut self) -> u32 {
-        self.rng = self.rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.rng = self
+            .rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         (self.rng >> 32) as u32
     }
 
@@ -114,7 +117,14 @@ impl ArcadeDemo {
             let vx = -(1.1 + 0.15 * self.wave as f32 + (kind as f32) * 0.25);
             let hp = if kind == 2 { 3 } else { 1 };
             let fire_cd = 45 + (self.rand_u32() % 90);
-            self.enemies.push(Enemy { x, y, vx, hp, kind, fire_cd });
+            self.enemies.push(Enemy {
+                x,
+                y,
+                vx,
+                hp,
+                kind,
+                fire_cd,
+            });
         }
     }
 
@@ -154,10 +164,18 @@ impl ArcadeDemo {
         let speed = 2.8;
         let mut dx = 0.0f32;
         let mut dy = 0.0f32;
-        if pad.left { dx -= 1.0; }
-        if pad.right { dx += 1.0; }
-        if pad.up { dy -= 1.0; }
-        if pad.down { dy += 1.0; }
+        if pad.left {
+            dx -= 1.0;
+        }
+        if pad.right {
+            dx += 1.0;
+        }
+        if pad.up {
+            dy -= 1.0;
+        }
+        if pad.down {
+            dy += 1.0;
+        }
         if dx != 0.0 && dy != 0.0 {
             dx *= 0.707;
             dy *= 0.707;
@@ -165,11 +183,27 @@ impl ArcadeDemo {
         self.px = (self.px + dx * speed).clamp(14.0, (W - 24) as f32);
         self.py = (self.py + dy * speed).clamp(22.0, (H - 14) as f32);
 
-        if self.invuln > 0 { self.invuln -= 1; }
-        if self.fire_cd > 0 { self.fire_cd -= 1; }
+        if self.invuln > 0 {
+            self.invuln -= 1;
+        }
+        if self.fire_cd > 0 {
+            self.fire_cd -= 1;
+        }
         if (pad.btn_b || pad.btn_a || pad.space) && self.fire_cd == 0 {
-            self.bullets.push(Bullet { x: self.px + 10.0, y: self.py - 3.0, vx: 6.8, vy: 0.0, enemy: false });
-            self.bullets.push(Bullet { x: self.px + 10.0, y: self.py + 3.0, vx: 6.8, vy: 0.0, enemy: false });
+            self.bullets.push(Bullet {
+                x: self.px + 10.0,
+                y: self.py - 3.0,
+                vx: 6.8,
+                vy: 0.0,
+                enemy: false,
+            });
+            self.bullets.push(Bullet {
+                x: self.px + 10.0,
+                y: self.py + 3.0,
+                vx: 6.8,
+                vy: 0.0,
+                enemy: false,
+            });
             self.fire_cd = 7;
         }
 
@@ -177,14 +211,16 @@ impl ArcadeDemo {
             b.x += b.vx;
             b.y += b.vy;
         }
-        self.bullets.retain(|b| b.x > -8.0 && b.x < (W + 8) as f32 && b.y > 12.0 && b.y < (H + 8) as f32);
+        self.bullets
+            .retain(|b| b.x > -8.0 && b.x < (W + 8) as f32 && b.y > 12.0 && b.y < (H + 8) as f32);
 
         let mut new_enemy_bullets = Vec::new();
         for i in 0..self.enemies.len() {
             let e = &mut self.enemies[i];
             e.x += e.vx;
             if e.kind == 1 {
-                e.y = (e.y + ((self.frame as f32 * 0.08 + e.x * 0.04).sin() * 1.1)).clamp(22.0, (H - 16) as f32);
+                e.y = (e.y + ((self.frame as f32 * 0.08 + e.x * 0.04).sin() * 1.1))
+                    .clamp(22.0, (H - 16) as f32);
             }
             if e.x < -16.0 {
                 e.x = W as f32 + 16.0;
@@ -192,7 +228,13 @@ impl ArcadeDemo {
             if e.fire_cd > 0 {
                 e.fire_cd -= 1;
             } else if e.x < (W - 12) as f32 && e.x > self.px + 20.0 {
-                new_enemy_bullets.push(Bullet { x: e.x - 6.0, y: e.y, vx: -3.2, vy: 0.0, enemy: true });
+                new_enemy_bullets.push(Bullet {
+                    x: e.x - 6.0,
+                    y: e.y,
+                    vx: -3.2,
+                    vy: 0.0,
+                    enemy: true,
+                });
                 let next_cd = 70 + (self.rand_u32() % 70);
                 self.enemies[i].fire_cd = next_cd;
             }
@@ -239,8 +281,13 @@ impl ArcadeDemo {
 
         // Collisions: enemy bullets or enemies vs player
         if self.invuln == 0 {
-            let hit_b = self.bullets.iter().position(|b| b.enemy && (b.x - self.px).abs() < 7.0 && (b.y - self.py).abs() < 6.0);
-            let hit_e = self.enemies.iter().any(|e| (e.x - self.px).abs() < 10.0 && (e.y - self.py).abs() < 9.0);
+            let hit_b = self.bullets.iter().position(|b| {
+                b.enemy && (b.x - self.px).abs() < 7.0 && (b.y - self.py).abs() < 6.0
+            });
+            let hit_e = self
+                .enemies
+                .iter()
+                .any(|e| (e.x - self.px).abs() < 10.0 && (e.y - self.py).abs() < 9.0);
             if let Some(i) = hit_b {
                 self.bullets.swap_remove(i);
             }
@@ -310,13 +357,20 @@ impl ArcadeDemo {
         // Top HUD bar
         self.rect(0, 0, W as i32, 13, [22, 27, 42]);
         self.rect(0, 13, W as i32, 1, [60, 120, 210]);
-        let hud = format!("SCORE {:06}  WAVE {}  LIVES {}  HI {:06}", self.score, self.wave, self.lives, self.hi_score);
+        let hud = format!(
+            "SCORE {:06}  WAVE {}  LIVES {}  HI {:06}",
+            self.score, self.wave, self.lives, self.hi_score
+        );
         self.draw_text(6, 3, &hud, [180, 220, 255]);
 
         // Player starfighter
         if !self.game_over && (self.invuln == 0 || (self.frame / 4).is_multiple_of(2)) {
             let (x, y) = (self.px as i32, self.py as i32);
-            let flame = if (self.frame / 2).is_multiple_of(2) { [255, 160, 40] } else { [255, 230, 110] };
+            let flame = if (self.frame / 2).is_multiple_of(2) {
+                [255, 160, 40]
+            } else {
+                [255, 230, 110]
+            };
             self.rect(x - 10, y - 1, 4, 3, flame);
             self.rect(x - 6, y - 5, 6, 11, [75, 145, 255]);
             self.rect(x - 4, y - 3, 10, 7, [215, 235, 255]);
@@ -325,7 +379,11 @@ impl ArcadeDemo {
         }
 
         // Enemies
-        let enemies: Vec<(i32, i32, u8)> = self.enemies.iter().map(|e| (e.x as i32, e.y as i32, e.kind)).collect();
+        let enemies: Vec<(i32, i32, u8)> = self
+            .enemies
+            .iter()
+            .map(|e| (e.x as i32, e.y as i32, e.kind))
+            .collect();
         for (x, y, kind) in enemies {
             match kind {
                 0 => {
@@ -344,14 +402,26 @@ impl ArcadeDemo {
         }
 
         // Bullets
-        let bullets: Vec<(i32, i32, bool)> = self.bullets.iter().map(|b| (b.x as i32, b.y as i32, b.enemy)).collect();
+        let bullets: Vec<(i32, i32, bool)> = self
+            .bullets
+            .iter()
+            .map(|b| (b.x as i32, b.y as i32, b.enemy))
+            .collect();
         for (x, y, enemy) in bullets {
-            let col = if enemy { [255, 95, 110] } else { [120, 255, 185] };
+            let col = if enemy {
+                [255, 95, 110]
+            } else {
+                [120, 255, 185]
+            };
             self.rect(x - 2, y - 1, 5, 2, col);
         }
 
         // Particles
-        let parts: Vec<(i32, i32, [u8; 3])> = self.particles.iter().map(|p| (p.x as i32, p.y as i32, p.color)).collect();
+        let parts: Vec<(i32, i32, [u8; 3])> = self
+            .particles
+            .iter()
+            .map(|p| (p.x as i32, p.y as i32, p.color))
+            .collect();
         for (x, y, c) in parts {
             self.rect(x, y, 2, 2, c);
         }
@@ -380,33 +450,87 @@ impl ArcadeDemo {
 
 fn glyph_5x7(c: char) -> [u8; 7] {
     match c {
-        '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
-        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
-        '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
-        '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
-        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
-        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
-        '6' => [0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110],
-        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
-        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
-        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
-        'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
-        'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
-        'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
-        'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
-        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
-        'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
-        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
-        'M' => [0b10001, 0b11011, 0b10101, 0b10001, 0b10001, 0b10001, 0b10001],
-        'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
-        'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
-        'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
-        'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
-        'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
-        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
-        'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
-        'W' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10101, 0b11011, 0b10001],
-        'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
+        '0' => [
+            0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
+        ],
+        '1' => [
+            0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        '2' => [
+            0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111,
+        ],
+        '3' => [
+            0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        '4' => [
+            0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+        ],
+        '5' => [
+            0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
+        ],
+        '6' => [
+            0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        '7' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
+        ],
+        '8' => [
+            0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+        ],
+        '9' => [
+            0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100,
+        ],
+        'A' => [
+            0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'C' => [
+            0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110,
+        ],
+        'E' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111,
+        ],
+        'G' => [
+            0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110,
+        ],
+        'H' => [
+            0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'I' => [
+            0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        'L' => [
+            0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111,
+        ],
+        'M' => [
+            0b10001, 0b11011, 0b10101, 0b10001, 0b10001, 0b10001, 0b10001,
+        ],
+        'N' => [
+            0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001,
+        ],
+        'O' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'P' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000,
+        ],
+        'R' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001,
+        ],
+        'S' => [
+            0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        'T' => [
+            0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        'V' => [
+            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100,
+        ],
+        'W' => [
+            0b10001, 0b10001, 0b10001, 0b10001, 0b10101, 0b11011, 0b10001,
+        ],
+        'Y' => [
+            0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
         _ => [0; 7],
     }
 }

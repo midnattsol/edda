@@ -3,9 +3,7 @@
 //! All UI views should reference these tokens instead of scattering raw `px(...)` and
 //! `hsla(0.0, 0.0, 0.0, ...)` literals across components.
 
-#![allow(dead_code)]
-
-use gpui::{BoxShadow, Hsla, Pixels, hsla, point, px};
+use gpui::{BoxShadow, Hsla, hsla, point, px};
 
 /// Height of the custom frameless titlebar / tab strip in logical pixels.
 pub const TITLEBAR_HEIGHT: f32 = 42.0;
@@ -166,11 +164,6 @@ pub mod backdrop {
     pub fn modal() -> Hsla {
         hsla(0.0, 0.0, 0.0, 0.45)
     }
-
-    #[inline]
-    pub fn heavy() -> Hsla {
-        hsla(0.0, 0.0, 0.0, 0.65)
-    }
 }
 
 pub mod shadow {
@@ -243,9 +236,4 @@ pub mod shadow {
     pub fn scrim(alpha: f32) -> Hsla {
         hsla(0.0, 0.0, 0.0, alpha)
     }
-}
-
-#[inline]
-pub fn titlebar_height() -> Pixels {
-    px(TITLEBAR_HEIGHT)
 }

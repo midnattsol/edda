@@ -2,7 +2,7 @@
 
 use gpui::{
     Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, px,
+    StatefulInteractiveElement, Styled, div, px,
 };
 
 use crate::app::EddaApp;
@@ -43,19 +43,11 @@ pub(super) fn detached_button(
         (false, 1) => "Recuperar sesión",
         (false, _) => "Recuperar sesiones",
     };
-    div()
-        .id("mc-resume-sessions")
-        .h(px(30.))
+    ds::button::quiet_action("mc-resume-sessions", t)
         .flex_shrink_0()
-        .px(ds::space::md())
-        .rounded(ds::radius::md())
-        .flex()
-        .items_center()
         .gap(ds::space::sm())
         .text_size(ds::text::sm())
         .text_color(t.muted_hsla())
-        .hover(move |s| s.bg(t.fg_hsla().opacity(0.06)).text_color(t.fg_hsla()))
-        .cursor_pointer()
         .on_mouse_down(MouseButton::Left, on_click)
         .child(format!("{action} ({count})"))
         .child(
@@ -68,15 +60,24 @@ pub(super) fn detached_button(
         .into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct OverviewCounts<'a> {
+    pub(super) cards: &'a [MissionCard],
+    pub(super) total: usize,
+    pub(super) counts: &'a MissionCounts,
+    pub(super) active_pins: usize,
+    pub(super) focus_active: bool,
+}
+
 pub(super) fn render_header_bar(
     app: &EddaApp,
     state: &MissionControlState,
-    cards: &[MissionCard],
-    total: usize,
-    counts: &MissionCounts,
-    active_pins: usize,
-    focus_active: bool,
+    OverviewCounts {
+        cards,
+        total,
+        counts,
+        active_pins,
+        focus_active,
+    }: OverviewCounts<'_>,
     control_bg: Hsla,
     t: Theme,
     cx: &mut Context<EddaApp>,
@@ -130,9 +131,9 @@ pub(super) fn render_header_bar(
                         }
                     }),
                 )
-                .child(state.filter.render_styled_with_caret(
+                .child(state.filter.render_scrollable(
+                    "mc-filter-input",
                     Some(s.mc_filter_placeholder),
-                    false,
                     filter_active && app.cursor_blink_visible(),
                     t,
                 )),
@@ -352,8 +353,14 @@ pub(super) fn render_header_bar(
     };
     if detached {
         if total > 1 {
-            let controls =
-                super::detached::bulk_actions(en, total, app.detached_sessions.len(), app.daemon_status.can_terminate(), t, cx);
+            let controls = super::detached::bulk_actions(
+                en,
+                total,
+                app.detached_sessions.len(),
+                app.daemon_status.can_terminate(),
+                t,
+                cx,
+            );
             bar = bar.child(options(state, controls, en, t, cx));
         }
         return finish(bar);
@@ -643,142 +650,103 @@ pub(super) fn render_header_bar(
         } else {
             "Broadcast"
         };
-        let accent = t.accent_hsla();
         fleet_actions = fleet_actions.child(
-            div()
-                .id("mc-broadcast-toggle")
-                .h(px(28.0))
-                .px(ds::space::md())
-                .rounded(ds::radius::md())
-                .bg(if broadcast_active {
-                    accent.opacity(0.22)
+            ds::compact_button(
+                "mc-broadcast-toggle",
+                format!("{send} ({total})"),
+                if broadcast_active {
+                    ds::ButtonTone::Accent
                 } else {
-                    t.fg_hsla().opacity(0.04)
-                })
-                .border_1()
-                .border_color(if broadcast_active {
-                    accent.opacity(0.65)
-                } else {
-                    t.border_hsla().opacity(0.55)
-                })
-                .hover(move |s| {
-                    s.bg(if broadcast_active {
-                        accent.opacity(0.28)
-                    } else {
-                        t.fg_hsla().opacity(0.09)
-                    })
-                })
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .text_size(ds::text::xs())
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if broadcast_active {
-                    accent
-                } else {
-                    t.fg_hsla().opacity(0.85)
-                })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        if let Some(mc) = this.mission_control.as_mut() {
-                            if mc.broadcast_mode {
-                                mc.broadcast_mode = false;
-                            } else {
-                                mc.start_broadcast(targets.clone());
-                            }
-                            cx.notify();
+                    ds::ButtonTone::Neutral
+                },
+                t,
+            )
+            .h(px(28.0))
+            .text_size(ds::text::xs())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(mc) = this.mission_control.as_mut() {
+                        if mc.broadcast_mode {
+                            mc.broadcast_mode = false;
+                        } else {
+                            mc.start_broadcast(targets.clone());
                         }
-                    }),
-                )
-                .child(SharedString::from(format!("{send} ({total})"))),
+                        cx.notify();
+                    }
+                }),
+            ),
         );
     }
     if !active_pane_ids.is_empty() {
         let stop_ids = active_pane_ids;
         let count = stop_ids.len();
         fleet_actions = fleet_actions.child(
-            div()
-                .id("mc-stop-all")
-                .h(px(28.0))
-                .px(ds::space::md())
-                .rounded(ds::radius::md())
-                .bg(red.opacity(0.11))
-                .border_1()
-                .border_color(red.opacity(0.35))
-                .hover(move |s| s.bg(red.opacity(0.20)).border_color(red.opacity(0.6)))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .text_size(ds::text::xs())
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(red)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        for pid in &stop_ids {
-                            if let Some(session) = this.panes.get(pid) {
-                                session.write_input(b"\x03");
-                            }
+            ds::compact_button(
+                "mc-stop-all",
+                format!("Ctrl+C ({count})"),
+                ds::ButtonTone::Danger,
+                t,
+            )
+            .h(px(28.0))
+            .text_size(ds::text::xs())
+            .font_weight(FontWeight::MEDIUM)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    for pid in &stop_ids {
+                        if let Some(session) = this.panes.get(pid) {
+                            session.write_input(b"\x03");
                         }
-                        let s = crate::i18n::strings(this.language());
-                        this.show_toast(
-                            format!("{} {count} {}", s.mc_toast_ctrlc_sent, s.mc_pane_unit),
-                            cx,
-                        );
-                    }),
-                )
-                .child(SharedString::from(format!("Ctrl+C ({count})"))),
+                    }
+                    let s = crate::i18n::strings(this.language());
+                    this.show_toast(
+                        format!("{} {count} {}", s.mc_toast_ctrlc_sent, s.mc_pane_unit),
+                        cx,
+                    );
+                }),
+            ),
         );
     }
     if !done_pane_ids.is_empty() {
         let close_ids = done_pane_ids;
         let count = close_ids.len();
         fleet_actions = fleet_actions.child(
-            div()
-                .id("mc-clean-done")
-                .h(px(28.0))
-                .px(ds::space::md())
-                .rounded(ds::radius::md())
-                .bg(t.fg_hsla().opacity(0.04))
-                .border_1()
-                .border_color(t.border_hsla().opacity(0.55))
-                .hover(move |s| s.bg(t.fg_hsla().opacity(0.10)))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .text_size(ds::text::xs())
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.fg_hsla().opacity(0.85))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        let mut closed = 0usize;
-                        for pid in &close_ids {
-                            if this.panes.len() <= 1 {
-                                break;
-                            }
-                            if this.panes.contains_key(pid) {
-                                this.close_pane(*pid, window, cx);
-                                closed += 1;
-                            }
-                        }
-                        if closed > 0 {
-                            let s = crate::i18n::strings(this.language());
-                            this.show_toast(
-                                format!(
-                                    "{} {closed} {}",
-                                    s.mc_toast_closed_prefix, s.mc_toast_done_panes
-                                ),
-                                cx,
-                            );
-                        }
-                    }),
-                )
-                .child(SharedString::from(format!("{} ({count})", s.mc_clean))),
+            ds::compact_button(
+                "mc-clean-done",
+                format!("{} ({count})", s.mc_clean),
+                ds::ButtonTone::Neutral,
+                t,
+            )
+            .h(px(28.0))
+            .text_size(ds::text::xs())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    let mut env = (this, window, cx);
+                    if let Some(closed) = run_clean_done(
+                        &mut env,
+                        &close_ids,
+                        |(this, _, _)| this.panes.len(),
+                        |(this, _, _), id| this.panes.contains_key(&id),
+                        |(this, _, _)| this.pending_close.is_some(),
+                        |(this, window, cx), id| this.close_pane(id, window, cx),
+                    ) {
+                        let (this, _, cx) = env;
+                        let s = crate::i18n::strings(this.language());
+                        this.show_toast(
+                            format!(
+                                "{} {closed} {}",
+                                s.mc_toast_closed_prefix, s.mc_toast_done_panes
+                            ),
+                            cx,
+                        );
+                    }
+                }),
+            ),
         );
     }
 
@@ -848,4 +816,30 @@ fn options(
         );
     }
     options
+}
+
+pub(super) fn run_clean_done<C>(
+    ctx: &mut C,
+    close_ids: &[PaneId],
+    pane_count: fn(&C) -> usize,
+    contains: fn(&C, PaneId) -> bool,
+    has_pending_close: fn(&C) -> bool,
+    close_pane: fn(&mut C, PaneId),
+) -> Option<usize> {
+    let mut closed = 0usize;
+    for &pid in close_ids {
+        if pane_count(ctx) <= 1 || has_pending_close(ctx) {
+            break;
+        }
+        if contains(ctx, pid) {
+            close_pane(ctx, pid);
+            if !contains(ctx, pid) {
+                closed += 1;
+            }
+            if has_pending_close(ctx) {
+                break;
+            }
+        }
+    }
+    (closed > 0 && !has_pending_close(ctx)).then_some(closed)
 }

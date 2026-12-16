@@ -27,14 +27,28 @@ impl Render for EddaApp {
             }
         }
         self.window_active = window.is_window_active();
-        self.prune_exited_panes(window, cx);
-        if self.live_filter.as_ref().is_some_and(|f| !self.panes.contains_key(&f.pane_id)) {
+        if self.has_exited_panes_to_prune() {
+            cx.defer_in(window, |app, window, cx| {
+                app.prune_exited_panes(window, cx);
+            });
+        }
+        if std::mem::take(&mut self.needs_focus_on_render) && !self.has_active_overlay() {
+            window.focus(&self.focus, cx);
+        }
+        if self
+            .live_filter
+            .as_ref()
+            .is_some_and(|f| !self.panes.contains_key(&f.pane_id))
+        {
             self.retarget_live_filter(cx);
         }
         if self.has_active_overlay() {
             self.hovered_link = None;
         }
-        if should_sync_cursor_blink_task(self.cursor_blink_task_active, self.active_cursor_blinking()) {
+        if should_sync_cursor_blink_task(
+            self.cursor_blink_task_active,
+            self.active_cursor_blinking(),
+        ) {
             self.ensure_cursor_blink_task(cx);
         }
         self.sync_pane_sizes(window);
@@ -81,7 +95,10 @@ impl Render for EddaApp {
         } else if self.tabs.is_empty() {
             crate::ui::mission_control::render_empty(self, t, cx).into_any_element()
         } else {
-            div().flex_1().bg(t.bg_hsla().opacity(op)).into_any_element()
+            div()
+                .flex_1()
+                .bg(t.bg_hsla().opacity(op))
+                .into_any_element()
         };
 
         let mut root = div()
@@ -126,13 +143,15 @@ impl Render for EddaApp {
             )
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_key_up(cx.listener(Self::handle_key_up))
-            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, window, cx| {
-                this.update_hovered_link(
-                    window.mouse_position(),
-                    super::is_primary_cmd_modifier(&event.modifiers),
-                    cx,
-                );
-            }))
+            .on_modifiers_changed(
+                cx.listener(|this, event: &ModifiersChangedEvent, window, cx| {
+                    this.update_hovered_link(
+                        window.mouse_position(),
+                        super::is_primary_cmd_modifier(&event.modifiers),
+                        cx,
+                    );
+                }),
+            )
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 this.handle_external_drop(paths.paths(), cx);
             }))
@@ -142,17 +161,20 @@ impl Render for EddaApp {
                         this.tui_mouse_down = None;
                         this.last_tui_drag = None;
                         if let Some(session) = this.panes.get(&pane_id) {
-                            let (row, col) =
-                                this.point_to_cell_click(pane_id, event.position).unwrap_or((0, 0));
+                            let (row, col) = this
+                                .point_to_cell_click(pane_id, event.position)
+                                .unwrap_or((0, 0));
                             session.send_mouse_event(
                                 btn,
                                 col,
                                 row,
                                 false,
                                 false,
-                                event.modifiers.shift,
-                                event.modifiers.alt,
-                                event.modifiers.control,
+                                crate::pty::MouseModifiers {
+                                    shift: event.modifiers.shift,
+                                    alt: event.modifiers.alt,
+                                    ctrl: event.modifiers.control,
+                                },
                             );
                         }
                     } else if let Some(session) = this.panes.get(&pane_id)
@@ -182,9 +204,11 @@ impl Render for EddaApp {
                                 row,
                                 true,
                                 true,
-                                event.modifiers.shift,
-                                event.modifiers.alt,
-                                event.modifiers.control,
+                                crate::pty::MouseModifiers {
+                                    shift: event.modifiers.shift,
+                                    alt: event.modifiers.alt,
+                                    ctrl: event.modifiers.control,
+                                },
                             );
                         }
                     }
@@ -204,7 +228,9 @@ impl Render for EddaApp {
                         this.split_drag = None;
                     } else if let Some(&(sx, sy, sw, sh)) = this.split_rects.get(&drag.split_id) {
                         let ratio = match drag.axis {
-                            SplitAxis::Horizontal => (f32::from(event.position.x) - sx) / sw.max(1.0),
+                            SplitAxis::Horizontal => {
+                                (f32::from(event.position.x) - sx) / sw.max(1.0)
+                            }
                             SplitAxis::Vertical => (f32::from(event.position.y) - sy) / sh.max(1.0),
                         };
                         if let Some(tab) = this.tabs.get_mut(this.active_tab)
@@ -232,7 +258,11 @@ impl Render for EddaApp {
                         cx.notify();
                     }
                 }
-                this.update_hovered_link(event.position, super::is_primary_cmd_modifier(&event.modifiers), cx);
+                this.update_hovered_link(
+                    event.position,
+                    super::is_primary_cmd_modifier(&event.modifiers),
+                    cx,
+                );
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -268,7 +298,11 @@ impl Render for EddaApp {
                     this.finish_tui_mouse_up(event);
                 }),
             )
-            .children(self.mission_control.is_none().then(|| crate::ui::titlebar::render(self, viewport.width.into(), t, cx)))
+            .children(
+                self.mission_control
+                    .is_none()
+                    .then(|| self.titlebar.clone()),
+            )
             .child(
                 div()
                     .flex_1()
@@ -300,7 +334,9 @@ impl Render for EddaApp {
         }
 
         if let Some(filter) = &self.live_filter {
-            root = root.child(crate::ui::search_bar::render_live_filter(filter, lang, t, cx));
+            root = root.child(crate::ui::search_bar::render_live_filter(
+                filter, lang, t, cx,
+            ));
         }
 
         if let Some(palette) = &self.palette {
@@ -319,7 +355,13 @@ impl Render for EddaApp {
             diff.visible_rows =
                 ds::surface::visible_rows(height, 145., 23., super::DIFF_MODAL_VISIBLE_ROWS);
             diff.scroll_offset = diff.scroll_offset.min(diff.max_scroll());
-            root = root.child(render_diff_modal(diff, self.font_family.clone(), lang, t, cx));
+            root = root.child(render_diff_modal(
+                diff,
+                self.font_family.clone(),
+                lang,
+                t,
+                cx,
+            ));
         }
 
         root = root.children(render_mission_control(self, t, window, cx));

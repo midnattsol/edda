@@ -5,9 +5,7 @@ use super::TmuxEvent;
 const DCS_ENTER: &[u8] = b"\x1bP1000p";
 
 /// Events emitted by a `tmux -CC` control-mode gateway stream.
-#[derive(Debug, Clone, PartialEq, Eq)]
-
-#[derive(Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TmuxControlParser {
     in_control_mode: bool,
     /// Swallows the trailing ST (`\x1b\\`) that tmux emits immediately after `%exit\r\n`.
@@ -124,8 +122,9 @@ impl TmuxControlParser {
                     continue;
                 }
 
-                // Check for ST (`\x1b\\`) ending DCS control mode.
-                if b == b'\\' && self.line_buf.last() == Some(&0x1b) {
+                // Check for ST (`\x1b\\`) ending DCS control mode (only outside `%begin ... %end` blocks;
+                // inside blocks `\x1b\\` is literal payload such as OSC 8 hyperlink terminators).
+                if b == b'\\' && self.line_buf.last() == Some(&0x1b) && self.in_block.is_none() {
                     self.line_buf.pop();
                     if !self.line_buf.is_empty() {
                         let mut line = std::mem::take(&mut self.line_buf);
@@ -203,10 +202,7 @@ impl TmuxControlParser {
         if let Some(rest) = raw.strip_prefix(b"%output ") {
             if let Some((pane_id, payload)) = parse_output_line(rest) {
                 let decoded = decode_tmux_octal(payload);
-                if let Some(TmuxEvent::Output {
-                    tmux_pane_id,
-                    data,
-                }) = events.last_mut()
+                if let Some(TmuxEvent::Output { tmux_pane_id, data }) = events.last_mut()
                     && *tmux_pane_id == pane_id
                 {
                     data.extend_from_slice(&decoded);
@@ -222,10 +218,7 @@ impl TmuxControlParser {
         if let Some(rest) = raw.strip_prefix(b"%extended-output ") {
             if let Some((pane_id, payload)) = parse_extended_output_line(rest) {
                 let decoded = decode_tmux_octal(payload);
-                if let Some(TmuxEvent::Output {
-                    tmux_pane_id,
-                    data,
-                }) = events.last_mut()
+                if let Some(TmuxEvent::Output { tmux_pane_id, data }) = events.last_mut()
                     && *tmux_pane_id == pane_id
                 {
                     data.extend_from_slice(&decoded);
@@ -467,6 +460,36 @@ mod tests {
                     cmd_num: 44,
                     ok: false,
                     lines: vec!["oops".to_owned()],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn osc8_st_inside_response_block_does_not_exit_control_mode() {
+        let mut parser = TmuxControlParser::default();
+        let mut passthrough = Vec::new();
+        let mut events = Vec::new();
+
+        parser.feed(
+            b"\x1bP1000p%begin 1700000 1 0\r\n\x1b]8;;https://edda.dev\x1b\\link\x1b]8;;\x1b\\\r\n%end 1700000 1 0\r\n",
+            &mut passthrough,
+            &mut events,
+        );
+
+        assert!(
+            parser.is_active(),
+            "ST inside %begin..%end must not exit control mode"
+        );
+        assert!(passthrough.is_empty());
+        assert_eq!(
+            events,
+            vec![
+                TmuxEvent::Entered,
+                TmuxEvent::Response {
+                    cmd_num: 1,
+                    ok: true,
+                    lines: vec!["\x1b]8;;https://edda.dev\x1b\\link\x1b]8;;\x1b\\".to_owned()],
                 },
             ]
         );

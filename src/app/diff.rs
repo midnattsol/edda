@@ -20,8 +20,14 @@ impl EddaApp {
         let s = crate::i18n::strings(self.language());
         if let Some(before) = self.pane_diff_baselines.remove(&pane_id) {
             let rows = compute_line_diff(&before, &current);
-            let added = rows.iter().filter(|r| matches!(r, DiffRow::Added(_))).count();
-            let removed = rows.iter().filter(|r| matches!(r, DiffRow::Removed(_))).count();
+            let added = rows
+                .iter()
+                .filter(|r| matches!(r, DiffRow::Added(_)))
+                .count();
+            let removed = rows
+                .iter()
+                .filter(|r| matches!(r, DiffRow::Removed(_)))
+                .count();
             self.close_overlays(cx);
             self.diff_modal = Some(DiffModalState {
                 title: s.diff_before_after.to_owned(),
@@ -83,12 +89,22 @@ impl EddaApp {
         let left_lines: Vec<String> = self
             .panes
             .get(&left_id)
-            .map(|s| s.capture_last_command_block().lines().map(str::to_owned).collect())
+            .map(|s| {
+                s.capture_last_command_block()
+                    .lines()
+                    .map(str::to_owned)
+                    .collect()
+            })
             .unwrap_or_default();
         let right_lines: Vec<String> = self
             .panes
             .get(&right_id)
-            .map(|s| s.capture_last_command_block().lines().map(str::to_owned).collect())
+            .map(|s| {
+                s.capture_last_command_block()
+                    .lines()
+                    .map(str::to_owned)
+                    .collect()
+            })
             .unwrap_or_default();
 
         if left_lines.is_empty() && right_lines.is_empty() {
@@ -110,8 +126,14 @@ impl EddaApp {
             .unwrap_or_else(|| s.diff_pane_2.to_owned());
 
         let rows = compute_line_diff(&left_lines, &right_lines);
-        let added = rows.iter().filter(|r| matches!(r, DiffRow::Added(_))).count();
-        let removed = rows.iter().filter(|r| matches!(r, DiffRow::Removed(_))).count();
+        let added = rows
+            .iter()
+            .filter(|r| matches!(r, DiffRow::Added(_)))
+            .count();
+        let removed = rows
+            .iter()
+            .filter(|r| matches!(r, DiffRow::Removed(_)))
+            .count();
         self.close_overlays(cx);
         self.diff_modal = Some(DiffModalState {
             title: format!("Split Diff  ({left_title} ↔ {right_title})"),
@@ -137,7 +159,6 @@ impl EddaApp {
             self.toggle_pane_diff_baseline(id, cx);
         }
     }
-
 }
 
 pub(super) fn compute_line_diff(before: &[String], after: &[String]) -> Vec<DiffRow> {
@@ -182,4 +203,3 @@ pub(super) fn compute_line_diff(before: &[String], after: &[String]) -> Vec<Diff
     }
     out
 }
-

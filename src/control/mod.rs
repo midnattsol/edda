@@ -65,7 +65,10 @@ mod tests {
         #[cfg(unix)]
         {
             let uid = unsafe { libc::geteuid() };
-            assert_eq!(fallback_none, std::env::temp_dir().join(format!("edda-{uid}")));
+            assert_eq!(
+                fallback_none,
+                std::env::temp_dir().join(format!("edda-{uid}"))
+            );
         }
         #[cfg(not(unix))]
         {

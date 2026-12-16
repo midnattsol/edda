@@ -187,4 +187,3 @@ pub fn render_pane_node(
         }
     }
 }
-

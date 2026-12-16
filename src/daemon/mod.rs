@@ -2,6 +2,7 @@
 //! survive closing or upgrading Edda windows.
 
 /// Mission Control only enables destructive actions on a verified inventory.
+#[cfg(unix)]
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub enum DaemonStatus {
     #[default]
@@ -14,9 +15,30 @@ pub enum DaemonStatus {
     Current,
 }
 
+#[cfg(not(unix))]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct DaemonStatus;
+
+#[cfg(not(unix))]
 impl DaemonStatus {
     pub fn inventory_unknown(self) -> bool {
-        matches!(self, Self::UnknownAttachments | Self::Incompatible | Self::Unavailable)
+        false
+    }
+    pub fn can_terminate(self) -> bool {
+        false
+    }
+    pub fn notice(self, _en: bool) -> Option<&'static str> {
+        None
+    }
+}
+
+#[cfg(unix)]
+impl DaemonStatus {
+    pub fn inventory_unknown(self) -> bool {
+        matches!(
+            self,
+            Self::UnknownAttachments | Self::Incompatible | Self::Unavailable
+        )
     }
 
     pub fn can_terminate(self) -> bool {
@@ -26,24 +48,44 @@ impl DaemonStatus {
     pub fn notice(self, en: bool) -> Option<&'static str> {
         Some(match (self, en) {
             (Self::Offline | Self::Current, _) => return None,
-            (Self::Unavailable, true) => "Cannot reach the session daemon. Reopen Mission Control to retry.",
-            (Self::Unavailable, false) => "No se pudo consultar el servicio de sesiones. Vuelve a abrir Mission Control.",
-            (Self::Incompatible, true) => "Incompatible session service. Existing sessions are still running.",
-            (Self::Incompatible, false) => "Servicio de sesiones incompatible. Las sesiones existentes siguen en ejecución.",
-            (Self::UnknownAttachments, true) => "Update pending. The old service cannot identify background sessions. Your sessions are preserved.",
-            (Self::UnknownAttachments, false) => "Actualización pendiente. El servicio anterior no distingue las sesiones en segundo plano. Tus sesiones se conservan.",
-            (Self::Limited, true) => "Safe termination unavailable. You can resume sessions and close them individually.",
-            (Self::Limited, false) => "El cierre seguro no está disponible. Puedes recuperar las sesiones y cerrarlas por separado.",
-            (Self::Pending, true) => "Update pending. The new daemon will start after the last session ends.",
-            (Self::Pending, false) => "Actualización pendiente. El nuevo servicio se usará cuando termine la última sesión.",
+            (Self::Unavailable, true) => {
+                "Cannot reach the session daemon. Reopen Mission Control to retry."
+            }
+            (Self::Unavailable, false) => {
+                "No se pudo consultar el servicio de sesiones. Vuelve a abrir Mission Control."
+            }
+            (Self::Incompatible, true) => {
+                "Incompatible session service. Existing sessions are still running."
+            }
+            (Self::Incompatible, false) => {
+                "Servicio de sesiones incompatible. Las sesiones existentes siguen en ejecución."
+            }
+            (Self::UnknownAttachments, true) => {
+                "Update pending. The old service cannot identify background sessions. Your sessions are preserved."
+            }
+            (Self::UnknownAttachments, false) => {
+                "Actualización pendiente. El servicio anterior no distingue las sesiones en segundo plano. Tus sesiones se conservan."
+            }
+            (Self::Limited, true) => {
+                "Safe termination unavailable. You can resume sessions and close them individually."
+            }
+            (Self::Limited, false) => {
+                "El cierre seguro no está disponible. Puedes recuperar las sesiones y cerrarlas por separado."
+            }
+            (Self::Pending, true) => {
+                "Update pending. The new daemon will start after the last session ends."
+            }
+            (Self::Pending, false) => {
+                "Actualización pendiente. El nuevo servicio se usará cuando termine la última sesión."
+            }
         })
     }
 }
 
 #[cfg(unix)]
-pub mod protocol;
-#[cfg(unix)]
 pub mod client;
+#[cfg(unix)]
+pub mod protocol;
 #[cfg(unix)]
 pub mod server;
 #[cfg(all(unix, test))]
@@ -61,12 +103,62 @@ pub const DEFAULT_DETACHED_TTL_DAYS: u64 = 30;
 /// Returns the local Unix socket path for the persistent PTY daemon (`~/.cache/edda/daemon.sock`).
 #[cfg(unix)]
 pub fn daemon_socket_path() -> PathBuf {
-    if let Some(dir) = crate::platform::cache_dir() {
-        let _ = std::fs::create_dir_all(&dir);
-        return dir.join("daemon.sock");
+    let dir = crate::platform::cache_dir().unwrap_or_else(|| {
+        let uid = unsafe { libc::geteuid() };
+        PathBuf::from(format!("/tmp/edda-{uid}"))
+    });
+    let _ = ensure_secure_daemon_dir(&dir);
+    dir.join("daemon.sock")
+}
+
+/// Ensures `dir` exists as a non-symlink directory owned by the current UID with `0o700` mode.
+#[cfg(unix)]
+pub(crate) fn ensure_secure_daemon_dir(dir: &std::path::Path) -> Result<(), String> {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    match std::fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .map_err(|e| format!("create daemon dir {}: {e}", dir.display()))?;
+        }
+        Err(e) => {
+            return Err(format!("stat daemon dir {}: {e}", dir.display()));
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "daemon dir {} is a symlink or not a directory",
+                    dir.display()
+                ));
+            }
+        }
+    }
+
+    let meta = std::fs::symlink_metadata(dir)
+        .map_err(|e| format!("stat daemon dir {}: {e}", dir.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!(
+            "daemon dir {} is a symlink or not a directory",
+            dir.display()
+        ));
     }
     let uid = unsafe { libc::geteuid() };
-    PathBuf::from(format!("/tmp/edda-{uid}-daemon.sock"))
+    if meta.uid() != uid {
+        return Err(format!(
+            "daemon dir {} owned by uid {} (expected {uid})",
+            dir.display(),
+            meta.uid()
+        ));
+    }
+    if (meta.permissions().mode() & 0o777) != 0o700 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("chmod 0700 {}: {e}", dir.display()))?;
+    }
+    Ok(())
 }
 
 /// Entrypoint for `edda daemon [status | ls | stop | --ttl-days <N>]` CLI subcommand.
@@ -92,7 +184,9 @@ pub fn run_daemon_cli(args: &[String]) -> i32 {
                 Ok(panes) => {
                     println!("{:<6} {:<10} {:<10} STATUS", "ID", "PID", "CLIENTS");
                     for p in panes {
-                        let pid = p.shell_pid.map_or_else(|| "-".to_owned(), |v| v.to_string());
+                        let pid = p
+                            .shell_pid
+                            .map_or_else(|| "-".to_owned(), |v| v.to_string());
                         let status = if !p.alive {
                             "exited".to_owned()
                         } else if p.attached_clients.is_none() {
@@ -104,7 +198,14 @@ pub fn run_daemon_cli(args: &[String]) -> i32 {
                         } else {
                             "detached".to_owned()
                         };
-                        println!("{:<6} {:<10} {:<10} {}", p.id, pid, p.attached_clients.map_or_else(|| "?".into(), |n| n.to_string()), status);
+                        println!(
+                            "{:<6} {:<10} {:<10} {}",
+                            p.id,
+                            pid,
+                            p.attached_clients
+                                .map_or_else(|| "?".into(), |n| n.to_string()),
+                            status
+                        );
                     }
                     0
                 }
@@ -137,7 +238,8 @@ pub fn run_daemon_cli(args: &[String]) -> i32 {
                     }
                     i += 1;
                 }
-                let ttl = (ttl_days > 0).then(|| Duration::from_secs(ttl_days.saturating_mul(86_400)));
+                let ttl =
+                    (ttl_days > 0).then(|| Duration::from_secs(ttl_days.saturating_mul(86_400)));
                 match server::run_daemon_server(&daemon_socket_path(), ttl) {
                     Ok(()) => 0,
                     Err(err) => {
@@ -151,7 +253,9 @@ pub fn run_daemon_cli(args: &[String]) -> i32 {
     #[cfg(not(unix))]
     {
         let _ = args;
-        eprintln!("edda daemon: persistent PTY sessions are currently supported on Unix (Linux/macOS).");
+        eprintln!(
+            "edda daemon: persistent PTY sessions are currently supported on Unix (Linux/macOS)."
+        );
         1
     }
 }

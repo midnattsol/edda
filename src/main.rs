@@ -11,9 +11,9 @@ mod i18n;
 mod keys;
 mod llm;
 mod pane;
-mod profiles;
 mod platform;
 mod plugins;
+mod profiles;
 mod pty;
 mod selection;
 mod session;
@@ -25,6 +25,8 @@ mod update;
 mod workspaces;
 mod wsl;
 
+#[cfg(any(target_os = "linux", test))]
+use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
@@ -47,8 +49,38 @@ fn app_icon() -> Option<Arc<image::RgbaImage>> {
     .clone()
 }
 
-fn validate_workspace_arg(config: &EddaConfig, name: &str, fallback_dir: &std::path::Path) -> Result<(), String> {
+fn validate_workspace_arg(
+    config: &EddaConfig,
+    name: &str,
+    fallback_dir: &std::path::Path,
+) -> Result<(), String> {
     workspaces::resolve_workspace_plan(config, name, fallback_dir).map(|_| ())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn check_linux_display_env(
+    wayland_display: Option<&OsStr>,
+    wayland_socket: Option<&OsStr>,
+    x11_display: Option<&OsStr>,
+    zed_headless: Option<&OsStr>,
+) -> Result<(), String> {
+    let non_empty = |v: Option<&OsStr>| v.is_some_and(|s| !s.is_empty());
+    if non_empty(zed_headless) || non_empty(wayland_display) || non_empty(wayland_socket) {
+        return Ok(());
+    }
+    if non_empty(x11_display) {
+        return Err(
+            "edda: Wayland display required (WAYLAND_DISPLAY is unset; DISPLAY is set, \
+             but the X11 backend is not enabled in this build). \
+             Run inside a Wayland session or set ZED_HEADLESS=1 for headless mode."
+                .to_owned(),
+        );
+    }
+    Err(
+        "edda: Wayland display required (WAYLAND_DISPLAY and WAYLAND_SOCKET are unset). \
+         Run inside a Wayland session or set ZED_HEADLESS=1 for headless mode."
+            .to_owned(),
+    )
 }
 
 fn parse_cli_args_from(
@@ -96,7 +128,10 @@ fn parse_cli_args_from(
         {
             return Ok(LaunchArgs {
                 working_dir: None,
-                command: Some((plugin_path.to_string_lossy().into_owned(), raw_args[1..].to_vec())),
+                command: Some((
+                    plugin_path.to_string_lossy().into_owned(),
+                    raw_args[1..].to_vec(),
+                )),
                 workspace: None,
                 profile: None,
             });
@@ -139,13 +174,19 @@ fn parse_cli_args_from(
                     eprintln!("edda: {arg} requires a directory path");
                     return Err(2);
                 };
+                if dir.trim().is_empty() {
+                    eprintln!("edda: {arg} requires a non-empty directory path");
+                    return Err(2);
+                }
                 out.working_dir = Some(PathBuf::from(dir));
             }
             s if s.starts_with("--working-dir=") => {
                 let dir = &s["--working-dir=".len()..];
-                if !dir.is_empty() {
-                    out.working_dir = Some(PathBuf::from(dir));
+                if dir.trim().is_empty() {
+                    eprintln!("edda: --working-dir= requires a non-empty directory path");
+                    return Err(2);
                 }
+                out.working_dir = Some(PathBuf::from(dir));
             }
             arg if arg == "--profile" || arg.starts_with("--profile=") => {
                 let name = arg
@@ -221,7 +262,10 @@ fn parse_cli_args_from(
 }
 
 fn parse_cli_args() -> Result<LaunchArgs, i32> {
-    parse_cli_args_from(std::env::args().skip(1).collect(), EddaConfig::load_or_create)
+    parse_cli_args_from(
+        std::env::args().skip(1).collect(),
+        EddaConfig::load_existing,
+    )
 }
 
 enum WindowLaunch {
@@ -259,6 +303,24 @@ fn open_window_with_args(cx: &mut App, origin: WindowLaunch) {
         WindowLaunch::Startup(args) => args,
         WindowLaunch::NewWindow => LaunchArgs::default(),
     };
+    if restore_on_open && let Some(saved) = session::load_session() {
+        let windows = saved.effective_windows();
+        if !windows.is_empty() {
+            for win in windows {
+                open_workspace_window(cx, config.clone(), LaunchArgs::default(), Some(win));
+            }
+            return;
+        }
+    }
+    open_workspace_window(cx, config, launch, None);
+}
+
+fn open_workspace_window(
+    cx: &mut App,
+    config: EddaConfig,
+    launch: LaunchArgs,
+    restore: Option<session::SavedWindow>,
+) {
     let (win_w, win_h) = config.load_window_size();
     let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
     let window_background = if config.window.opacity < 1.0 {
@@ -274,7 +336,10 @@ fn open_window_with_args(cx: &mut App, origin: WindowLaunch) {
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(config::MIN_WINDOW_WIDTH), px(config::MIN_WINDOW_HEIGHT))),
+            window_min_size: Some(size(
+                px(config::MIN_WINDOW_WIDTH),
+                px(config::MIN_WINDOW_HEIGHT),
+            )),
             // Only our empty spacer starts a window drag. AppKit must leave tabs alone.
             app_owns_titlebar_drag: cfg!(target_os = "macos"),
             window_decorations: Some(WindowDecorations::Client),
@@ -293,7 +358,7 @@ fn open_window_with_args(cx: &mut App, origin: WindowLaunch) {
         },
         move |window, cx| {
             let app = cx.new(|cx| {
-                let app = EddaApp::new(config, launch, restore_on_open, cx);
+                let app = EddaApp::new(config, launch, restore, window, cx);
                 app.watch_keyboard_focus(window, cx);
                 app
             });
@@ -317,6 +382,17 @@ fn main() {
         Ok(args) => args,
         Err(code) => std::process::exit(code),
     };
+
+    #[cfg(target_os = "linux")]
+    if let Err(err) = check_linux_display_env(
+        std::env::var_os("WAYLAND_DISPLAY").as_deref(),
+        std::env::var_os("WAYLAND_SOCKET").as_deref(),
+        std::env::var_os("DISPLAY").as_deref(),
+        std::env::var_os("ZED_HEADLESS").as_deref(),
+    ) {
+        eprintln!("{err}");
+        std::process::exit(1);
+    }
 
     gpu::prefer_integrated_vulkan_icd();
     gpui_platform::application().run(move |cx| {
@@ -374,9 +450,18 @@ title = "Server"
         assert!(startup.should_restore(&config));
         assert!(!WindowLaunch::NewWindow.should_restore(&config));
         for args in [
-            LaunchArgs { working_dir: Some("/".into()), ..Default::default() },
-            LaunchArgs { command: Some(("sh".into(), vec![])), ..Default::default() },
-            LaunchArgs { workspace: Some("api".into()), ..Default::default() },
+            LaunchArgs {
+                working_dir: Some("/".into()),
+                ..Default::default()
+            },
+            LaunchArgs {
+                command: Some(("sh".into(), vec![])),
+                ..Default::default()
+            },
+            LaunchArgs {
+                workspace: Some("api".into()),
+                ..Default::default()
+            },
         ] {
             assert!(!WindowLaunch::Startup(args).should_restore(&config));
         }
@@ -404,11 +489,8 @@ title = "Server"
             2
         );
         assert_eq!(
-            parse_cli_args_from(
-                vec!["--workspace=".to_owned()],
-                test_config_with_workspace
-            )
-            .unwrap_err(),
+            parse_cli_args_from(vec!["--workspace=".to_owned()], test_config_with_workspace)
+                .unwrap_err(),
             2
         );
         assert_eq!(
@@ -425,5 +507,54 @@ title = "Server"
     fn embedded_app_icon_decodes_cleanly() {
         let icon = app_icon().expect("assets/edda.png should decode");
         assert!(icon.width() > 0 && icon.height() > 0);
+    }
+
+    #[test]
+    fn linux_display_env_gate_requires_wayland_or_headless() {
+        fn os(v: &str) -> Option<&OsStr> {
+            Some(OsStr::new(v))
+        }
+        assert!(check_linux_display_env(os("wayland-0"), None, None, None).is_ok());
+        assert!(check_linux_display_env(None, os("3"), None, None).is_ok());
+        assert!(check_linux_display_env(None, None, None, os("1")).is_ok());
+        assert!(check_linux_display_env(None, None, os(":0"), os("1")).is_ok());
+
+        let x11_only = check_linux_display_env(None, None, os(":0"), None).unwrap_err();
+        assert!(x11_only.contains("WAYLAND_DISPLAY") && x11_only.contains("DISPLAY"));
+
+        let none = check_linux_display_env(Some(OsStr::new("")), None, None, Some(OsStr::new("")))
+            .unwrap_err();
+        assert!(none.contains("ZED_HEADLESS=1"));
+    }
+
+    #[test]
+    fn empty_working_dir_and_missing_profile_do_not_create_config() {
+        let root = std::env::temp_dir().join(format!("edda-main-cli-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cfg_path = root.join("config.toml");
+
+        assert_eq!(
+            parse_cli_args_from(vec!["--working-dir=".to_owned()], || {
+                EddaConfig::load_existing_at(&cfg_path)
+            })
+            .unwrap_err(),
+            2
+        );
+        assert_eq!(
+            parse_cli_args_from(vec!["-w".to_owned(), "  ".to_owned()], || {
+                EddaConfig::load_existing_at(&cfg_path)
+            })
+            .unwrap_err(),
+            2
+        );
+        assert_eq!(
+            parse_cli_args_from(vec!["--profile=missing".to_owned()], || {
+                EddaConfig::load_existing_at(&cfg_path)
+            })
+            .unwrap_err(),
+            2
+        );
+        assert!(!cfg_path.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

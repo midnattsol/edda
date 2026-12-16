@@ -4,6 +4,7 @@ use gpui::{Div, ParentElement, Styled, div, px, relative};
 
 use crate::pty::ProgressStatus;
 use crate::theme::Theme;
+use crate::ui::ds;
 
 pub(super) fn render_tab_progress_bar(progress: ProgressStatus, t: Theme) -> Div {
     let color = match progress {
@@ -15,8 +16,8 @@ pub(super) fn render_tab_progress_bar(progress: ProgressStatus, t: Theme) -> Div
     let mut track = div()
         .absolute()
         .top_0()
-        .left(px(8.))
-        .right(px(8.))
+        .left(ds::space::md())
+        .right(ds::space::md())
         .h(px(2.0))
         .bg(color.opacity(0.22));
 

@@ -25,20 +25,12 @@ fn action(
     danger: bool,
     t: Theme,
 ) -> gpui::Stateful<Div> {
-    let hover = if danger { t.danger_hsla() } else { t.fg_hsla() };
-    div()
-        .id(id)
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .h(px(28.))
-        .px(ds::space::md())
-        .rounded(ds::radius::md())
-        .text_size(ds::text::base())
-        .text_color(if danger { t.muted_hsla() } else { t.fg_hsla() })
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover.opacity(0.09)).text_color(hover))
-        .child(label.into())
+    let btn = if danger {
+        ds::button::quiet_action_tone(id, t.error_hsla())
+    } else {
+        ds::button::quiet_action(id, t).text_color(t.fg_hsla())
+    };
+    btn.flex_shrink_0().h(px(28.)).child(label.into())
 }
 
 pub(super) fn session_cards(
@@ -73,6 +65,7 @@ pub(super) fn session_cards(
             .child(message);
     }
 
+    let home = state.cached_home_dir();
     let selected = state.selected.min(count - 1);
     let mut stage = super::layout::stage();
     for index in layout.indices.clone() {
@@ -82,7 +75,7 @@ pub(super) fn session_cards(
         let path = session
             .cwd
             .as_deref()
-            .map(state::shorten_display_cwd)
+            .map(|raw| state::shorten_display_cwd_with_home(raw, home))
             .unwrap_or_default();
         let process = session.process_name.as_deref().unwrap_or("…").to_owned();
         let age = session

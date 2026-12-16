@@ -13,14 +13,21 @@ use crate::ui::ds::space;
 
 use super::SettingsDropdown;
 
+pub(super) struct DropdownIds {
+    pub(super) row: isize,
+    pub(super) trigger_id: &'static str,
+    pub(super) menu_id: &'static str,
+}
+
 pub(super) use crate::ui::ds::controls::{
     checkbox, dropdown_option, plain_label, row_shell, seg_btn, seg_group,
 };
-#[allow(clippy::too_many_arguments)]
 pub(super) fn dropdown_control(
-    row: isize,
-    trigger_id: &'static str,
-    menu_id: &'static str,
+    DropdownIds {
+        row,
+        trigger_id,
+        menu_id,
+    }: DropdownIds,
     state: &super::SettingsOverlayState,
     kind: SettingsDropdown,
     trigger_content: AnyElement,

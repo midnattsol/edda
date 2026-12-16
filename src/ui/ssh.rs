@@ -39,6 +39,7 @@ pub struct SshOverlayState {
     pub hosts: Vec<SshHostEntry>,
     pub filtered: Vec<usize>,
     pub selected: usize,
+    pub user_selected: bool,
     pub scroll_offset: usize,
     /// When true, auto-attaches `tmux -CC` if installed on the remote server (graceful fallback).
     pub auto_tmux: bool,
@@ -53,6 +54,7 @@ impl SshOverlayState {
             hosts,
             filtered,
             selected: 0,
+            user_selected: false,
             scroll_offset: 0,
             auto_tmux: true,
         }
@@ -70,6 +72,7 @@ impl SshOverlayState {
             }
         }
         self.selected = 0;
+        self.user_selected = false;
         self.scroll_offset = 0;
     }
 
@@ -87,6 +90,7 @@ impl SshOverlayState {
             return false;
         }
         self.selected = next;
+        self.user_selected = true;
         if self.selected < self.scroll_offset {
             self.scroll_offset = self.selected;
         } else if self.selected >= self.scroll_offset + VISIBLE_HOSTS {
@@ -95,20 +99,52 @@ impl SshOverlayState {
         true
     }
 
-    /// Resolves the SSH target to connect to: either the selected host entry or the raw typed input.
+    /// Resolves the SSH target to connect to: either an explicitly selected host row,
+    /// an exact case-insensitive match, or the literal typed input.
     pub fn resolved_target(&self) -> Option<String> {
         let typed = self.input.text.trim();
-        if !self.filtered.is_empty()
-            && let Some(&idx) = self.filtered.get(self.selected)
-            && let Some(entry) = self.hosts.get(idx)
-            && (typed.is_empty() || entry.host.eq_ignore_ascii_case(typed) || !typed.contains('@'))
+        let selected_entry = self
+            .filtered
+            .get(self.selected)
+            .and_then(|&idx| self.hosts.get(idx));
+        if typed.is_empty() {
+            return selected_entry.map(|e| e.host.clone());
+        }
+        if self.user_selected
+            && let Some(entry) = selected_entry
         {
             return Some(entry.host.clone());
         }
-        if !typed.is_empty() {
-            return Some(typed.to_owned());
+        if let Some(exact) = self
+            .filtered
+            .iter()
+            .filter_map(|&idx| self.hosts.get(idx))
+            .find(|e| e.host.eq_ignore_ascii_case(typed))
+        {
+            return Some(exact.host.clone());
         }
-        None
+        Some(typed.to_owned())
+    }
+}
+
+pub(crate) fn ssh_overlay_title(lang: Language, is_unix: bool) -> &'static str {
+    let s = strings(lang);
+    if is_unix {
+        s.ssh_title
+    } else {
+        s.ssh_title_plain
+    }
+}
+
+pub(crate) fn ssh_typed_hint(typed: &str, lang: Language, is_unix: bool) -> String {
+    let s = strings(lang);
+    if is_unix {
+        format!(
+            "{} «{typed}» {}",
+            s.ssh_press_enter, s.ssh_controlmaster_active
+        )
+    } else {
+        format!("{} «{typed}»", s.ssh_press_enter)
     }
 }
 
@@ -321,8 +357,13 @@ pub fn render_ssh_overlay(
         .child(
             div()
                 .flex_1()
-                .overflow_hidden()
-                .child(state.input.render_styled(Some(s.ssh_placeholder), false, t)),
+                .min_w_0()
+                .child(state.input.render_scrollable(
+                    "ssh-input",
+                    Some(s.ssh_placeholder),
+                    true,
+                    t,
+                )),
         )
         .child(tmux_toggle);
 
@@ -332,13 +373,12 @@ pub fn render_ssh_overlay(
         let hint = if typed.is_empty() {
             s.ssh_no_hosts.to_owned()
         } else {
-            format!(
-                "{} «{typed}» {}",
-                s.ssh_press_enter, s.ssh_controlmaster_active
-            )
+            ssh_typed_hint(typed, lang, cfg!(unix))
         };
         list = list.child(
             div()
+                .min_w_0()
+                .truncate()
                 .px(space::md())
                 .py(space::lg())
                 .text_size(text::base())
@@ -346,6 +386,14 @@ pub fn render_ssh_overlay(
                 .child(SharedString::from(hint)),
         );
     } else {
+        let typed = state.input.text.trim();
+        let highlight_selected = typed.is_empty()
+            || state.user_selected
+            || state
+                .filtered
+                .get(state.selected)
+                .and_then(|&idx| state.hosts.get(idx))
+                .is_some_and(|e| e.host.eq_ignore_ascii_case(typed));
         let limit = ds::surface::visible_rows(height, 190., 36., VISIBLE_HOSTS);
         let start = state
             .scroll_offset
@@ -355,7 +403,7 @@ pub fn render_ssh_overlay(
                 continue;
             };
             let abs_idx = start + vis_idx;
-            let is_selected = abs_idx == state.selected;
+            let is_selected = highlight_selected && abs_idx == state.selected;
             let host_clone = entry.host.clone();
             let auto_tmux = state.auto_tmux;
 
@@ -370,6 +418,9 @@ pub fn render_ssh_overlay(
                 )
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
                         .text_size(text::md())
                         .font_weight(if is_selected {
                             FontWeight::SEMIBOLD
@@ -384,13 +435,17 @@ pub fn render_ssh_overlay(
                         .flex()
                         .items_center()
                         .gap(space::md())
+                        .min_w_0()
+                        .flex_shrink_1()
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .text_size(text::xs())
                                 .text_color(t.muted_hsla())
                                 .child(SharedString::from(entry.detail.clone())),
                         )
-                        .child(ds::badge::subtle_badge(entry.source, t)),
+                        .child(ds::badge::subtle_badge(entry.source, t).flex_shrink_0()),
                 );
             list = list.child(picker::selection(
                 row,
@@ -417,15 +472,19 @@ pub fn render_ssh_overlay(
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap(space::md())
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .text_size(text::lg())
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(t.fg_hsla())
-                        .child(s.ssh_title),
+                        .child(ssh_overlay_title(lang, cfg!(unix))),
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .text_size(text::xs())
                         .text_color(t.muted_hsla())
                         .child(s.ssh_footer_hint),
@@ -439,6 +498,14 @@ pub fn render_ssh_overlay(
         picker::backdrop("edda-ssh-backdrop", space::picker_top())
             .on_mouse_down(
                 MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.ssh_overlay = None;
+                    window.focus(&this.focus, cx);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
                 cx.listener(|this, _, window, cx| {
                     this.ssh_overlay = None;
                     window.focus(&this.focus, cx);
@@ -500,5 +567,62 @@ github.com,140.82.121.4 ssh-ed25519 AAAA
         let (_, args_plain) = build_ssh_command("deploy@10.0.0.5", false);
         assert!(args_plain.contains(&"ControlMaster=auto".to_owned()));
         assert!(!args_plain.contains(&"-t".to_owned()));
+    }
+
+    #[test]
+    fn resolved_target_prefers_literal_ip_prefix_unless_user_selected_row() {
+        let hosts = vec![
+            SshHostEntry {
+                host: "10.0.0.50".to_owned(),
+                detail: "known_hosts".to_owned(),
+                source: "known_hosts",
+            },
+            SshHostEntry {
+                host: "10.0.0.51".to_owned(),
+                detail: "known_hosts".to_owned(),
+                source: "known_hosts",
+            },
+            SshHostEntry {
+                host: "prod-eu".to_owned(),
+                detail: "deploy@10.0.0.5".to_owned(),
+                source: "ssh/config",
+            },
+        ];
+        let mut st = SshOverlayState {
+            input: TextInput::new("10.0.0.5", false),
+            hosts,
+            filtered: vec![0, 1],
+            selected: 0,
+            user_selected: false,
+            scroll_offset: 0,
+            auto_tmux: true,
+        };
+        assert_eq!(st.resolved_target().as_deref(), Some("10.0.0.5"));
+
+        // Selecting a row from the list resolves to that entry.
+        assert!(st.move_selection(1));
+        assert!(st.user_selected);
+        assert_eq!(st.resolved_target().as_deref(), Some("10.0.0.51"));
+
+        // Typing resets user_selected and prefers exact match over partial match.
+        st.input = TextInput::new("PROD-EU", false);
+        st.refilter();
+        assert!(!st.user_selected);
+        assert_eq!(st.resolved_target().as_deref(), Some("prod-eu"));
+
+        // Empty input picks the selected row.
+        st.input = TextInput::default();
+        st.refilter();
+        assert_eq!(st.resolved_target().as_deref(), Some("10.0.0.50"));
+    }
+
+    #[test]
+    fn controlmaster_labels_gate_on_unix() {
+        for lang in [Language::En, Language::Es] {
+            assert!(ssh_overlay_title(lang, true).contains("ControlMaster"));
+            assert!(!ssh_overlay_title(lang, false).contains("ControlMaster"));
+            assert!(ssh_typed_hint("10.0.0.5", lang, true).contains("ControlMaster"));
+            assert!(!ssh_typed_hint("10.0.0.5", lang, false).contains("ControlMaster"));
+        }
     }
 }

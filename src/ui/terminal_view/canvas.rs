@@ -27,9 +27,7 @@ use crate::pty::{SearchMatch, TermLine, TermSnapshot};
 use crate::selection::TextSelection;
 use crate::theme::Theme;
 
-use super::decor::{
-    self, CursorPaintKind, CursorPaintSpec, DecorKind, LineDecor,
-};
+use super::decor::{self, CursorPaintKind, CursorPaintSpec, DecorKind, LineDecor};
 use super::lines::build_line_text_and_highlights_with_decors;
 
 type LineDecors = Rc<Vec<LineDecor>>;
@@ -60,11 +58,18 @@ fn prepare_rules(text: &mut String, runs: &mut [TextRun], decors: &mut Vec<LineD
             output.push(' ');
             if kind == DecorKind::Horizontal
                 && let Some(last) = decors.last_mut()
-                && last.kind == kind && last.color == run.color && last.end_col == col
+                && last.kind == kind
+                && last.color == run.color
+                && last.end_col == col
             {
                 last.end_col += 1;
             } else {
-                decors.push(LineDecor { start_col: col, end_col: col + 1, kind, color: run.color });
+                decors.push(LineDecor {
+                    start_col: col,
+                    end_col: col + 1,
+                    kind,
+                    color: run.color,
+                });
             }
             col += 1;
         }
@@ -216,12 +221,23 @@ impl PaneLineCache {
         self.last_filter_key = Some(key);
     }
 
-    fn cached_cursor_cell(&self, generation: u64, spec: CursorPaintSpec) -> Option<(usize, Option<ShapedLine>)> {
+    fn cached_cursor_cell(
+        &self,
+        generation: u64,
+        spec: CursorPaintSpec,
+    ) -> Option<(usize, Option<ShapedLine>)> {
         let (previous, position, width, has_glyph) = self.cursor_cell?;
         if generation == 0 || previous != generation || position != spec {
             return None;
         }
-        Some((width, if has_glyph { self.cursor_glyph.clone() } else { None }))
+        Some((
+            width,
+            if has_glyph {
+                self.cursor_glyph.clone()
+            } else {
+                None
+            },
+        ))
     }
 
     fn get_cursor_glyph(&self, grapheme: &str, bold: bool, italic: bool) -> Option<ShapedLine> {
@@ -271,7 +287,9 @@ fn hash_overlays(
     active_match: Option<SearchMatch>,
 ) -> u64 {
     let mut h = DefaultHasher::new();
-    active_sel.map(|s| (s.anchor, s.head, s.rectangular)).hash(&mut h);
+    active_sel
+        .map(|s| (s.anchor, s.head, s.rectangular))
+        .hash(&mut h);
     active_match
         .map(|m| (m.abs_row, m.start_col, m.end_col))
         .hash(&mut h);
@@ -318,17 +336,29 @@ fn align_to_grid(mut shaped: ShapedLine, cell_w: f32) -> ShapedLine {
         return shaped;
     }
     let columns = (!text.is_ascii()).then(|| cluster_columns(text));
-    let x = |byte: usize| {
-        let col = columns.as_ref().map_or(byte, |map| map[byte.min(text.len())]);
-        px(col as f32 * cell_w)
+    let col_for = |byte: usize| {
+        columns
+            .as_ref()
+            .map_or(byte, |map| map[byte.min(text.len())])
     };
     // GPUI shares the original layout across windows. Only copy on a row cache miss.
     let mut runs = shaped.runs.clone();
+    let mut cluster_shift: Option<(usize, Pixels)> = None;
     for glyph in runs.iter_mut().flat_map(|run| &mut run.glyphs) {
-        glyph.position.x = x(glyph.index);
+        let col = col_for(glyph.index);
+        let delta = match cluster_shift {
+            Some((prev_col, prev_delta)) if prev_col == col => prev_delta,
+            _ => {
+                let target_x = px(col as f32 * cell_w);
+                let delta = target_x - glyph.position.x;
+                cluster_shift = Some((col, delta));
+                delta
+            }
+        };
+        glyph.position.x += delta;
     }
     *shaped = Arc::new(gpui::LineLayout {
-        width: x(text.len()),
+        width: px(col_for(text.len()) as f32 * cell_w),
         font_size: shaped.font_size,
         ascent: shaped.ascent,
         descent: shaped.descent,
@@ -497,20 +527,38 @@ pub fn build_line_text_and_runs(
     (text, runs)
 }
 
+pub(super) struct CanvasFont {
+    pub(super) font_family: SharedString,
+    pub(super) font_size_px: f32,
+    pub(super) cell_w: f32,
+    pub(super) ligatures: bool,
+    pub(super) line_h: f32,
+}
+
+pub(super) struct FilterContent {
+    pub(super) lines: Rc<Vec<TermLine>>,
+    pub(super) visible: std::ops::Range<usize>,
+    pub(super) query_lower: String,
+    pub(super) compiled_regex: Option<regex::Regex>,
+}
+
 /// High-performance GPU canvas renderer for Live Filter mode, reusing `PaneLineCache`'s
 /// content-addressed `row_pool` so Live Filter avoids per-row `Div`/`StyledText` Taffy trees.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn render_live_filter_canvas(
     pane_id: PaneId,
-    lines: Rc<Vec<TermLine>>,
-    visible: std::ops::Range<usize>,
-    query_lower: String,
-    compiled_regex: Option<regex::Regex>,
-    font_family: SharedString,
-    font_size_px: f32,
-    cell_w: f32,
-    ligatures: bool,
-    line_h: f32,
+    FilterContent {
+        lines,
+        visible,
+        query_lower,
+        compiled_regex,
+    }: FilterContent,
+    CanvasFont {
+        font_family,
+        font_size_px,
+        cell_w,
+        ligatures,
+        line_h,
+    }: CanvasFont,
     t: Theme,
     render_caches: TerminalRenderCaches,
 ) -> AnyElement {
@@ -606,7 +654,10 @@ pub(super) fn render_live_filter_canvas(
             let line_h_px = px(line_h);
             let max_x = f32::from(bounds.right());
             for (row_idx, (shaped_opt, decors)) in prepared.iter().enumerate() {
-                let origin = point(bounds.origin.x, bounds.origin.y + px(row_idx as f32 * line_h));
+                let origin = point(
+                    bounds.origin.x,
+                    bounds.origin.y + px(row_idx as f32 * line_h),
+                );
                 if let Some(shaped) = shaped_opt {
                     let _ = shaped.paint_background(
                         origin,
@@ -631,20 +682,31 @@ pub(super) fn render_live_filter_canvas(
     .into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct TerminalOverlay<'a> {
+    pub(super) cursor: Option<CursorPaintSpec>,
+    pub(super) hover_link: Option<(usize, usize, usize)>,
+    pub(super) active_sel: Option<TextSelection>,
+    pub(super) search_matches: &'a [SearchMatch],
+    pub(super) active_match: Option<SearchMatch>,
+}
+
 pub(super) fn render_terminal_canvas(
     pane_id: PaneId,
     snap: Arc<TermSnapshot>,
-    cursor: Option<CursorPaintSpec>,
-    hover_link: Option<(usize, usize, usize)>,
-    active_sel: Option<TextSelection>,
-    search_matches: &[SearchMatch],
-    active_match: Option<SearchMatch>,
-    font_family: SharedString,
-    font_size_px: f32,
-    cell_w: f32,
-    ligatures: bool,
-    line_h: f32,
+    TerminalOverlay {
+        cursor,
+        hover_link,
+        active_sel,
+        search_matches,
+        active_match,
+    }: TerminalOverlay<'_>,
+    CanvasFont {
+        font_family,
+        font_size_px,
+        cell_w,
+        ligatures,
+        line_h,
+    }: CanvasFont,
     t: Theme,
     painted_layouts: Rc<RefCell<HashMap<PaneId, PanePaintedLayout>>>,
     render_caches: TerminalRenderCaches,
@@ -685,8 +747,7 @@ pub(super) fn render_terminal_canvas(
                 if let Some(hit) = cache.cached_cursor_cell(snap.generation, spec) {
                     return Some(hit);
                 }
-                let (width_cells, glyph_key) =
-                    cursor_cell_width_and_glyph_key(&snap.lines, spec)?;
+                let (width_cells, glyph_key) = cursor_cell_width_and_glyph_key(&snap.lines, spec)?;
                 let shaped_glyph = glyph_key.map(|(grapheme, bold, italic)| {
                     if let Some(cached) = cache.get_cursor_glyph(&grapheme, bold, italic) {
                         cached
@@ -716,7 +777,8 @@ pub(super) fn render_terminal_canvas(
                         shaped
                     }
                 });
-                cache.cursor_cell = Some((snap.generation, spec, width_cells, shaped_glyph.is_some()));
+                cache.cursor_cell =
+                    Some((snap.generation, spec, width_cells, shaped_glyph.is_some()));
                 Some((width_cells, shaped_glyph))
             });
 
@@ -773,7 +835,9 @@ pub(super) fn render_terminal_canvas(
                 }
                 if let Some(hit) = cache.prev_pool.get(&hash) {
                     let entry = (hit.0.clone(), Rc::clone(&hit.1));
-                    cache.row_pool.insert(hash, (entry.0.clone(), Rc::clone(&entry.1)));
+                    cache
+                        .row_pool
+                        .insert(hash, (entry.0.clone(), Rc::clone(&entry.1)));
                     prepared.push(entry);
                     continue;
                 }
@@ -821,7 +885,10 @@ pub(super) fn render_terminal_canvas(
             let max_x = f32::from(bounds.right());
             let row_count = prepared.len();
             for (row_idx, (shaped_opt, decors)) in prepared.iter().enumerate() {
-                let origin = point(bounds.origin.x, bounds.origin.y + px(row_idx as f32 * line_h));
+                let origin = point(
+                    bounds.origin.x,
+                    bounds.origin.y + px(row_idx as f32 * line_h),
+                );
                 if let Some(shaped) = shaped_opt {
                     let _ = shaped.paint_background(
                         origin,
@@ -840,8 +907,10 @@ pub(super) fn render_terminal_canvas(
             if let Some((hover_row, start_col, end_col)) = hover_link
                 && hover_row < row_count
             {
-                let origin =
-                    point(bounds.origin.x, bounds.origin.y + px(hover_row as f32 * line_h));
+                let origin = point(
+                    bounds.origin.x,
+                    bounds.origin.y + px(hover_row as f32 * line_h),
+                );
                 decor::paint_hover_underline(
                     origin,
                     cell_w,
@@ -856,8 +925,10 @@ pub(super) fn render_terminal_canvas(
                 && spec.row < row_count
                 && let Some((width_cells, cursor_glyph)) = cursor_paint_info
             {
-                let origin =
-                    point(bounds.origin.x, bounds.origin.y + px(spec.row as f32 * line_h));
+                let origin = point(
+                    bounds.origin.x,
+                    bounds.origin.y + px(spec.row as f32 * line_h),
+                );
                 if spec.kind == CursorPaintKind::Block {
                     decor::paint_cursor(
                         origin,
@@ -869,8 +940,7 @@ pub(super) fn render_terminal_canvas(
                         window,
                     );
                     if let Some(shaped) = cursor_glyph {
-                        let glyph_origin =
-                            point(origin.x + px(spec.col as f32 * cell_w), origin.y);
+                        let glyph_origin = point(origin.x + px(spec.col as f32 * cell_w), origin.y);
                         let _ = shaped.paint(
                             glyph_origin,
                             line_h_px,
@@ -931,15 +1001,27 @@ mod tests {
     fn cell_char_at_handles_ascii_wide_cjk_trailing_and_combining_marks() {
         // ASCII across spans
         let ascii = make_line(&[("ab", false, false), ("c", true, true)]);
-        assert_eq!(cell_char_at(&ascii, 0), Some(("a".to_owned(), 1, false, false)));
-        assert_eq!(cell_char_at(&ascii, 2), Some(("c".to_owned(), 1, true, true)));
+        assert_eq!(
+            cell_char_at(&ascii, 0),
+            Some(("a".to_owned(), 1, false, false))
+        );
+        assert_eq!(
+            cell_char_at(&ascii, 2),
+            Some(("c".to_owned(), 1, true, true))
+        );
         assert_eq!(cell_char_at(&ascii, 3), None);
 
         // Wide CJK ('中' occupies cols 0..2, trailing cell at col 1 yields None, 'x' is at col 2)
         let cjk = make_line(&[("中x", false, false)]);
-        assert_eq!(cell_char_at(&cjk, 0), Some(("中".to_owned(), 2, false, false)));
+        assert_eq!(
+            cell_char_at(&cjk, 0),
+            Some(("中".to_owned(), 2, false, false))
+        );
         assert_eq!(cell_char_at(&cjk, 1), None);
-        assert_eq!(cell_char_at(&cjk, 2), Some(("x".to_owned(), 1, false, false)));
+        assert_eq!(
+            cell_char_at(&cjk, 2),
+            Some(("x".to_owned(), 1, false, false))
+        );
 
         // Combining mark stays attached to base cell and does not shift following cell
         let combining = make_line(&[("e\u{0301}y", true, false)]);
@@ -957,7 +1039,13 @@ mod tests {
     fn box_rules_merge_across_cells_and_keep_unicode_column_positions() {
         let line = make_line(&[("中───", false, false), ("│X", true, false)]);
         let (mut text, mut runs, mut decors) = build_line_text_runs_and_decors(
-            &line, None, None, &[], None, &font("monospace"), crate::theme::THEMES[0],
+            &line,
+            None,
+            None,
+            &[],
+            None,
+            &font("monospace"),
+            crate::theme::THEMES[0],
         );
         prepare_rules(&mut text, &mut runs, &mut decors);
         assert_eq!(text, "中    X");
@@ -970,7 +1058,8 @@ mod tests {
 
     #[test]
     fn clusters_keep_the_following_glyph_on_its_cell() {
-        for (prefix, width) in [("A", 1), ("漢", 2), ("🔥", 2), ("👨‍💻", 2), ("e\u{301}", 1)] {
+        for (prefix, width) in [("A", 1), ("漢", 2), ("🔥", 2), ("👨‍💻", 2), ("e\u{301}", 1)]
+        {
             let text = format!("{prefix}X");
             let columns = cluster_columns(&text);
             assert!(columns[..prefix.len()].iter().all(|&col| col == 0));
@@ -1038,7 +1127,11 @@ mod tests {
         // Different Rc allocation with identical contents misses (Weak ptr_eq check).
         let other_lines = Rc::new(vec![make_line(&[("error line", false, false)])]);
         let other_key = FilterFrameKey::new(&other_lines, 0..1, "error".to_owned(), None);
-        assert!(cache.get_filter_prepared(&other_key, &other_lines).is_none());
+        assert!(
+            cache
+                .get_filter_prepared(&other_key, &other_lines)
+                .is_none()
+        );
 
         // Font/theme/ligatures change clears filter cache.
         cache.sync_style(15.0f32.to_bits(), "dark", &font_fam, true);
@@ -1047,15 +1140,28 @@ mod tests {
 
     #[test]
     fn cursor_cell_hit_requires_same_snapshot_position_and_style() {
-        let spec = CursorPaintSpec { row: 1, col: 2, kind: CursorPaintKind::Block };
+        let spec = CursorPaintSpec {
+            row: 1,
+            col: 2,
+            kind: CursorPaintKind::Block,
+        };
         let mut cache = PaneLineCache {
             cursor_cell: Some((42, spec, 2, false)),
             ..Default::default()
         };
         assert_eq!(cache.cached_cursor_cell(42, spec).unwrap().0, 2);
         assert!(cache.cached_cursor_cell(43, spec).is_none());
-        assert!(cache.cached_cursor_cell(42, CursorPaintSpec { col: 3, ..spec }).is_none());
-        cache.sync_style(16.0_f32.to_bits(), "test", &SharedString::from("mono"), false);
+        assert!(
+            cache
+                .cached_cursor_cell(42, CursorPaintSpec { col: 3, ..spec })
+                .is_none()
+        );
+        cache.sync_style(
+            16.0_f32.to_bits(),
+            "test",
+            &SharedString::from("mono"),
+            false,
+        );
         assert!(cache.cached_cursor_cell(42, spec).is_none());
     }
 
@@ -1145,5 +1251,49 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn align_to_grid_snaps_cluster_base_and_preserves_secondary_x_offset() {
+        let text = "e\u{0301}x";
+        let mut shaped = ShapedLine::default();
+        shaped.text = SharedString::from(text);
+        *shaped = Arc::new(gpui::LineLayout {
+            font_size: px(14.0),
+            width: px(20.0),
+            ascent: px(12.0),
+            descent: px(3.0),
+            len: text.len(),
+            runs: vec![gpui::ShapedRun {
+                font_id: gpui::FontId(0),
+                glyphs: vec![
+                    gpui::ShapedGlyph {
+                        id: gpui::GlyphId(1),
+                        position: point(px(1.5), px(0.0)),
+                        index: 0,
+                        is_emoji: false,
+                    },
+                    gpui::ShapedGlyph {
+                        id: gpui::GlyphId(2),
+                        position: point(px(4.75), px(-1.0)),
+                        index: 1,
+                        is_emoji: false,
+                    },
+                    gpui::ShapedGlyph {
+                        id: gpui::GlyphId(3),
+                        position: point(px(10.5), px(0.0)),
+                        index: 3,
+                        is_emoji: false,
+                    },
+                ],
+            }],
+        });
+
+        let aligned = align_to_grid(shaped, 8.0);
+        let glyphs = &aligned.runs[0].glyphs;
+        assert_eq!(f32::from(glyphs[0].position.x), 0.0);
+        assert!((f32::from(glyphs[1].position.x) - 3.25).abs() < 1e-4);
+        assert_eq!(f32::from(glyphs[2].position.x), 8.0);
+        assert_eq!(f32::from(aligned.width), 16.0);
     }
 }

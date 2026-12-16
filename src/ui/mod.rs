@@ -84,9 +84,18 @@ mod tests {
 
     #[test]
     fn scroll_delta_steps_handles_lines_and_small_pixel_deltas() {
-        assert_eq!(scroll_delta_steps(gpui::ScrollDelta::Lines(point(0.0, 0.0))), 0);
-        assert_eq!(scroll_delta_steps(gpui::ScrollDelta::Lines(point(0.0, -1.0))), 1);
-        assert_eq!(scroll_delta_steps(gpui::ScrollDelta::Lines(point(0.0, 0.3))), -1);
+        assert_eq!(
+            scroll_delta_steps(gpui::ScrollDelta::Lines(point(0.0, 0.0))),
+            0
+        );
+        assert_eq!(
+            scroll_delta_steps(gpui::ScrollDelta::Lines(point(0.0, -1.0))),
+            1
+        );
+        assert_eq!(
+            scroll_delta_steps(gpui::ScrollDelta::Lines(point(0.0, 0.3))),
+            -1
+        );
         assert_eq!(
             scroll_delta_steps(gpui::ScrollDelta::Pixels(point(px(0.0), px(-8.0)))),
             1

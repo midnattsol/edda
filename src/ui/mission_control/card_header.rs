@@ -24,19 +24,33 @@ pub(super) fn progress_badge_label(progress: ProgressStatus) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct HeaderState {
+    pub(super) global_idx: usize,
+    pub(super) card_num: usize,
+    pub(super) is_selected: bool,
+    pub(super) is_live: bool,
+    pub(super) is_pinned: bool,
+    pub(super) compact: bool,
+    pub(super) has_groups: bool,
+    pub(super) header_tint: Hsla,
+    pub(super) status_pill: Option<(String, Hsla)>,
+    pub(super) lang: Language,
+}
+
 pub(super) fn render_card_header(
     card: &MissionCard,
-    global_idx: usize,
-    card_num: usize,
-    is_selected: bool,
-    is_live: bool,
-    is_pinned: bool,
-    compact: bool,
-    has_groups: bool,
-    header_tint: Hsla,
-    status_pill: Option<(String, Hsla)>,
-    lang: Language,
+    HeaderState {
+        global_idx,
+        card_num,
+        is_selected,
+        is_live,
+        is_pinned,
+        compact,
+        has_groups,
+        header_tint,
+        status_pill,
+        lang,
+    }: HeaderState,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> impl IntoElement + use<> {
@@ -151,7 +165,8 @@ pub(super) fn render_card_header(
     }
     title_row = title_row.child(
         div()
-            .flex_shrink_0()
+            .min_w_0()
+            .truncate()
             .text_size(if compact {
                 ds::text::sm()
             } else {
@@ -159,7 +174,6 @@ pub(super) fn render_card_header(
             })
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(t.fg_hsla())
-            .whitespace_nowrap()
             .child(SharedString::from(card.title.clone())),
     );
     if let Some((ref proc_name, is_agent)) = card.process_badge
@@ -202,14 +216,13 @@ pub(super) fn render_card_header(
         title_row = title_row.child(
             div()
                 .min_w(px(0.0))
+                .truncate()
                 .text_size(if compact {
                     ds::text::xxs()
                 } else {
                     ds::text::xs()
                 })
                 .text_color(t.muted_hsla())
-                .whitespace_nowrap()
-                .overflow_hidden()
                 .child(SharedString::from(format!("· {cwd}"))),
         );
     }

@@ -7,7 +7,7 @@ use crate::config::{CursorBlinkConfig, SessionPersistence};
 use crate::i18n::Language;
 use crate::theme::Theme;
 
-use super::controls::{dropdown_control, dropdown_option, plain_label, row_shell, checkbox};
+use super::controls::{checkbox, dropdown_control, dropdown_option, plain_label, row_shell};
 use super::{SettingsDropdown, SettingsOverlayState};
 
 fn blink_label(mode: CursorBlinkConfig, is_en: bool) -> &'static str {
@@ -115,9 +115,11 @@ pub(super) fn render_terminal(
         Vec::new()
     };
     let blink_control = dropdown_control(
-        offset,
-        "settings-blink-dropdown",
-        "settings-blink-menu",
+        super::controls::DropdownIds {
+            row: offset,
+            trigger_id: "settings-blink-dropdown",
+            menu_id: "settings-blink-menu",
+        },
         state,
         SettingsDropdown::CursorBlink,
         plain_label(blink_label(blink, is_en), FontWeight::MEDIUM, t.fg_hsla()),
@@ -136,11 +138,18 @@ pub(super) fn render_terminal(
         (SessionPersistence::Always, false) => "Siempre",
     };
     let persistence_items = if state.open_dropdown == Some(SettingsDropdown::Persistence) {
-        SessionPersistence::OPTIONS.into_iter().map(|mode| {
-            let active = mode == persistence;
-            let weight = if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL };
-            dropdown_option(active, plain_label(label(mode), weight, t.fg_hsla()), t)
-        }).collect()
+        SessionPersistence::OPTIONS
+            .into_iter()
+            .map(|mode| {
+                let active = mode == persistence;
+                let weight = if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                };
+                dropdown_option(active, plain_label(label(mode), weight, t.fg_hsla()), t)
+            })
+            .collect()
     } else {
         Vec::new()
     };
@@ -168,9 +177,11 @@ pub(super) fn render_terminal(
         Vec::new()
     };
     let sb_control = dropdown_control(
-        offset + 1,
-        "settings-sb-dropdown",
-        "settings-sb-menu",
+        super::controls::DropdownIds {
+            row: offset + 1,
+            trigger_id: "settings-sb-dropdown",
+            menu_id: "settings-sb-menu",
+        },
         state,
         SettingsDropdown::Scrollback,
         plain_label(
@@ -206,9 +217,11 @@ pub(super) fn render_terminal(
         Vec::new()
     };
     let notify_control = dropdown_control(
-        offset + 7,
-        "settings-notify-dropdown",
-        "settings-notify-menu",
+        super::controls::DropdownIds {
+            row: offset + 7,
+            trigger_id: "settings-notify-dropdown",
+            menu_id: "settings-notify-menu",
+        },
         state,
         SettingsDropdown::NotifyLongCommand,
         plain_label(
@@ -242,9 +255,11 @@ pub(super) fn render_terminal(
             Vec::new()
         };
         let shell_control = dropdown_control(
-            0,
-            "settings-shell-dropdown",
-            "settings-shell-menu",
+            super::controls::DropdownIds {
+                row: 0,
+                trigger_id: "settings-shell-dropdown",
+                menu_id: "settings-shell-menu",
+            },
             state,
             SettingsDropdown::Shell,
             plain_label(
@@ -342,16 +357,22 @@ pub(super) fn render_terminal(
         t,
     ))
     .child(row_shell(
-        if is_en { "Keep tabs alive on window close" } else { "Mantener pestañas al cerrar la ventana" },
+        if is_en {
+            "Keep tabs alive on window close"
+        } else {
+            "Mantener pestañas al cerrar la ventana"
+        },
         Some(if is_en {
             "Right-click a tab to keep its processes running"
         } else {
             "Clic derecho en una pestaña para mantener sus procesos"
         }),
         dropdown_control(
-            offset + 4,
-            "settings-persist-sess",
-            "settings-persist-menu",
+            super::controls::DropdownIds {
+                row: offset + 4,
+                trigger_id: "settings-persist-sess",
+                menu_id: "settings-persist-menu",
+            },
             state,
             SettingsDropdown::Persistence,
             plain_label(label(persistence), FontWeight::MEDIUM, t.fg_hsla()),

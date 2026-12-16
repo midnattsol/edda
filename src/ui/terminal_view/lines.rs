@@ -129,8 +129,7 @@ pub(super) fn build_line_text_and_highlights_with_decors(
                 text.push_str(ch);
                 let end = text.len();
                 let is_cursor = cursor_col == Some(char_col);
-                let is_selected =
-                    sel_range.is_some_and(|(sc, ec)| char_col >= sc && char_col < ec);
+                let is_selected = sel_range.is_some_and(|(sc, ec)| char_col >= sc && char_col < ec);
                 let is_active_match =
                     row_active_match.is_some_and(|(sc, ec)| char_col >= sc && char_col < ec);
                 while row_match_idx < row_matches.len()
@@ -255,7 +254,11 @@ pub(super) fn find_line_query_matches(
         let mut text = line.plain_text();
         let mut push = |start_col, end_col| {
             if start_col < end_col {
-                out.push(SearchMatch { abs_row: 0, start_col, end_col });
+                out.push(SearchMatch {
+                    abs_row: 0,
+                    start_col,
+                    end_col,
+                });
             }
         };
         if let Some(re) = regex {
@@ -544,7 +547,8 @@ mod tests {
         let line = line_from_parts(&["abc"]);
         let unfocused_spec =
             resolve_cursor_paint_spec(true, false, TermCursorShape::Block, true, 0, 1).unwrap();
-        let block_col = (unfocused_spec.kind == CursorPaintKind::Block).then_some(unfocused_spec.col);
+        let block_col =
+            (unfocused_spec.kind == CursorPaintKind::Block).then_some(unfocused_spec.col);
         assert_eq!(block_col, None);
         let (_, hl_unfocused, _) =
             build_line_text_and_highlights_with_decors(&line, block_col, None, &[], None, theme);

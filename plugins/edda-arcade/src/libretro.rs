@@ -172,7 +172,12 @@ unsafe extern "C" fn cb_audio_batch(_data: *const i16, frames: usize) -> usize {
 unsafe extern "C" fn cb_input_poll() {}
 
 #[cfg(unix)]
-unsafe extern "C" fn cb_input_state(port: c_uint, device: c_uint, _index: c_uint, id: c_uint) -> i16 {
+unsafe extern "C" fn cb_input_state(
+    port: c_uint,
+    device: c_uint,
+    _index: c_uint,
+    id: c_uint,
+) -> i16 {
     if port != 0 || device != RETRO_DEVICE_JOYPAD {
         return 0;
     }
@@ -206,13 +211,23 @@ pub fn auto_find_core(rom_path: &Path) -> Option<PathBuf> {
         .unwrap_or("")
         .to_ascii_lowercase();
     let names: &[&str] = match ext.as_str() {
-        "zip" | "7z" => &["fbneo_libretro", "fbalpha_libretro", "mame_libretro", "mame2003_plus_libretro"],
+        "zip" | "7z" => &[
+            "fbneo_libretro",
+            "fbalpha_libretro",
+            "mame_libretro",
+            "mame2003_plus_libretro",
+        ],
         "sfc" | "smc" => &["snes9x_libretro", "bsnes_libretro"],
         "gba" => &["mgba_libretro", "vba_next_libretro"],
         "gb" | "gbc" => &["gambatte_libretro", "sameboy_libretro", "mgba_libretro"],
         "nes" => &["nestopia_libretro", "fceumm_libretro", "mesen_libretro"],
         "md" | "gen" | "smd" => &["genesis_plus_gx_libretro", "picodrive_libretro"],
-        _ => &["fbneo_libretro", "mame_libretro", "snes9x_libretro", "mgba_libretro"],
+        _ => &[
+            "fbneo_libretro",
+            "mame_libretro",
+            "snes9x_libretro",
+            "mgba_libretro",
+        ],
     };
     let mut dirs = vec![
         PathBuf::from("/usr/lib/libretro"),
@@ -223,7 +238,11 @@ pub fn auto_find_core(rom_path: &Path) -> Option<PathBuf> {
         dirs.insert(0, PathBuf::from(&home).join(".config/retroarch/cores"));
         dirs.insert(0, PathBuf::from(&home).join(".config/edda/cores"));
     }
-    let lib_ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+    let lib_ext = if cfg!(target_os = "macos") {
+        "dylib"
+    } else {
+        "so"
+    };
     for dir in dirs {
         for base in names {
             let p = dir.join(format!("{base}.{lib_ext}"));
@@ -254,9 +273,16 @@ impl LibretroRunner {
         if handle.is_null() {
             let err = unsafe {
                 let p = libc::dlerror();
-                if p.is_null() { "dlopen failed".to_owned() } else { CStr::from_ptr(p).to_string_lossy().into_owned() }
+                if p.is_null() {
+                    "dlopen failed".to_owned()
+                } else {
+                    CStr::from_ptr(p).to_string_lossy().into_owned()
+                }
             };
-            return Err(format!("failed to load core {}: {err}", core_path.display()));
+            return Err(format!(
+                "failed to load core {}: {err}",
+                core_path.display()
+            ));
         }
 
         macro_rules! sym {
@@ -273,19 +299,44 @@ impl LibretroRunner {
 
         let retro_init = sym!("retro_init", unsafe extern "C" fn());
         let retro_deinit = sym!("retro_deinit", unsafe extern "C" fn());
-        let retro_set_env = sym!("retro_set_environment", unsafe extern "C" fn(unsafe extern "C" fn(c_uint, *mut c_void) -> bool));
-        let retro_set_video = sym!("retro_set_video_refresh", unsafe extern "C" fn(unsafe extern "C" fn(*const c_void, c_uint, c_uint, usize)));
-        let retro_set_audio = sym!("retro_set_audio_sample", unsafe extern "C" fn(unsafe extern "C" fn(i16, i16)));
-        let retro_set_audio_batch = sym!("retro_set_audio_sample_batch", unsafe extern "C" fn(unsafe extern "C" fn(*const i16, usize) -> usize));
-        let retro_set_poll = sym!("retro_set_input_poll", unsafe extern "C" fn(unsafe extern "C" fn()));
-        let retro_set_state = sym!("retro_set_input_state", unsafe extern "C" fn(unsafe extern "C" fn(c_uint, c_uint, c_uint, c_uint) -> i16));
-        let retro_get_sys = sym!("retro_get_system_info", unsafe extern "C" fn(*mut RetroSystemInfo));
-        let retro_load_game = sym!("retro_load_game", unsafe extern "C" fn(*const RetroGameInfo) -> bool);
+        let retro_set_env = sym!(
+            "retro_set_environment",
+            unsafe extern "C" fn(unsafe extern "C" fn(c_uint, *mut c_void) -> bool)
+        );
+        let retro_set_video = sym!(
+            "retro_set_video_refresh",
+            unsafe extern "C" fn(unsafe extern "C" fn(*const c_void, c_uint, c_uint, usize))
+        );
+        let retro_set_audio = sym!(
+            "retro_set_audio_sample",
+            unsafe extern "C" fn(unsafe extern "C" fn(i16, i16))
+        );
+        let retro_set_audio_batch = sym!(
+            "retro_set_audio_sample_batch",
+            unsafe extern "C" fn(unsafe extern "C" fn(*const i16, usize) -> usize)
+        );
+        let retro_set_poll = sym!(
+            "retro_set_input_poll",
+            unsafe extern "C" fn(unsafe extern "C" fn())
+        );
+        let retro_set_state = sym!(
+            "retro_set_input_state",
+            unsafe extern "C" fn(unsafe extern "C" fn(c_uint, c_uint, c_uint, c_uint) -> i16)
+        );
+        let retro_get_sys = sym!(
+            "retro_get_system_info",
+            unsafe extern "C" fn(*mut RetroSystemInfo)
+        );
+        let retro_load_game = sym!(
+            "retro_load_game",
+            unsafe extern "C" fn(*const RetroGameInfo) -> bool
+        );
         let retro_unload_game = sym!("retro_unload_game", unsafe extern "C" fn());
         let retro_run = sym!("retro_run", unsafe extern "C" fn());
 
         let sys_dir = rom_path.parent().unwrap_or_else(|| Path::new("."));
-        let c_sys_dir = CString::new(sys_dir.to_string_lossy().as_bytes()).unwrap_or_else(|_| CString::new(".").unwrap());
+        let c_sys_dir = CString::new(sys_dir.to_string_lossy().as_bytes())
+            .unwrap_or_else(|_| CString::new(".").unwrap());
         if let Ok(mut guard) = CORE_STATE.lock() {
             *guard = Some(CoreSharedState {
                 pixel_format: RETRO_PIXEL_FORMAT_0RGB1555,
@@ -318,10 +369,18 @@ impl LibretroRunner {
         let core_name = if sys_info.library_name.is_null() {
             "libretro".to_owned()
         } else {
-            unsafe { CStr::from_ptr(sys_info.library_name).to_string_lossy().into_owned() }
+            unsafe {
+                CStr::from_ptr(sys_info.library_name)
+                    .to_string_lossy()
+                    .into_owned()
+            }
         };
-        let rom_name = rom_path.file_name().and_then(|s| s.to_str()).unwrap_or("ROM");
-        let c_rom = CString::new(rom_path.to_string_lossy().as_bytes()).map_err(|_| "invalid rom path")?;
+        let rom_name = rom_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("ROM");
+        let c_rom =
+            CString::new(rom_path.to_string_lossy().as_bytes()).map_err(|_| "invalid rom path")?;
         let rom_buf = if sys_info.need_fullpath {
             Vec::new()
         } else {
@@ -329,7 +388,11 @@ impl LibretroRunner {
         };
         let info = RetroGameInfo {
             path: c_rom.as_ptr(),
-            data: if rom_buf.is_empty() { std::ptr::null() } else { rom_buf.as_ptr().cast() },
+            data: if rom_buf.is_empty() {
+                std::ptr::null()
+            } else {
+                rom_buf.as_ptr().cast()
+            },
             size: rom_buf.len(),
             meta: std::ptr::null(),
         };

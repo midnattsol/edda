@@ -5,8 +5,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 bin="$PWD/target/release/edda"
 test -x "$bin"
-mkdir -p target
-out=$(mktemp -d "$PWD/target/ui-smoke.XXXXXXXX")
+out=$(mktemp -d "${TMPDIR:-/tmp}/edda-ui-smoke.XXXXXXXX")
+trap 'rm -rf -- "$out"' EXIT
 echo "UI screenshots and logs in $out"
 
 # The keyboard driver must only ever run on the private X server.

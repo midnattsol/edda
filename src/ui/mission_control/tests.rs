@@ -147,7 +147,19 @@ fn preview_cursor_includes_blank_prompt_line() {
 
 fn spawn_test_virtual() -> PtySession {
     let (tx, _rx) = async_channel::unbounded();
-    PtySession::spawn_virtual("test".to_owned(), 80, 10, 8, 16, 100, Box::new(sink()), tx).unwrap()
+    PtySession::spawn_virtual(
+        "test".to_owned(),
+        crate::pty::TerminalSize {
+            cols: 80,
+            rows: 10,
+            cell_w: 8,
+            cell_h: 16,
+        },
+        100,
+        Box::new(sink()),
+        tx,
+    )
+    .unwrap()
 }
 
 fn dummy_snapshot(progress: Option<ProgressStatus>, exited: bool) -> TermSnapshot {
@@ -564,4 +576,164 @@ fn shortcuts_popover_preserves_visible_panes() {
     mc.show_shortcuts = true;
     assert_eq!(visible, mc.visible_range(60));
     assert!(visible.contains(&mc.selected));
+}
+
+#[test]
+fn preview_shape_key_invalidates_on_any_visual_dimension() {
+    let base = PreviewShapeKey {
+        generation: 10,
+        history_end: None,
+        compact: false,
+        theme_id: "carbon",
+        font_family: gpui::SharedString::from("JetBrains Mono"),
+        ligatures: true,
+        width_bits: 320.0f32.to_bits(),
+        rows: 18,
+        cursor: Some((3, 5)),
+    };
+    let same = base.clone();
+    assert_eq!(base, same);
+
+    let variants = [
+        PreviewShapeKey {
+            generation: 11,
+            ..base.clone()
+        },
+        PreviewShapeKey {
+            history_end: Some(42),
+            ..base.clone()
+        },
+        PreviewShapeKey {
+            compact: true,
+            ..base.clone()
+        },
+        PreviewShapeKey {
+            theme_id: "nord",
+            ..base.clone()
+        },
+        PreviewShapeKey {
+            font_family: gpui::SharedString::from("monospace"),
+            ..base.clone()
+        },
+        PreviewShapeKey {
+            ligatures: false,
+            ..base.clone()
+        },
+        PreviewShapeKey {
+            width_bits: 321.0f32.to_bits(),
+            ..base.clone()
+        },
+        PreviewShapeKey {
+            rows: 10,
+            ..base.clone()
+        },
+        PreviewShapeKey {
+            cursor: None,
+            ..base.clone()
+        },
+        PreviewShapeKey {
+            cursor: Some((3, 6)),
+            ..base.clone()
+        },
+    ];
+    for variant in variants {
+        assert_ne!(base, variant);
+    }
+}
+
+#[test]
+fn cached_home_dir_and_shorten_cwd_with_home_work() {
+    let mc = MissionControlState::default();
+    let _ = mc.cached_home_dir();
+    assert_eq!(
+        shorten_cwd_with_home(Path::new("/home/alice/code/edda"), Some("/home/alice")),
+        "~/code/edda"
+    );
+    assert_eq!(
+        shorten_cwd_with_home(
+            Path::new("/home/alice/work/org/team/edda"),
+            Some("/home/alice")
+        ),
+        "~/…/team/edda"
+    );
+}
+
+#[test]
+fn card_menu_backdrop_dismissal_preserves_other_state() {
+    let mut mc = MissionControlState::default();
+    let p1 = PaneId(1);
+    mc.toggle_pin(p1);
+    mc.card_menu = Some(MissionCardMenu {
+        pane_id: p1,
+        tab_idx: 0,
+        position: gpui::point(gpui::px(24.), gpui::px(36.)),
+    });
+    assert!(super::card_menu::dismiss_card_menu(&mut mc));
+    assert!(mc.card_menu.is_none());
+    assert!(mc.is_pinned(p1));
+    assert!(!super::card_menu::dismiss_card_menu(&mut mc));
+}
+
+#[test]
+fn preview_refresh_before_extract_advances_generation_same_frame() {
+    let session = spawn_test_virtual();
+    session.feed_output(b"first\r\n");
+    let snap1 = session
+        .take_ready_snapshot()
+        .unwrap_or_else(|| session.snapshot());
+
+    session.feed_output(b"second\r\n");
+    // Refreshing snapshot before reading preview/status yields the newer generation immediately.
+    let snap2 = session
+        .take_ready_snapshot()
+        .unwrap_or_else(|| session.snapshot());
+    assert!(snap2.generation > snap1.generation);
+    let (lines, _) = extract_preview_lines_with_cursor(&snap2.lines, None, 10);
+    assert!(lines.iter().any(|l| l.plain_text().contains("second")));
+}
+
+#[test]
+fn clean_done_counts_only_closed_panes_and_suppresses_toast_on_pending_close() {
+    struct MockApp {
+        panes: Vec<PaneId>,
+        pending_close_on: Option<PaneId>,
+        pending_close: bool,
+    }
+    let mut app = MockApp {
+        panes: vec![PaneId(1), PaneId(2), PaneId(3), PaneId(4)],
+        pending_close_on: Some(PaneId(3)),
+        pending_close: false,
+    };
+    // Closing PaneId(2) succeeds, PaneId(3) triggers pending_close and keeps PaneId(3) open:
+    // loop must stop and suppress toast (`None`).
+    let res = super::toolbar::run_clean_done(
+        &mut app,
+        &[PaneId(2), PaneId(3), PaneId(4)],
+        |a| a.panes.len(),
+        |a, id| a.panes.contains(&id),
+        |a| a.pending_close,
+        |a, id| {
+            if a.pending_close_on == Some(id) {
+                a.pending_close = true;
+            } else {
+                a.panes.retain(|&p| p != id);
+            }
+        },
+    );
+    assert_eq!(res, None);
+    assert_eq!(app.panes, vec![PaneId(1), PaneId(3), PaneId(4)]);
+
+    // When all targeted panes actually close (leaving at least 1 pane), returns exact count.
+    app.pending_close = false;
+    app.pending_close_on = None;
+    let res2 = super::toolbar::run_clean_done(
+        &mut app,
+        &[PaneId(3), PaneId(4), PaneId(1)],
+        |a| a.panes.len(),
+        |a, id| a.panes.contains(&id),
+        |a| a.pending_close,
+        |a, id| a.panes.retain(|&p| p != id),
+    );
+    assert_eq!(res2, Some(2));
+    assert_eq!(app.panes, vec![PaneId(1)]);
 }

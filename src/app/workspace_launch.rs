@@ -1,16 +1,46 @@
 //! Named workspace launch integration on `EddaApp` (`edda --workspace <name>`).
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::pane::{PaneId, PaneNode, SplitId};
+use crate::profiles::Profile;
 use crate::theme::TAB_GROUP_COLOR_COUNT;
 use crate::workspaces::{ResolvedWorkspaceNode, resolve_workspace_plan, workspace_command_args};
 
+use super::profiles::profile_group_color_idx;
 use super::{EddaApp, Tab, TabGroup};
+
+pub(super) fn workspace_wsl_cwd_for_dir(dir: &Path) -> Option<String> {
+    let s = dir.to_str()?;
+    crate::wsl::windows_unc_to_wsl_linux(s)
+        .map(|(_, p)| p)
+        .or_else(|| s.starts_with('/').then(|| s.to_owned()))
+}
+
+pub(super) fn resolve_workspace_group_color(
+    ws_color_idx: Option<u8>,
+    profile: Option<&str>,
+    profiles: &BTreeMap<String, Profile>,
+    group_count: usize,
+) -> u8 {
+    ws_color_idx
+        .or_else(|| {
+            profile
+                .and_then(|id| profiles.get(id))
+                .map(profile_group_color_idx)
+        })
+        .unwrap_or((group_count as u8) % TAB_GROUP_COLOR_COUNT)
+}
 
 impl EddaApp {
     /// Launches all tabs, tab groups, splits, CWDs, and commands defined by `[workspaces.<name>]`.
-    pub(super) fn launch_workspace(&mut self, name: &str, fallback_dir: &Path) -> bool {
+    pub(super) fn launch_workspace(
+        &mut self,
+        name: &str,
+        fallback_dir: &Path,
+        prepared: &super::profiles::Prepared,
+    ) -> bool {
         let plan = match resolve_workspace_plan(&self.config, name, fallback_dir) {
             Ok(plan) => plan,
             Err(err) => {
@@ -29,10 +59,12 @@ impl EddaApp {
                     existing.id
                 } else {
                     let gid = self.alloc_id();
-                    let color_idx = ws_tab
-                        .color_idx
-                        .or_else(|| ws_tab.profile.as_ref().and_then(|id| self.config.profiles.get(id)).map(|p|p.color_idx()))
-                        .unwrap_or((self.tab_groups.len() as u8) % TAB_GROUP_COLOR_COUNT);
+                    let color_idx = resolve_workspace_group_color(
+                        ws_tab.color_idx,
+                        ws_tab.profile.as_deref(),
+                        &self.config.profiles,
+                        self.tab_groups.len(),
+                    );
                     self.tab_groups.push(TabGroup {
                         profile: ws_tab.profile.clone(),
                         id: gid,
@@ -55,7 +87,7 @@ impl EddaApp {
                 &ws_tab.root,
                 fallback_dir,
                 &mut focused_pane,
-                ws_tab.profile.as_deref(),
+                ws_tab.profile.as_deref().map(|id| (id, prepared)),
             ) else {
                 continue;
             };
@@ -99,7 +131,7 @@ impl EddaApp {
         node: &ResolvedWorkspaceNode,
         fallback_dir: &Path,
         focused_out: &mut Option<PaneId>,
-        profile: Option<&str>,
+        profile: Option<(&str, &super::profiles::Prepared)>,
     ) -> Option<PaneNode> {
         match node {
             ResolvedWorkspaceNode::Leaf {
@@ -120,7 +152,7 @@ impl EddaApp {
                         .as_deref()
                         .map(str::to_owned)
                         .unwrap_or_else(crate::platform::default_shell);
-                    let shell = if let Some(id) = profile {
+                    let shell = if let Some((id, _)) = profile {
                         self.config
                             .profiles
                             .get(id)?
@@ -130,10 +162,15 @@ impl EddaApp {
                     } else {
                         shell
                     };
-                    let (prog, args) = workspace_command_args(&shell, cmd);
+                    let (prog, mut args) = workspace_command_args(&shell, cmd);
+                    if crate::wsl::is_wsl_executable(&prog) {
+                        let linux_dir = workspace_wsl_cwd_for_dir(dir);
+                        crate::wsl::append_wsl_cd_arg(&prog, &mut args, linux_dir.as_deref());
+                    }
                     self.spawn_configured(dir, Some((&prog, &args)), profile, false)
                 } else {
-                    self.spawn_configured(dir, None, profile, false)
+                    let linux_dir = workspace_wsl_cwd_for_dir(dir);
+                    self.spawn_configured_with_wsl_cwd(dir, linux_dir, None, profile, false)
                 };
                 let pane_id = result.map_err(|e| eprintln!("edda: {e}")).ok()?;
                 if *focus && focused_out.is_none() {

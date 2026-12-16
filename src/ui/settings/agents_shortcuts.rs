@@ -10,7 +10,7 @@ use crate::ui::ds;
 use crate::ui::ds::text;
 use crate::ui::format_shortcut;
 
-use super::controls::{dropdown_control, dropdown_option, plain_label, row_shell, checkbox};
+use super::controls::{checkbox, dropdown_control, dropdown_option, plain_label, row_shell};
 use super::{SettingsDropdown, SettingsOverlayState};
 
 fn scope_label(scope: ControlScope, is_en: bool) -> &'static str {
@@ -62,9 +62,11 @@ pub(super) fn render_agents(
         Vec::new()
     };
     let read_control = dropdown_control(
-        2,
-        "settings-read-dropdown",
-        "settings-read-menu",
+        super::controls::DropdownIds {
+            row: 2,
+            trigger_id: "settings-read-dropdown",
+            menu_id: "settings-read-menu",
+        },
         state,
         SettingsDropdown::AllowRead,
         plain_label(
@@ -100,9 +102,11 @@ pub(super) fn render_agents(
         Vec::new()
     };
     let send_control = dropdown_control(
-        3,
-        "settings-send-dropdown",
-        "settings-send-menu",
+        super::controls::DropdownIds {
+            row: 3,
+            trigger_id: "settings-send-dropdown",
+            menu_id: "settings-send-menu",
+        },
         state,
         SettingsDropdown::AllowSend,
         plain_label(
@@ -312,7 +316,7 @@ pub(super) fn render_shortcuts(app: &EddaApp, lang: Language, t: Theme) -> Div {
             if is_en {
                 "Broadcast to splits"
             } else {
-                "Broadcast a splits"
+                crate::i18n::strings(Language::Es).ctx_broadcast_splits
             },
             &kb.toggle_broadcast,
         ),
@@ -407,14 +411,19 @@ pub(super) fn render_shortcuts(app: &EddaApp, lang: Language, t: Theme) -> Div {
             .flex()
             .items_center()
             .justify_between()
+            .gap(ds::space::md())
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
                     .text_size(text::md())
                     .text_color(t.fg_hsla().opacity(0.9))
                     .child(*label),
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .font_family(app.font_family.clone())
                     .text_size(text::xs())
                     .text_color(t.fg_hsla().opacity(0.72))

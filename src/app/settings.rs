@@ -4,8 +4,8 @@
 use gpui::{Context, KeyDownEvent, Window, WindowBackgroundAppearance};
 
 use crate::config::{
-    SessionPersistence, ControlScope, CursorBlinkConfig, EddaConfig, MAX_LINE_HEIGHT, MAX_WINDOW_OPACITY,
-    MIN_LINE_HEIGHT, MIN_WINDOW_OPACITY,
+    ControlScope, CursorBlinkConfig, EddaConfig, MAX_LINE_HEIGHT, MAX_WINDOW_OPACITY,
+    MIN_LINE_HEIGHT, MIN_WINDOW_OPACITY, SessionPersistence,
 };
 use crate::i18n::Language;
 use crate::theme::THEMES;
@@ -15,6 +15,88 @@ use crate::ui::settings::{
 };
 
 use super::EddaApp;
+
+pub(super) fn apply_dropdown_config_choice(
+    config: &mut EddaConfig,
+    kind: SettingsDropdown,
+    idx: usize,
+) -> bool {
+    match kind {
+        SettingsDropdown::Theme => {
+            if let Some(theme) = THEMES.get(idx) {
+                config.theme = theme.id.to_owned();
+                true
+            } else {
+                false
+            }
+        }
+        SettingsDropdown::Language => {
+            if let Some(&lang) = [Language::Es, Language::En].get(idx) {
+                config.language = lang;
+                true
+            } else {
+                false
+            }
+        }
+        SettingsDropdown::Opacity => {
+            if let Some(&stop) = OPACITY_STOPS.get(idx) {
+                config.window.opacity = clamp_window_opacity(stop as f32 / 100.);
+                true
+            } else {
+                false
+            }
+        }
+        SettingsDropdown::Persistence => {
+            if let Some(&mode) = SessionPersistence::OPTIONS.get(idx) {
+                config.window.persist_sessions = mode;
+                true
+            } else {
+                false
+            }
+        }
+        SettingsDropdown::CursorBlink => {
+            if let Some(&mode) = CURSOR_BLINK_OPTIONS.get(idx) {
+                config.terminal.cursor_blink = mode;
+                true
+            } else {
+                false
+            }
+        }
+        SettingsDropdown::Scrollback => {
+            if let Some(&lines) = SCROLLBACK_OPTIONS.get(idx) {
+                config.terminal.scrollback_lines = lines;
+                true
+            } else {
+                false
+            }
+        }
+        SettingsDropdown::NotifyLongCommand => {
+            if let Some(&secs) = NOTIFY_SECS_OPTIONS.get(idx) {
+                config.terminal.notify_long_command_secs = secs;
+                true
+            } else {
+                false
+            }
+        }
+        SettingsDropdown::AllowRead => {
+            if let Some(&scope) = CONTROL_SCOPE_OPTIONS.get(idx) {
+                config.control.allow_read = scope;
+                true
+            } else {
+                false
+            }
+        }
+        SettingsDropdown::AllowSend => {
+            if let Some(&scope) = CONTROL_SCOPE_OPTIONS.get(idx) {
+                config.control.allow_send = scope;
+                true
+            } else {
+                false
+            }
+        }
+        SettingsDropdown::FontFamily | SettingsDropdown::Shell => false,
+    }
+}
 
 pub(super) fn clamp_window_opacity(opacity: f32) -> f32 {
     if opacity.is_finite() {
@@ -114,6 +196,7 @@ impl EddaApp {
             #[cfg(target_os = "macos")]
             super::mac_menu::refresh(lang, cx);
             self.save_config_debounced(cx);
+            self.sync_titlebar(cx);
             cx.notify();
         }
     }
@@ -134,7 +217,10 @@ impl EddaApp {
 
     pub fn toggle_settings(&mut self, cx: &mut Context<Self>) {
         self.commit_rename(cx);
-        if self.settings_overlay.is_some() {
+        if let Some(st) = &self.settings_overlay {
+            if st.is_saving() {
+                return;
+            }
             self.settings_overlay = None;
         } else {
             self.close_overlays(cx);
@@ -143,6 +229,7 @@ impl EddaApp {
             }
             self.settings_overlay = Some(SettingsOverlayState::default());
         }
+        self.sync_titlebar(cx);
         cx.notify();
     }
 
@@ -171,7 +258,9 @@ impl EddaApp {
                 THEMES.len(),
             ),
             SettingsDropdown::Language => (usize::from(self.language == Language::En), 2),
-            SettingsDropdown::FontFamily => pos(&self.available_fonts, &self.font_family.to_string()),
+            SettingsDropdown::FontFamily => {
+                pos(&self.available_fonts, &self.font_family.to_string())
+            }
             SettingsDropdown::Opacity => pos(
                 &OPACITY_STOPS,
                 &((self.window_opacity() * 100.).round() as u32),
@@ -186,7 +275,10 @@ impl EddaApp {
                     opts.len(),
                 )
             }
-            SettingsDropdown::Persistence => pos(&SessionPersistence::OPTIONS, &self.config.window.persist_sessions),
+            SettingsDropdown::Persistence => pos(
+                &SessionPersistence::OPTIONS,
+                &self.config.window.persist_sessions,
+            ),
             SettingsDropdown::CursorBlink => pos(&CURSOR_BLINK_OPTIONS, &terminal.cursor_blink),
             SettingsDropdown::Scrollback => pos(&SCROLLBACK_OPTIONS, &terminal.scrollback_lines),
             SettingsDropdown::NotifyLongCommand => {
@@ -218,7 +310,9 @@ impl EddaApp {
         match kind {
             SettingsDropdown::Theme => self.apply_settings_theme(idx, cx),
             SettingsDropdown::Language => {
-                self.apply_settings_language([Language::Es, Language::En][idx], cx)
+                if let Some(&lang) = [Language::Es, Language::En].get(idx) {
+                    self.apply_settings_language(lang, cx);
+                }
             }
             SettingsDropdown::FontFamily => {
                 if let Some(f) = self.available_fonts.get(idx) {
@@ -226,7 +320,9 @@ impl EddaApp {
                 }
             }
             SettingsDropdown::Opacity => {
-                self.apply_settings_opacity(OPACITY_STOPS[idx] as f32 / 100., window, cx)
+                if let Some(&stop) = OPACITY_STOPS.get(idx) {
+                    self.apply_settings_opacity(stop as f32 / 100., window, cx);
+                }
             }
             SettingsDropdown::Shell => {
                 let opts =
@@ -236,24 +332,36 @@ impl EddaApp {
                 }
             }
             SettingsDropdown::Persistence => {
-                self.config.window.persist_sessions = SessionPersistence::OPTIONS[idx];
-                self.save_config_debounced(cx);
-                cx.notify();
+                if apply_dropdown_config_choice(&mut self.config, kind, idx) {
+                    self.save_config_debounced(cx);
+                    self.sync_titlebar(cx);
+                    cx.notify();
+                }
             }
             SettingsDropdown::CursorBlink => {
-                self.apply_settings_cursor_blink(CURSOR_BLINK_OPTIONS[idx], cx)
+                if let Some(&mode) = CURSOR_BLINK_OPTIONS.get(idx) {
+                    self.apply_settings_cursor_blink(mode, cx);
+                }
             }
             SettingsDropdown::Scrollback => {
-                self.apply_settings_scrollback(SCROLLBACK_OPTIONS[idx], cx)
+                if let Some(&lines) = SCROLLBACK_OPTIONS.get(idx) {
+                    self.apply_settings_scrollback(lines, cx);
+                }
             }
             SettingsDropdown::NotifyLongCommand => {
-                self.apply_settings_notify_secs(NOTIFY_SECS_OPTIONS[idx], cx)
+                if let Some(&secs) = NOTIFY_SECS_OPTIONS.get(idx) {
+                    self.apply_settings_notify_secs(secs, cx);
+                }
             }
             SettingsDropdown::AllowRead => {
-                self.apply_settings_allow_read(CONTROL_SCOPE_OPTIONS[idx], cx)
+                if let Some(&scope) = CONTROL_SCOPE_OPTIONS.get(idx) {
+                    self.apply_settings_allow_read(scope, cx);
+                }
             }
             SettingsDropdown::AllowSend => {
-                self.apply_settings_allow_send(CONTROL_SCOPE_OPTIONS[idx], cx)
+                if let Some(&scope) = CONTROL_SCOPE_OPTIONS.get(idx) {
+                    self.apply_settings_allow_send(scope, cx);
+                }
             }
         }
         cx.notify();
@@ -301,6 +409,7 @@ impl EddaApp {
             "escape" => {
                 self.settings_overlay = None;
                 window.focus(&self.focus, cx);
+                self.sync_titlebar(cx);
                 cx.notify();
             }
             "tab" => {
@@ -420,6 +529,7 @@ impl EddaApp {
         self.config.window.opacity = clamp_window_opacity(opacity);
         window.set_background_appearance(self.window_background_appearance());
         self.save_config_debounced(cx);
+        self.sync_titlebar(cx);
         cx.notify();
     }
 

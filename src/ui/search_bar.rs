@@ -127,15 +127,14 @@ impl LiveFilterState {
     }
 }
 
-fn bar_input_box(input: &TextInput, placeholder: &'static str, t: Theme) -> Div {
+fn bar_input_box(id: &'static str, input: &TextInput, placeholder: &'static str, t: Theme) -> Div {
     div()
         .flex_1()
         .min_w_0()
-        .overflow_hidden()
         .text_size(ds::text::lg())
         .font_weight(FontWeight::MEDIUM)
         .text_color(t.fg_hsla())
-        .child(input.render_styled(Some(placeholder), false, t))
+        .child(input.render_scrollable(id, Some(placeholder), true, t))
 }
 
 fn bar_count_label(label: String, is_error: bool, t: Theme) -> Div {
@@ -218,7 +217,12 @@ pub fn render(
     };
 
     floating_bar("edda-search-bar", 410.0, border, t)
-        .child(bar_input_box(&state.input, s.search_placeholder, t))
+        .child(bar_input_box(
+            "search-input",
+            &state.input,
+            s.search_placeholder,
+            t,
+        ))
         .child(toggle_pill(
             "search-case",
             "Aa",
@@ -297,18 +301,9 @@ pub fn render_live_filter(
     let regex_on = state.use_regex;
 
     floating_bar("edda-live-filter-bar", 400.0, accent, t)
-        .child(
-            div()
-                .px(ds::space::xs())
-                .py(ds::space::xxs())
-                .rounded(ds::radius::sm())
-                .bg(accent.opacity(0.18))
-                .text_size(ds::text::xxs())
-                .font_weight(FontWeight::BOLD)
-                .text_color(accent)
-                .child(s.filter_badge),
-        )
+        .child(ds::tinted_badge(s.filter_badge, accent))
         .child(bar_input_box(
+            "filter-input",
             &state.input,
             if regex_on {
                 s.filter_regex_placeholder

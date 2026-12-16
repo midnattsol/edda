@@ -170,13 +170,20 @@ pub fn resolve_remote_cwd(
     window_title: &str,
     visible_lines: &[String],
 ) -> String {
-    if let Some(p) = osc7_remote_path.map(str::trim).filter(|p| p.starts_with('/')) {
+    if let Some(p) = osc7_remote_path
+        .map(str::trim)
+        .filter(|p| p.starts_with('/'))
+    {
         return p.to_owned();
     }
     if let Some(p) = extract_path_from_title(window_title) {
         return p;
     }
-    let mut non_empty = visible_lines.iter().rev().map(|l| l.trim()).filter(|l| !l.is_empty());
+    let mut non_empty = visible_lines
+        .iter()
+        .rev()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty());
     if let Some(last) = non_empty.next() {
         if let Some(p) = extract_path_from_prompt(last) {
             return p;
@@ -253,11 +260,16 @@ fn is_valid_remote_path(s: &str) -> bool {
 // accept it as a no-op. Older clients reject it and use a remote shell.
 fn legacy_scp_diagnostic(stderr: &str) -> bool {
     let first = stderr.lines().next().unwrap_or_default();
-    first.contains("illegal option") || first.contains("invalid option") || first.contains("unknown option")
+    first.contains("illegal option")
+        || first.contains("invalid option")
+        || first.contains("unknown option")
 }
 
 fn needs_shell_quoting(path: &str) -> bool {
-    !path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b)) || path.starts_with('-')
+    !path
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
+        || path.starts_with('-')
 }
 
 fn scp_wire_dir(path: &str) -> &str {
@@ -267,17 +279,44 @@ fn scp_wire_dir(path: &str) -> &str {
     }
 }
 
+fn expand_identity_path(id: &str, home: Option<&Path>) -> String {
+    if let Some(rest) = id.strip_prefix("~/").or_else(|| id.strip_prefix("~\\"))
+        && let Some(home) = home
+    {
+        return home.join(rest).to_string_lossy().into_owned();
+    }
+    id.to_owned()
+}
+
+fn scp_command() -> Command {
+    let cmd = Command::new("scp");
+    #[cfg(windows)]
+    let mut cmd = cmd;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// Builds the `scp` argument vector:
 /// - Automatically adds `-r` ONLY when at least one dropped path is a directory.
 /// - Reuses Edda's OpenSSH `ControlMaster` socket on Unix (no extra password/2FA prompt).
-/// - Uses `-o BatchMode=yes` so it never hangs silently waiting for interactive input.
+/// - Uses `-o BatchMode=yes` and `-o ConnectTimeout=10` so it never hangs silently.
 fn build_scp_args(
-    target: &ScpTarget, local_paths: &[PathBuf], remote_dir: &str, legacy: bool,
+    target: &ScpTarget,
+    local_paths: &[PathBuf],
+    remote_dir: &str,
+    legacy: bool,
 ) -> Vec<String> {
     let mut args = vec![
         "-p".to_owned(),
         "-o".to_owned(),
         "BatchMode=yes".to_owned(),
+        "-o".to_owned(),
+        "ConnectTimeout=10".to_owned(),
     ];
     if local_paths.iter().any(|p| p.is_dir()) {
         args.push("-r".to_owned());
@@ -288,7 +327,10 @@ fn build_scp_args(
     }
     if let Some(id) = &target.identity {
         args.push("-i".to_owned());
-        args.push(id.clone());
+        args.push(expand_identity_path(
+            id,
+            crate::platform::home_dir().as_deref(),
+        ));
     }
     #[cfg(unix)]
     if let Some(dir) = crate::ui::ssh::ssh_control_dir() {
@@ -327,14 +369,17 @@ pub fn run_scp_upload(
         return Err("no files to upload".to_owned());
     }
     let legacy = if needs_shell_quoting(scp_wire_dir(remote_dir)) {
-        let probe = Command::new("scp").env("LC_ALL", "C").arg("-s").output()
+        let probe = scp_command()
+            .env("LC_ALL", "C")
+            .arg("-s")
+            .output()
             .map_err(|e| format!("scp capability check failed: {e}"))?;
         legacy_scp_diagnostic(&String::from_utf8_lossy(&probe.stderr))
     } else {
         false
     };
     let args = build_scp_args(target, local_paths, remote_dir, legacy);
-    let output = Command::new("scp")
+    let output = scp_command()
         .args(&args)
         .output()
         .map_err(|e| format!("scp failed to start: {e}"))?;
@@ -397,7 +442,10 @@ mod tests {
         let args_file = build_scp_args(&target, &file_only, "/var/www", false);
         assert!(!args_file.contains(&"-r".to_owned()));
         assert!(args_file.windows(2).any(|w| w == ["-P", "2222"]));
-        assert_eq!(args_file.last().map(String::as_str), Some("dev@srv:/var/www"));
+        assert_eq!(
+            args_file.last().map(String::as_str),
+            Some("dev@srv:/var/www")
+        );
 
         let with_dir = vec![std::env::temp_dir()];
         let args_dir = build_scp_args(&target, &with_dir, "/var/www/my app", false);
@@ -415,6 +463,33 @@ mod tests {
 
         let args_home = build_scp_args(&target, &file_only, "~/deploy", false);
         assert_eq!(args_home.last().map(String::as_str), Some("dev@srv:deploy"));
+        assert!(
+            args_file
+                .windows(2)
+                .any(|w| w == ["-o", "ConnectTimeout=10"])
+        );
+    }
+
+    #[test]
+    fn expands_tilde_in_identity_path() {
+        let home = Path::new("/home/alice");
+        assert_eq!(
+            expand_identity_path("~/.ssh/prod", Some(home)),
+            Path::new("/home/alice/.ssh/prod").to_string_lossy()
+        );
+        assert_eq!(expand_identity_path("/abs/key", Some(home)), "/abs/key");
+        assert_eq!(expand_identity_path("~/.ssh/prod", None), "~/.ssh/prod");
+
+        let target = ScpTarget {
+            destination: "dev@srv".to_owned(),
+            port: None,
+            identity: Some("~/.ssh/prod".to_owned()),
+        };
+        let args = build_scp_args(&target, &[PathBuf::from("/tmp/f.txt")], "/tmp", false);
+        if let Some(h) = crate::platform::home_dir() {
+            let expected = h.join(".ssh/prod").to_string_lossy().into_owned();
+            assert!(args.windows(2).any(|w| w == ["-i", expected.as_str()]));
+        }
     }
 
     #[test]
@@ -440,7 +515,11 @@ mod tests {
             "~/projects"
         );
         assert_eq!(
-            resolve_remote_cwd(None, "ssh:prod", &["/tmp on main".to_owned(), "❯ ".to_owned()]),
+            resolve_remote_cwd(
+                None,
+                "ssh:prod",
+                &["/tmp on main".to_owned(), "❯ ".to_owned()]
+            ),
             "/tmp"
         );
         assert_eq!(resolve_remote_cwd(None, "ssh:prod", &[]), "~");

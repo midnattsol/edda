@@ -27,7 +27,10 @@ impl EventListener for NoopListener {
 }
 
 pub fn run_bench_cli() -> i32 {
-    println!("Edda {} — Terminal Performance Benchmarks\n", env!("CARGO_PKG_VERSION"));
+    println!(
+        "Edda {} — Terminal Performance Benchmarks\n",
+        env!("CARGO_PKG_VERSION")
+    );
 
     // 1. VT parser throughput (colored ANSI burst)
     let mut chunk = Vec::with_capacity(64 * 1024);
@@ -42,7 +45,14 @@ pub fn run_bench_cli() -> i32 {
         chunk.extend_from_slice(line.as_bytes());
     }
     let size = CrosswordsSize::new_with_dimensions(160, 50, 160 * 8, 50 * 16, 8, 16);
-    let mut term = Crosswords::new(size, CursorShape::Block, NoopListener, WindowId::from(0), 0, 5000);
+    let mut term = Crosswords::new(
+        size,
+        CursorShape::Block,
+        NoopListener,
+        WindowId::from(0),
+        0,
+        5000,
+    );
     let mut parser: Processor = Processor::default();
     let vt_iters = 64usize;
     let total_bytes = chunk.len() * vt_iters;
@@ -119,7 +129,10 @@ pub fn run_bench_cli() -> i32 {
         black_box(key_event_to_bytes_with_kitty(&ev, flags));
     }
     let key_ns = t3.elapsed().as_secs_f64() * 1_000_000_000.0 / key_iters as f64;
-    println!("  4. Kitty CSI u key encode:          {:8.1} ns/key", key_ns);
+    println!(
+        "  4. Kitty CSI u key encode:          {:8.1} ns/key",
+        key_ns
+    );
 
     0
 }

@@ -40,8 +40,7 @@ impl HistoryEntry {
 #[derive(Clone, Debug)]
 pub struct HistoryMatch {
     pub entry_idx: usize,
-    #[allow(dead_code)]
-    pub score: i32,
+
     /// Sorted, deduplicated character indices in `HistoryEntry::command` that matched.
     pub matched_chars: Vec<usize>,
 }
@@ -60,12 +59,13 @@ pub fn load_shell_history() -> Vec<HistoryEntry> {
     if raw.is_empty()
         && let Some(home) = crate::platform::home_dir()
     {
-        #[allow(unused_mut)]
-        let mut candidates = vec![
+        let candidates = vec![
             home.join(".zsh_history"),
             home.join(".bash_history"),
             home.join(".local/share/fish/fish_history"),
         ];
+        #[cfg(windows)]
+        let mut candidates = candidates;
         #[cfg(windows)]
         if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
             candidates.insert(
@@ -294,7 +294,7 @@ pub fn filter_history(entries: &[HistoryEntry], query: &str) -> Vec<HistoryMatch
         return (0..entries.len())
             .map(|entry_idx| HistoryMatch {
                 entry_idx,
-                score: 0,
+
                 matched_chars: Vec::new(),
             })
             .collect();
@@ -318,9 +318,8 @@ pub fn filter_history(entries: &[HistoryEntry], query: &str) -> Vec<HistoryMatch
         let score = if query_is_ascii && entry.lower.is_ascii() {
             match_all_tokens_ascii(&token_strs, &entry.lower, &mut pos_scratch)
         } else {
-            let tc = token_chars.get_or_insert_with(|| {
-                token_strs.iter().map(|t| t.chars().collect()).collect()
-            });
+            let tc = token_chars
+                .get_or_insert_with(|| token_strs.iter().map(|t| t.chars().collect()).collect());
             h_chars.clear();
             h_chars.extend(entry.lower.chars());
             match_all_tokens_chars(tc, &h_chars, &mut pos_scratch)
@@ -338,7 +337,7 @@ pub fn filter_history(entries: &[HistoryEntry], query: &str) -> Vec<HistoryMatch
     // eliminating up to 20,000 Vec<usize> heap allocations per keystroke.
     const HIGHLIGHT_TOP_N: usize = 100;
     let mut matches = Vec::with_capacity(scored.len());
-    for (rank, (score, entry_idx)) in scored.into_iter().enumerate() {
+    for (rank, (_, entry_idx)) in scored.into_iter().enumerate() {
         let matched_chars = if rank < HIGHLIGHT_TOP_N {
             let entry = &entries[entry_idx];
             pos_scratch.clear();
@@ -362,7 +361,6 @@ pub fn filter_history(entries: &[HistoryEntry], query: &str) -> Vec<HistoryMatch
         };
         matches.push(HistoryMatch {
             entry_idx,
-            score,
             matched_chars,
         });
     }
@@ -532,7 +530,10 @@ fn is_word_sep(c: char) -> bool {
 
 #[inline]
 fn is_word_sep_byte(b: u8) -> bool {
-    matches!(b, b' ' | b'\t' | b'/' | b'-' | b'_' | b'.' | b'=' | b':' | b'|')
+    matches!(
+        b,
+        b' ' | b'\t' | b'/' | b'-' | b'_' | b'.' | b'=' | b':' | b'|'
+    )
 }
 
 #[cfg(test)]
@@ -541,7 +542,8 @@ mod tests {
 
     #[test]
     fn parses_zsh_extended_multiline_and_metafied_history() {
-        let sample = ": 1700000001:0;git status\n: 1700000002:0;echo \\\nhello\n: 1700000003:0;git status\n";
+        let sample =
+            ": 1700000001:0;git status\n: 1700000002:0;echo \\\nhello\n: 1700000003:0;git status\n";
         let mut raw = Vec::new();
         parse_zsh_history(sample, &mut raw);
         let entries = deduplicate_recent_first(raw);
@@ -559,7 +561,8 @@ mod tests {
 
     #[test]
     fn parses_fish_history_escapes_correctly() {
-        let sample = "- cmd: echo \\\\n\n  when: 1700000010\n- cmd: echo a\\nb\n  when: 1700000020\n";
+        let sample =
+            "- cmd: echo \\\\n\n  when: 1700000010\n- cmd: echo a\\nb\n  when: 1700000020\n";
         let mut raw = Vec::new();
         parse_fish_history(sample, &mut raw);
         let entries = deduplicate_recent_first(raw);
@@ -579,7 +582,10 @@ mod tests {
         ]);
         let hits = filter_history(&entries, "cargo rel");
         assert!(!hits.is_empty());
-        assert_eq!(entries[hits[0].entry_idx].command, "cargo build --release --offline");
+        assert_eq!(
+            entries[hits[0].entry_idx].command,
+            "cargo build --release --offline"
+        );
         assert!(!hits[0].matched_chars.is_empty());
     }
 

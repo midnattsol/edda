@@ -24,9 +24,9 @@ pub(crate) enum TitleActivity {
 }
 mod session;
 mod shell_integration;
-pub(crate) use shell_integration::profile_shell;
 #[cfg(not(target_os = "linux"))]
 pub(crate) use shell_integration::is_shell_helper;
+pub(crate) use shell_integration::profile_shell_with;
 mod spawn;
 mod writer;
 #[cfg(unix)]
@@ -65,13 +65,6 @@ const MIN_WORKING_BURST_MS: u64 = 300;
 const SUBSTANTIAL_WORK_MS: u64 = 1_200;
 /// Short TTL for `/proc/.../children` checks inside `activity_state()` to avoid per-keystroke syscalls.
 const CHILD_CHECK_CACHE_MS: u64 = 150;
-
-#[allow(clippy::derivable_impls)]
-impl Default for TermColor {
-    fn default() -> Self {
-        Self::DefaultFg
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaneActivity {
@@ -198,7 +191,6 @@ pub struct TermSnapshot {
     pub exited: bool,
     pub progress: Option<ProgressStatus>,
     pub last_exit_code: Option<i32>,
-    #[allow(dead_code)]
     pub osc7: Option<Osc7Location>,
     pub lines: Vec<TermLine>,
     pub images: Vec<TermImagePlacement>,
@@ -212,4 +204,25 @@ pub enum PaneLiveStatus {
     Failed { exit_code: i32 },
     Done,
     Idle,
+}
+
+pub(crate) struct TerminalSize {
+    pub(crate) cols: u16,
+    pub(crate) rows: u16,
+    pub(crate) cell_w: u16,
+    pub(crate) cell_h: u16,
+}
+
+pub(crate) struct ShellOptions<'a> {
+    pub(crate) shell_integration: bool,
+    pub(crate) wsl_cwd: Option<&'a str>,
+    pub(crate) shell_override: Option<&'a str>,
+    pub(crate) command: Option<(&'a str, &'a [String])>,
+    pub(crate) extra_env: &'a [(&'a str, &'a str)],
+}
+
+pub(crate) struct MouseModifiers {
+    pub(crate) shift: bool,
+    pub(crate) alt: bool,
+    pub(crate) ctrl: bool,
 }

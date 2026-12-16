@@ -7,7 +7,7 @@ use rio_vt::crosswords::square::{ContentTag, Square};
 use rio_vt::crosswords::style::{StyleFlags, UnderlineKind};
 use rio_vt::crosswords::{Crosswords, CrosswordsSize};
 use rio_vt::event::EventListener;
-use unicode_width::UnicodeWidthChar;
+use unicode_width::UnicodeWidthStr;
 
 use crate::theme::TermColor;
 
@@ -36,7 +36,12 @@ impl From<UnderlineKind> for TermUnderline {
     }
 }
 
-pub(super) fn normalize_size(cols: u16, rows: u16, cell_w: u16, cell_h: u16) -> (u16, u16, u16, u16, u16, u16) {
+pub(super) fn normalize_size(
+    cols: u16,
+    rows: u16,
+    cell_w: u16,
+    cell_h: u16,
+) -> (u16, u16, u16, u16, u16, u16) {
     let cols = cols.clamp(10, 500);
     let rows = rows.clamp(4, 200);
     let cell_w = cell_w.max(4);
@@ -64,7 +69,11 @@ pub(super) fn make_crosswords_size(
     )
 }
 
-pub fn extract_line<T: EventListener>(term: &Crosswords<T>, line_idx: Line, cols: usize) -> TermLine {
+pub fn extract_line<T: EventListener>(
+    term: &Crosswords<T>,
+    line_idx: Line,
+    cols: usize,
+) -> TermLine {
     let grid = &term.grid;
     let row = &grid[line_idx];
     let styles = grid.styles();
@@ -81,13 +90,11 @@ pub fn extract_line<T: EventListener>(term: &Crosswords<T>, line_idx: Line, cols
             && matches!(sq.c(), ' ' | '\0')
             && sq.extras_id_checked().is_none()
         {
-            let has_visible_attr = styles
-                .get(usize::from(sq.style_id()))
-                .is_some_and(|s| {
-                    s.flags.contains(StyleFlags::INVERSE)
-                        || s.flags.underline_kind().is_some()
-                        || map_color(s.bg) != TermColor::DefaultBg
-                });
+            let has_visible_attr = styles.get(usize::from(sq.style_id())).is_some_and(|s| {
+                s.flags.contains(StyleFlags::INVERSE)
+                    || s.flags.underline_kind().is_some()
+                    || map_color(s.bg) != TermColor::DefaultBg
+            });
             if !has_visible_attr {
                 effective_cols -= 1;
                 continue;
@@ -100,8 +107,7 @@ pub fn extract_line<T: EventListener>(term: &Crosswords<T>, line_idx: Line, cols
     }
 
     let mut spans: Vec<TermSpan> = Vec::with_capacity(4);
-    #[allow(clippy::type_complexity)]
-    let mut cached_style: Option<(
+    type CellStyle = (
         u16,
         TermColor,
         Option<TermColor>,
@@ -109,7 +115,8 @@ pub fn extract_line<T: EventListener>(term: &Crosswords<T>, line_idx: Line, cols
         bool,
         TermUnderline,
         Option<TermColor>,
-    )> = None;
+    );
+    let mut cached_style: Option<CellStyle> = None;
 
     for col in 0..effective_cols {
         let sq: Square = row[Column(col)];
@@ -235,9 +242,5 @@ fn map_color(color: AnsiColor) -> TermColor {
 
 #[inline]
 pub(super) fn display_width(s: &str) -> usize {
-    if s.is_ascii() {
-        s.len()
-    } else {
-        s.chars().map(|c| c.width().unwrap_or(1)).sum()
-    }
+    if s.is_ascii() { s.len() } else { s.width() }
 }

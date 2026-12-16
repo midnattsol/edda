@@ -78,10 +78,6 @@ pub(crate) struct PlatformHandlers {
 
 /// A system power change, forwarded from D-Bus to the client's event loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(all(target_os = "linux", any(feature = "wayland", feature = "x11"))),
-    allow(dead_code)
-)]
 pub(crate) enum SystemPowerEvent {
     Sleep,
     Wake,
@@ -101,10 +97,6 @@ pub(crate) struct LinuxCommon {
     pub(crate) menus: Vec<OwnedMenu>,
     app_name: Option<String>,
     system_notifications: crate::linux::system_notifications::SystemNotificationState,
-    #[cfg_attr(
-        not(all(target_os = "linux", any(feature = "wayland", feature = "x11"))),
-        allow(dead_code)
-    )]
     power_sender: Sender<SystemPowerEvent>,
     power_listener_started: bool,
     power_mode: PowerMode,
@@ -399,14 +391,6 @@ impl LinuxPlatform {
     /// Connects to the display server `backend` in `environment`.
     ///
     /// `startup` is only given for the connection made when the platform is created.
-    #[cfg_attr(
-        not(feature = "wayland"),
-        allow(
-            unused_variables,
-            reason = "only Wayland uses the startup environment, and without a display backend \
-                      `Backend` has no variants"
-        )
-    )]
     fn connect(
         &self,
         backend: Backend,
@@ -735,10 +719,6 @@ impl Platform for LinuxPlatform {
             "$app_path" "$@"
             "#;
 
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "We are restarting ourselves, using std command thus is fine"
-        )]
         let restart_process = new_std_command("/usr/bin/env")
             .arg("bash")
             .arg("-c")
@@ -961,10 +941,6 @@ impl Platform for LinuxPlatform {
                 if let Some(environment) = environment {
                     environment.apply_to(&mut command);
                 }
-                #[allow(
-                    clippy::disallowed_methods,
-                    reason = "running on a background thread, so blocking is fine"
-                )]
                 command.status().context("invoking xdg-open").log_err();
             })
             .detach();
@@ -1331,11 +1307,22 @@ pub(super) fn get_xkb_compose_state(cx: &xkb::Context) -> Option<xkb::compose::S
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(super) const PIPE_READ_TIMEOUT: Duration = Duration::from_secs(4);
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(super) const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(super) fn read_fd_with_timeout(
+    fd: filedescriptor::FileDescriptor,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    read_fd_with_timeout_and_limit(fd, timeout, MAX_CLIPBOARD_BYTES)
+}
+
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(super) fn read_fd_with_timeout_and_limit(
     mut fd: filedescriptor::FileDescriptor,
     timeout: Duration,
+    max_bytes: usize,
 ) -> Result<Vec<u8>> {
     fd.set_non_blocking(true)?;
     let mut buffer = Vec::new();
@@ -1360,7 +1347,14 @@ pub(super) fn read_fd_with_timeout(
         }
         match fd.read(&mut chunk) {
             Ok(0) => return Ok(buffer),
-            Ok(len) => buffer.extend_from_slice(&chunk[..len]),
+            Ok(len) => {
+                if buffer.len().saturating_add(len) > max_bytes {
+                    anyhow::bail!(
+                        "clipboard pipe payload exceeded maximum size of {max_bytes} bytes"
+                    );
+                }
+                buffer.extend_from_slice(&chunk[..len]);
+            }
             Err(err)
                 if err.kind() == std::io::ErrorKind::WouldBlock
                     || err.kind() == std::io::ErrorKind::Interrupted => {}
@@ -1841,7 +1835,7 @@ mod tests {
         ),);
     }
 
-    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[cfg(all(feature = "test-support", any(feature = "wayland", feature = "x11")))]
     mod idle_sleep_prevention {
         use super::super::await_idle_sleep_prevention;
         use anyhow::{Result, anyhow};
@@ -2027,6 +2021,28 @@ mod tests {
             writer.join().unwrap();
             assert_eq!(bytes, payload);
         }
+
+        #[test]
+        fn rejects_payload_exceeding_max_bytes_limit() {
+            use super::super::read_fd_with_timeout_and_limit;
+
+            let pipe = filedescriptor::Pipe::new().unwrap();
+            let payload = vec![b'a'; 16 * 1024 + 1];
+            let writer = std::thread::spawn({
+                let mut write = pipe.write;
+                move || {
+                    let _ = write.write_all(&payload);
+                }
+            });
+
+            let err = read_fd_with_timeout_and_limit(pipe.read, PIPE_READ_TIMEOUT, 16 * 1024)
+                .unwrap_err();
+            writer.join().unwrap();
+            assert!(
+                err.to_string().contains("exceeded maximum size"),
+                "unexpected error: {err}"
+            );
+        }
     }
 }
 
@@ -2194,10 +2210,6 @@ mod display_mode_tests {
             .split_once("::")
             .map_or(module_path!(), |(_, module)| module);
         let test_name = format!("{module}::{name}");
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "the test thread has nothing else to do while the child runs"
-        )]
         let output = Command::new(std::env::current_exe().expect("current test executable"))
             .args(["--exact", &test_name, "--nocapture"])
             .env(SCENARIO_ENV, name)

@@ -134,6 +134,14 @@ fn request_quit(cx: &mut App) {
     }
 }
 
+pub(super) fn can_dispatch_settings(window_active: bool, has_pending_close: bool) -> bool {
+    window_active && !has_pending_close
+}
+
+pub(super) fn can_dispatch_menu_action(window_active: bool, has_active_overlay: bool) -> bool {
+    window_active && !has_active_overlay
+}
+
 pub(super) fn attach(
     root: Stateful<Div>,
     app: &EddaApp,
@@ -152,9 +160,11 @@ pub(super) fn attach(
         return root;
     }
     let root = root.on_action(cx.listener(|app, _: &Settings, window, cx| {
-        window.focus(&app.focus, cx);
-        if app.settings_overlay.is_none() {
-            app.toggle_settings(cx);
+        if can_dispatch_settings(window.is_window_active(), app.pending_close.is_some()) {
+            window.focus(&app.focus, cx);
+            if app.settings_overlay.is_none() {
+                app.toggle_settings(cx);
+            }
         }
     }));
     // In particular, never route a paste intended for a dialog to the shell.
@@ -165,7 +175,7 @@ pub(super) fn attach(
         ($name:ident) => {
             cx.listener(|app, _: &$name, window, cx| {
                 // Menu dispatch can outlive the frame that registered it.
-                if window.is_window_active() && !app.has_active_overlay() {
+                if can_dispatch_menu_action(window.is_window_active(), app.has_active_overlay()) {
                     app.perform_shortcut(ShortcutAction::$name, window, cx);
                 }
             })
@@ -180,11 +190,25 @@ pub(super) fn attach(
         .on_action(command!(ToggleZoom))
         .on_action(command!(NextTab))
         .on_action(cx.listener(|app, _: &PreviousTab, window, cx| {
-            app.perform_shortcut(ShortcutAction::PrevTab, window, cx);
+            if can_dispatch_menu_action(window.is_window_active(), app.has_active_overlay()) {
+                app.perform_shortcut(ShortcutAction::PrevTab, window, cx);
+            }
         }))
-        .on_action(cx.listener(|app, _: &ReopenTab, window, cx| app.reopen_closed_tab(window, cx)))
-        .on_action(cx.listener(|app, _: &Find, _, cx| app.open_search(cx)))
-        .on_action(cx.listener(|app, _: &Palette, _, cx| app.toggle_palette(false, cx)))
+        .on_action(cx.listener(|app, _: &ReopenTab, window, cx| {
+            if can_dispatch_menu_action(window.is_window_active(), app.has_active_overlay()) {
+                app.reopen_closed_tab(window, cx);
+            }
+        }))
+        .on_action(cx.listener(|app, _: &Find, window, cx| {
+            if can_dispatch_menu_action(window.is_window_active(), app.has_active_overlay()) {
+                app.open_search(cx);
+            }
+        }))
+        .on_action(cx.listener(|app, _: &Palette, window, cx| {
+            if can_dispatch_menu_action(window.is_window_active(), app.has_active_overlay()) {
+                app.toggle_palette(false, cx);
+            }
+        }))
 }
 
 #[cfg(test)]
@@ -205,5 +229,17 @@ mod tests {
             assert_eq!(bar.last().unwrap().name.as_ref(), "Window");
             assert!(bar.iter().all(|menu| !menu.items.is_empty()));
         }
+    }
+
+    #[test]
+    fn modal_or_inactive_window_blocks_mac_menu_actions() {
+        assert!(can_dispatch_menu_action(true, false));
+        assert!(!can_dispatch_menu_action(false, false));
+        assert!(!can_dispatch_menu_action(true, true));
+        assert!(!can_dispatch_menu_action(false, true));
+
+        assert!(can_dispatch_settings(true, false));
+        assert!(!can_dispatch_settings(true, true));
+        assert!(!can_dispatch_settings(false, false));
     }
 }

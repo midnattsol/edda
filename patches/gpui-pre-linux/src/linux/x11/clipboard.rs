@@ -1008,7 +1008,6 @@ impl Clipboard {
         }
     }
 
-    #[allow(unused)]
     pub(crate) fn set_image(
         &self,
         image: Image,
@@ -1196,17 +1195,9 @@ pub enum ClipboardKind {
 #[derive(Default)]
 pub(crate) enum WaitConfig {
     /// Waits until the given [`Instant`] has reached.
-    #[allow(
-        unused,
-        reason = "Right now we don't wait for clipboard contents to sync on app close, but we may in the future"
-    )]
     Until(Instant),
 
     /// Waits forever until a new event is reached.
-    #[allow(
-        unused,
-        reason = "Right now we don't wait for clipboard contents to sync on app close, but we may in the future"
-    )]
     Forever,
 
     /// It shouldn't wait.

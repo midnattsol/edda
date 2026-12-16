@@ -1,7 +1,7 @@
 //! Link hover tracking, `Ctrl+Click` URL/editor launch, and cursor blink lifecycle.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{Context, Pixels, Point, Window};
 
@@ -21,6 +21,48 @@ pub(crate) fn is_primary_cmd_modifier(m: &gpui::Modifiers) -> bool {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BlinkTickAction {
+    Wait(Duration),
+    Toggle {
+        next_on: bool,
+        next_deadline: Instant,
+    },
+}
+
+pub(super) fn eval_blink_tick(
+    now: Instant,
+    deadline: Instant,
+    current_on: bool,
+    interval: Duration,
+) -> BlinkTickAction {
+    if now < deadline {
+        BlinkTickAction::Wait(deadline.saturating_duration_since(now))
+    } else {
+        BlinkTickAction::Toggle {
+            next_on: !current_on,
+            next_deadline: now + interval,
+        }
+    }
+}
+
+pub(super) fn reset_blink_state(
+    blink_on: &mut bool,
+    deadline: &mut Instant,
+    task_gen: &mut u64,
+    task_active: bool,
+    now: Instant,
+    interval: Duration,
+) -> bool {
+    let was_off = !*blink_on;
+    *blink_on = true;
+    *deadline = now + interval;
+    if !task_active {
+        *task_gen = task_gen.wrapping_add(1);
+    }
+    was_off
+}
+
 pub(super) fn should_blink_cursor(snap: Option<&TermSnapshot>, cfg: CursorBlinkConfig) -> bool {
     snap.is_some_and(|s| {
         s.cursor_visible
@@ -38,7 +80,11 @@ pub(super) fn resolve_link_path(raw: &str, base_cwd: &Path) -> PathBuf {
             .map_or_else(|| base_cwd.join(rest), |home| home.join(rest));
     }
     let path = PathBuf::from(raw);
-    if path.is_absolute() { path } else { base_cwd.join(path) }
+    if path.is_absolute() {
+        path
+    } else {
+        base_cwd.join(path)
+    }
 }
 
 impl EddaApp {
@@ -49,8 +95,16 @@ impl EddaApp {
         }
     }
 
-    pub(crate) fn update_hovered_link(&mut self, pos: Point<Pixels>, ctrl: bool, cx: &mut Context<Self>) {
-        let Some(tab) = (ctrl && !self.has_active_overlay()).then(|| self.tabs.get(self.active_tab)).flatten() else {
+    pub(crate) fn update_hovered_link(
+        &mut self,
+        pos: Point<Pixels>,
+        ctrl: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = (ctrl && !self.has_active_overlay())
+            .then(|| self.tabs.get(self.active_tab))
+            .flatten()
+        else {
             self.clear_hovered_link(cx);
             return;
         };
@@ -59,7 +113,11 @@ impl EddaApp {
             .pane_rects
             .iter()
             .find(|&(&id, &(x, y, w, h))| {
-                let vis = if tab.zoomed { id == tab.focused_pane } else { tab.root.contains(id) };
+                let vis = if tab.zoomed {
+                    id == tab.focused_pane
+                } else {
+                    tab.root.contains(id)
+                };
                 vis && px_x >= x && px_x < x + w && px_y >= y && px_y < y + h
             })
             .map(|(&id, &(x, y, _, _))| (id, x, y))
@@ -67,7 +125,11 @@ impl EddaApp {
             self.clear_hovered_link(cx);
             return;
         };
-        if self.live_filter.as_ref().is_some_and(|f| f.pane_id == pane_id && !f.input.text.trim().is_empty()) {
+        if self
+            .live_filter
+            .as_ref()
+            .is_some_and(|f| f.pane_id == pane_id && !f.input.text.trim().is_empty())
+        {
             self.clear_hovered_link(cx);
             return;
         }
@@ -87,10 +149,7 @@ impl EddaApp {
             self.clear_hovered_link(cx);
             return;
         };
-        let snap_gen = self
-            .snapshots
-            .get(&pane_id)
-            .map_or(0, |s| s.generation);
+        let snap_gen = self.snapshots.get(&pane_id).map_or(0, |s| s.generation);
         if self.last_hover_cell == Some((pane_id, row, col, snap_gen)) {
             return;
         }
@@ -101,10 +160,20 @@ impl EddaApp {
             .and_then(|s| s.link_at(row, col))
             .map(|link| {
                 let (start_col, end_col) = match &link {
-                    DetectedLink::Url { start_col, end_col, .. }
-                    | DetectedLink::FileLine { start_col, end_col, .. } => (*start_col, *end_col),
+                    DetectedLink::Url {
+                        start_col, end_col, ..
+                    }
+                    | DetectedLink::FileLine {
+                        start_col, end_col, ..
+                    } => (*start_col, *end_col),
                 };
-                HoveredLink { pane_id, row, start_col, end_col, link }
+                HoveredLink {
+                    pane_id,
+                    row,
+                    start_col,
+                    end_col,
+                    link,
+                }
             });
         if self.hovered_link != next {
             self.hovered_link = next;
@@ -121,7 +190,9 @@ impl EddaApp {
     ) {
         match link {
             DetectedLink::Url { url, .. } => cx.open_url(&url),
-            DetectedLink::FileLine { path, line, col, .. } => {
+            DetectedLink::FileLine {
+                path, line, col, ..
+            } => {
                 let session = self.panes.get(&pane_id);
                 let base_cwd = session
                     .and_then(PtySession::current_cwd)
@@ -140,16 +211,31 @@ impl EddaApp {
                     resolve_link_path(&path, &base_cwd)
                 };
                 let (ed, vis) = (std::env::var("EDITOR").ok(), std::env::var("VISUAL").ok());
-                let (prog, args) = crate::platform::build_editor_command(ed.as_deref(), vis.as_deref(), &file_path, line, col);
+                let (prog, args) = crate::platform::build_editor_command(
+                    ed.as_deref(),
+                    vis.as_deref(),
+                    &file_path,
+                    line,
+                    col,
+                );
                 if crate::platform::is_gui_editor(&prog) {
                     if let Err(err) = crate::platform::spawn_command(&prog, &args, &base_cwd) {
                         self.show_toast(err, cx);
                     }
-                } else if self.tmux_pane_map.contains_key(&pane_id) || self.tmux_gateways.contains_key(&pane_id) {
+                } else if self.tmux_pane_map.contains_key(&pane_id)
+                    || self.tmux_gateways.contains_key(&pane_id)
+                {
                     self.spawn_tab_with_command(&base_cwd, Some((&prog, &args)), cx);
                     self.commit_layout_change(window, cx);
                 } else {
-                    self.split_active_with_command(SplitAxis::Horizontal, &base_cwd, Some((&prog, &args)), window, cx);
+                    self.split_active_with_command(
+                        SplitAxis::Horizontal,
+                        &base_cwd,
+                        Some((&prog, &args)),
+                        &Default::default(),
+                        window,
+                        cx,
+                    );
                 }
             }
         }
@@ -200,34 +286,63 @@ impl EddaApp {
         self.cursor_blink_gen = self.cursor_blink_gen.wrapping_add(1);
         let blink_gen = self.cursor_blink_gen;
         self.cursor_blink_task_active = true;
-        let mut interval = Duration::from_millis(self.config.terminal.cursor_blink_interval_ms);
-        self.cursor_blink_task = Some(cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(interval).await;
-            let next = this.update(cx, |app, cx| {
-                if app.cursor_blink_gen != blink_gen {
-                    return None;
+        let interval = Duration::from_millis(self.config.terminal.cursor_blink_interval_ms);
+        let now = Instant::now();
+        if self.cursor_blink_deadline <= now {
+            self.cursor_blink_deadline = now + interval;
+        }
+        let mut wait = self.cursor_blink_deadline.saturating_duration_since(now);
+        self.cursor_blink_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                if !wait.is_zero() {
+                    cx.background_executor().timer(wait).await;
                 }
-                if !app.active_cursor_blinking() {
-                    app.stop_cursor_blink(cx);
-                    return None;
+                let next = this.update(cx, |app, cx| {
+                    if app.cursor_blink_gen != blink_gen {
+                        return None;
+                    }
+                    if !app.active_cursor_blinking() {
+                        app.stop_cursor_blink(cx);
+                        return None;
+                    }
+                    let interval =
+                        Duration::from_millis(app.config.terminal.cursor_blink_interval_ms);
+                    match eval_blink_tick(
+                        Instant::now(),
+                        app.cursor_blink_deadline,
+                        app.cursor_blink_on,
+                        interval,
+                    ) {
+                        BlinkTickAction::Wait(remaining) => Some(remaining),
+                        BlinkTickAction::Toggle {
+                            next_on,
+                            next_deadline,
+                        } => {
+                            app.cursor_blink_on = next_on;
+                            app.cursor_blink_deadline = next_deadline;
+                            cx.notify();
+                            Some(interval)
+                        }
+                    }
+                });
+                match next {
+                    Ok(Some(d)) => wait = d,
+                    _ => return,
                 }
-                app.cursor_blink_on = !app.cursor_blink_on;
-                cx.notify();
-                Some(Duration::from_millis(app.config.terminal.cursor_blink_interval_ms))
-            });
-            match next {
-                Ok(Some(d)) => interval = d,
-                _ => return,
             }
         }));
     }
 
     pub(crate) fn reset_cursor_blink(&mut self, cx: &mut Context<Self>) {
-        let was_off = !self.cursor_blink_on;
-        self.cursor_blink_on = true;
-        self.cursor_blink_gen = self.cursor_blink_gen.wrapping_add(1);
-        self.cursor_blink_task_active = false;
-        self.cursor_blink_task = None;
+        let interval = Duration::from_millis(self.config.terminal.cursor_blink_interval_ms);
+        let was_off = reset_blink_state(
+            &mut self.cursor_blink_on,
+            &mut self.cursor_blink_deadline,
+            &mut self.cursor_blink_gen,
+            self.cursor_blink_task_active,
+            Instant::now(),
+            interval,
+        );
         if was_off {
             cx.notify();
         }
@@ -268,8 +383,12 @@ impl EddaApp {
         }
         let track_top = py + 6.0;
         let track_h = (ph - 12.0).max(1.0);
-        let (thumb_top, thumb_h, _) =
-            Self::scrollbar_metrics(snap.lines.len(), snap.history_size, snap.display_offset, track_h);
+        let (thumb_top, thumb_h, _) = Self::scrollbar_metrics(
+            snap.lines.len(),
+            snap.history_size,
+            snap.display_offset,
+            track_h,
+        );
         let local_y = y - track_top;
         if local_y >= thumb_top && local_y <= thumb_top + thumb_h {
             self.scrollbar_drag = Some(super::ScrollbarDragState {

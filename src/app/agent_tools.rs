@@ -55,7 +55,9 @@ fn detect_agent_from_text(plain: &str) -> Option<&'static str> {
 }
 
 fn detect_agent_from_lines(lines: &[crate::pty::TermLine]) -> Option<&'static str> {
-    lines.iter().find_map(|line| detect_agent_from_text(&line.plain_text()))
+    lines
+        .iter()
+        .find_map(|line| detect_agent_from_text(&line.plain_text()))
 }
 
 #[derive(Debug, Clone)]
@@ -80,7 +82,13 @@ impl SendTarget {
 }
 
 fn split_position_hint(node: &PaneNode, target: PaneId, lang: Language) -> Option<&'static str> {
-    let PaneNode::Split { axis, first, second, .. } = node else {
+    let PaneNode::Split {
+        axis,
+        first,
+        second,
+        ..
+    } = node
+    else {
         return None;
     };
     let in_first = first.contains(target);
@@ -135,8 +143,14 @@ fn contains_word(haystack: &str, needle: &str) -> bool {
     while let Some(rel) = haystack[start..].find(needle) {
         let idx = start + rel;
         let end = idx + needle.len();
-        let left_ok = haystack[..idx].chars().next_back().is_none_or(|c| !c.is_alphanumeric());
-        let right_ok = haystack[end..].chars().next().is_none_or(|c| !c.is_alphanumeric());
+        let left_ok = haystack[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let right_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
         if left_ok && right_ok {
             return true;
         }
@@ -329,13 +343,20 @@ impl EddaApp {
             return;
         }
 
-        let cwd = self.panes.get(&source_pane).and_then(PtySession::current_cwd);
+        let cwd = self
+            .panes
+            .get(&source_pane)
+            .and_then(PtySession::current_cwd);
         let line_count = raw.lines().count();
         let (md, redacted) = format_for_llm(cwd.as_deref(), &raw);
 
         if let Some(target_session) = self.panes.get(&target_pane) {
             target_session.write_paste(&md);
-            if let Some(tab_idx) = self.tabs.iter().position(|tb| tb.root.contains(target_pane)) {
+            if let Some(tab_idx) = self
+                .tabs
+                .iter()
+                .position(|tb| tb.root.contains(target_pane))
+            {
                 if let Some(tb) = self.tabs.get_mut(tab_idx) {
                     tb.zoomed = false;
                 }
@@ -350,11 +371,15 @@ impl EddaApp {
             );
             let msg = match self.language {
                 Language::En if redacted > 0 => {
-                    format!("Sent to {target_label} · {line_count} lines · {redacted} secrets redacted")
+                    format!(
+                        "Sent to {target_label} · {line_count} lines · {redacted} secrets redacted"
+                    )
                 }
                 Language::En => format!("Sent to {target_label} · {line_count} lines"),
                 Language::Es if redacted > 0 => {
-                    format!("Enviado a {target_label} · {line_count} líneas · {redacted} secretos redactados")
+                    format!(
+                        "Enviado a {target_label} · {line_count} líneas · {redacted} secretos redactados"
+                    )
                 }
                 Language::Es => format!("Enviado a {target_label} · {line_count} líneas"),
             };
@@ -395,7 +420,11 @@ impl EddaApp {
         .detach();
     }
 
-    pub(super) fn set_pending_close(&mut self, target: super::PendingClose, cx: &mut Context<Self>) {
+    pub(super) fn set_pending_close(
+        &mut self,
+        target: super::PendingClose,
+        cx: &mut Context<Self>,
+    ) {
         // Deferred popovers paint above ordinary overlays, including this dialog.
         self.context_menu = None;
         if let Some(settings) = &mut self.settings_overlay {
@@ -528,7 +557,9 @@ impl EddaApp {
         out
     }
 
-    /// Launches an external plugin executable from `~/.config/edda/plugins/` in a dedicated tab.
+    /// Launches an external plugin executable from `~/.config/edda/plugins/` in a dedicated
+    /// ephemeral local tab (never persisted in `edda daemon` so high-FPS TUI/graphics plugins
+    /// like `edda-arcade` cannot keep streaming into background replay buffers after window close).
     pub fn launch_plugin(
         &mut self,
         name: String,
@@ -537,8 +568,70 @@ impl EddaApp {
         cx: &mut Context<Self>,
     ) {
         let cwd = self.active_cwd();
-        if let Some(tab) = self.spawn_tab_with_command(&cwd, Some((&path.to_string_lossy(), &[])), cx) {
-            tab.custom_title = Some(name);
+        let pane_id = PaneId(self.alloc_id());
+        let cell_w_f = self.cell_width_px();
+        let cell_h_f = self.line_height_px();
+        let vp = window.viewport_size();
+        let border = if window.is_maximized() { 0.0 } else { 1.0 };
+        let avail_w = (f32::from(vp.width) - border * 2.0).max(200.0);
+        let avail_h = (f32::from(vp.height) - super::TITLEBAR_HEIGHT - border * 2.0).max(100.0);
+        let (cols, rows) = super::session_io::estimate_cols_rows(
+            avail_w,
+            avail_h,
+            self.config.window.padding_x,
+            self.config.window.padding_y,
+            cell_w_f,
+            cell_h_f,
+        );
+        let mut extra_env_owned: Vec<(String, String)> = Vec::new();
+        if let Some(server) = &self.control_server {
+            extra_env_owned.push((
+                "EDDA_SOCKET".to_owned(),
+                server.socket_path().to_string_lossy().into_owned(),
+            ));
+            extra_env_owned.push(("EDDA_PANE_ID".to_owned(), pane_id.0.to_string()));
+        }
+        let extra_env: Vec<(&str, &str)> = extra_env_owned
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let prog = path.to_string_lossy();
+        match PtySession::spawn_with_shell_integration(
+            &cwd,
+            crate::pty::TerminalSize {
+                cols,
+                rows,
+                cell_w: cell_w_f.round() as u16,
+                cell_h: cell_h_f.round() as u16,
+            },
+            self.config.terminal.effective_scrollback_lines(),
+            crate::pty::ShellOptions {
+                shell_override: self.config.terminal.shell.as_deref(),
+                command: Some((prog.as_ref(), &[])),
+                extra_env: &extra_env,
+                shell_integration: self.config.terminal.shell_integration,
+                wsl_cwd: None,
+            },
+            self.wake_tx.clone(),
+        ) {
+            Ok(session) => {
+                let snap = session.snapshot();
+                self.panes.insert(pane_id, session);
+                self.snapshots.insert(pane_id, std::sync::Arc::new(snap));
+                self.push_pane_tab(pane_id);
+                if let Some(tab) = self.tabs.last_mut() {
+                    tab.custom_title = Some(name);
+                }
+            }
+            Err(err) => {
+                eprintln!("edda: plugin launch failed: {err}");
+                self.show_toast(
+                    crate::i18n::strings(self.language())
+                        .pty_spawn_failed
+                        .to_owned(),
+                    cx,
+                );
+            }
         }
         self.commit_layout_change(window, cx);
         window.focus(&self.focus, cx);
@@ -578,7 +671,10 @@ impl EddaApp {
         });
 
         let Some(target) = ssh_target else {
-            let escaped: Vec<String> = paths.iter().map(|p| super::render::shell_escape_path(&p.to_string_lossy())).collect();
+            let escaped: Vec<String> = paths
+                .iter()
+                .map(|p| super::render::shell_escape_path(&p.to_string_lossy()))
+                .collect();
             self.write_paste_to_active_targets(&format!("{} ", escaped.join(" ")));
             return;
         };
@@ -591,13 +687,24 @@ impl EddaApp {
         let (snap_title, visible_lines) = if osc7_remote.is_none()
             && let Some(s) = active_id.and_then(|id| self.snapshots.get(&id))
         {
-            let mut tail: Vec<String> = s.lines.iter().rev().map(|l| l.plain_text()).filter(|l| !l.trim().is_empty()).take(4).collect();
+            let mut tail: Vec<String> = s
+                .lines
+                .iter()
+                .rev()
+                .map(|l| l.plain_text())
+                .filter(|l| !l.trim().is_empty())
+                .take(4)
+                .collect();
             tail.reverse();
             (s.title.clone(), tail)
         } else {
             (String::new(), Vec::new())
         };
-        let remote_dir = crate::ssh_transfer::resolve_remote_cwd(osc7_remote.as_deref(), &snap_title, &visible_lines);
+        let remote_dir = crate::ssh_transfer::resolve_remote_cwd(
+            osc7_remote.as_deref(),
+            &snap_title,
+            &visible_lines,
+        );
         let label = crate::ssh_transfer::summarize_drop_label(paths);
         let dest_display = format!("{}:{remote_dir}", target.destination);
         let uploading_msg = if self.language() == Language::En {
@@ -650,14 +757,49 @@ impl EddaApp {
         let session_res = if use_daemon {
             #[cfg(unix)]
             {
-                PtySession::spawn_persistent(&cwd, 100, 30, cell_w, cell_h, self.config.terminal.effective_scrollback_lines(), self.config.terminal.shell.as_deref(), Some((&prog, &args)), &[], self.wake_tx.clone(), false, None, self.config.window.daemon_detached_ttl_days)
+                PtySession::spawn_persistent(
+                    &cwd,
+                    crate::pty::TerminalSize {
+                        cols: 100,
+                        rows: 30,
+                        cell_w,
+                        cell_h,
+                    },
+                    self.config.terminal.effective_scrollback_lines(),
+                    crate::pty::ShellOptions {
+                        shell_override: self.config.terminal.shell.as_deref(),
+                        command: Some((&prog, &args)),
+                        extra_env: &[],
+                        shell_integration: false,
+                        wsl_cwd: None,
+                    },
+                    self.wake_tx.clone(),
+                    self.config.window.daemon_detached_ttl_days,
+                )
             }
             #[cfg(not(unix))]
             {
                 unreachable!()
             }
         } else {
-            PtySession::spawn_with_shell_integration(&cwd, 100, 30, cell_w, cell_h, self.config.terminal.effective_scrollback_lines(), self.config.terminal.shell.as_deref(), Some((&prog, &args)), &[], self.wake_tx.clone(), false, None)
+            PtySession::spawn_with_shell_integration(
+                &cwd,
+                crate::pty::TerminalSize {
+                    cols: 100,
+                    rows: 30,
+                    cell_w,
+                    cell_h,
+                },
+                self.config.terminal.effective_scrollback_lines(),
+                crate::pty::ShellOptions {
+                    shell_override: self.config.terminal.shell.as_deref(),
+                    command: Some((&prog, &args)),
+                    extra_env: &[],
+                    shell_integration: false,
+                    wsl_cwd: None,
+                },
+                self.wake_tx.clone(),
+            )
         };
         match session_res {
             Ok(session) => {
@@ -695,10 +837,19 @@ mod tests {
     fn detects_known_agent_names_case_insensitively() {
         assert_eq!(looks_like_agent_label("Claude Code"), Some("claude"));
         assert_eq!(looks_like_agent_label("opencode · edda"), Some("opencode"));
-        assert_eq!(looks_like_agent_label("aider --model sonnet"), Some("aider"));
+        assert_eq!(
+            looks_like_agent_label("aider --model sonnet"),
+            Some("aider")
+        );
         assert_eq!(looks_like_agent_label("/usr/local/bin/agy"), Some("agy"));
-        assert_eq!(looks_like_agent_label("Antigravity CLI 1.5"), Some("antigravity"));
-        assert_eq!(looks_like_agent_label("node /usr/lib/node_modules/@anthropic-ai/claude-code/cli.js"), Some("claude"));
+        assert_eq!(
+            looks_like_agent_label("Antigravity CLI 1.5"),
+            Some("antigravity")
+        );
+        assert_eq!(
+            looks_like_agent_label("node /usr/lib/node_modules/@anthropic-ai/claude-code/cli.js"),
+            Some("claude")
+        );
         assert_eq!(looks_like_agent_label("strategy"), None);
         assert_eq!(looks_like_agent_label("example"), None);
         assert_eq!(looks_like_agent_label("zsh"), None);
@@ -706,7 +857,10 @@ mod tests {
 
     #[test]
     fn detects_agent_from_screen_tui_banner() {
-        assert_eq!(detect_agent_from_text("  Antigravity CLI 1.5.30  "), Some("antigravity"));
+        assert_eq!(
+            detect_agent_from_text("  Antigravity CLI 1.5.30  "),
+            Some("antigravity")
+        );
         assert_eq!(detect_agent_from_text("Claude Code v1.0"), Some("claude"));
         assert_eq!(detect_agent_from_text("ls -la /tmp"), None);
     }

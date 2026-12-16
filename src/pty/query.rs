@@ -1,14 +1,14 @@
 //! Snapshot construction, scrollback search, live filtering, command block capture, and URL lookup.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::Ordering;
 
 use rio_graphics::kitty_image_key;
-use rio_vt::crosswords::{Crosswords, Mode};
 use rio_vt::crosswords::grid::Scroll;
 use rio_vt::crosswords::pos::{Column, Line};
 use rio_vt::crosswords::square::{ContentTag, Square};
+use rio_vt::crosswords::{Crosswords, Mode};
 use rio_vt::event::EventListener;
 
 use super::extract::{display_width, extract_line};
@@ -37,9 +37,11 @@ impl PtySession {
         let base = oldest + term.history_size() as i64;
         let end = end.clamp(oldest, base + term.screen_lines() as i64);
         let start = (end - rows as i64).max(oldest);
-        Some((start..end).map(|row| {
-            extract_line(&term, Line((row - base) as i32), term.columns())
-        }).collect())
+        Some(
+            (start..end)
+                .map(|row| extract_line(&term, Line((row - base) as i32), term.columns()))
+                .collect(),
+        )
     }
 
     /// Read just the requested tail for hidden cards, without extracting a
@@ -121,7 +123,7 @@ impl PtySession {
         {
             return Some(PathBuf::from(loc.path));
         }
-        let pid = self.shell_pid?;
+        let pid = self.shell_pid()?;
         let now = std::time::Instant::now();
         if let Ok(t) = self.timing.lock()
             && let Some((at, ref cached)) = t.cached_cwd
@@ -143,8 +145,7 @@ impl PtySession {
             let host = loc.host.as_deref().unwrap_or("remote");
             return Some(format!("{host}:{}", loc.path));
         }
-        self.current_cwd()
-            .map(|p| p.to_string_lossy().into_owned())
+        self.current_cwd().map(|p| p.to_string_lossy().into_owned())
     }
 
     fn live_title_with_osc7(&self, osc7: Option<&super::Osc7Location>) -> String {
@@ -178,7 +179,11 @@ impl PtySession {
 
     pub(super) fn finish_snapshot(&self, mut snap: TermSnapshot) -> TermSnapshot {
         snap.progress = if snap.exited { None } else { self.progress() };
-        snap.last_exit_code = if snap.exited { None } else { self.last_exit_code() };
+        snap.last_exit_code = if snap.exited {
+            None
+        } else {
+            self.last_exit_code()
+        };
         let osc7 = self.osc7_location();
         snap.title = self.live_title_with_osc7(osc7.as_ref());
         snap.osc7 = osc7;
@@ -269,7 +274,6 @@ impl PtySession {
         }
     }
 }
-
 
 fn lowercase_into<'a>(buf: &'a mut str, lower_buf: &'a mut String) -> &'a str {
     if buf.is_ascii() {
@@ -421,6 +425,7 @@ pub(super) fn search_all<T: EventListener>(
 #[derive(Debug, Default, Clone)]
 pub(crate) struct FilterCache {
     geometry: (usize, usize, bool),
+    history_epoch: u64,
     start: i64,
     screen: i64,
     nonempty: std::collections::VecDeque<i64>,
@@ -439,9 +444,23 @@ pub(super) fn filter_lines<T: EventListener>(
 }
 
 impl FilterCache {
+    #[cfg(test)]
     pub(super) fn update<T: EventListener>(
         &mut self,
         term: &Mutex<Crosswords<T>>,
+        query: &str,
+        regex: Option<&regex::Regex>,
+        max_lines: usize,
+        cancelled: impl Fn() -> bool,
+    ) -> (Vec<TermLine>, usize) {
+        let zero_epoch = AtomicU64::new(0);
+        self.update_with_epoch(term, &zero_epoch, query, regex, max_lines, cancelled)
+    }
+
+    pub(super) fn update_with_epoch<T: EventListener>(
+        &mut self,
+        term: &Mutex<Crosswords<T>>,
+        history_epoch: &AtomicU64,
         query: &str,
         regex: Option<&regex::Regex>,
         max_lines: usize,
@@ -451,16 +470,27 @@ impl FilterCache {
         if q.is_empty() || cancelled() {
             return (Vec::new(), 0);
         }
-        let (start, screen, geometry) = {
-            let grid = term.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (epoch, start, screen, geometry) = {
+            let grid = term
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let base = grid.lines_evicted() as i64 + grid.history_size() as i64;
             (
+                history_epoch.load(Ordering::Acquire),
                 base - grid.history_size().min(MAX_SYNC_SCAN_HISTORY) as i64,
                 base,
-                (grid.columns(), grid.screen_lines(), grid.mode().contains(Mode::ALT_SCREEN)),
+                (
+                    grid.columns(),
+                    grid.screen_lines(),
+                    grid.mode().contains(Mode::ALT_SCREEN),
+                ),
             )
         };
-        if self.geometry != geometry || start < self.start || screen < self.screen {
+        if self.geometry != geometry
+            || self.history_epoch != epoch
+            || start < self.start
+            || screen < self.screen
+        {
             *self = Self::default();
         }
         let from = self.screen.max(start);
@@ -484,19 +514,29 @@ impl FilterCache {
             }
             // Keep a full history budget even when the screen temporarily
             // contains many matches. Those can disappear on the next redraw.
-            let hits = if history { &mut new_hits } else { &mut visible_hits };
-            if hits.len() < max_lines && match regex {
-                Some(re) => re.is_match(buf),
-                None => lowercase_into(buf, &mut lower_buf).contains(&q),
-            } {
+            let hits = if history {
+                &mut new_hits
+            } else {
+                &mut visible_hits
+            };
+            if hits.len() < max_lines
+                && match regex {
+                    Some(re) => re.is_match(buf),
+                    None => lowercase_into(buf, &mut lower_buf).contains(&q),
+                }
+            {
                 hits.push(abs);
             }
             true
         });
-        if cancelled() {
+        if cancelled() || history_epoch.load(Ordering::Acquire) != epoch {
+            if history_epoch.load(Ordering::Acquire) != epoch {
+                *self = Self::default();
+            }
             return (Vec::new(), 0);
         }
         self.geometry = geometry;
+        self.history_epoch = epoch;
         self.screen = screen;
         self.start = start;
         self.nonempty.extend(new_rows.into_iter().rev());
@@ -513,7 +553,9 @@ impl FilterCache {
             if cancelled() {
                 return (Vec::new(), 0);
             }
-            let grid = term.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let grid = term
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let oldest = grid.lines_evicted() as i64;
             let base = oldest + grid.history_size() as i64;
             let top = base + grid.screen_lines() as i64;
@@ -529,7 +571,10 @@ impl FilterCache {
     }
 }
 
-pub(super) fn recent_plain_text_locked<T: EventListener>(term: &Crosswords<T>, max_lines: usize) -> String {
+pub(super) fn recent_plain_text_locked<T: EventListener>(
+    term: &Crosswords<T>,
+    max_lines: usize,
+) -> String {
     recent_text_with_cursor(term, max_lines).0
 }
 
@@ -604,7 +649,6 @@ pub(super) fn extract_plain_line<T: EventListener>(
     }
 }
 
-
 fn is_empty_prompt_line(line: &str) -> bool {
     let t = line.trim();
     matches!(t, "❯" | ">" | "$" | "%" | "#" | "λ")
@@ -655,7 +699,10 @@ pub(super) fn strip_trailing_prompts(lines: &mut Vec<String>) {
     }
 }
 
-pub(super) fn extract_last_command_block_from_lines(mut history: Vec<String>, mut screen: Vec<String>) -> String {
+pub(super) fn extract_last_command_block_from_lines(
+    mut history: Vec<String>,
+    mut screen: Vec<String>,
+) -> String {
     strip_trailing_prompts(&mut screen);
     if screen.is_empty() {
         return String::new();
@@ -684,7 +731,6 @@ pub(super) fn is_command_prompt_line(line: &str) -> bool {
         || t.starts_with("# ")
         || t.starts_with("λ ")
 }
-
 
 fn remote_path_basename(raw: &str) -> Option<&str> {
     let trimmed = raw.trim_end_matches(['/', '\\']);

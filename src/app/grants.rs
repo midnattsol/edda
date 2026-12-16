@@ -62,6 +62,7 @@ impl EddaApp {
             .collect();
         if self.confirm_broadcast(Some(mode), targets, cx) {
             self.broadcast = mode;
+            self.sync_titlebar(cx);
             cx.notify();
         }
     }
@@ -95,6 +96,7 @@ impl EddaApp {
         self.broadcast_guard = Default::default();
         if self.broadcast != BroadcastMode::Off {
             self.broadcast = BroadcastMode::Off;
+            self.sync_titlebar(cx);
             cx.notify();
         }
     }

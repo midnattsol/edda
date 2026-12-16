@@ -8,9 +8,12 @@ use crate::pane::{PaneId, PaneNode};
 use crate::theme::TAB_GROUP_COLOR_COUNT;
 use crate::ui::text_input::TextInput;
 
-use super::{EddaApp, PendingClose, RenameTarget, Tab, TabGroup, TabGroupId, TmuxGatewayState, TmuxPendingCmd};
+use super::{
+    EddaApp, PendingClose, RenameTarget, Tab, TabGroup, TabGroupId, TmuxGatewayState,
+    TmuxPendingCmd,
+};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TabDrop {
     Before(usize),
     After(usize),
@@ -22,6 +25,7 @@ impl EddaApp {
     pub fn move_active_tab(&mut self, delta: isize, cx: &mut Context<Self>) {
         if move_tab_with_groups(&mut self.tabs, &mut self.active_tab, delta) {
             self.renaming = None;
+            self.sync_titlebar(cx);
             cx.notify();
         }
     }
@@ -30,6 +34,7 @@ impl EddaApp {
         if reposition_tab(&mut self.tabs, &mut self.active_tab, from, target) {
             self.renaming = None;
             self.prune_empty_tab_groups();
+            self.sync_titlebar(cx);
             cx.notify();
         }
     }
@@ -67,6 +72,7 @@ impl EddaApp {
         self.assign_tab_to_group(tab_idx, Some(id), cx);
         if start_rename {
             self.renaming = Some((RenameTarget::Group(id), TextInput::new("", false)));
+            self.sync_titlebar(cx);
             cx.notify();
         }
     }
@@ -117,6 +123,7 @@ impl EddaApp {
         }
         self.renaming = None;
         self.prune_empty_tab_groups();
+        self.sync_titlebar(cx);
         cx.notify();
     }
 
@@ -159,6 +166,7 @@ impl EddaApp {
             self.select_tab(visible_idx, window, cx);
             return;
         }
+        self.sync_titlebar(cx);
         cx.notify();
     }
 
@@ -170,13 +178,18 @@ impl EddaApp {
     ) {
         if let Some(g) = self.tab_groups.iter_mut().find(|g| g.id == group_id) {
             g.color_idx = color_idx % TAB_GROUP_COLOR_COUNT;
+            self.sync_titlebar(cx);
             cx.notify();
         }
     }
 
     pub fn start_group_rename(&mut self, group_id: TabGroupId, cx: &mut Context<Self>) {
         if let Some(g) = self.tab_group(group_id) {
-            self.renaming = Some((RenameTarget::Group(group_id), TextInput::new(g.name.clone(), true)));
+            self.renaming = Some((
+                RenameTarget::Group(group_id),
+                TextInput::new(g.name.clone(), true),
+            ));
+            self.sync_titlebar(cx);
             cx.notify();
         }
     }
@@ -189,10 +202,27 @@ impl EddaApp {
     ) {
         let cwd = self.active_cwd();
         if let Some(id) = self.tab_group(group_id).and_then(|g| g.profile.clone()) {
-            if self.spawn_profile_tab(&id, &cwd, Some(group_id), cx) {
-                self.commit_layout_change(window, cx);
+            if self.config.profiles.contains_key(&id) {
+                self.prepare_profiles(
+                    Some(id.clone()),
+                    window,
+                    cx,
+                    move |app, window, cx, prepared| {
+                        if app.tab_group(group_id).and_then(|g| g.profile.as_ref()) == Some(&id)
+                            && app.spawn_profile_tab(prepared, &id, &cwd, Some(group_id), cx)
+                        {
+                            app.commit_layout_change(window, cx);
+                        }
+                    },
+                );
+                return;
             }
-            return;
+            if let Some(g) = self.tab_groups.iter_mut().find(|g| g.id == group_id) {
+                if g.color_idx == super::profiles::CUSTOM_PROFILE_COLOR_IDX {
+                    g.color_idx = 0;
+                }
+                g.profile = None;
+            }
         }
         let Some(pane_id) = self.spawn_pane(&cwd, None) else {
             return;
@@ -237,6 +267,7 @@ impl EddaApp {
         if matches!(self.renaming, Some((RenameTarget::Group(id), _)) if id == group_id) {
             self.renaming = None;
         }
+        self.sync_titlebar(cx);
         cx.notify();
     }
 
@@ -316,6 +347,7 @@ impl EddaApp {
         {
             self.renaming = None;
         }
+        self.prune_stale_context_menu();
     }
 
     pub fn start_tab_rename(&mut self, idx: usize, cx: &mut Context<Self>) {
@@ -326,10 +358,15 @@ impl EddaApp {
         let current = tab
             .custom_title
             .clone()
-            .or_else(|| self.snapshots.get(&tab.focused_pane).map(|s| s.title.clone()))
+            .or_else(|| {
+                self.snapshots
+                    .get(&tab.focused_pane)
+                    .map(|s| s.title.clone())
+            })
             .unwrap_or_default();
         self.close_overlays(cx);
         self.renaming = Some((RenameTarget::Tab(tab_id), TextInput::new(current, true)));
+        self.sync_titlebar(cx);
         cx.notify();
     }
 
@@ -350,25 +387,42 @@ impl EddaApp {
                 }
             }
         }
+        self.sync_titlebar(cx);
         cx.notify();
     }
+}
 
+pub(crate) trait TabSlot {
+    fn group_id(&self) -> Option<TabGroupId>;
+}
+
+impl TabSlot for Tab {
+    fn group_id(&self) -> Option<TabGroupId> {
+        self.group_id
+    }
 }
 
 impl TabDrop {
     /// Resolve both the preview and the final move against the original tab order.
-    pub(crate) fn destination(self, tabs: &[Tab], from: usize) -> Option<(usize, Option<TabGroupId>)> {
+    pub(crate) fn destination<T: TabSlot>(
+        self,
+        tabs: &[T],
+        from: usize,
+    ) -> Option<(usize, Option<TabGroupId>)> {
         tabs.get(from)?;
         let (gap, group) = match self {
             TabDrop::Before(index) | TabDrop::After(index) => {
                 let tab = tabs.get(index)?;
-                (index + usize::from(matches!(self, TabDrop::After(_))), tab.group_id)
+                (
+                    index + usize::from(matches!(self, TabDrop::After(_))),
+                    tab.group_id(),
+                )
             }
             // The space between two members is part of their group. At a
             // boundary the same gesture moves the tab outside both groups.
             TabDrop::Gap(index) if index <= tabs.len() => {
-                let left = index.checked_sub(1).and_then(|i| tabs[i].group_id);
-                let right = tabs.get(index).and_then(|tab| tab.group_id);
+                let left = index.checked_sub(1).and_then(|i| tabs[i].group_id());
+                let right = tabs.get(index).and_then(|tab| tab.group_id());
                 (index, left.filter(|_| left == right))
             }
             TabDrop::Gap(_) => return None,
@@ -390,7 +444,9 @@ pub(super) fn reposition_tab(
     if from >= tabs.len() || *active >= tabs.len() {
         return false;
     }
-    let Some((to, group)) = target.destination(tabs, from) else { return false };
+    let Some((to, group)) = target.destination(tabs, from) else {
+        return false;
+    };
     if from == to && tabs[from].group_id == group {
         return false;
     }
@@ -405,7 +461,11 @@ pub(super) fn reposition_tab(
     true
 }
 
-pub(super) fn move_tab_with_groups(tabs: &mut Vec<Tab>, active_tab: &mut usize, delta: isize) -> bool {
+pub(super) fn move_tab_with_groups(
+    tabs: &mut Vec<Tab>,
+    active_tab: &mut usize,
+    delta: isize,
+) -> bool {
     let len = tabs.len();
     if len < 2 || delta == 0 || *active_tab >= len {
         return false;
@@ -429,12 +489,18 @@ pub(super) fn move_tab_with_groups(tabs: &mut Vec<Tab>, active_tab: &mut usize, 
     match (cur_gid, neighbor_gid) {
         (None, Some(ngid)) => {
             if step < 0 {
-                let first = tabs.iter().position(|t| t.group_id == Some(ngid)).unwrap_or(neighbor_idx);
+                let first = tabs
+                    .iter()
+                    .position(|t| t.group_id == Some(ngid))
+                    .unwrap_or(neighbor_idx);
                 let tab = tabs.remove(cur);
                 tabs.insert(first, tab);
                 *active_tab = first;
             } else {
-                let last = tabs.iter().rposition(|t| t.group_id == Some(ngid)).unwrap_or(neighbor_idx);
+                let last = tabs
+                    .iter()
+                    .rposition(|t| t.group_id == Some(ngid))
+                    .unwrap_or(neighbor_idx);
                 let tab = tabs.remove(cur);
                 tabs.insert(last, tab);
                 *active_tab = last;
@@ -442,14 +508,23 @@ pub(super) fn move_tab_with_groups(tabs: &mut Vec<Tab>, active_tab: &mut usize, 
             true
         }
         (Some(cgid), _) => {
-            let g_start = tabs.iter().position(|t| t.group_id == Some(cgid)).unwrap_or(cur);
-            let g_end = tabs.iter().rposition(|t| t.group_id == Some(cgid)).unwrap_or(cur);
+            let g_start = tabs
+                .iter()
+                .position(|t| t.group_id == Some(cgid))
+                .unwrap_or(cur);
+            let g_end = tabs
+                .iter()
+                .rposition(|t| t.group_id == Some(cgid))
+                .unwrap_or(cur);
             if step < 0 {
                 if g_start == 0 {
                     return false;
                 }
                 let dest = match tabs[g_start - 1].group_id {
-                    Some(other) => tabs.iter().position(|t| t.group_id == Some(other)).unwrap_or(g_start - 1),
+                    Some(other) => tabs
+                        .iter()
+                        .position(|t| t.group_id == Some(other))
+                        .unwrap_or(g_start - 1),
                     None => g_start - 1,
                 };
                 let shift = g_start - dest;
@@ -460,7 +535,10 @@ pub(super) fn move_tab_with_groups(tabs: &mut Vec<Tab>, active_tab: &mut usize, 
                     return false;
                 }
                 let dest_end = match tabs[g_end + 1].group_id {
-                    Some(other) => tabs.iter().rposition(|t| t.group_id == Some(other)).unwrap_or(g_end + 1),
+                    Some(other) => tabs
+                        .iter()
+                        .rposition(|t| t.group_id == Some(other))
+                        .unwrap_or(g_end + 1),
                     None => g_end + 1,
                 };
                 let shift = dest_end - g_end;
@@ -575,4 +653,3 @@ pub(super) fn close_tab_group_state(
     }
     (removed_active, panes_to_clean)
 }
-

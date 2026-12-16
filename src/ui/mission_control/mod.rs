@@ -97,8 +97,11 @@ pub fn render_mission_control(
     window: &Window,
     cx: &mut Context<EddaApp>,
 ) -> Option<gpui::Stateful<gpui::Div>> {
+    let detached = app.mission_control.as_ref()?.status_filter == StatusFilter::Detached;
+    if !detached {
+        app.refresh_mission_previews();
+    }
     let current = app.mission_control.as_ref()?;
-    let detached = current.status_filter == StatusFilter::Detached;
     let (mut cards, counts) = if detached {
         Default::default()
     } else {
@@ -134,14 +137,23 @@ pub fn render_mission_control(
                 .iter()
                 .any(|id| app.panes.contains_key(id)));
     let layout = layout::Layout::new(state, shown, ghost);
-    state.preview_panes.clear();
+    let mut panes_changed = false;
     if !detached {
-        state.preview_panes.extend(
-            layout
-                .indices
-                .clone()
-                .filter_map(|i| cards.get(i).map(|c| c.pane_id)),
-        );
+        let next_panes: Vec<_> = layout
+            .indices
+            .clone()
+            .filter_map(|i| cards.get(i).map(|c| c.pane_id))
+            .collect();
+        if state.preview_panes != next_panes {
+            state.preview_panes = next_panes;
+            panes_changed = true;
+        }
+        state
+            .shape_cache
+            .borrow_mut()
+            .retain(|id, _| app.panes.contains_key(id));
+    } else {
+        state.preview_panes.clear();
     }
     let background = if detached {
         Some(detached::session_cards(
@@ -153,7 +165,9 @@ pub fn render_mission_control(
             cx,
         ))
     } else {
-        app.refresh_mission_previews();
+        if panes_changed {
+            app.refresh_mission_previews();
+        }
         None
     };
     let state = app.mission_control.as_ref()?;
@@ -188,11 +202,13 @@ pub fn render_mission_control(
     let header = render_header_bar(
         app,
         state,
-        &cards,
-        shown,
-        &counts,
-        active_pins,
-        focus_active,
+        toolbar::OverviewCounts {
+            cards: &cards,
+            total: shown,
+            counts: &counts,
+            active_pins,
+            focus_active,
+        },
         control_bg,
         t,
         cx,
@@ -244,20 +260,23 @@ pub fn render_mission_control(
             let is_replying = state.replying_pane == Some(card.pane_id);
             let pane = render_pane_card(
                 card,
-                global_idx,
-                total,
-                state.history.contains_key(&card.pane_id),
-                is_selected,
-                is_live,
-                is_pinned,
-                is_replying,
-                state.density,
-                has_groups,
-                &state.reply_input,
-                mono_font.clone(),
-                app.config.font.ligatures,
-                terminal_bg,
-                lang,
+                card::CardView {
+                    global_idx,
+                    total,
+                    browsing: state.history.contains_key(&card.pane_id),
+                    is_selected,
+                    is_live,
+                    is_pinned,
+                    is_replying,
+                    density: state.density,
+                    has_groups,
+                    reply_input: &state.reply_input,
+                    mono_font: mono_font.clone(),
+                    ligatures: app.config.font.ligatures,
+                    terminal_bg,
+                    shape_cache: &state.shape_cache,
+                    lang,
+                },
                 t,
                 cx,
             );
@@ -371,11 +390,19 @@ pub fn render_mission_control(
 }
 
 fn daemon_notice(app: &EddaApp, t: Theme) -> Option<gpui::Div> {
-    let message = app.daemon_status.notice(app.language() == crate::i18n::Language::En)?;
+    let message = app
+        .daemon_status
+        .notice(app.language() == crate::i18n::Language::En)?;
     Some(
-        div().flex_shrink_0().flex().items_center().gap(ds::space::md())
-            .px(ds::space::md()).py(ds::space::xxs())
-            .text_size(ds::text::xs()).text_color(t.muted_hsla())
+        div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(ds::space::md())
+            .px(ds::space::md())
+            .py(ds::space::xxs())
+            .text_size(ds::text::xs())
+            .text_color(t.muted_hsla())
             .child(ds::status_dot(t.warning_hsla(), 5.))
             .child(message)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),

@@ -101,10 +101,6 @@ mod tests {
     struct TestBus(Child);
 
     impl TestBus {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "this integration test owns and reaps a real D-Bus daemon"
-        )]
         fn start() -> anyhow::Result<(Self, String)> {
             let child = gpui_util::new_std_command("dbus-daemon")
                 .args(["--session", "--nofork", "--print-address=1"])
@@ -164,10 +160,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "real D-Bus I/O requires a wall-clock timeout, not a GPUI scheduler timer"
-    )]
     fn monitors_profiles_and_service_restarts() -> anyhow::Result<()> {
         smol::block_on(futures::future::select(
             Box::pin(check_service_lifecycle()),

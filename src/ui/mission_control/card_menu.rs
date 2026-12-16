@@ -1,8 +1,8 @@
 //! Mission Control floating right-click context menu for a pane card.
 
 use gpui::{
-    Context, IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
-    px,
+    Context, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 
 use crate::app::EddaApp;
@@ -62,7 +62,7 @@ pub(super) fn render_card_context_menu(
                 on_click(this, window, cx);
                 cx.notify();
             }))
-            .child(label);
+            .child(div().flex_1().min_w_0().truncate().child(label));
         if !key.is_empty() {
             r = r.child(kbd_chip(key, mono_font.clone(), t));
         }
@@ -74,9 +74,7 @@ pub(super) fn render_card_context_menu(
         .left(px(x))
         .top(px(y))
         .w(px(menu_w))
-        .max_h(px(
-            (f32::from(vp.height) - y - 8.).max(40.)
-        ))
+        .max_h(px((f32::from(vp.height) - y - 8.).max(40.)))
         .overflow_y_scroll()
         .track_scroll(&state.menu_scroll)
         .p(ds::space::sm())
@@ -163,7 +161,7 @@ pub(super) fn render_card_context_menu(
         ));
     }
 
-    panel
+    let panel = panel
         .child(divider())
         .child(row_item(
             "mc-cm-ctrlc",
@@ -186,5 +184,39 @@ pub(super) fn render_card_context_menu(
             Box::new(move |this, window, cx| {
                 this.close_pane(pane_id, window, cx);
             }),
-        ))
+        ));
+
+    div()
+        .id("mc-card-menu-backdrop")
+        .absolute()
+        .inset_0()
+        .occlude()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                if let Some(mc) = this.mission_control.as_mut()
+                    && dismiss_card_menu(mc)
+                {
+                    cx.notify();
+                }
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                if let Some(mc) = this.mission_control.as_mut()
+                    && dismiss_card_menu(mc)
+                {
+                    cx.notify();
+                }
+            }),
+        )
+        .on_scroll(|_, _, cx| cx.stop_propagation())
+        .child(panel)
+}
+
+pub(super) fn dismiss_card_menu(mc: &mut MissionControlState) -> bool {
+    mc.card_menu.take().is_some()
 }

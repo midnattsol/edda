@@ -1,12 +1,16 @@
 //! Native `tmux -CC` control-mode gateway integration.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Mutex;
 
 use gpui::Context;
 
 use crate::pane::{PaneId, PaneNode, SplitAxis, SplitId};
 use crate::pty::PtySession;
-use crate::tmux::{TmuxEvent, TmuxLayoutNode, TmuxPaneWriter, parse_tmux_layout};
+use crate::tmux::{
+    TmuxCmdQueue, TmuxCmdSource, TmuxEvent, TmuxGatewaySink, TmuxLayoutNode, TmuxPaneWriter,
+    parse_tmux_layout,
+};
 
 use super::{EddaApp, Tab, TabGroup, TabGroupId, TmuxGatewayState, TmuxPendingCmd};
 
@@ -22,19 +26,23 @@ impl EddaApp {
             })
             .or_else(|| self.tmux_gateways.keys().next().copied());
         let Some(gw_id) = gw_id else {
-            self.show_toast(crate::i18n::strings(self.language()).tmux_no_active.to_owned(), cx);
+            self.show_toast(
+                crate::i18n::strings(self.language())
+                    .tmux_no_active
+                    .to_owned(),
+                cx,
+            );
             return;
         };
         self.send_tmux_cmd(gw_id, "detach-client\n", TmuxPendingCmd::Ignore);
     }
 
     pub(super) fn send_tmux_cmd(&mut self, gateway_id: PaneId, cmd: &str, pending: TmuxPendingCmd) {
-        if let Some(gw) = self.tmux_gateways.get_mut(&gateway_id) {
-            gw.pending_cmds.push_back(pending);
-        }
-        if let Some(session) = self.panes.get(&gateway_id) {
-            session.write_input(cmd.as_bytes());
-        }
+        let Some(session) = self.panes.get(&gateway_id) else {
+            return;
+        };
+        let sink = session.tmux_gateway_sink();
+        send_tmux_cmd_on_sink(self.tmux_gateways.get_mut(&gateway_id), &sink, cmd, pending);
     }
 
     pub(super) fn process_tmux_events(&mut self, cx: &mut Context<Self>) -> bool {
@@ -59,6 +67,9 @@ impl EddaApp {
                     TmuxEvent::Entered => {
                         if self.tmux_gateways.contains_key(&gw_id) {
                             self.teardown_tmux_gateway_silent(gw_id);
+                        }
+                        if let Some(session) = self.panes.get(&gw_id) {
+                            session.tmux_cmd_queue().clear();
                         }
                         let group_id = self.alloc_id();
                         self.tab_groups.push(TabGroup {
@@ -95,7 +106,9 @@ impl EddaApp {
                             TmuxPendingCmd::ListWindows,
                         );
                         self.show_toast(
-                            crate::i18n::strings(self.language()).tmux_connected.to_owned(),
+                            crate::i18n::strings(self.language())
+                                .tmux_connected
+                                .to_owned(),
                             cx,
                         );
                     }
@@ -155,14 +168,9 @@ impl EddaApp {
                         self.apply_tmux_window_layout(gw_id, window_id, None, &layout, false, cx);
                     }
                     TmuxEvent::Response { ok, lines, .. } => {
+                        let cmd_queue = self.panes.get(&gw_id).map(PtySession::tmux_cmd_queue);
                         let cmd = if let Some(gw) = self.tmux_gateways.get_mut(&gw_id) {
-                            if !gw.saw_initial_guard && lines.is_empty() {
-                                gw.saw_initial_guard = true;
-                                None
-                            } else {
-                                gw.saw_initial_guard = true;
-                                gw.pending_cmds.pop_front()
-                            }
+                            resolve_tmux_response_cmd(gw, cmd_queue.as_ref(), &lines)
                         } else {
                             None
                         };
@@ -197,10 +205,9 @@ impl EddaApp {
                                     }
                                 }
                                 TmuxPendingCmd::CapturePane(tmux_pane_id) => {
-                                    let edda_id = self
-                                        .tmux_gateways
-                                        .get(&gw_id)
-                                        .and_then(|gw| gw.tmux_pane_to_edda.get(&tmux_pane_id).copied());
+                                    let edda_id = self.tmux_gateways.get(&gw_id).and_then(|gw| {
+                                        gw.tmux_pane_to_edda.get(&tmux_pane_id).copied()
+                                    });
                                     if let Some(pane_id) = edda_id
                                         && let Some(session) = self.panes.get(&pane_id)
                                         && !lines.is_empty()
@@ -210,7 +217,8 @@ impl EddaApp {
                                             .iter()
                                             .rposition(|l| !l.trim().is_empty())
                                             .map_or(0, |i| i + 1);
-                                        for (i, line) in lines[..last_non_empty].iter().enumerate() {
+                                        for (i, line) in lines[..last_non_empty].iter().enumerate()
+                                        {
                                             if i > 0 {
                                                 buf.extend_from_slice(b"\r\n");
                                             }
@@ -245,7 +253,11 @@ impl EddaApp {
         let Some(tree) = parse_tmux_layout(layout) else {
             return;
         };
-        let Some(gw_writer) = self.panes.get(&gateway_id).map(PtySession::writer_handle) else {
+        let Some(gw_sink) = self
+            .panes
+            .get(&gateway_id)
+            .map(PtySession::tmux_gateway_sink)
+        else {
             return;
         };
 
@@ -267,13 +279,18 @@ impl EddaApp {
                 .is_some_and(|gw| gw.tmux_pane_to_edda.contains_key(tmux_pid));
             if !exists {
                 let edda_pid = PaneId(self.alloc_id());
-                let writer = Box::new(TmuxPaneWriter::new(*tmux_pid, std::sync::Arc::clone(&gw_writer)));
+                let writer = Box::new(TmuxPaneWriter::new(
+                    *tmux_pid,
+                    std::sync::Arc::clone(&gw_sink),
+                ));
                 let session = match PtySession::spawn_virtual(
                     title.clone().unwrap_or_else(|| format!("tmux %{tmux_pid}")),
-                    *w,
-                    *h,
-                    cell_w,
-                    cell_h,
+                    crate::pty::TerminalSize {
+                        cols: *w,
+                        rows: *h,
+                        cell_w,
+                        cell_h,
+                    },
                     scrollback,
                     writer,
                     self.wake_tx.clone(),
@@ -343,7 +360,11 @@ impl EddaApp {
                 .rposition(|t| t.group_id == Some(group_id))
                 .map_or(self.tabs.len(), |i| i + 1);
             let in_gateway = self.active_pane_id().is_some_and(|id| {
-                id == gateway_id || self.tmux_pane_map.get(&id).is_some_and(|(gw, _)| *gw == gateway_id)
+                id == gateway_id
+                    || self
+                        .tmux_pane_map
+                        .get(&id)
+                        .is_some_and(|(gw, _)| *gw == gateway_id)
             });
             self.tabs.insert(
                 insert_at,
@@ -412,10 +433,13 @@ impl EddaApp {
         // Halve the sibling list so a wide layout also yields a shallow split tree.
         let (left, right) = children.split_at(children.len().div_ceil(2));
         let extent = |nodes: &[TmuxLayoutNode]| {
-            nodes.iter().map(|node| match axis {
-                SplitAxis::Horizontal => node.width() as f32,
-                SplitAxis::Vertical => node.height() as f32,
-            }).sum::<f32>()
+            nodes
+                .iter()
+                .map(|node| match axis {
+                    SplitAxis::Horizontal => node.width() as f32,
+                    SplitAxis::Vertical => node.height() as f32,
+                })
+                .sum::<f32>()
         };
         let left_dim = extent(left);
         let ratio = (left_dim / (left_dim + extent(right)).max(1.0)).clamp(0.15, 0.85);
@@ -430,7 +454,10 @@ impl EddaApp {
         }
     }
 
-    pub(super) fn teardown_tmux_gateway_silent(&mut self, gateway_id: PaneId) -> Option<TabGroupId> {
+    pub(super) fn teardown_tmux_gateway_silent(
+        &mut self,
+        gateway_id: PaneId,
+    ) -> Option<TabGroupId> {
         let (group_id, panes_to_clean) = teardown_tmux_gateway_state(
             gateway_id,
             &mut self.tabs,
@@ -441,6 +468,9 @@ impl EddaApp {
         )?;
         for edda_pid in panes_to_clean {
             self.cleanup_pane(edda_pid);
+        }
+        if let Some(session) = self.panes.get(&gateway_id) {
+            session.tmux_cmd_queue().clear();
         }
         self.prune_empty_tab_groups();
         self.bump_layout_version();
@@ -499,4 +529,129 @@ pub(super) fn teardown_tmux_gateway_state(
         *active_tab = tabs.len().saturating_sub(1);
     }
     Some((gw.group_id, panes_to_clean.into_iter().collect()))
+}
+
+fn send_tmux_cmd_on_sink(
+    gw: Option<&mut TmuxGatewayState>,
+    sink: &Mutex<TmuxGatewaySink>,
+    cmd: &str,
+    pending: TmuxPendingCmd,
+) {
+    let sent = {
+        let mut guard = sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.send_gateway_cmd(cmd.as_bytes()).is_ok()
+    };
+    if sent && let Some(gw) = gw {
+        gw.pending_cmds.push_back(pending);
+    }
+}
+
+fn resolve_tmux_response_cmd(
+    gw: &mut TmuxGatewayState,
+    cmd_queue: Option<&TmuxCmdQueue>,
+    lines: &[String],
+) -> Option<TmuxPendingCmd> {
+    if !gw.saw_initial_guard && lines.is_empty() {
+        gw.saw_initial_guard = true;
+        return None;
+    }
+    gw.saw_initial_guard = true;
+    match cmd_queue.and_then(TmuxCmdQueue::pop_front) {
+        Some(TmuxCmdSource::PaneWrite) => None,
+        Some(TmuxCmdSource::Gateway) | None => gw.pending_cmds.pop_front(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{self, Write};
+    use std::sync::Arc;
+
+    struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedBuffer {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn tmux_pane_writer_interleaves_with_list_windows_without_desyncing_pending_cmds() {
+        let wire = Arc::new(Mutex::new(Vec::new()));
+        let queue = TmuxCmdQueue::new();
+        let sink = Arc::new(Mutex::new(TmuxGatewaySink::new(
+            Box::new(SharedBuffer(Arc::clone(&wire))),
+            queue.clone(),
+        )));
+
+        let mut gw = TmuxGatewayState {
+            group_id: 1,
+            window_to_tab_id: HashMap::new(),
+            tmux_pane_to_edda: HashMap::new(),
+            pending_cmds: VecDeque::new(),
+            saw_initial_guard: false,
+        };
+
+        // 1. Initial empty guard response block after `%begin` must not pop queue or pending_cmds.
+        send_tmux_cmd_on_sink(
+            Some(&mut gw),
+            &sink,
+            "refresh-client -C 80x24\n",
+            TmuxPendingCmd::Ignore,
+        );
+        assert!(resolve_tmux_response_cmd(&mut gw, Some(&queue), &[]).is_none());
+        assert!(gw.saw_initial_guard);
+
+        // 2. Interleave a multi-chunk TmuxPaneWriter::write (>96 bytes => 2 send-keys lines),
+        // a gateway ListWindows command, and another TmuxPaneWriter::write.
+        let mut pane_writer = TmuxPaneWriter::new(7, Arc::clone(&sink));
+        pane_writer.write_all(&[b'a'; 100]).unwrap();
+        send_tmux_cmd_on_sink(
+            Some(&mut gw),
+            &sink,
+            "list-windows -F \"...\"\n",
+            TmuxPendingCmd::ListWindows,
+        );
+        pane_writer.write_all(b"b").unwrap();
+
+        let sent_text = String::from_utf8(wire.lock().unwrap().clone()).unwrap();
+        let sent_lines: Vec<&str> = sent_text.lines().collect();
+        assert_eq!(sent_lines.len(), 5);
+        assert!(sent_lines[0].starts_with("refresh-client"));
+        assert!(sent_lines[1].starts_with("send-keys -H -t %7"));
+        assert!(sent_lines[2].starts_with("send-keys -H -t %7"));
+        assert!(sent_lines[3].starts_with("list-windows"));
+        assert!(sent_lines[4].starts_with("send-keys -H -t %7"));
+
+        // 3. Responses arrive in exact wire order:
+        //    refresh-client -> Ignore
+        //    send-keys (x2) -> discarded (None) without popping ListWindows
+        //    list-windows   -> ListWindows!
+        //    send-keys (x1) -> discarded (None)
+        assert!(matches!(
+            resolve_tmux_response_cmd(&mut gw, Some(&queue), &[]),
+            Some(TmuxPendingCmd::Ignore)
+        ));
+        assert!(resolve_tmux_response_cmd(&mut gw, Some(&queue), &[]).is_none());
+        assert!(resolve_tmux_response_cmd(&mut gw, Some(&queue), &[]).is_none());
+        assert!(matches!(
+            resolve_tmux_response_cmd(
+                &mut gw,
+                Some(&queue),
+                &["@0\ttmux\t1234,80x24,0,0,7\t1".to_owned()]
+            ),
+            Some(TmuxPendingCmd::ListWindows)
+        ));
+        assert!(resolve_tmux_response_cmd(&mut gw, Some(&queue), &[]).is_none());
+        assert!(gw.pending_cmds.is_empty());
+        assert!(queue.pop_front().is_none());
+    }
 }

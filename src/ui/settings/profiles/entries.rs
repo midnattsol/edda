@@ -38,7 +38,10 @@ pub(super) fn section(
         open,
         t,
         cx.listener(move |app, _, _, cx| {
-            let d = draft(app);
+            let Some(d) = draft_mut(app) else { return };
+            if d.saving {
+                return;
+            }
             d.menu = None;
             d.focus = None;
             d.section_mut(kind).open = !open;
@@ -60,13 +63,19 @@ pub(super) fn section(
         .border_b_1()
         .border_color(t.border_hsla().opacity(0.45))
         .child(
-            quiet_action((id, 1usize), t)
-                .text_color(t.accent_hsla())
+            quiet_action_tone((id, 1usize), t.accent_hsla())
                 .child(add)
                 .on_click(cx.listener(move |app, _, window, cx| {
                     window.focus(&app.focus, cx);
-                    let st = app.settings_overlay.as_mut().unwrap();
-                    let d = st.draft.as_mut().unwrap();
+                    let Some(st) = app.settings_overlay.as_mut() else {
+                        return;
+                    };
+                    let Some(d) = st.draft.as_mut() else {
+                        return;
+                    };
+                    if d.saving {
+                        return;
+                    }
                     let index = d.add(kind);
                     if let Some((_, row)) = d
                         .visible_fields()
@@ -94,13 +103,15 @@ fn entry(
     lang: Language,
     t: Theme,
     cx: &mut Context<EddaApp>,
-) -> Div {
+) -> gpui::Stateful<Div> {
     let tr = |en, es| if lang == Language::Es { es } else { en };
     let secret = kind == Kind::Secret;
     let stored = d.stored(i);
+    let is_local = !secret && d.local_vars.contains(&i);
     let key = &d.fields[i].text;
     let editing = d.focus == Some(i) || d.focus == Some(i + 1) || key.trim().is_empty();
     let mut row = div()
+        .id(("profile-entry-row", i))
         .group("profile-entry")
         .flex()
         .items_center()
@@ -108,6 +119,27 @@ fn entry(
         .pl(space::lg())
         .text_size(text::base())
         .text_color(t.fg_hsla());
+    if !editing && !d.saving {
+        let target_field = i + usize::from(stored);
+        row = row.cursor_pointer().on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |app, _, window, cx| {
+                cx.stop_propagation();
+                window.focus(&app.focus, cx);
+                let Some(d) = draft_mut(app) else { return };
+                if d.saving {
+                    return;
+                }
+                d.menu = None;
+                d.focus = Some(target_field);
+                if let Some(f) = d.fields.get_mut(target_field) {
+                    f.cursor = f.char_len();
+                    f.anchor = None;
+                }
+                cx.notify();
+            }),
+        );
+    }
     let label = if editing && !stored {
         field(
             d,
@@ -123,12 +155,18 @@ fn entry(
         .flex_1()
         .into_any_element()
     } else {
-        div()
+        let mut key_wrap = div()
             .flex_1()
             .min_w_0()
-            .truncate()
-            .child(key.clone())
-            .into_any_element()
+            .flex()
+            .items_center()
+            .gap(space::xs())
+            .child(div().min_w_0().truncate().child(key.clone()));
+        if is_local {
+            key_wrap =
+                key_wrap.child(crate::ui::ds::badge::subtle_badge(d.initial_os, t).flex_shrink_0());
+        }
+        key_wrap.into_any_element()
     };
     let value = if editing {
         let placeholder = if stored {
@@ -159,8 +197,12 @@ fn entry(
         .child("⋯")
         .opacity(if active { 1. } else { 0. })
         .group_hover("profile-entry", |s| s.opacity(1.))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(move |app, _, _, cx| {
-            let d = draft(app);
+            let Some(d) = draft_mut(app) else { return };
+            if d.saving {
+                return;
+            }
             d.menu = (!active).then_some(i);
             d.confirm_delete = false;
             cx.notify()
@@ -171,7 +213,7 @@ fn entry(
             .w(px(206.))
             .px(space::xs())
             .on_mouse_down_out(cx.listener(|app, _, _, cx| {
-                if let Some(d) = app.settings_overlay.as_mut().and_then(|s| s.draft.as_mut()) {
+                if let Some(d) = draft_mut(app) {
                     d.menu = None;
                     cx.notify()
                 }
@@ -181,7 +223,10 @@ fn entry(
                     .child(tr("Edit", "Editar"))
                     .on_click(cx.listener(move |app, _, window, cx| {
                         window.focus(&app.focus, cx);
-                        let d = draft(app);
+                        let Some(d) = draft_mut(app) else { return };
+                        if d.saving {
+                            return;
+                        }
                         d.menu = None;
                         d.focus = Some(i + usize::from(stored));
                         cx.notify()
@@ -195,7 +240,11 @@ fn entry(
                         tr("Remove", "Eliminar")
                     })
                     .on_click(cx.listener(move |app, _, _, cx| {
-                        draft(app).remove_row(kind, i, false);
+                        let Some(d) = draft_mut(app) else { return };
+                        if d.saving {
+                            return;
+                        }
+                        d.remove_row(kind, i, false);
                         cx.notify()
                     })),
             );
@@ -209,7 +258,10 @@ fn entry(
                 menu_row(2, ("entry-erase", i), true, true, t)
                     .child(erase)
                     .on_click(cx.listener(move |app, _, _, cx| {
-                        let d = draft(app);
+                        let Some(d) = draft_mut(app) else { return };
+                        if d.saving {
+                            return;
+                        }
                         if d.confirm_delete {
                             d.remove_row(kind, i, true)
                         } else {

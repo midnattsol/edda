@@ -12,12 +12,9 @@ use gpui::{BackgroundExecutor, Task, WindowAppearance};
 
 pub enum Event {
     WindowAppearance(WindowAppearance),
-    #[cfg_attr(feature = "x11", allow(dead_code))]
     CursorTheme(String),
-    #[cfg_attr(feature = "x11", allow(dead_code))]
     CursorSize(u32),
     ButtonLayout(String),
-    #[cfg_attr(feature = "x11", allow(dead_code))]
     TextScaleFactor(f32),
 }
 

@@ -1,6 +1,9 @@
 //! Terminal pane context menu items.
 
-use gpui::{Context, Div, ParentElement, SharedString, Stateful, StatefulInteractiveElement};
+use gpui::{
+    Context, Div, FocusHandle, InteractiveElement, ParentElement, SharedString, Stateful,
+    StatefulInteractiveElement,
+};
 
 use crate::app::{BroadcastMode, EddaApp};
 use crate::i18n::{Language, UiStrings, strings};
@@ -10,7 +13,7 @@ use crate::ui::ds;
 use crate::ui::ds::surface::MenuTrigger;
 use crate::ui::format_shortcut;
 
-use super::{ContextMenuState, Page, menu_item, navigation_row, trigger_row};
+use super::{ContextMenuState, Page, menu_item, navigation_row, parent_row_tab_stop, trigger_row};
 use tieline::CapabilityScope;
 
 fn access_label(scope: CapabilityScope, s: &UiStrings) -> &'static str {
@@ -25,12 +28,14 @@ macro_rules! item {
     ($rows:expr, $cx:expr, $mono:expr, $t:expr; $id:expr, $label:expr, $sc:expr, $en:expr, $danger:expr, $auto:expr, $act:expr $(,)?) => {
         menu_item(
             $rows.next(),
-            $id,
-            SharedString::from($label),
-            $sc,
-            $en,
-            $danger,
-            $auto,
+            super::MenuEntry {
+                id: $id,
+                label: SharedString::from($label),
+                shortcut: $sc,
+                enabled: $en,
+                danger: $danger,
+                auto_notify: $auto,
+            },
             $mono.clone(),
             $t,
             $cx,
@@ -44,6 +49,7 @@ pub(super) fn populate_submenu(
     app: &EddaApp,
     page: Page,
     pane_id: PaneId,
+    first_focus: Option<&FocusHandle>,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> Stateful<Div> {
@@ -52,6 +58,16 @@ pub(super) fn populate_submenu(
     let kb = &app.config.keybindings;
     let s = strings(app.language());
     let mono_font = &app.font_family;
+    let mut attached_first = false;
+    let mut attach_focus = |mut row: Stateful<Div>| -> Stateful<Div> {
+        if !attached_first {
+            attached_first = true;
+            if let Some(handle) = first_focus {
+                row = row.track_focus(handle);
+            }
+        }
+        row
+    };
     match page {
         Page::Split => {
             for (id, label, key, axis) in [
@@ -68,10 +84,10 @@ pub(super) fn populate_submenu(
                     SplitAxis::Vertical,
                 ),
             ] {
-                popup = popup.child(item!(rows, cx, mono_font, t;
+                popup = popup.child(attach_focus(item!(rows, cx, mono_font, t;
                     id, label, format_shortcut(key), true, false, true,
                     Box::new(move |this, window, cx| this.split_active(axis, window, cx)),
-                ));
+                )));
             }
         }
         Page::Group => {
@@ -83,10 +99,10 @@ pub(super) fn populate_submenu(
                 ("ctx-grp-4", "G4", Some(4)),
             ] {
                 let mark = if group == current_group { "✓" } else { "" };
-                popup = popup.child(item!(rows, cx, mono_font, t;
+                popup = popup.child(attach_focus(item!(rows, cx, mono_font, t;
                     id, label, mark.to_owned(), true, false, true,
                     Box::new(move |this, _, _| this.set_pane_group(pane_id, group)),
-                ));
+                )));
             }
         }
         Page::Access if app.config.control.enabled => {
@@ -97,10 +113,10 @@ pub(super) fn populate_submenu(
                 ("ctx-ai-rw", CapabilityScope::ReadWrite, None),
             ] {
                 let mark = if scope == current { "✓" } else { "" };
-                popup = popup.child(item!(rows, cx, mono_font, t;
+                popup = popup.child(attach_focus(item!(rows, cx, mono_font, t;
                     id, access_label(scope, s), mark.to_owned(), true, false, true,
                     Box::new(move |this, _, cx| this.set_pane_grant(pane_id, scope, ttl, cx)),
-                ));
+                )));
             }
         }
         _ => {}
@@ -109,13 +125,14 @@ pub(super) fn populate_submenu(
 }
 
 macro_rules! parent_item {
-    ($rows:expr, $cx:expr, $mono:expr, $t:expr; $id:expr, $($rest:tt)*) => {
-        item!($rows, $cx, $mono, $t; $id, $($rest)*)
+    ($rows:expr, $tab_stop:expr, $cx:expr, $mono:expr, $t:expr; $id:expr, $($rest:tt)*) => {{
+        let row = item!($rows, $cx, $mono, $t; $id, $($rest)*)
             .on_hover($cx.listener(move |app, &hovered, _, cx| {
                 let event = if hovered { MenuTrigger::Enter } else { MenuTrigger::Leave };
                 trigger_row(app, $id, None, event, cx);
-            }))
-    };
+            }));
+        if $tab_stop { row } else { row.tab_stop(false) }
+    }};
 }
 
 pub(super) fn populate_pane_menu(
@@ -128,6 +145,7 @@ pub(super) fn populate_pane_menu(
     cx: &mut Context<EddaApp>,
 ) -> Stateful<Div> {
     let rows = ds::surface::MenuRows::default();
+    let parent_tab_stop = parent_row_tab_stop(menu.has_submenu());
     let has_sel = app.selection.is_some_and(|s| s.is_non_empty());
     let is_broadcast = app.broadcast != BroadcastMode::Off;
     let active_tab = app.tabs.get(app.active_tab);
@@ -148,7 +166,7 @@ pub(super) fn populate_pane_menu(
             "Ctrl"
         };
         let target = link.clone();
-        popup = popup.child(parent_item!(rows, cx, mono_font, t;
+        popup = popup.child(parent_item!(rows, parent_tab_stop, cx, mono_font, t;
             "ctx-open-link",
             if is_en { "Open link" } else { "Abrir enlace" },
             format!("{shortcut} + {}", if is_en { "Click" } else { "clic" }),
@@ -158,7 +176,7 @@ pub(super) fn populate_pane_menu(
             }),
         ));
         if let crate::pty::DetectedLink::Url { url, .. } = link {
-            popup = popup.child(parent_item!(rows, cx, mono_font, t;
+            popup = popup.child(parent_item!(rows, parent_tab_stop, cx, mono_font, t;
                 "ctx-copy-link",
                 if is_en { "Copy link" } else { "Copiar enlace" },
                 String::new(), true, false, true,
@@ -171,7 +189,7 @@ pub(super) fn populate_pane_menu(
 
     // 1. Clipboard
     popup = popup
-        .child(parent_item!(rows, cx, mono_font, t;
+        .child(parent_item!(rows, parent_tab_stop, cx, mono_font, t;
             "ctx-copy",
             s.ctx_copy,
             format_shortcut(&kb.copy),
@@ -182,7 +200,7 @@ pub(super) fn populate_pane_menu(
                 this.copy_selection_to_clipboard(cx);
             }),
         ))
-        .child(parent_item!(rows, cx, mono_font, t;
+        .child(parent_item!(rows, parent_tab_stop, cx, mono_font, t;
             "ctx-paste",
             s.ctx_paste,
             format_shortcut(&kb.paste),
@@ -193,7 +211,7 @@ pub(super) fn populate_pane_menu(
                 this.paste_clipboard(pane_id, cx);
             }),
         ))
-        .child(parent_item!(rows, cx, mono_font, t;
+        .child(parent_item!(rows, parent_tab_stop, cx, mono_font, t;
             "ctx-paste-redacted",
             s.ctx_paste_redacted,
             format_shortcut(&kb.paste_redacted),
@@ -204,7 +222,7 @@ pub(super) fn populate_pane_menu(
                 this.paste_redacted(pane_id, cx);
             }),
         ))
-        .child(parent_item!(rows, cx, mono_font, t;
+        .child(parent_item!(rows, parent_tab_stop, cx, mono_font, t;
             "ctx-copy-llm",
             s.ctx_copy_llm,
             format_shortcut(&kb.copy_for_llm),
@@ -236,7 +254,7 @@ pub(super) fn populate_pane_menu(
     popup = popup
         .child(rows.separator(t))
         // 2. Output / Inspection
-        .child(parent_item!(rows, cx, mono_font, t;
+        .child(parent_item!(rows, parent_tab_stop, cx, mono_font, t;
             "ctx-search",
             s.ctx_search_scrollback,
             format_shortcut(&kb.search),
@@ -247,7 +265,7 @@ pub(super) fn populate_pane_menu(
                 this.open_search(cx);
             }),
         ))
-        .child(parent_item!(rows, cx, mono_font, t;
+        .child(parent_item!(rows, parent_tab_stop, cx, mono_font, t;
             "ctx-live-filter",
             s.ctx_live_filter,
             format_shortcut(&kb.live_filter),
@@ -260,7 +278,7 @@ pub(super) fn populate_pane_menu(
         ));
 
     if has_diff_baseline {
-        popup = popup.child(parent_item!(rows, cx, mono_font, t;
+        popup = popup.child(parent_item!(rows, parent_tab_stop, cx, mono_font, t;
             "ctx-pane-diff",
             s.ctx_diff_compare,
             format_shortcut(&kb.toggle_diff),
@@ -274,7 +292,7 @@ pub(super) fn populate_pane_menu(
     }
 
     popup = popup
-        .child(parent_item!(rows, cx, mono_font, t;
+        .child(parent_item!(rows, parent_tab_stop, cx, mono_font, t;
             "ctx-clear",
             s.ctx_clear_terminal,
             String::new(),
@@ -298,7 +316,7 @@ pub(super) fn populate_pane_menu(
         ));
 
     if has_splits || is_zoomed {
-        popup = popup.child(parent_item!(rows, cx, mono_font, t;
+        popup = popup.child(parent_item!(rows, parent_tab_stop, cx, mono_font, t;
             "ctx-zoom",
             if is_zoomed {
                 s.ctx_zoom_restore
@@ -321,7 +339,7 @@ pub(super) fn populate_pane_menu(
         } else {
             "Mover panel a pestaña nueva"
         };
-        popup = popup.child(parent_item!(rows, cx, mono_font, t;
+        popup = popup.child(parent_item!(rows, parent_tab_stop, cx, mono_font, t;
             "ctx-detach-pane",
             detach_lbl,
             String::new(),
@@ -336,7 +354,7 @@ pub(super) fn populate_pane_menu(
 
     if show_broadcast {
         popup = popup
-            .child(parent_item!(rows, cx, mono_font, t;
+            .child(parent_item!(rows, parent_tab_stop, cx, mono_font, t;
                 "ctx-broadcast",
                 if is_broadcast {
                     s.ctx_broadcast_disable
@@ -379,7 +397,7 @@ pub(super) fn populate_pane_menu(
     // 4. Destructive action at bottom
     popup
         .child(rows.separator(t))
-        .child(parent_item!(rows, cx, mono_font, t;
+        .child(parent_item!(rows, parent_tab_stop, cx, mono_font, t;
             "ctx-close",
             s.ctx_close_pane,
             format_shortcut(&kb.close_pane),
