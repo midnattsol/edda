@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
+#[cfg(test)]
 use std::time::Instant;
 
 use rio_vt::ansi::CursorShape;
@@ -12,14 +13,14 @@ use rio_vt::crosswords::Crosswords;
 use rio_vt::event::WindowId;
 use rio_vt::performer::handler::Processor;
 
+use super::reader::{TmuxFilter, feed_osc};
 use crate::daemon::client::{
     DaemonAttachment, DaemonPtyWriter, attach_on_daemon, connect_for_spawn, submit_spawn,
 };
 use crate::daemon::protocol::{ClientReq, DaemonResp};
-use crate::tmux::TmuxControlParser;
 
 use super::extract::{make_crosswords_size, normalize_size};
-use super::osc133::{Osc133State, OscCommitCtx, OscStreamScanner};
+use super::osc133::{Osc133State, OscStreamScanner};
 use super::radar::{EddaEventListener, SyncTiming};
 use super::session::{DaemonHandle, PtySandboxMetadata, PtySession};
 use super::shell_integration::{
@@ -366,40 +367,14 @@ impl PtySession {
         let mut parser = Processor::default();
         let mut osc_scanner = OscStreamScanner::default();
         if !attachment.replay.is_empty() {
-            let now = Instant::now();
-            if let (Ok(mut st), Ok(mut prog), Ok(mut o7)) =
-                (osc133.lock(), progress.lock(), osc7.lock())
-            {
-                let bus = edda::plugin_host::global_plugin_host().event_bus();
-                let want_telemetry = bus
-                    .has_subscribers(edda::plugin_host::PluginEventKind::TerminalCommandLifecycle)
-                    || bus.has_subscribers(edda::plugin_host::PluginEventKind::TerminalCwdChanged);
-                if want_telemetry {
-                    let mut telem = std::mem::take(&mut st.telemetry_events);
-                    osc_scanner.feed_ctx(
-                        &attachment.replay,
-                        OscCommitCtx {
-                            osc133: &mut st,
-                            progress: &mut prog,
-                            osc7: &mut o7,
-                            local_host: local_host.as_deref(),
-                            now,
-                            telemetry_out: Some(&mut telem),
-                            bus: Some(bus),
-                        },
-                    );
-                    st.telemetry_events = telem;
-                } else {
-                    osc_scanner.feed(
-                        &attachment.replay,
-                        &mut st,
-                        &mut prog,
-                        &mut o7,
-                        local_host.as_deref(),
-                        now,
-                    );
-                }
-            }
+            feed_osc(
+                &mut osc_scanner,
+                &attachment.replay,
+                &osc133,
+                &progress,
+                &osc7,
+                local_host.as_deref(),
+            );
             parser.advance(&mut cw, &attachment.replay);
             cw.send_graphics_updates();
             listener_session.flush_deferred();
@@ -434,9 +409,7 @@ impl PtySession {
 
         if attachment.alive {
             let read_stream = move || {
-                let mut tmux_parser = TmuxControlParser::default();
-                let mut passthrough = Vec::with_capacity(4096);
-                let mut parsed_tmux = Vec::new();
+                let mut tmux_filter = TmuxFilter::default();
                 let mut frame_buf = Vec::with_capacity(32 * 1024);
                 let mut clean_exit = false;
                 let mut pane_gone = false;
@@ -458,63 +431,17 @@ impl PtySession {
                             if let Some(offset) = &mut consumed {
                                 *offset += frame_buf.len() as u64;
                             }
-                            let bytes_slice: &[u8] = if tmux_parser.is_passthrough_fast(&frame_buf)
-                            {
-                                &frame_buf
-                            } else {
-                                passthrough.clear();
-                                parsed_tmux.clear();
-                                tmux_parser.feed(&frame_buf, &mut passthrough, &mut parsed_tmux);
-                                if !parsed_tmux.is_empty() {
-                                    if let Ok(mut q) = tmux_bg.lock() {
-                                        q.append(&mut parsed_tmux);
-                                    }
-                                    has_tmux_bg.store(true, Ordering::Release);
-                                    let _ = wake_bg.try_send(());
-                                }
-                                &passthrough
-                            };
+                            let bytes_slice =
+                                tmux_filter.filter(&frame_buf, &tmux_bg, &has_tmux_bg, &wake_bg);
                             if !bytes_slice.is_empty() {
-                                let now = Instant::now();
-                                let osc_fed = if osc_scanner.needs_feed(bytes_slice)
-                                    && let (Ok(mut st), Ok(mut prog), Ok(mut o7)) =
-                                        (osc133_bg.lock(), progress_bg.lock(), osc7_bg.lock())
-                                {
-                                    let bus = edda::plugin_host::global_plugin_host().event_bus();
-                                    let want_telemetry = bus.has_subscribers(
-                                        edda::plugin_host::PluginEventKind::TerminalCommandLifecycle,
-                                    ) || bus.has_subscribers(
-                                        edda::plugin_host::PluginEventKind::TerminalCwdChanged,
-                                    );
-                                    if want_telemetry {
-                                        let mut telem = std::mem::take(&mut st.telemetry_events);
-                                        osc_scanner.feed_ctx(
-                                            bytes_slice,
-                                            OscCommitCtx {
-                                                osc133: &mut st,
-                                                progress: &mut prog,
-                                                osc7: &mut o7,
-                                                local_host: local_host_bg.as_deref(),
-                                                now,
-                                                telemetry_out: Some(&mut telem),
-                                                bus: Some(bus),
-                                            },
-                                        );
-                                        st.telemetry_events = telem;
-                                    } else {
-                                        osc_scanner.feed(
-                                            bytes_slice,
-                                            &mut st,
-                                            &mut prog,
-                                            &mut o7,
-                                            local_host_bg.as_deref(),
-                                            now,
-                                        );
-                                    }
-                                    true
-                                } else {
-                                    false
-                                };
+                                let osc_fed = feed_osc(
+                                    &mut osc_scanner,
+                                    bytes_slice,
+                                    &osc133_bg,
+                                    &progress_bg,
+                                    &osc7_bg,
+                                    local_host_bg.as_deref(),
+                                );
                                 let new_burst = {
                                     let mut guard = term_bg
                                         .lock()
@@ -652,7 +579,7 @@ impl PtySession {
                                             );
                                             parser = Processor::default();
                                             osc_scanner = OscStreamScanner::default();
-                                            tmux_parser = TmuxControlParser::default();
+                                            tmux_filter = TmuxFilter::default();
                                         }
                                         pos.saturating_sub(start).min(bytes.len() as u64) as usize
                                     }

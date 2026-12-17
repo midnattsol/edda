@@ -6,10 +6,15 @@ version = 4
 name = "edda-adapter-gemini-cli"
 version = "0.1.0"
 dependencies = [
+ "edda-adapter-install",
  "edda-plugin-sdk",
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "edda-adapter-install"
+version = "0.1.0"
 
 [[package]]
 name = "edda-plugin-sdk"

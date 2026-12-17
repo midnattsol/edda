@@ -11,6 +11,7 @@ mod osc133;
 mod osc7;
 mod query;
 mod radar;
+mod reader;
 
 pub(crate) use osc133::PtyTelemetryEvent;
 

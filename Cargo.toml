@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/edda-security-core", "crates/edda-plugin-host", "crates/edda-exec-runtime", "crates/edda-headless-host"]
+members = ["crates/edda-adapter-install", "crates/edda-security-core", "crates/edda-plugin-host", "crates/edda-exec-runtime", "crates/edda-headless-host"]
 exclude = [
     "sdk/edda-plugin-sdk",
     "plugins/aws-shield",

@@ -8,6 +8,7 @@ description = "Edda external agent adapter for Claude Code hooks (PreToolUse, Pe
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+edda-adapter-install = { path = "../../crates/edda-adapter-install" }
 edda-plugin-sdk = { path = "../../sdk/edda-plugin-sdk" }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"

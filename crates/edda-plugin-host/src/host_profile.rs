@@ -333,22 +333,7 @@ pub(crate) fn sanitize_app_id(raw: &str) -> String {
     }
 }
 
-pub(crate) fn ensure_dir_private(path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(path)?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::create_dir_all(path)
-    }
-}
+pub(crate) use edda_adapter_install::ensure_dir_private;
 
 pub(crate) fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path

@@ -1,0 +1,212 @@
+use super::*;
+
+pub(super) fn render_adapters_section(
+    app: &EddaApp,
+    ui: &PluginsUiState,
+    lang: Language,
+    t: Theme,
+    cx: &mut Context<EddaApp>,
+) -> Div {
+    let is_en = lang == Language::En;
+    let s = strings(lang);
+    let registered = edda::plugin_host::global_plugin_host()
+        .adapters()
+        .list_adapters();
+    let live_cov = crate::ui::titlebar::pane_coverage_summary(app, app.active_pane_id());
+    let live_variant = ShieldVariant::from_posture(
+        app.active_pane_id()
+            .is_some_and(|pid| app.pane_protection(pid).protected),
+        live_cov.headline,
+    );
+
+    let mut section = div().flex().flex_col().child(row_shell(
+        s.pl_adapters_heading,
+        Some(s.pl_live_coverage_label),
+        div()
+            .flex()
+            .items_center()
+            .gap(ds::space::sm())
+            .text_size(text::xl())
+            .text_color(live_variant.color(t))
+            .child(ds::shield_indicator(
+                "pl-live-cov-badge",
+                live_variant,
+                14.,
+                false,
+                lang,
+                t,
+            ))
+            .child(live_variant.label(lang))
+            .into_any_element(),
+        false,
+        t,
+    ));
+
+    for (idx, item) in ui.adapter_statuses.iter().enumerate() {
+        let adapter = item.adapter;
+        let installed = item.installed;
+        let path_clone = item.config_path.clone();
+        let adapter_id = adapter.adapter_id;
+        let hook_event = adapter.hook_event;
+        let key_name = adapter.key;
+
+        let btn = if installed {
+            quiet_action_tone(
+                SharedString::from(format!("adapter-uninst-{key_name}-{idx}")),
+                t.error_hsla(),
+            )
+            .child(s.pl_adapter_uninstall)
+            .on_click(cx.listener(move |_, _, _, cx| {
+                cx.stop_propagation();
+                let path_bg = path_clone.clone();
+                cx.spawn(async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let consent = edda::plugin_host::InstallConsent::allow_update();
+                            edda::plugin_host::uninstall_json_hook_entry(
+                                &path_bg, adapter_id, hook_event, &consent,
+                            )
+                        })
+                        .await;
+                    let statuses = cx
+                        .background_executor()
+                        .spawn(async move { scan_adapter_statuses() })
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        let en = app.language() == Language::En;
+                        let (msg, is_err) = match res {
+                            Ok(_) => (
+                                if en {
+                                    format!("Uninstalled {adapter_id} hook")
+                                } else {
+                                    format!("Hook {adapter_id} desinstalado")
+                                },
+                                false,
+                            ),
+                            Err(err) => (err.to_string(), true),
+                        };
+                        if let Some(st) = app.settings_overlay.as_mut() {
+                            st.plugins_ui.adapter_statuses = statuses;
+                            st.plugins_ui.status_banner = Some((msg.clone(), is_err));
+                        }
+                        app.show_toast(msg, cx);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }))
+        } else {
+            quiet_action_tone(
+                SharedString::from(format!("adapter-inst-{key_name}-{idx}")),
+                t.accent_hsla(),
+            )
+            .child(s.pl_adapter_install)
+            .on_click(cx.listener(move |_, _, _, cx| {
+                cx.stop_propagation();
+                let path_bg = path_clone.clone();
+                cx.spawn(async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let consent = edda::plugin_host::InstallConsent::allow_update();
+                            let hook_entry = adapter.hook_entry();
+                            edda::plugin_host::install_json_hook_entry(
+                                &path_bg, adapter_id, hook_event, hook_entry, &consent,
+                            )
+                        })
+                        .await;
+                    let statuses = cx
+                        .background_executor()
+                        .spawn(async move { scan_adapter_statuses() })
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        let en = app.language() == Language::En;
+                        let (msg, is_err) = match res {
+                            Ok(_) => (
+                                if en {
+                                    format!("Installed {adapter_id} hook")
+                                } else {
+                                    format!("Hook {adapter_id} instalado")
+                                },
+                                false,
+                            ),
+                            Err(err) => (err.to_string(), true),
+                        };
+                        if let Some(st) = app.settings_overlay.as_mut() {
+                            st.plugins_ui.adapter_statuses = statuses;
+                            st.plugins_ui.status_banner = Some((msg.clone(), is_err));
+                        }
+                        app.show_toast(msg, cx);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }))
+        };
+
+        let status = if installed {
+            s.pl_adapter_installed
+        } else {
+            s.pl_adapter_not_installed
+        };
+        section = section.child(row_shell(
+            adapter.label,
+            Some(status),
+            btn.into_any_element(),
+            false,
+            t,
+        ));
+    }
+
+    if !registered.is_empty() {
+        for rec in registered {
+            let (kind_lbl, kind_col) = plugin_kind_badge(rec.kind, is_en, t);
+            section = section.child(
+                div()
+                    .py(ds::space::md())
+                    .border_b_1()
+                    .border_color(t.border_hsla())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(ds::space::sm())
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(ds::space::xs())
+                            .child(
+                                div()
+                                    .text_size(text::xl())
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.fg_hsla())
+                                    .child(SharedString::from(format!(
+                                        "{} ({})",
+                                        rec.agent_name, rec.adapter_id
+                                    ))),
+                            )
+                            .child(ds::tinted_badge(kind_lbl, kind_col))
+                            .child(shield_badge(
+                                SharedString::from(format!("live-adapter-{}", rec.adapter_id)),
+                                ShieldVariant::from_posture(true, rec.reported_coverage),
+                                lang,
+                                t,
+                            )),
+                    )
+                    .child(ds::subtle_badge(
+                        format!(
+                            "sessions={} · hooks={}",
+                            rec.active_session_ids.len(),
+                            rec.supported_hooks.len()
+                        ),
+                        t,
+                    )),
+            );
+        }
+    }
+
+    section
+}

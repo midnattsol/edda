@@ -2,6 +2,7 @@
 
 use edda::{audit, execution, llm, plugin_host, policy, protection, sandbox};
 
+mod adapter_config;
 mod app;
 mod bench;
 mod config;
@@ -267,228 +268,6 @@ fn run_audit_cli(args: &[String]) -> i32 {
     }
 }
 
-fn adapter_hook_command(target: &str) -> String {
-    let bin = match target {
-        "claude" | "claude-code" => "edda-adapter-claude-code",
-        "gemini" | "gemini-cli" => "edda-adapter-gemini-cli",
-        "codex" => "edda-adapter-codex",
-        _ => "edda-adapter-claude-code",
-    };
-    let resolved = std::env::current_exe()
-        .ok()
-        .and_then(|exe| {
-            exe.parent()
-                .map(|dir| dir.join(format!("{bin}{}", std::env::consts::EXE_SUFFIX)))
-        })
-        .filter(|path| path.is_file())
-        .map_or_else(
-            || bin.to_owned(),
-            |path| path.to_string_lossy().into_owned(),
-        );
-    format!("{resolved} hook")
-}
-
-fn adapter_default_target(kind: &str) -> Option<(PathBuf, &'static str, &'static str)> {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))?;
-    match kind {
-        "claude" | "claude-code" => Some((
-            home.join(".claude").join("settings.json"),
-            "edda-adapter-claude",
-            "PreToolUse",
-        )),
-        "gemini" | "gemini-cli" => Some((
-            home.join(".gemini").join("settings.json"),
-            "edda-adapter-gemini",
-            "BeforeTool",
-        )),
-        "codex" => Some((
-            home.join(".codex").join("hooks.json"),
-            "edda-adapter-codex",
-            "PreToolUse",
-        )),
-        _ => None,
-    }
-}
-
-fn run_adapters_cli(args: &[String]) -> i32 {
-    let sub = args.first().map(String::as_str).unwrap_or("list");
-    let rest = args.get(1..).unwrap_or(&[]);
-    if matches!(sub, "help" | "-h" | "--help") {
-        println!(
-            "edda adapters — inspect and manage external agent adapter integrations\n\
-             \n\
-             Usage:\n\
-             \x20 edda adapters list [--json]\n\
-             \x20 edda adapters install <claude|gemini|codex> [--path <file>] --yes\n\
-             \x20 edda adapters uninstall <claude|gemini|codex> [--path <file>] --yes"
-        );
-        return 0;
-    }
-
-    match sub {
-        "list" => {
-            let json_out = rest.iter().any(|a| a == "--json");
-            let mut entries = Vec::new();
-            for name in ["claude", "gemini", "codex"] {
-                if let Some((path, adapter_id, hook_event)) = adapter_default_target(name) {
-                    entries.push(serde_json::json!({
-                        "agent": name,
-                        "adapter_id": adapter_id,
-                        "hook_event": hook_event,
-                        "config_path": path,
-                        "config_exists": path.exists(),
-                    }));
-                }
-            }
-            if json_out {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({ "adapters": entries }))
-                        .unwrap_or_default()
-                );
-            } else {
-                for item in &entries {
-                    println!(
-                        "{:<8} id={:<22} event={:<12} exists={} path={}",
-                        item["agent"].as_str().unwrap_or(""),
-                        item["adapter_id"].as_str().unwrap_or(""),
-                        item["hook_event"].as_str().unwrap_or(""),
-                        item["config_exists"].as_bool().unwrap_or(false),
-                        item["config_path"].as_str().unwrap_or(""),
-                    );
-                }
-            }
-            0
-        }
-        "install" => {
-            let Some(target) = rest.first().map(String::as_str) else {
-                eprintln!("edda adapters install: specify <claude|gemini|codex>");
-                return 2;
-            };
-            let Some((default_path, adapter_id, hook_event)) = adapter_default_target(target)
-            else {
-                eprintln!("edda adapters install: unknown adapter '{target}'");
-                return 2;
-            };
-            let mut path = default_path;
-            let mut yes = false;
-            let mut i = 1usize;
-            while i < rest.len() {
-                match rest[i].as_str() {
-                    "--path" => {
-                        let Some(val) = rest.get(i + 1) else {
-                            eprintln!("edda adapters install: --path requires a file path");
-                            return 2;
-                        };
-                        path = PathBuf::from(val);
-                        i += 2;
-                    }
-                    "--yes" => {
-                        yes = true;
-                        i += 1;
-                    }
-                    other => {
-                        eprintln!("edda adapters install: unknown flag '{other}'");
-                        return 2;
-                    }
-                }
-            }
-            let consent = if yes {
-                plugin_host::InstallConsent::allow_update()
-            } else {
-                plugin_host::InstallConsent::denied()
-            };
-            let hook_command = adapter_hook_command(target);
-            let hook_entry = serde_json::json!({
-                "matcher": "*",
-                "hooks": [{
-                    "type": "command",
-                    "command": hook_command
-                }]
-            });
-            match plugin_host::install_json_hook_entry(
-                &path, adapter_id, hook_event, hook_entry, &consent,
-            ) {
-                Ok(res) => {
-                    println!(
-                        "Installed {adapter_id} ({hook_event}) at {} (modified={})",
-                        res.target_path.display(),
-                        res.modified
-                    );
-                    0
-                }
-                Err(err) => {
-                    eprintln!("edda adapters install failed: {err}");
-                    if matches!(err, plugin_host::InstallError::ConsentRequired) {
-                        2
-                    } else {
-                        1
-                    }
-                }
-            }
-        }
-        "uninstall" => {
-            let Some(target) = rest.first().map(String::as_str) else {
-                eprintln!("edda adapters uninstall: specify <claude|gemini|codex>");
-                return 2;
-            };
-            let Some((default_path, adapter_id, hook_event)) = adapter_default_target(target)
-            else {
-                eprintln!("edda adapters uninstall: unknown adapter '{target}'");
-                return 2;
-            };
-            let mut path = default_path;
-            let mut yes = false;
-            let mut i = 1usize;
-            while i < rest.len() {
-                match rest[i].as_str() {
-                    "--path" => {
-                        let Some(val) = rest.get(i + 1) else {
-                            eprintln!("edda adapters uninstall: --path requires a file path");
-                            return 2;
-                        };
-                        path = PathBuf::from(val);
-                        i += 2;
-                    }
-                    "--yes" => {
-                        yes = true;
-                        i += 1;
-                    }
-                    other => {
-                        eprintln!("edda adapters uninstall: unknown flag '{other}'");
-                        return 2;
-                    }
-                }
-            }
-            let consent = if yes {
-                plugin_host::InstallConsent::allow_update()
-            } else {
-                plugin_host::InstallConsent::denied()
-            };
-            match plugin_host::uninstall_json_hook_entry(&path, adapter_id, hook_event, &consent) {
-                Ok(res) => {
-                    println!(
-                        "Uninstalled {adapter_id} from {} (modified={})",
-                        res.target_path.display(),
-                        res.modified
-                    );
-                    0
-                }
-                Err(err) => {
-                    eprintln!("edda adapters uninstall failed: {err}");
-                    1
-                }
-            }
-        }
-        other => {
-            eprintln!("edda adapters: unknown subcommand '{other}' (try 'edda adapters --help')");
-            2
-        }
-    }
-}
-
 fn run_sandbox_cli(args: &[String]) -> i32 {
     let sub = args.first().map(String::as_str).unwrap_or("probe");
     let rest = args.get(1..).unwrap_or(&[]);
@@ -642,7 +421,7 @@ fn parse_cli_args_from(
             return Err(run_audit_cli(&raw_args[1..]));
         }
         if first == "adapters" {
-            return Err(run_adapters_cli(&raw_args[1..]));
+            return Err(adapter_config::run_cli(&raw_args[1..]));
         }
         if first == "sandbox" {
             return Err(run_sandbox_cli(&raw_args[1..]));
@@ -1289,8 +1068,18 @@ title = "Server"
             !raw_installed.contains("edda ctl describe"),
             "installed adapter hook must NOT invoke edda ctl describe"
         );
-        assert!(adapter_hook_command("gemini").contains("edda-adapter-gemini-cli hook"));
-        assert!(adapter_hook_command("codex").contains("edda-adapter-codex hook"));
+        assert!(
+            adapter_config::Adapter::find("gemini")
+                .unwrap()
+                .hook_command()
+                .contains("edda-adapter-gemini-cli hook")
+        );
+        assert!(
+            adapter_config::Adapter::find("codex")
+                .unwrap()
+                .hook_command()
+                .contains("edda-adapter-codex hook")
+        );
         assert_eq!(
             parse_cli_args_from(
                 vec![

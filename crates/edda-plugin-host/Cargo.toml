@@ -6,6 +6,7 @@ description = "Reusable, host-agnostic plugin host (edda-plugin-rpc/1 v1.0/v1.1)
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+edda-adapter-install = { path = "../edda-adapter-install" }
 edda-security-core = { path = "../edda-security-core" }
 getrandom = "0.3"
 serde = { version = "1", features = ["derive"] }
@@ -25,3 +26,6 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Pipes",
     "Win32_System_Threading",
 ] }
+
+[dev-dependencies]
+edda-plugin-sdk = { path = "../../sdk/edda-plugin-sdk" }

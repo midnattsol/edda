@@ -19,8 +19,8 @@ use crate::pane::PaneId;
 use crate::theme::Theme;
 use crate::ui::ds;
 use crate::ui::ds::{
-    ButtonTone, ShieldVariant, action_button, modal_backdrop, modal_shell, shield_badge,
-    shield_indicator, space, text,
+    ButtonTone, ShieldVariant, modal_backdrop, modal_shell, shield_badge, shield_indicator, space,
+    text,
 };
 
 pub(crate) fn is_cancel_focused(confirm_focused: bool) -> bool {
@@ -993,25 +993,8 @@ pub fn render_protection_confirm(
     } else {
         s.prot_close_btn
     };
-    let mut cancel_btn = action_button(
-        "edda-prot-cancel",
-        primary_dismiss_label,
-        if cancel_focused {
-            ButtonTone::Accent
-        } else {
-            ButtonTone::Neutral
-        },
-        t,
-    )
-    .h(px(32.0))
-    .text_size(text::xl());
-    if cancel_focused {
-        cancel_btn = cancel_btn
-            .border_2()
-            .border_color(t.accent_hsla())
-            .shadow(ds::shadow::focus(t.accent_hsla()));
-    }
-
+    let cancel_btn =
+        ds::button::dismiss_button("edda-prot-cancel", primary_dismiss_label, cancel_focused, t);
     let mut buttons_row =
         div()
             .flex()
@@ -1039,16 +1022,13 @@ pub fn render_protection_confirm(
         } else {
             confirm_label
         };
-        let mut confirm_btn =
-            action_button("edda-prot-confirm", confirm_btn_label, confirm_tone, t)
-                .h(px(32.0))
-                .text_size(text::xl());
-        if !cancel_focused {
-            confirm_btn = confirm_btn
-                .border_2()
-                .border_color(t.accent_hsla())
-                .shadow(ds::shadow::focus(t.accent_hsla()));
-        }
+        let mut confirm_btn = ds::button::confirmation_button(
+            "edda-prot-confirm",
+            confirm_btn_label,
+            confirm_tone,
+            !cancel_focused,
+            t,
+        );
         if !model.arming_ready {
             confirm_btn = confirm_btn.opacity(0.5);
         }
@@ -1367,7 +1347,7 @@ mod tests {
             assert!(!s.prot_sev_medium.is_empty());
             assert!(!s.prot_sev_low.is_empty());
             assert!(!s.prot_close_btn.is_empty());
-            assert!(!s.prot_arming_wait.is_empty());
+            assert!(!s.prot_keyboard_hint.is_empty());
         }
     }
 

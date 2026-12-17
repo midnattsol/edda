@@ -402,12 +402,9 @@ define_ui_strings!(
     prot_sev_medium,
     prot_sev_low,
     prot_close_btn,
-    prot_arming_wait,
+    prot_keyboard_hint,
     prot_masking_risk_warn,
     prot_low_coverage_warn,
-    prot_focus_cancel_hint,
-    prot_focus_confirm_hint,
-    prot_focused_tag,
     // Audit History View
     audit_title,
     audit_placeholder,

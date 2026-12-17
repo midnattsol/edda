@@ -1,7 +1,9 @@
 //! Confirmation dialog shown before closing a pane/tab/group with active child processes.
 
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+#[cfg(test)]
+use std::time::Duration;
+use std::time::Instant;
 
 use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
@@ -12,7 +14,7 @@ use crate::app::{EddaApp, PendingClose};
 use crate::i18n::{Language, strings};
 use crate::theme::Theme;
 use crate::ui::ds;
-use crate::ui::ds::{ButtonTone, action_button, modal_backdrop, modal_shell, space, text};
+use crate::ui::ds::{ButtonTone, modal_backdrop, modal_shell, space, text};
 
 static PENDING_CLOSE_FOCUS: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
 
@@ -44,8 +46,9 @@ pub(crate) fn set_close_confirm_focus(opened_at: Option<Instant>, confirm_focuse
 }
 
 pub(crate) fn is_close_arming_ready(opened_at: Option<Instant>, now: Instant) -> bool {
-    opened_at
-        .is_some_and(|opened| now.saturating_duration_since(opened) >= Duration::from_millis(300))
+    opened_at.is_some_and(|opened| {
+        now.saturating_duration_since(opened) >= crate::app::PendingProtectionConfirm::ARM_DELAY
+    })
 }
 
 pub fn render_close_confirm(
@@ -207,63 +210,26 @@ pub fn render_close_confirm(
     let cancel_focused = !confirm_focused;
     let arming_ready = is_close_arming_ready(opened_at, Instant::now());
 
-    let cancel_label = if cancel_focused {
-        format!("▶ {} [{}]", s.btn_cancel, s.prot_focused_tag)
-    } else {
-        s.btn_cancel.to_owned()
-    };
     let ok_base_label = if detached {
         if en { "Terminate" } else { "Terminar" }
     } else {
         s.btn_close
     };
-    let ok_label = if confirm_focused {
-        format!("▶ {ok_base_label} [{}]", s.prot_focused_tag)
-    } else {
-        ok_base_label.to_owned()
-    };
-
-    let mut cancel_btn = action_button(
-        "edda-confirm-cancel",
-        cancel_label,
-        if cancel_focused {
-            ButtonTone::Accent
-        } else {
-            ButtonTone::Neutral
-        },
+    let cancel_btn =
+        ds::button::dismiss_button("edda-confirm-cancel", s.btn_cancel, cancel_focused, t);
+    let mut ok_btn = ds::button::confirmation_button(
+        "edda-confirm-ok",
+        ok_base_label,
+        ButtonTone::DangerSolid,
+        confirm_focused,
         t,
-    )
-    .h(px(30.0))
-    .text_size(text::md());
-    if cancel_focused {
-        cancel_btn = cancel_btn
-            .border_2()
-            .border_color(t.accent_hsla())
-            .shadow(ds::shadow::focus(t.accent_hsla()));
-    }
-
-    let mut ok_btn = action_button("edda-confirm-ok", ok_label, ButtonTone::DangerSolid, t)
-        .h(px(30.0))
-        .text_size(text::md());
-    if confirm_focused {
-        ok_btn = ok_btn
-            .border_2()
-            .border_color(t.accent_hsla())
-            .shadow(ds::shadow::focus(t.accent_hsla()));
-    } else {
+    );
+    if !confirm_focused {
         ok_btn = ok_btn.opacity(0.72);
     }
     if !arming_ready {
         ok_btn = ok_btn.opacity(0.5);
     }
-
-    let footer_hint = if !arming_ready {
-        s.prot_arming_wait
-    } else if cancel_focused {
-        s.prot_focus_cancel_hint
-    } else {
-        s.prot_focus_confirm_hint
-    };
 
     let dialog = dialog.child(
         div()
@@ -278,7 +244,7 @@ pub fn render_close_confirm(
                     .min_w_0()
                     .text_size(text::xs())
                     .text_color(t.muted_hsla())
-                    .child(footer_hint),
+                    .child(s.prot_keyboard_hint),
             )
             .child(
                 div()

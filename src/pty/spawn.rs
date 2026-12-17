@@ -7,7 +7,6 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::Instant;
 
 #[cfg(any(
     test,
@@ -22,10 +21,10 @@ use rio_vt::crosswords::Crosswords;
 use rio_vt::event::WindowId;
 use rio_vt::performer::handler::Processor;
 
-use crate::tmux::TmuxControlParser;
+use super::reader::{TmuxFilter, feed_osc};
 
 use super::extract::{make_crosswords_size, normalize_size};
-use super::osc133::{Osc133State, OscCommitCtx, OscStreamScanner};
+use super::osc133::{Osc133State, OscStreamScanner};
 use super::radar::{EddaEventListener, SyncTiming};
 use super::session::PtySession;
 use super::shell_integration::{
@@ -772,74 +771,23 @@ impl PtySession {
                 .spawn(move || {
                     let mut parser = Processor::default();
                     let mut osc_scanner = OscStreamScanner::default();
-                    let mut tmux_parser = TmuxControlParser::default();
-                    let mut passthrough = Vec::with_capacity(4096);
-                    let mut parsed_tmux = Vec::new();
+                    let mut tmux_filter = TmuxFilter::default();
                     let mut buf = [0u8; 32 * 1024];
                     loop {
                         match reader.read(&mut buf) {
                             Ok(0) => break,
                             Ok(n) => {
-                                let bytes_slice: &[u8] = if tmux_parser
-                                    .is_passthrough_fast(&buf[..n])
-                                {
-                                    &buf[..n]
-                                } else {
-                                    passthrough.clear();
-                                    parsed_tmux.clear();
-                                    tmux_parser.feed(&buf[..n], &mut passthrough, &mut parsed_tmux);
-
-                                    if !parsed_tmux.is_empty() {
-                                        if let Ok(mut q) = tmux_bg.lock() {
-                                            q.append(&mut parsed_tmux);
-                                        }
-                                        has_tmux_bg.store(true, Ordering::Release);
-                                        let _ = wake_bg.try_send(());
-                                    }
-                                    &passthrough
-                                };
-
+                                let bytes_slice =
+                                    tmux_filter.filter(&buf[..n], &tmux_bg, &has_tmux_bg, &wake_bg);
                                 if !bytes_slice.is_empty() {
-                                    let now = Instant::now();
-                                    let osc_fed = if osc_scanner.needs_feed(bytes_slice)
-                                        && let (Ok(mut st), Ok(mut prog), Ok(mut o7)) =
-                                            (osc133_bg.lock(), progress_bg.lock(), osc7_bg.lock())
-                                    {
-                                        let bus = edda::plugin_host::global_plugin_host().event_bus();
-                                        let want_telemetry = bus.has_subscribers(
-                                            edda::plugin_host::PluginEventKind::TerminalCommandLifecycle,
-                                        ) || bus.has_subscribers(
-                                            edda::plugin_host::PluginEventKind::TerminalCwdChanged,
-                                        );
-                                        if want_telemetry {
-                                            let mut telem = std::mem::take(&mut st.telemetry_events);
-                                            osc_scanner.feed_ctx(
-                                                bytes_slice,
-                                                OscCommitCtx {
-                                                    osc133: &mut st,
-                                                    progress: &mut prog,
-                                                    osc7: &mut o7,
-                                                    local_host: local_host_bg.as_deref(),
-                                                    now,
-                                                    telemetry_out: Some(&mut telem),
-                                                    bus: Some(bus),
-                                                },
-                                            );
-                                            st.telemetry_events = telem;
-                                        } else {
-                                            osc_scanner.feed(
-                                                bytes_slice,
-                                                &mut st,
-                                                &mut prog,
-                                                &mut o7,
-                                                local_host_bg.as_deref(),
-                                                now,
-                                            );
-                                        }
-                                        true
-                                    } else {
-                                        false
-                                    };
+                                    let osc_fed = feed_osc(
+                                        &mut osc_scanner,
+                                        bytes_slice,
+                                        &osc133_bg,
+                                        &progress_bg,
+                                        &osc7_bg,
+                                        local_host_bg.as_deref(),
+                                    );
                                     let new_burst = {
                                         let mut guard = term_bg
                                             .lock()

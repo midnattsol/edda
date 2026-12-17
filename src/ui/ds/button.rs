@@ -178,3 +178,38 @@ pub fn quiet_action_tone(id: impl Into<ElementId>, tone: Hsla) -> Stateful<gpui:
         .font_weight(FontWeight::MEDIUM)
         .text_color(tone)
 }
+
+/// Keyboard focus stays visible even while the dialog is waiting to accept input.
+pub(crate) fn confirmation_button(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    tone: ButtonTone,
+    focused: bool,
+    t: Theme,
+) -> Stateful<gpui::Div> {
+    let button = action_button(id, label, tone, t)
+        .h(px(32.))
+        .text_size(text::xl());
+    if focused {
+        button
+            .border_2()
+            .border_color(t.accent_hsla())
+            .shadow(super::shadow::focus(t.accent_hsla()))
+    } else {
+        button
+    }
+}
+
+pub(crate) fn dismiss_button(
+    id: &'static str,
+    label: &'static str,
+    focused: bool,
+    t: Theme,
+) -> Stateful<gpui::Div> {
+    let tone = if focused {
+        ButtonTone::Accent
+    } else {
+        ButtonTone::Neutral
+    };
+    confirmation_button(id, label, tone, focused, t)
+}
