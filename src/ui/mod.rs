@@ -1,5 +1,6 @@
 //! Modular GPUI UI components for Edda.
 
+pub mod audit_history;
 pub mod context_menu;
 pub mod ds;
 pub mod history;

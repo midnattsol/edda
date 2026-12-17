@@ -1,0 +1,6 @@
+{
+  "session_id": "ses-gemini-1",
+  "cwd": "/workspace/demo",
+  "hook_event_name": "AfterAgent",
+  "prompt": "Check repository status"
+}

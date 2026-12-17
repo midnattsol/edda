@@ -1,0 +1,18 @@
+{
+  "permissions": {
+    "deny": ["Bash(rm -rf /:*)"]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Read",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/local/bin/user-read-audit"
+          }
+        ]
+      }
+    ]
+  }
+}

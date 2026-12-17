@@ -1,0 +1,12 @@
+{
+  "session_id": "ses-gemini-1",
+  "cwd": "/workspace/demo",
+  "hook_event_name": "AfterTool",
+  "tool_name": "run_shell_command",
+  "tool_input": {
+    "command": "ls -la"
+  },
+  "tool_response": {
+    "output": "ok"
+  }
+}

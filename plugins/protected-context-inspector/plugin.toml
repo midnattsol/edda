@@ -1,0 +1,110 @@
+schema_version = 1
+id = "com.edda.protected-context-inspector"
+name = "Protected Context Inspector"
+version = "0.1.0"
+author = "Edda Contributors"
+description = "Read-only diagnostic inspector for Protected Mode origins, group summaries, shell telemetry capabilities, and Secret Shield redacted buffer tails"
+min_edda_protocol = "1.0"
+max_edda_protocol = "1.0"
+
+[entrypoints]
+linux-x86_64 = "target/debug/protected-context-inspector"
+linux-aarch64 = "target/debug/protected-context-inspector"
+macos-aarch64 = "target/debug/protected-context-inspector"
+macos-x86_64 = "target/debug/protected-context-inspector"
+windows-x86_64 = "target/debug/protected-context-inspector.exe"
+entrypoint = "target/debug/protected-context-inspector"
+args = []
+
+[activation]
+on_startup = false
+on_command = true
+on_workspace = []
+on_protected_mode = true
+on_event = ["tab.protection_changed", "group.protection_changed"]
+
+[capabilities]
+requested = [
+  "context.read",
+  "terminal.read_buffer",
+  "terminal.output_meta",
+  "ui.notify",
+  "commands.register",
+]
+events = [
+  "tab.focused",
+  "tab.protection_changed",
+  "group.protection_changed",
+  "terminal.cwd_changed",
+  "terminal.command_lifecycle",
+]
+policies = []
+
+[contributions]
+[[contributions.commands]]
+id = "inspect_active"
+title_en = "Inspector: Inspect Active Protected Context"
+title_es = "Inspector: Inspeccionar contexto protegido activo"
+
+[[contributions.commands]]
+id = "inspect_protected_tabs"
+title_en = "Inspector: Audit All Protected Tabs & Groups"
+title_es = "Inspector: Auditar todas las pestañas y grupos protegidos"
+
+[[contributions.commands]]
+id = "read_redacted_tail"
+title_en = "Inspector: Read Secret-Shield Redacted Tail"
+title_es = "Inspector: Leer cola redactada por Secret Shield"
+
+[[contributions.commands]]
+id = "recent_telemetry"
+title_en = "Inspector: Show Recent Protection Telemetry"
+title_es = "Inspector: Mostrar telemetría reciente de protección"
+
+[[contributions.context_menu]]
+target = "tab"
+command_id = "inspect_active"
+title_en = "Inspect Protected Context"
+title_es = "Inspeccionar contexto protegido"
+when_protected = "any"
+
+[[contributions.context_menu]]
+target = "pane"
+command_id = "read_redacted_tail"
+title_en = "Read Redacted Buffer Tail"
+title_es = "Leer cola redactada del búfer"
+when_protected = "protected"
+
+[[contributions.context_menu]]
+target = "group"
+command_id = "inspect_protected_tabs"
+title_en = "Audit Group Protection"
+title_es = "Auditar protección del grupo"
+when_protected = "any"
+
+[[contributions.actions]]
+id = "audit_protected_action"
+command_id = "inspect_protected_tabs"
+label_en = "Audit Protected Tabs"
+label_es = "Auditar pestañas protegidas"
+surface = "palette"
+
+[[contributions.notifications]]
+id = "inspector_summary"
+level = "info"
+title_en = "Protected Context Report"
+title_es = "Informe de contexto protegido"
+
+[[contributions.settings]]
+key = "max_buffer_lines"
+kind = "int"
+default = 80
+label_en = "Maximum lines to fetch from terminal.read_buffer"
+label_es = "Máximo de líneas a leer con terminal.read_buffer"
+
+[[contributions.settings]]
+key = "include_unprotected"
+kind = "bool"
+default = false
+label_en = "Include unprotected tabs in audit output"
+label_es = "Incluir pestañas sin protección en la auditoría"

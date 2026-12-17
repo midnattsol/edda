@@ -1,0 +1,13 @@
+[package]
+name = "edda-security-core"
+version = "0.1.0"
+edition = "2024"
+description = "Reusable, host-agnostic execution security, policy, protection, identity, and Secret Shield core"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"

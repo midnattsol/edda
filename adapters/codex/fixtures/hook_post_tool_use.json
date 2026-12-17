@@ -1,0 +1,9 @@
+{
+  "session_id": "ses-codex-1",
+  "cwd": "/workspace/demo",
+  "hook_event_name": "PostToolUse",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "ls -la"
+  }
+}

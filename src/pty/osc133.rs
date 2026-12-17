@@ -2,10 +2,30 @@
 
 use std::time::Instant;
 
+use edda::plugin_host::{CommandLifecyclePhase, PluginEventBus, PluginEventKind};
+
 use super::osc7::parse_osc7_payload;
 use super::{Osc7Location, ProgressStatus};
 
 const OSC_BUF_CAP: usize = 4096;
+const TELEMETRY_QUEUE_CAP: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PtyTelemetryEvent {
+    CommandLifecycle {
+        phase: CommandLifecyclePhase,
+        exit_code: Option<i32>,
+        duration_ms: Option<u64>,
+    },
+    CwdChanged(Osc7Location),
+}
+
+pub(super) fn push_telemetry_bounded(queue: &mut Vec<PtyTelemetryEvent>, ev: PtyTelemetryEvent) {
+    if queue.len() >= TELEMETRY_QUEUE_CAP {
+        queue.remove(0);
+    }
+    queue.push(ev);
+}
 
 #[derive(Default)]
 pub(super) struct Osc133State {
@@ -13,6 +33,27 @@ pub(super) struct Osc133State {
     pub(super) pending_exit: Option<i32>,
     pub(super) command_started_at: Option<Instant>,
     pub(super) last_exit_code: Option<i32>,
+    pub(super) shell_capability: super::shell_integration::ShellCapabilityMatrix,
+    pub(super) telemetry_events: Vec<PtyTelemetryEvent>,
+    #[cfg(unix)]
+    pub(super) daemon_protection: Option<(
+        edda::protection::ProtectionOverride,
+        edda::protection::ProtectionOrigin,
+        bool,
+    )>,
+    #[cfg(unix)]
+    pub(super) daemon_coverage: Option<edda::execution::SessionCoverageSnapshot>,
+}
+
+impl Osc133State {
+    pub(super) fn with_capability(
+        shell_capability: super::shell_integration::ShellCapabilityMatrix,
+    ) -> Self {
+        Self {
+            shell_capability,
+            ..Self::default()
+        }
+    }
 }
 
 /// Unified streaming scanner for OSC sequences (`OSC 133`, `OSC 7`, `OSC 9;4`) processed in exact
@@ -31,6 +72,16 @@ enum OscScanState {
     Esc,
     Osc,
     OscEsc,
+}
+
+pub(super) struct OscCommitCtx<'a> {
+    pub(super) osc133: &'a mut Osc133State,
+    pub(super) progress: &'a mut Option<ProgressStatus>,
+    pub(super) osc7: &'a mut Option<Osc7Location>,
+    pub(super) local_host: Option<&'a str>,
+    pub(super) now: Instant,
+    pub(super) telemetry_out: Option<&'a mut Vec<PtyTelemetryEvent>>,
+    pub(super) bus: Option<&'a PluginEventBus>,
 }
 
 impl OscStreamScanner {
@@ -62,6 +113,21 @@ impl OscStreamScanner {
         local_host: Option<&str>,
         now: Instant,
     ) {
+        self.feed_ctx(
+            bytes,
+            OscCommitCtx {
+                osc133,
+                progress,
+                osc7,
+                local_host,
+                now,
+                telemetry_out: None,
+                bus: None,
+            },
+        );
+    }
+
+    pub(super) fn feed_ctx(&mut self, bytes: &[u8], mut ctx: OscCommitCtx<'_>) {
         let mut idx = 0;
         while idx < bytes.len() {
             match self.state {
@@ -89,7 +155,7 @@ impl OscStreamScanner {
                     idx += 1;
                     if b == 0x07 {
                         if !self.overflowed {
-                            self.commit(osc133, progress, osc7, local_host, now);
+                            self.commit(&mut ctx);
                         }
                         self.state = OscScanState::Ground;
                     } else if b == 0x1b {
@@ -105,7 +171,7 @@ impl OscStreamScanner {
                     idx += 1;
                     if b == b'\\' {
                         if !self.overflowed {
-                            self.commit(osc133, progress, osc7, local_host, now);
+                            self.commit(&mut ctx);
                         }
                         self.state = OscScanState::Ground;
                     } else if b == b']' {
@@ -120,44 +186,96 @@ impl OscStreamScanner {
         }
     }
 
-    fn commit(
-        &mut self,
-        osc133: &mut Osc133State,
-        progress: &mut Option<ProgressStatus>,
-        osc7: &mut Option<Osc7Location>,
-        local_host: Option<&str>,
-        now: Instant,
-    ) {
+    fn commit(&mut self, ctx: &mut OscCommitCtx<'_>) {
         if let Some(rest) = self.buf.strip_prefix(b"133;") {
             let Ok(s) = std::str::from_utf8(rest) else {
                 return;
             };
             let mut parts = s.split(';');
+            let want_cmd_events = ctx
+                .bus
+                .is_none_or(|b| b.has_subscribers(PluginEventKind::TerminalCommandLifecycle));
             match parts.next() {
-                Some("A") | Some("B") => {
-                    osc133.command_running = false;
+                Some("A") => {
+                    ctx.osc133.command_running = false;
+                    if want_cmd_events && let Some(out) = ctx.telemetry_out.as_deref_mut() {
+                        push_telemetry_bounded(
+                            out,
+                            PtyTelemetryEvent::CommandLifecycle {
+                                phase: CommandLifecyclePhase::Prompt,
+                                exit_code: None,
+                                duration_ms: None,
+                            },
+                        );
+                    }
+                }
+                Some("B") => {
+                    ctx.osc133.command_running = false;
+                    if want_cmd_events && let Some(out) = ctx.telemetry_out.as_deref_mut() {
+                        push_telemetry_bounded(
+                            out,
+                            PtyTelemetryEvent::CommandLifecycle {
+                                phase: CommandLifecyclePhase::CommandStart,
+                                exit_code: None,
+                                duration_ms: None,
+                            },
+                        );
+                    }
                 }
                 Some("C") => {
-                    osc133.command_running = true;
-                    osc133.pending_exit = None;
-                    osc133.command_started_at = Some(now);
+                    ctx.osc133.command_running = true;
+                    ctx.osc133.pending_exit = None;
+                    ctx.osc133.command_started_at = Some(ctx.now);
+                    if want_cmd_events && let Some(out) = ctx.telemetry_out.as_deref_mut() {
+                        push_telemetry_bounded(
+                            out,
+                            PtyTelemetryEvent::CommandLifecycle {
+                                phase: CommandLifecyclePhase::PreExec,
+                                exit_code: None,
+                                duration_ms: None,
+                            },
+                        );
+                    }
                 }
                 Some("D") => {
-                    let was_running = osc133.command_running;
-                    osc133.command_running = false;
-                    osc133.last_exit_code = parts.next().and_then(|c| c.parse::<i32>().ok());
+                    let was_running = ctx.osc133.command_running;
+                    let duration_ms = ctx.osc133.command_started_at.map(|started| {
+                        ctx.now.saturating_duration_since(started).as_millis() as u64
+                    });
+                    ctx.osc133.command_running = false;
+                    ctx.osc133.last_exit_code = parts.next().and_then(|c| c.parse::<i32>().ok());
                     if was_running {
-                        osc133.pending_exit = osc133.last_exit_code;
-                        *progress = None;
+                        ctx.osc133.pending_exit = ctx.osc133.last_exit_code;
+                        *ctx.progress = None;
+                    }
+                    if want_cmd_events && let Some(out) = ctx.telemetry_out.as_deref_mut() {
+                        push_telemetry_bounded(
+                            out,
+                            PtyTelemetryEvent::CommandLifecycle {
+                                phase: CommandLifecyclePhase::Finished,
+                                exit_code: ctx.osc133.last_exit_code,
+                                duration_ms,
+                            },
+                        );
                     }
                 }
                 _ => {}
             }
         } else if let Some(rest) = self.buf.strip_prefix(b"7;") {
             if let Ok(payload) = std::str::from_utf8(rest)
-                && let Some(loc_opt) = parse_osc7_payload(payload, local_host)
+                && let Some(loc_opt) = parse_osc7_payload(payload, ctx.local_host)
             {
-                *osc7 = loc_opt;
+                let changed = *ctx.osc7 != loc_opt;
+                *ctx.osc7 = loc_opt.clone();
+                if changed
+                    && ctx
+                        .bus
+                        .is_none_or(|b| b.has_subscribers(PluginEventKind::TerminalCwdChanged))
+                    && let Some(loc) = loc_opt
+                    && let Some(out) = ctx.telemetry_out.as_deref_mut()
+                {
+                    push_telemetry_bounded(out, PtyTelemetryEvent::CwdChanged(loc));
+                }
             }
         } else if let Some(rest) = self.buf.strip_prefix(b"9;4;") {
             let Ok(s) = std::str::from_utf8(rest) else {
@@ -171,11 +289,11 @@ impl OscStreamScanner {
                 .and_then(|p| p.parse::<u16>().ok())
                 .map(|v| v.min(100) as u8);
             match state {
-                Some("0") => *progress = None,
-                Some("1") => *progress = Some(ProgressStatus::Set(pct.unwrap_or(0))),
-                Some("2") => *progress = Some(ProgressStatus::Error(pct.unwrap_or(100))),
-                Some("3") => *progress = Some(ProgressStatus::Indeterminate),
-                Some("4") => *progress = Some(ProgressStatus::Pause(pct.unwrap_or(0))),
+                Some("0") => *ctx.progress = None,
+                Some("1") => *ctx.progress = Some(ProgressStatus::Set(pct.unwrap_or(0))),
+                Some("2") => *ctx.progress = Some(ProgressStatus::Error(pct.unwrap_or(100))),
+                Some("3") => *ctx.progress = Some(ProgressStatus::Indeterminate),
+                Some("4") => *ctx.progress = Some(ProgressStatus::Pause(pct.unwrap_or(0))),
                 _ => {}
             }
         }
@@ -227,5 +345,89 @@ mod tests {
         assert!(scanner.needs_feed(b"[0m"));
         scanner.feed(b"[0m", &mut osc133, &mut progress, &mut osc7, None, now);
         assert!(!scanner.needs_feed(b"\x1b[0m"));
+    }
+
+    #[test]
+    fn telemetry_queue_skips_when_event_bus_has_zero_subscribers() {
+        let mut scanner = OscStreamScanner::default();
+        let mut osc133 = Osc133State::default();
+        let mut progress = None;
+        let mut osc7 = None;
+        let now = Instant::now();
+        let bus = PluginEventBus::new();
+        let mut telem = Vec::new();
+
+        scanner.feed_ctx(
+            b"\x1b]133;C\x07\x1b]7;file://localhost/tmp\x07\x1b]133;D;0\x07",
+            OscCommitCtx {
+                osc133: &mut osc133,
+                progress: &mut progress,
+                osc7: &mut osc7,
+                local_host: Some("localhost"),
+                now,
+                telemetry_out: Some(&mut telem),
+                bus: Some(&bus),
+            },
+        );
+        assert!(
+            telem.is_empty(),
+            "zero-subscriber EventBus must not buffer PTY telemetry events"
+        );
+        assert_eq!(osc133.last_exit_code, Some(0));
+        assert_eq!(osc7.as_ref().map(|l| l.path.as_str()), Some("/tmp"));
+
+        struct DummySink;
+        impl edda::plugin_host::EventSubscriberSink for DummySink {
+            fn try_send_event(&self, _event: edda::plugin_host::DispatchedEvent) -> bool {
+                true
+            }
+        }
+        bus.subscribe(
+            "test-plugin",
+            &[
+                PluginEventKind::TerminalCommandLifecycle,
+                PluginEventKind::TerminalCwdChanged,
+            ],
+            std::sync::Arc::new(DummySink),
+        );
+        scanner.feed_ctx(
+            b"\x1b]133;A\x07\x1b]133;C\x07\x1b]7;file://localhost/var/log\x07\x1b]133;D;7\x07",
+            OscCommitCtx {
+                osc133: &mut osc133,
+                progress: &mut progress,
+                osc7: &mut osc7,
+                local_host: Some("localhost"),
+                now,
+                telemetry_out: Some(&mut telem),
+                bus: Some(&bus),
+            },
+        );
+        assert_eq!(telem.len(), 4);
+        assert!(matches!(
+            telem[0],
+            PtyTelemetryEvent::CommandLifecycle {
+                phase: CommandLifecyclePhase::Prompt,
+                ..
+            }
+        ));
+        assert!(matches!(
+            telem[1],
+            PtyTelemetryEvent::CommandLifecycle {
+                phase: CommandLifecyclePhase::PreExec,
+                ..
+            }
+        ));
+        assert!(matches!(
+            telem[2],
+            PtyTelemetryEvent::CwdChanged(ref loc) if loc.path == "/var/log"
+        ));
+        assert!(matches!(
+            telem[3],
+            PtyTelemetryEvent::CommandLifecycle {
+                phase: CommandLifecyclePhase::Finished,
+                exit_code: Some(7),
+                ..
+            }
+        ));
     }
 }

@@ -1,0 +1,9 @@
+{
+  "host_app_id": "headless-workspace-host",
+  "host_capabilities": ["workspace", "session", "agent", "process"],
+  "workspace_id": "space-prod-1",
+  "session_id": "ses-harness-ws-1",
+  "protected_scope": true,
+  "sandbox_posture": "strict_os_enforced",
+  "os_sandbox_enforced": true
+}

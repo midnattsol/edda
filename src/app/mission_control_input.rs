@@ -4,6 +4,7 @@ use gpui::{Context, KeyDownEvent, Window};
 
 use crate::config::matches_shortcut;
 use crate::keys::{KittyKeyboardFlags, key_event_to_bytes_for_mode};
+use crate::pane::PaneId;
 use crate::pty::PtySession;
 use crate::ui::mission_control::{
     StatusFilter, collect_mission_cards_with_counts, next_grant_scope,
@@ -146,11 +147,9 @@ impl EddaApp {
                     if let Some(mc) = self.mission_control.as_mut() {
                         mc.reply_input.clear();
                     }
-                    if let Some(session) = self.panes.get(&target_pane) {
-                        let mut payload = text.into_bytes();
-                        payload.push(b'\r');
-                        session.write_input(&payload);
-                    }
+                    let mut payload = text.into_bytes();
+                    payload.push(b'\r');
+                    self.mc_quick_write(target_pane, &payload, cx);
                     cx.notify();
                     return true;
                 }
@@ -227,7 +226,12 @@ impl EddaApp {
                 return true;
             }
             if key == "enter" {
-                let targets: Vec<_> = cards.iter().map(|card| card.pane_id).collect();
+                let all_panes: Vec<PaneId> = cards.iter().map(|card| card.pane_id).collect();
+                let targets: Vec<PaneId> = all_panes
+                    .iter()
+                    .copied()
+                    .filter(|&id| self.is_mc_broadcast_pane_eligible(id, &all_panes))
+                    .collect();
                 if let Some(mc) = self.mission_control.as_mut()
                     && (targets.is_empty() || mc.targets_changed(&targets))
                 {
@@ -251,11 +255,13 @@ impl EddaApp {
                         mc.broadcast_mode = false;
                         mc.broadcast_input.clear();
                     }
+                    self.revoke_mc_broadcast_protected_opt_in(cx);
                     cx.notify();
                     return true;
                 }
                 "enter" => {
-                    let text = self
+                    let all_targets: Vec<PaneId> = cards.iter().map(|card| card.pane_id).collect();
+                    let raw_text = self
                         .mission_control
                         .as_mut()
                         .map(|mc| {
@@ -266,22 +272,7 @@ impl EddaApp {
                     if let Some(mc) = self.mission_control.as_mut() {
                         mc.broadcast_input.clear();
                     }
-                    let mut payload = text.into_bytes();
-                    payload.push(b'\r');
-                    let mut sent = 0usize;
-                    for card in &cards {
-                        if let Some(session) = self.panes.get(&card.pane_id) {
-                            session.write_input(&payload);
-                            sent += 1;
-                        }
-                    }
-                    if sent > 0 {
-                        let s = crate::i18n::strings(self.language());
-                        self.show_toast(
-                            format!("{} {sent} {}", s.mc_toast_broadcast_sent, s.mc_pane_unit),
-                            cx,
-                        );
-                    }
+                    let _ = self.mc_broadcast_write(all_targets, raw_text, cx);
                     return true;
                 }
                 _ => return true,
@@ -531,6 +522,35 @@ impl EddaApp {
                 }
                 return true;
             }
+            if !is_detached_view && key == "p" {
+                let sel = self.mission_control.as_ref().map_or(0, |mc| mc.selected);
+                if let Some(card) = cards.get(sel) {
+                    if !event.keystroke.modifiers.shift {
+                        self.toggle_tab_protection(card.tab_idx, cx);
+                    } else if let Some(gid) = self.tabs.get(card.tab_idx).and_then(|t| t.group_id) {
+                        match self.group_protection_summary(gid) {
+                            edda::protection::GroupProtectionSummary::Full { .. } => {
+                                self.unprotect_group_and_inherited_tabs(gid, cx);
+                            }
+                            edda::protection::GroupProtectionSummary::None
+                            | edda::protection::GroupProtectionSummary::Partial { .. } => {
+                                self.protect_all_tabs_in_group(gid, cx);
+                            }
+                        }
+                    }
+                }
+                return true;
+            }
+            if !is_detached_view && key == "o" {
+                let sel = self.mission_control.as_ref().map_or(0, |mc| mc.selected);
+                if let Some(card) = cards.get(sel)
+                    && let Some(gid) = self.tabs.get(card.tab_idx).and_then(|t| t.group_id)
+                {
+                    let cur = self.tab_group(gid).is_some_and(|g| g.default_protected);
+                    self.set_group_default_protected(gid, !cur, cx);
+                }
+                return true;
+            }
             if !is_detached_view && key == "i" {
                 let sel = self.mission_control.as_ref().map_or(0, |mc| mc.selected);
                 if let Some(card) = cards.get(sel)
@@ -599,11 +619,19 @@ impl EddaApp {
                     return true;
                 }
                 "b" => {
-                    if !is_detached_view
-                        && total > 0
-                        && let Some(mc) = self.mission_control.as_mut()
-                    {
-                        mc.start_broadcast(cards.iter().map(|card| card.pane_id).collect());
+                    if !is_detached_view && total > 0 {
+                        let all_panes: Vec<PaneId> =
+                            cards.iter().map(|card| card.pane_id).collect();
+                        let targets: Vec<PaneId> = all_panes
+                            .iter()
+                            .copied()
+                            .filter(|&id| self.is_mc_broadcast_pane_eligible(id, &all_panes))
+                            .collect();
+                        if targets.is_empty() {
+                            self.request_mc_broadcast_protected_opt_in(cx);
+                        } else if let Some(mc) = self.mission_control.as_mut() {
+                            mc.start_broadcast(targets);
+                        }
                         cx.notify();
                     }
                     return true;
@@ -663,10 +691,15 @@ impl EddaApp {
                     if !is_detached_view && let Some(card) = cards.get(sel) {
                         if card.proposal.is_some() {
                             self.approve_pane_proposal(card.pane_id, cx);
-                        } else if let Some(session) = self.panes.get(&card.pane_id) {
-                            session.write_input(b"y\r");
-                            let s = crate::i18n::strings(self.language());
-                            self.show_toast(format!("{} {}", s.mc_toast_sent_y, card.title), cx);
+                        } else {
+                            self.mc_quick_write(card.pane_id, b"y\r", cx);
+                            if self.pending_protection_confirm.is_none() {
+                                let s = crate::i18n::strings(self.language());
+                                self.show_toast(
+                                    format!("{} {}", s.mc_toast_sent_y, card.title),
+                                    cx,
+                                );
+                            }
                         }
                     }
                     return true;
@@ -681,13 +714,21 @@ impl EddaApp {
                     return true;
                 }
                 "k" => {
-                    if !is_detached_view
-                        && let Some(card) = cards.get(sel)
-                        && let Some(session) = self.panes.get(&card.pane_id)
-                    {
-                        session.write_input(b"\x03");
-                        let s = crate::i18n::strings(self.language());
-                        self.show_toast(format!("{} {}", s.mc_toast_ctrlc_sent, card.title), cx);
+                    if !is_detached_view {
+                        if event.keystroke.modifiers.shift {
+                            let all_panes: Vec<PaneId> =
+                                cards.iter().map(|card| card.pane_id).collect();
+                            self.mc_stop_panes(all_panes, false, cx);
+                        } else if let Some(card) = cards.get(sel) {
+                            self.mc_quick_write(card.pane_id, b"\x03", cx);
+                            if self.pending_protection_confirm.is_none() {
+                                let s = crate::i18n::strings(self.language());
+                                self.show_toast(
+                                    format!("{} {}", s.mc_toast_ctrlc_sent, card.title),
+                                    cx,
+                                );
+                            }
+                        }
                     }
                     return true;
                 }

@@ -25,11 +25,22 @@ impl ReplyRoute {
                 let Some(master) = master.upgrade() else {
                     return Ok(());
                 };
-                if let Ok(pty) = master.lock()
-                    && let Some(attrs) = pty.get_termios()
-                    && attrs.local_flags.bits() & libc::ECHO != 0
-                {
-                    return Ok(());
+                if let Ok(pty) = master.lock() {
+                    let echo_on = if let Some(attrs) = pty.get_termios() {
+                        attrs.local_flags.bits() & libc::ECHO != 0
+                    } else if let Some(fd) = pty.as_raw_fd() {
+                        // SAFETY: `termios` is zero-initialized stack storage passed to `tcgetattr`
+                        // on a valid open PTY master file descriptor.
+                        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+                        // SAFETY: `fd` is an open master fd owned by `pty` while locked.
+                        let ok = unsafe { libc::tcgetattr(fd, &raw mut termios) } == 0;
+                        ok && (termios.c_lflag & libc::ECHO) != 0
+                    } else {
+                        false
+                    };
+                    if echo_on {
+                        return Ok(());
+                    }
                 }
             }
             Self::Remote(stream) => {

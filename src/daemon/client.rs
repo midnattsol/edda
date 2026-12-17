@@ -10,10 +10,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::protocol::{
-    ClientReq, DaemonInfo, DaemonPaneInfo, DaemonResp, Frame, KILL_DETACHED, PROTOCOL_VERSION,
-    RETIRE_WHEN_IDLE, read_frame, write_data, write_json, write_resize,
+    CAP_CONFIRM_DEDUP, CAP_COVERAGE_TRACKING, CAP_PROTECTION_METADATA, ClientReq, DaemonInfo,
+    DaemonPaneInfo, DaemonResp, Frame, KILL_DETACHED, PROTOCOL_VERSION, RETIRE_WHEN_IDLE,
+    read_frame, write_data, write_json, write_resize,
 };
 use super::{DaemonStatus, daemon_socket_path};
+use edda::execution::{ExecutionSessionId, SessionCoverageSnapshot};
+use edda::process_supervision::ProcessRegistration;
+use edda::protection::{ProtectionOrigin, ProtectionOverride};
+use edda::sandbox::SandboxAppliedReport;
 
 /// Active connection to a single daemon-hosted PTY.
 pub struct DaemonAttachment {
@@ -25,6 +30,13 @@ pub struct DaemonAttachment {
     pub device_replies: bool,
     pub replay: Vec<u8>,
     pub replay_end: Option<u64>,
+    pub protection_override: ProtectionOverride,
+    pub protection_origin: ProtectionOrigin,
+    pub effective_protected: bool,
+    pub coverage: Option<SessionCoverageSnapshot>,
+    pub session_id: Option<ExecutionSessionId>,
+    pub sandbox_applied: Option<SandboxAppliedReport>,
+    pub process_registration: Option<ProcessRegistration>,
     pub reader: UnixStream,
     pub writer: Arc<Mutex<UnixStream>>,
 }
@@ -328,6 +340,125 @@ pub fn kill_detached_pane(id: u64, shell_pid: Option<u32>) -> Result<(), String>
     expect_ok(&mut stream, &ClientReq::KillDetached { id, shell_pid })
 }
 
+/// Updates protection metadata for a live daemon PTY when the daemon supports `CAP_PROTECTION_METADATA`.
+/// Gracefully no-ops on older daemons so clients remain wire-compatible across upgrades.
+pub fn set_pane_protection_sync(
+    id: u64,
+    protection_override: ProtectionOverride,
+    protection_origin: ProtectionOrigin,
+    effective_protected: bool,
+) -> Result<bool, String> {
+    set_pane_protection_on_socket(
+        &daemon_socket_path(),
+        id,
+        protection_override,
+        protection_origin,
+        effective_protected,
+    )
+}
+
+pub(crate) fn set_pane_protection_on_socket(
+    sock: &Path,
+    id: u64,
+    protection_override: ProtectionOverride,
+    protection_origin: ProtectionOrigin,
+    effective_protected: bool,
+) -> Result<bool, String> {
+    let mut stream = UnixStream::connect(sock).map_err(|e| e.to_string())?;
+    let timeout = Some(Duration::from_millis(250));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    if !handshake(&mut stream)
+        .is_ok_and(|info| info.is_some_and(|i| i.supports(CAP_PROTECTION_METADATA)))
+    {
+        return Ok(false);
+    }
+    expect_ok(
+        &mut stream,
+        &ClientReq::SetProtection {
+            id,
+            protection_override,
+            protection_origin,
+            effective_protected,
+        },
+    )?;
+    Ok(true)
+}
+
+/// Updates coverage metadata for a live daemon PTY when the daemon supports `CAP_COVERAGE_TRACKING`.
+/// Gracefully no-ops on older daemons so clients remain wire-compatible across upgrades.
+pub fn set_pane_coverage_sync(id: u64, coverage: SessionCoverageSnapshot) -> Result<bool, String> {
+    set_pane_coverage_on_socket(&daemon_socket_path(), id, coverage)
+}
+
+pub(crate) fn set_pane_coverage_on_socket(
+    sock: &Path,
+    id: u64,
+    coverage: SessionCoverageSnapshot,
+) -> Result<bool, String> {
+    let mut stream = UnixStream::connect(sock).map_err(|e| e.to_string())?;
+    let timeout = Some(Duration::from_millis(250));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    if !handshake(&mut stream)
+        .is_ok_and(|info| info.is_some_and(|i| i.supports(CAP_COVERAGE_TRACKING)))
+    {
+        return Ok(false);
+    }
+    expect_ok(&mut stream, &ClientReq::SetCoverage { id, coverage })?;
+    Ok(true)
+}
+
+/// Attempts to claim a multi-window confirmation prompt key on the daemon when `CAP_CONFIRM_DEDUP`
+/// is supported. Returns `Ok(true)` if this window should display the prompt (or daemon lacks
+/// dedup / is unreachable), and `Ok(false)` if another window already owns it.
+pub(crate) fn claim_confirm_prompt_on_socket(
+    sock: &Path,
+    prompt_key: &str,
+    window_id: u64,
+    pane_id: u64,
+) -> Result<bool, String> {
+    let mut stream = UnixStream::connect(sock).map_err(|e| e.to_string())?;
+    let timeout = Some(Duration::from_millis(250));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    if !handshake(&mut stream).is_ok_and(|info| info.is_some_and(|i| i.supports(CAP_CONFIRM_DEDUP)))
+    {
+        return Ok(true);
+    }
+    match exchange(
+        &mut stream,
+        &ClientReq::ClaimConfirmPrompt {
+            prompt_key: prompt_key.to_owned(),
+            window_id,
+            pane_id,
+        },
+    )? {
+        DaemonResp::ConfirmClaim { accepted, .. } => Ok(accepted),
+        _ => Err("unexpected daemon reply".into()),
+    }
+}
+
+pub(crate) fn release_confirm_prompt_on_socket(
+    sock: &Path,
+    prompt_key: &str,
+) -> Result<(), String> {
+    let mut stream = UnixStream::connect(sock).map_err(|e| e.to_string())?;
+    let timeout = Some(Duration::from_millis(250));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    if !handshake(&mut stream).is_ok_and(|info| info.is_some_and(|i| i.supports(CAP_CONFIRM_DEDUP)))
+    {
+        return Ok(());
+    }
+    expect_ok(
+        &mut stream,
+        &ClientReq::ReleaseConfirmPrompt {
+            prompt_key: prompt_key.to_owned(),
+        },
+    )
+}
+
 fn expect_ok(stream: &mut UnixStream, request: &ClientReq) -> Result<(), String> {
     match exchange(stream, request)? {
         DaemonResp::Ok => Ok(()),
@@ -477,6 +608,13 @@ fn finish_attach(mut stream: UnixStream) -> Result<DaemonAttachment, String> {
         device_replies,
         replay_len,
         replay_end,
+        protection_override,
+        protection_origin,
+        effective_protected,
+        coverage,
+        session_id,
+        sandbox_applied,
+        process_registration,
     } = resp
     else {
         return Err(match resp {
@@ -515,6 +653,13 @@ fn finish_attach(mut stream: UnixStream) -> Result<DaemonAttachment, String> {
         device_replies,
         replay,
         replay_end,
+        protection_override,
+        protection_origin,
+        effective_protected,
+        coverage,
+        session_id,
+        sandbox_applied: sandbox_applied.map(|b| *b),
+        process_registration: process_registration.map(|b| *b),
         reader: stream,
         writer: Arc::new(Mutex::new(write_clone)),
     })
@@ -653,6 +798,13 @@ fn attach_counts_live_bytes_coalesced_with_history() {
             device_replies: true,
             replay_len: 3,
             replay_end: Some(100),
+            protection_override: ProtectionOverride::Inherit,
+            protection_origin: ProtectionOrigin::None,
+            effective_protected: false,
+            coverage: None,
+            session_id: None,
+            sandbox_applied: None,
+            process_registration: None,
         },
     )
     .unwrap();
@@ -660,4 +812,84 @@ fn attach_counts_live_bytes_coalesced_with_history() {
     let attached = finish_attach(client).unwrap();
     assert_eq!(attached.replay, b"oldlive");
     assert_eq!(attached.replay_end, Some(104));
+}
+
+#[test]
+fn protection_metadata_negotiates_cleanly_and_handles_legacy_daemons() {
+    use super::protocol::{CAP_PROTECTION_METADATA, DaemonInfo};
+    use serde_json::json;
+
+    // 1. Current DaemonInfo advertises CAP_PROTECTION_METADATA.
+    let info = DaemonInfo::current();
+    assert!(
+        info.capabilities
+            .iter()
+            .any(|c| c == CAP_PROTECTION_METADATA)
+    );
+
+    // 2. Legacy DaemonResp::Attached missing new protection fields deserializes with defaults.
+    let legacy_attached_json = json!({
+        "op": "attached",
+        "id": 7,
+        "profile": "demo",
+        "shell_pid": 1234,
+        "alive": true,
+        "direct_command": false,
+        "device_replies": true,
+        "replay_len": 0,
+        "replay_end": 0
+    });
+    let parsed: DaemonResp = serde_json::from_value(legacy_attached_json).unwrap();
+    assert!(matches!(
+        parsed,
+        DaemonResp::Attached {
+            id: 7,
+            protection_override: ProtectionOverride::Inherit,
+            protection_origin: ProtectionOrigin::None,
+            effective_protected: false,
+            ..
+        }
+    ));
+
+    // 3. SetProtection skips RPC cleanly against a daemon that lacks CAP_PROTECTION_METADATA.
+    let dir = std::env::temp_dir().join(format!("edda-daemon-legacy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock = dir.join("daemon.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let peer = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let Frame::Json(raw) = read_frame(&mut s).unwrap() else {
+            panic!("expected Ping");
+        };
+        assert!(matches!(serde_json::from_slice(&raw), Ok(ClientReq::Ping)));
+        write_json(
+            &mut s,
+            &DaemonResp::Pong {
+                version: PROTOCOL_VERSION,
+                pid: 9999,
+                info: Some(DaemonInfo {
+                    app_version: env!("CARGO_PKG_VERSION").into(),
+                    build_id: env!("EDDA_BUILD_ID").into(),
+                    capabilities: vec!["replay_offsets".to_owned()],
+                }),
+                retiring: false,
+            },
+        )
+        .unwrap();
+        // Legacy peer should NOT receive SetProtection and will see EOF cleanly.
+        assert!(read_frame(&mut s).is_err());
+    });
+    assert!(
+        set_pane_protection_on_socket(
+            &sock,
+            7,
+            ProtectionOverride::Protected,
+            ProtectionOrigin::TabOverride,
+            true,
+        )
+        .is_ok()
+    );
+    peer.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -35,8 +35,9 @@ pub(super) fn render_card_context_menu(
     };
 
     let vp = window.viewport_size();
-    let menu_w = 248.0f32;
-    let menu_h = if has_groups { 324.0f32 } else { 292.0f32 };
+    let is_protected = app.pane_protection(pane_id).protected;
+    let menu_w = 256.0f32;
+    let menu_h = if has_groups { 386.0f32 } else { 354.0f32 };
     let max_x = (f32::from(vp.width) - menu_w - 12.0).max(12.0);
     let max_y = (f32::from(vp.height) - menu_h - 12.0).max(8.0);
     let x = f32::from(menu.position.x).clamp(12.0, max_x);
@@ -161,7 +162,31 @@ pub(super) fn render_card_context_menu(
         ));
     }
 
+    let prot_label = if is_protected {
+        s.ctx_tab_protect_disable
+    } else {
+        s.ctx_tab_protect_enable
+    };
     let panel = panel
+        .child(row_item(
+            "mc-cm-protect",
+            prot_label.into(),
+            "",
+            false,
+            Box::new(move |this, _, cx| {
+                this.toggle_tab_protection(tab_idx, cx);
+            }),
+        ))
+        .child(row_item(
+            "mc-cm-audit",
+            s.ctx_audit_history.into(),
+            "Ctrl+Shift+A",
+            false,
+            Box::new(|this, _, cx| {
+                this.mission_control = None;
+                this.open_audit_history(cx);
+            }),
+        ))
         .child(divider())
         .child(row_item(
             "mc-cm-ctrlc",
@@ -169,11 +194,7 @@ pub(super) fn render_card_context_menu(
             "Ctrl+K",
             false,
             Box::new(move |this, _, cx| {
-                if let Some(session) = this.panes.get(&pane_id) {
-                    session.write_input(b"\x03");
-                    let s = crate::i18n::strings(this.language());
-                    this.show_toast(format!("{} 1 {}", s.mc_toast_ctrlc_sent, s.mc_pane_sg), cx);
-                }
+                this.mc_quick_write(pane_id, b"\x03", cx);
             }),
         ))
         .child(row_item(

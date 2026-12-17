@@ -36,6 +36,8 @@ pub(super) struct GroupWidthKey {
     name: String,
     collapsed: bool,
     count_if_collapsed: usize,
+    protection_summary: edda::protection::GroupProtectionSummary,
+    group_coverage: edda::execution::ExecutionCoverage,
     renaming: bool,
 }
 
@@ -404,6 +406,16 @@ pub(super) fn render_tab_strip_and_spacer(
                 name: group.name.clone(),
                 collapsed: group.collapsed,
                 count_if_collapsed: if group.collapsed { count } else { 0 },
+                protection_summary: if group.collapsed {
+                    group.protection_summary
+                } else {
+                    edda::protection::GroupProtectionSummary::None
+                },
+                group_coverage: if group.collapsed {
+                    group.group_coverage
+                } else {
+                    edda::execution::ExecutionCoverage::Unknown
+                },
                 renaming: is_renaming,
             };
             let (slot_w, width_known) = if let Some((cached_key, cached_w)) =
@@ -668,13 +680,77 @@ pub(super) fn render_tab_strip_and_spacer(
                         );
                     }
                     if group.collapsed {
-                        let color = activity::color(group_status, t).unwrap_or(t.muted_hsla());
-                        control = control.child(
-                            div()
-                                .text_size(ds::text::base())
-                                .text_color(color)
-                                .child(count.to_string()),
-                        );
+                        match group.protection_summary {
+                            edda::protection::GroupProtectionSummary::Full { .. } => {
+                                let variant =
+                                    ds::ShieldVariant::from_posture(true, group.group_coverage);
+                                control = control
+                                    .child(ds::shield_indicator(
+                                        ("edda-grp-shield", gid),
+                                        variant,
+                                        14.,
+                                        false,
+                                        view.snapshot.language,
+                                        t,
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(ds::text::base())
+                                            .text_color(
+                                                activity::color(group_status, t)
+                                                    .unwrap_or(t.muted_hsla()),
+                                            )
+                                            .child(count.to_string()),
+                                    );
+                            }
+                            edda::protection::GroupProtectionSummary::Partial {
+                                protected_tabs,
+                                total_tabs,
+                            } => {
+                                let warn = t.warning_hsla();
+                                let variant = if matches!(
+                                    group.group_coverage,
+                                    edda::execution::ExecutionCoverage::Unavailable
+                                        | edda::execution::ExecutionCoverage::Unsupported
+                                ) {
+                                    ds::ShieldVariant::from_posture(true, group.group_coverage)
+                                } else {
+                                    ds::ShieldVariant::Degraded
+                                };
+                                control = control
+                                    .child(ds::shield_indicator(
+                                        ("edda-grp-shield-partial", gid),
+                                        variant,
+                                        14.,
+                                        false,
+                                        view.snapshot.language,
+                                        t,
+                                    ))
+                                    .child(
+                                        div()
+                                            .px(ds::space::xs())
+                                            .rounded(ds::radius::sm())
+                                            .bg(warn.opacity(0.18))
+                                            .text_size(ds::text::xs())
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(warn)
+                                            .child(format!("{protected_tabs}/{total_tabs}")),
+                                    );
+                            }
+                            edda::protection::GroupProtectionSummary::None => {
+                                let color =
+                                    activity::color(group_status, t).unwrap_or(t.muted_hsla());
+                                control = control.child(
+                                    div()
+                                        .text_size(ds::text::base())
+                                        .text_color(color)
+                                        .child(count.to_string()),
+                                );
+                            }
+                        }
+                        if let Some(tip) = &group.protection_tooltip {
+                            control = control.tooltip(ds::tooltip(tip.clone(), t));
+                        }
                     }
                 }
 
@@ -953,18 +1029,41 @@ pub(super) fn render_tab_strip_and_spacer(
                     }
                 };
 
-                let mut leading_indicator = div()
-                    .size(px(20.))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center();
                 let marked = tab.keep_alive
                     && view.snapshot.persist_sessions
                         == crate::config::SessionPersistence::Selected;
+                let protected = tab.protection.protected;
+                let mut leading_indicator = div()
+                    .min_w(px(20.))
+                    .h(px(20.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(ds::space::xxs());
                 if marked {
                     leading_indicator =
                         leading_indicator.child(icon(icons::KEEP_ALIVE, 15., t.accent_hsla()));
+                }
+                if protected {
+                    let variant = ds::ShieldVariant::from_posture(true, tab.coverage);
+                    let shield = ds::shield_indicator(
+                        ("edda-tab-shield", id),
+                        variant,
+                        14.,
+                        false,
+                        view.snapshot.language,
+                        t,
+                    );
+                    if view.snapshot.reduced_motion {
+                        leading_indicator = leading_indicator.child(shield);
+                    } else {
+                        leading_indicator = leading_indicator.child(shield.with_animation(
+                            ("tab-shield-in", id),
+                            gpui::Animation::new(std::time::Duration::from_millis(180)),
+                            |el, progress| el.opacity(0.2 + 0.8 * progress),
+                        ));
+                    }
                 }
 
                 let label_child: AnyElement = if has_active_drag || ghost {
@@ -1004,6 +1103,9 @@ pub(super) fn render_tab_strip_and_spacer(
                         )
                         .child(icon(icons::CLOSE, 12., t.fg_hsla())),
                 );
+                if let Some(tip) = &tab.protection_tooltip {
+                    tab_el = tab_el.tooltip(ds::tooltip(tip.clone(), t));
+                }
                 if let Some(progress) = tab.progress {
                     tab_el = tab_el.child(super::progress::render_tab_progress_bar(progress, t));
                 }
@@ -1392,6 +1494,8 @@ mod tests {
             custom_title: None,
             active_process: None,
             group_id,
+            protection_override: Default::default(),
+            protection_origin_hint: Default::default(),
         };
 
         let tabs = vec![mk_tab(1, Some(10)), mk_tab(2, Some(10)), mk_tab(3, None)];

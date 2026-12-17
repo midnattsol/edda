@@ -51,6 +51,8 @@ fn dummy_tab(id: u64, group_id: Option<TabGroupId>) -> Tab {
         custom_title: None,
         active_process: None,
         group_id,
+        protection_override: Default::default(),
+        protection_origin_hint: Default::default(),
     }
 }
 
@@ -185,6 +187,7 @@ fn next_tab_index_skips_collapsed_groups() {
         name: "work".to_owned(),
         color_idx: 0,
         collapsed: true,
+        default_protected: false,
     }];
     assert_eq!(next_tab_index(&tabs, &groups, 0, 1), Some(3));
     assert_eq!(next_tab_index(&tabs, &groups, 3, -1), Some(0));
@@ -400,6 +403,7 @@ fn teardown_tmux_gateway_state_cleans_tabs_panes_group_and_active_tab() {
         name: "tmux".to_owned(),
         color_idx: 2,
         collapsed: false,
+        default_protected: false,
     }];
     let mut active_tab = 4; // tab id=2
 
@@ -458,6 +462,7 @@ fn force_close_tab_gateway_invariants_clamp_and_track_removed_active() {
         name: "tmux".to_owned(),
         color_idx: 2,
         collapsed: false,
+        default_protected: false,
     }];
     let mut active_tab = 1; // tab id=20 (tmux window)
     let mut tmux_gateways = HashMap::new();
@@ -522,6 +527,7 @@ fn close_tab_group_state_tears_down_gateway_without_panicking_and_preserves_outs
         name: "tmux".to_owned(),
         color_idx: 2,
         collapsed: false,
+        default_protected: false,
     }];
     let mut active_tab = 3; // tab id=50
     let mut tmux_gateways = HashMap::new();
@@ -571,6 +577,7 @@ fn close_tab_group_state_marks_removed_active_when_active_tab_was_in_group() {
         name: "tmux".to_owned(),
         color_idx: 2,
         collapsed: false,
+        default_protected: false,
     }];
     let mut active_tab = 1; // tab id=20
     let mut tmux_gateways = HashMap::new();
@@ -691,6 +698,8 @@ fn headless_pane_close_updates_tabs_splits_and_focus_requirements() {
             custom_title: None,
             active_process: None,
             group_id: None,
+            protection_override: Default::default(),
+            protection_origin_hint: Default::default(),
         },
     ];
     let mut active_tab = 1;
@@ -857,6 +866,9 @@ fn reopen_closed_tab_skips_deleted_profiles_and_preserves_wsl_cwd() {
             cwd: PathBuf::from("/tmp/a"),
             wsl_cwd: Some("/home/alice/proj".to_owned()),
             custom_title: Some("A".to_owned()),
+            protection_override: Default::default(),
+            protection_origin_hint: Default::default(),
+            was_effectively_protected: false,
         },
         ClosedTabRecord {
             group_id: Some(7),
@@ -864,6 +876,9 @@ fn reopen_closed_tab_skips_deleted_profiles_and_preserves_wsl_cwd() {
             cwd: PathBuf::from("/tmp/b"),
             wsl_cwd: None,
             custom_title: Some("B".to_owned()),
+            protection_override: Default::default(),
+            protection_origin_hint: Default::default(),
+            was_effectively_protected: false,
         },
     ];
 
@@ -881,6 +896,9 @@ fn reopen_closed_tab_skips_deleted_profiles_and_preserves_wsl_cwd() {
         cwd: PathBuf::from("/tmp"),
         wsl_cwd: None,
         custom_title: None,
+        protection_override: Default::default(),
+        protection_origin_hint: Default::default(),
+        was_effectively_protected: false,
     });
     let (none_rec, skipped_gone) = pop_reopenable_tab(&mut closed, &profiles);
     assert!(none_rec.is_none());
@@ -915,6 +933,7 @@ fn profile_reconciliation_and_split_degrade_deleted_profiles_and_keep_hex_sentin
             name: String::new(),
             color_idx: 0,
             collapsed: false,
+            default_protected: false,
         },
         TabGroup {
             profile: Some("gone".to_owned()),
@@ -922,6 +941,7 @@ fn profile_reconciliation_and_split_degrade_deleted_profiles_and_keep_hex_sentin
             name: "Gone".to_owned(),
             color_idx: 1,
             collapsed: false,
+            default_protected: false,
         },
     ];
 
@@ -1101,6 +1121,8 @@ fn tab_context_menu_target_survives_reindexing_and_dismisses_when_closed() {
         custom_title: None,
         active_process: None,
         group_id: None,
+        protection_override: Default::default(),
+        protection_origin_hint: Default::default(),
     };
     let mut tabs = vec![mk_tab(10, 1), mk_tab(20, 2), mk_tab(30, 3)];
     let target = crate::ui::context_menu::ContextMenuTarget::Tab(20);
@@ -1135,4 +1157,1250 @@ fn workspace_wsl_cwd_derives_from_target_dir_without_leaking_unrelated_wsl_pane(
         workspace_wsl_cwd_for_dir(Path::new(r"C:\Users\dev\app")),
         None
     );
+}
+
+#[test]
+fn m3_zero_downgrade_transitions_preserve_protection_and_origin() {
+    use edda::protection::{
+        ProtectionOrigin, ProtectionOverride, detach_protection_for_destination,
+        materialize_protection_before_group_leave, materialize_protection_on_group_disable,
+        reopen_protection_for_destination, resolve_protection, summarize_group_protection,
+    };
+
+    // 1. Group default_protected protects inherited tabs; disabling group default materializes them.
+    let (ov_disable, orig_disable) = materialize_protection_on_group_disable(
+        ProtectionOverride::Inherit,
+        ProtectionOrigin::None,
+        true,
+    );
+    assert_eq!(ov_disable, ProtectionOverride::Protected);
+    assert_eq!(orig_disable, ProtectionOrigin::TabOverride);
+    assert!(resolve_protection(ov_disable, orig_disable, false).protected);
+
+    // 2. Dragging / moving a protected tab out of a default_protected group never silently downgrades.
+    let mut tabs = vec![
+        Tab {
+            group_id: Some(10),
+            protection_override: ProtectionOverride::Inherit,
+            protection_origin_hint: ProtectionOrigin::None,
+            ..dummy_tab(1, Some(10))
+        },
+        Tab {
+            group_id: Some(20),
+            protection_override: ProtectionOverride::Inherit,
+            protection_origin_hint: ProtectionOrigin::None,
+            ..dummy_tab(2, Some(20))
+        },
+    ];
+    let groups = vec![
+        TabGroup {
+            profile: None,
+            id: 10,
+            name: "Prod".to_owned(),
+            color_idx: 0,
+            collapsed: false,
+            default_protected: true,
+        },
+        TabGroup {
+            profile: None,
+            id: 20,
+            name: "Dev".to_owned(),
+            color_idx: 1,
+            collapsed: false,
+            default_protected: false,
+        },
+    ];
+    let mut active = 0usize;
+    assert!(super::tab_groups::reposition_tab_with_groups(
+        &mut tabs,
+        &groups,
+        &mut active,
+        0,
+        TabDrop::End
+    ));
+    let moved_tab = tabs.iter().find(|t| t.id == 1).unwrap();
+    assert_eq!(moved_tab.group_id, None);
+    let moved_eff = resolve_protection(
+        moved_tab.protection_override,
+        moved_tab.protection_origin_hint,
+        false,
+    );
+    assert!(moved_eff.protected);
+    assert_eq!(moved_eff.origin, ProtectionOrigin::TabOverride);
+
+    // 3. Explicit WorkspaceRule / MigratedProfile origin survives ungroup and reopen.
+    let (mat_ov, mat_orig) = materialize_protection_before_group_leave(
+        ProtectionOverride::Protected,
+        ProtectionOrigin::WorkspaceRule,
+        true,
+    );
+    assert_eq!(mat_ov, ProtectionOverride::Protected);
+    assert_eq!(mat_orig, ProtectionOrigin::WorkspaceRule);
+
+    let (reopen_ov, reopen_orig) = reopen_protection_for_destination(
+        ProtectionOverride::Inherit,
+        ProtectionOrigin::None,
+        true,
+        false,
+    );
+    assert_eq!(reopen_ov, ProtectionOverride::Protected);
+    assert_eq!(reopen_orig, ProtectionOrigin::TabOverride);
+
+    // 4. Detaching a split pane from a protected tab into an ungrouped tab preserves protection.
+    let src_eff = resolve_protection(
+        ProtectionOverride::Protected,
+        ProtectionOrigin::MigratedProfile,
+        false,
+    );
+    let (det_ov, det_orig) = detach_protection_for_destination(src_eff, false);
+    assert_eq!(det_ov, ProtectionOverride::Protected);
+    assert_eq!(det_orig, ProtectionOrigin::MigratedProfile);
+
+    // 5. Group protection summary aggregates partial vs full vs none cleanly.
+    let full = summarize_group_protection([src_eff, moved_eff]);
+    assert!(matches!(
+        full,
+        edda::protection::GroupProtectionSummary::Full { total_tabs: 2 }
+    ));
+}
+
+#[test]
+fn m3_profile_label_removes_prod_prefix_and_retains_migration_lookup() {
+    let mut cfg = EddaConfig::default();
+    cfg.profiles.insert(
+        "prod".to_owned(),
+        Profile {
+            name: "Production".to_owned(),
+            production: true,
+            ..Profile::default()
+        },
+    );
+    cfg.security
+        .auto_protect_profile_ids
+        .insert("prod".to_owned());
+    let p = cfg.profiles.get("prod").unwrap();
+    // UI label must NOT prepend "PROD · " anymore.
+    assert_eq!(p.label("prod"), "Production");
+    assert!(cfg.security.auto_protect_profile_ids.contains("prod"));
+}
+
+#[test]
+fn m3_paste_policy_and_confirmation_token_defer_cr_until_verified() {
+    use edda::policy::{
+        ConfirmationError, ConfirmationToken, PolicyDecisionKind, PolicyEngine,
+        PolicyEvaluationRequest, PolicyHookKind, PolicyHostSettings, WriteSource,
+        scan_and_format_paste_preview,
+    };
+    use edda::protection::{
+        EffectiveProtection, ProtectionOrigin, ProtectionOverride, ProtectionTarget,
+        ProtectionTargetDigest,
+    };
+
+    let settings = PolicyHostSettings::default();
+    let snippet_text = "rm -rf /tmp/a\nrm -rf /tmp/b";
+    let scan = scan_and_format_paste_preview(snippet_text);
+    assert!(scan.is_multiline);
+
+    let prot = EffectiveProtection {
+        protected: true,
+        origin: ProtectionOrigin::TabOverride,
+        override_mode: ProtectionOverride::Protected,
+    };
+    let target = ProtectionTarget {
+        window_id: 1,
+        tab_id: 10,
+        pane_id: 100,
+        protection: prot,
+    };
+    let epoch1 = 1u64;
+    let digest1 = ProtectionTargetDigest::compute(epoch1, &[target]);
+    let hash = PolicyEvaluationRequest::hash_payload(snippet_text.as_bytes());
+    let req = PolicyEvaluationRequest {
+        hook: PolicyHookKind::BeforePaste,
+        source: WriteSource::Snippet,
+        target_digest: digest1.clone(),
+        targets: vec![target],
+        payload_hash: hash.clone(),
+        payload_bytes: snippet_text.len(),
+        paste_scan: Some(scan),
+        has_running_process: false,
+        explicit_broadcast_opt_in: false,
+        has_protected_grant: false,
+        protection_change: None,
+        command_preview: None,
+        shell_capable_preexec: false,
+        plugin_id_actor: None,
+    };
+    let verdict = PolicyEngine::evaluate_sync(&req, &settings);
+    assert_eq!(verdict.decision, PolicyDecisionKind::Confirm);
+
+    // Token validation fails if protection epoch/target changes while dialog is open.
+    let token = ConfirmationToken::issue(digest1.clone(), hash.clone(), Duration::from_secs(60));
+    let digest2 = ProtectionTargetDigest::compute(epoch1 + 1, &[target]);
+    assert_eq!(
+        token.consume(&digest2, &hash).unwrap_err(),
+        ConfirmationError::TargetMismatch
+    );
+    // Still unconsumed until exact matching digest & payload hash is presented.
+    assert!(token.consume(&digest1, &hash).is_ok());
+    // Single-use: second consume fails.
+    assert_eq!(
+        token.consume(&digest1, &hash).unwrap_err(),
+        ConfirmationError::AlreadyConsumed
+    );
+}
+
+#[test]
+fn m3_broadcast_excludes_protected_and_revalidates_digest() {
+    use edda::policy::{
+        PolicyDecisionKind, PolicyEngine, PolicyEvaluationRequest, PolicyHookKind,
+        PolicyHostSettings, WriteSource,
+    };
+    use edda::protection::{
+        EffectiveProtection, ProtectionOrigin, ProtectionOverride, ProtectionTarget,
+        ProtectionTargetDigest,
+    };
+
+    let settings = PolicyHostSettings::default();
+    let prot_target = ProtectionTarget {
+        window_id: 1,
+        tab_id: 2,
+        pane_id: 20,
+        protection: EffectiveProtection {
+            protected: true,
+            origin: ProtectionOrigin::GroupDefault,
+            override_mode: ProtectionOverride::Inherit,
+        },
+    };
+    let digest = ProtectionTargetDigest::compute(3, &[prot_target]);
+    let req_no_opt_in = PolicyEvaluationRequest {
+        hook: PolicyHookKind::BeforeBroadcast,
+        source: WriteSource::Broadcast,
+        target_digest: digest.clone(),
+        targets: vec![prot_target],
+        payload_hash: PolicyEvaluationRequest::hash_payload(b"echo hi"),
+        payload_bytes: 7,
+        paste_scan: None,
+        has_running_process: false,
+        explicit_broadcast_opt_in: false,
+        has_protected_grant: false,
+        protection_change: None,
+        command_preview: None,
+        shell_capable_preexec: false,
+        plugin_id_actor: None,
+    };
+    assert_eq!(
+        PolicyEngine::evaluate_sync(&req_no_opt_in, &settings).decision,
+        PolicyDecisionKind::Deny
+    );
+
+    let mut req_opted_in = req_no_opt_in;
+    req_opted_in.explicit_broadcast_opt_in = true;
+    assert_eq!(
+        PolicyEngine::evaluate_sync(&req_opted_in, &settings).decision,
+        PolicyDecisionKind::Allow
+    );
+}
+
+#[test]
+fn m3_event_bus_and_shell_capability_exports_work_cleanly() {
+    use edda::plugin_host::{PluginEventBus, PluginEventKind, PluginEventPayload};
+    let bus = PluginEventBus::new();
+    assert!(!bus.has_subscribers(PluginEventKind::TabProtectionChanged));
+    // Verify published events are skipped cleanly when no subscribers exist.
+    bus.publish(PluginEventPayload::WindowClosed {
+        schema_version: 1,
+        window_id: "w1".to_owned(),
+    });
+    assert!(!bus.has_subscribers(PluginEventKind::WindowClosed));
+}
+
+#[test]
+fn gate2_migrated_profile_opt_out_stops_auto_protect() {
+    use crate::config::SecurityConfig;
+    use edda::protection::{ProtectionOrigin, ProtectionOverride, resolve_protection};
+
+    let mut security = SecurityConfig::default();
+    security
+        .migrated_production_profiles
+        .insert("prod".to_owned());
+    security.auto_protect_profile_ids.insert("prod".to_owned());
+
+    // Helper predicate mirrors `is_migrated_protected_profile` & `root_has_migrated_profile`.
+    let is_auto_protected =
+        |sec: &SecurityConfig, profile_id: &str| sec.auto_protect_profile_ids.contains(profile_id);
+
+    assert!(is_auto_protected(&security, "prod"));
+    let (ov, hint) = if is_auto_protected(&security, "prod") {
+        (
+            ProtectionOverride::Protected,
+            ProtectionOrigin::MigratedProfile,
+        )
+    } else {
+        (ProtectionOverride::Inherit, ProtectionOrigin::None)
+    };
+    let eff = resolve_protection(ov, hint, false);
+    assert!(eff.protected);
+    assert_eq!(eff.origin, ProtectionOrigin::MigratedProfile);
+
+    // User opts out by removing "prod" from `auto_protect_profile_ids`, even though
+    // `migrated_production_profiles` tombstone remains populated!
+    security.auto_protect_profile_ids.remove("prod");
+    assert!(!is_auto_protected(&security, "prod"));
+    let (ov_after, hint_after) = if is_auto_protected(&security, "prod") {
+        (
+            ProtectionOverride::Protected,
+            ProtectionOrigin::MigratedProfile,
+        )
+    } else {
+        (ProtectionOverride::Inherit, ProtectionOrigin::None)
+    };
+    let eff_after = resolve_protection(ov_after, hint_after, false);
+    assert!(!eff_after.protected);
+    assert_eq!(eff_after.origin, ProtectionOrigin::None);
+
+    // Empty root with opted-out profile returns false cleanly.
+    let node = PaneNode::Leaf(PaneId(42));
+    assert!(!session_io::root_has_migrated_profile(
+        &node,
+        &HashMap::new(),
+        &security
+    ));
+}
+
+#[test]
+fn gate2_policy_hooks_before_command_fail_closed_protection_change_and_redaction() {
+    use edda::plugin_host::{PluginHost, redact_terminal_buffer_for_plugin};
+    use edda::policy::{
+        ExternalWritePolicy, PolicyDecisionKind, PolicyEnforcement, PolicyEngine,
+        PolicyEvaluationRequest, PolicyHookKind, PolicyHostSettings, PolicyVerdictReason,
+        ProtectionChangeContext, WriteSource,
+    };
+    use edda::protection::{
+        EffectiveProtection, ProtectionOrigin, ProtectionOverride, ProtectionTarget,
+        ProtectionTargetDigest,
+    };
+
+    let prot = EffectiveProtection {
+        protected: true,
+        origin: ProtectionOrigin::TabOverride,
+        override_mode: ProtectionOverride::Protected,
+    };
+    let target = ProtectionTarget {
+        window_id: 1,
+        tab_id: 10,
+        pane_id: 99,
+        protection: prot,
+    };
+    let digest = ProtectionTargetDigest::compute(1, &[target]);
+
+    // 1. BeforeCommand honors shell capability flag and evaluates cleanly with PluginHost.
+    let host = PluginHost::new();
+    let cmd_req = PolicyEvaluationRequest {
+        hook: PolicyHookKind::BeforeCommand,
+        source: WriteSource::Snippet,
+        target_digest: digest.clone(),
+        targets: vec![target],
+        payload_hash: PolicyEvaluationRequest::hash_payload(b"rm -rf /tmp/x"),
+        payload_bytes: 13,
+        paste_scan: None,
+        has_running_process: false,
+        explicit_broadcast_opt_in: false,
+        has_protected_grant: false,
+        protection_change: None,
+        command_preview: Some("rm -rf /tmp/x".to_owned()),
+        shell_capable_preexec: false,
+        plugin_id_actor: None,
+    };
+    let settings = PolicyHostSettings::default();
+    let sync_cmd = PolicyEngine::evaluate_with_plugins(&cmd_req, &settings, Some(&host));
+    assert_eq!(sync_cmd.decision, PolicyDecisionKind::Allow);
+    assert!(
+        !crate::pty::resolve_shell_capability_matrix(crate::pty::ShellTransport::Zsh, true, None)
+            .can_prevent_command_exec
+    );
+
+    // 2. BeforeExternalWrite vs BeforeAgentWrite separation & BeforeProtectionChange + BeforeClose.
+    let ext_req = PolicyEvaluationRequest {
+        hook: PolicyHookKind::BeforeExternalWrite,
+        source: WriteSource::Plugin,
+        target_digest: digest.clone(),
+        targets: vec![target],
+        payload_hash: PolicyEvaluationRequest::hash_payload(b"echo hi"),
+        payload_bytes: 7,
+        paste_scan: None,
+        has_running_process: false,
+        explicit_broadcast_opt_in: false,
+        has_protected_grant: false,
+        protection_change: None,
+        command_preview: None,
+        shell_capable_preexec: false,
+        plugin_id_actor: Some("sample-plugin".to_owned()),
+    };
+    let confirm_settings = PolicyHostSettings {
+        external_write_policy: ExternalWritePolicy::Confirm,
+        confirm_close_protected_running: true,
+        ..PolicyHostSettings::default()
+    };
+    assert_eq!(
+        PolicyEngine::evaluate_sync(&ext_req, &confirm_settings).decision,
+        PolicyDecisionKind::Confirm
+    );
+
+    let prot_change_req = PolicyEvaluationRequest {
+        hook: PolicyHookKind::BeforeProtectionChange,
+        source: WriteSource::InteractiveKeyboard,
+        target_digest: digest.clone(),
+        targets: vec![target],
+        payload_hash: PolicyEvaluationRequest::hash_payload(b""),
+        payload_bytes: 0,
+        paste_scan: None,
+        has_running_process: false,
+        explicit_broadcast_opt_in: false,
+        has_protected_grant: false,
+        protection_change: Some(ProtectionChangeContext::new(true, false)),
+        command_preview: None,
+        shell_capable_preexec: false,
+        plugin_id_actor: None,
+    };
+    assert_eq!(
+        PolicyEngine::evaluate_sync(&prot_change_req, &confirm_settings).decision,
+        PolicyDecisionKind::Allow
+    );
+
+    let close_req = PolicyEvaluationRequest {
+        hook: PolicyHookKind::BeforeClose,
+        source: WriteSource::InteractiveKeyboard,
+        target_digest: digest.clone(),
+        targets: vec![target],
+        payload_hash: PolicyEvaluationRequest::hash_payload(b""),
+        payload_bytes: 0,
+        paste_scan: None,
+        has_running_process: true,
+        explicit_broadcast_opt_in: false,
+        has_protected_grant: false,
+        protection_change: None,
+        command_preview: None,
+        shell_capable_preexec: false,
+        plugin_id_actor: None,
+    };
+    assert_eq!(
+        PolicyEngine::evaluate_sync(&close_req, &confirm_settings).decision,
+        PolicyDecisionKind::Confirm
+    );
+
+    // 3. Single redaction via `redact_terminal_buffer_for_plugin` preserves accurate count.
+    let redacted =
+        redact_terminal_buffer_for_plugin("OPENAI_API_KEY=sk-proj-abc1234567890abcdef123456");
+    assert!(redacted.redaction_count >= 1);
+
+    // 4. PendingProtectionConfirm preserves PolicyVerdictReason source_label & localized reason.
+    let reason = PolicyVerdictReason {
+        source_label: "policy-guard".to_owned(),
+        enforcement: PolicyEnforcement::Mandatory,
+        decision: PolicyDecisionKind::Confirm,
+        reason: "Blocked in production".to_owned(),
+        reason_es: Some("Bloqueado en producción".to_owned()),
+        code: Some("prod_guard".to_owned()),
+        capped_from_deny: false,
+    };
+    assert_eq!(reason.localized_reason(true), "Bloqueado en producción");
+    let now = std::time::Instant::now();
+    let pending = PendingProtectionConfirm {
+        kind: PendingProtectionKind::PolicyConfirm,
+        title: "Confirm".to_owned(),
+        summary: "Test".to_owned(),
+        reasons: vec![reason.reason.clone()],
+        policy_reasons: vec![reason],
+        line_count: 1,
+        byte_len: 4,
+        has_control_chars: false,
+        preview: String::new(),
+        target_panes: vec![PaneId(99)],
+        protected_targets: vec![(PaneId(99), ProtectionOrigin::TabOverride)],
+        target_digest: digest,
+        token: None,
+        action: PendingProtectionAction::ApplyProtectionChange {
+            change: ProtectionChangeAction::SetTabOverride {
+                tab_id: 10,
+                override_mode: ProtectionOverride::Inherit,
+                origin_hint: ProtectionOrigin::None,
+            },
+        },
+        session_id: None,
+        actor_display: "Human User".to_owned(),
+        coverage: edda::execution::ExecutionCoverage::Observed,
+        expires_at: now + std::time::Duration::from_secs(120),
+        opened_at: now,
+        confirm_focused: false,
+        human_token: None,
+        daemon_confirm_key: None,
+    };
+    assert!(pending.toast_summary().contains("[policy-guard]"));
+}
+
+#[test]
+fn gate2_before_close_deny_blocks_even_when_has_running_is_true() {
+    use edda::policy::{
+        PolicyDecisionKind, PolicyEnforcement, PolicyEngine, PolicyEvaluationRequest,
+        PolicyHookKind, PolicyHostSettings, PolicyPluginEvaluator, PolicyPluginVerdict,
+        WriteSource,
+    };
+    use edda::protection::{
+        EffectiveProtection, ProtectionOrigin, ProtectionOverride, ProtectionTarget,
+        ProtectionTargetDigest,
+    };
+
+    struct BeforeCloseEvaluator {
+        decision: PolicyDecisionKind,
+    }
+
+    impl PolicyPluginEvaluator for BeforeCloseEvaluator {
+        fn evaluate_hook(&self, req: &PolicyEvaluationRequest) -> Vec<PolicyPluginVerdict> {
+            assert_eq!(req.hook, PolicyHookKind::BeforeClose);
+            vec![PolicyPluginVerdict {
+                plugin_id: "close-guard".to_owned(),
+                plugin_name: "Close Guard".to_owned(),
+                enforcement: PolicyEnforcement::Mandatory,
+                decision: self.decision,
+                reason: Some("Critical production job running".to_owned()),
+                code: Some("close_denied".to_owned()),
+                timed_out: false,
+                failed: false,
+            }]
+        }
+    }
+
+    let prot = EffectiveProtection {
+        protected: true,
+        origin: ProtectionOrigin::TabOverride,
+        override_mode: ProtectionOverride::Protected,
+    };
+    let target = ProtectionTarget {
+        window_id: 1,
+        tab_id: 5,
+        pane_id: 11,
+        protection: prot,
+    };
+    let close_req = PolicyEvaluationRequest {
+        hook: PolicyHookKind::BeforeClose,
+        source: WriteSource::InteractiveKeyboard,
+        target_digest: ProtectionTargetDigest::compute(1, &[target]),
+        targets: vec![target],
+        payload_hash: PolicyEvaluationRequest::hash_payload(b""),
+        payload_bytes: 0,
+        paste_scan: None,
+        has_running_process: true,
+        explicit_broadcast_opt_in: false,
+        has_protected_grant: false,
+        protection_change: None,
+        command_preview: None,
+        shell_capable_preexec: false,
+        plugin_id_actor: None,
+    };
+    let settings = PolicyHostSettings {
+        confirm_close_protected_running: true,
+        ..PolicyHostSettings::default()
+    };
+
+    // Host alone asks to confirm closing a protected running terminal.
+    assert_eq!(
+        PolicyEngine::evaluate_sync(&close_req, &settings).decision,
+        PolicyDecisionKind::Confirm
+    );
+
+    // When a consented BeforeClose plugin exists, evaluate_with_plugins runs BEFORE
+    // opening set_pending_close: Mandatory Deny overrides Confirm and rejects the close.
+    let deny_eval = BeforeCloseEvaluator {
+        decision: PolicyDecisionKind::Deny,
+    };
+    let verdict = PolicyEngine::evaluate_with_plugins(&close_req, &settings, Some(&deny_eval));
+    assert_eq!(verdict.decision, PolicyDecisionKind::Deny);
+    assert_eq!(
+        verdict.reasons.last().map(|r| r.reason.as_str()),
+        Some("Critical production job running")
+    );
+
+    // Also verify protected broadcast opt-in passes explicit_broadcast_opt_in: true so host
+    // rule returns Allow (allowing BeforeBroadcast plugins to evaluate instead of host Deny).
+    let broadcast_opt_in_req = PolicyEvaluationRequest {
+        hook: PolicyHookKind::BeforeBroadcast,
+        source: WriteSource::Broadcast,
+        explicit_broadcast_opt_in: true,
+        ..close_req
+    };
+    assert_eq!(
+        PolicyEngine::evaluate_sync(&broadcast_opt_in_req, &settings).decision,
+        PolicyDecisionKind::Allow
+    );
+}
+
+#[test]
+fn plugin_write_revalidation_detects_changed_destination_policy_and_expired_grant() {
+    let (wake, _rx) = async_channel::bounded(1);
+    let mut win = super::PluginBridgeWindow::new(1, wake.clone());
+    let session = crate::pty::PtySession::spawn_virtual(
+        "mock".into(),
+        crate::pty::TerminalSize {
+            cols: 80,
+            rows: 10,
+            cell_w: 8,
+            cell_h: 16,
+        },
+        100,
+        Box::new(std::io::sink()),
+        wake,
+    )
+    .unwrap();
+    let mut entry = super::BridgePaneEntry {
+        scope: Default::default(),
+        pane_id: super::PaneId(1),
+        tab_id: 1,
+        protection: edda::protection::resolve_protection(
+            Default::default(),
+            Default::default(),
+            true,
+        ),
+        protected_grant: Some(tieline::Grant::permanent(
+            tieline::CapabilityScope::ReadWrite,
+        )),
+        io: session.io_handle(),
+    };
+    let approved = win.write_stamp(&entry, 1);
+    assert!(approved.grant);
+    assert_eq!(approved, win.write_stamp(&entry, 1));
+    assert_ne!(approved, win.write_stamp(&entry, 2));
+    win.protection_epoch += 1;
+    assert_ne!(approved, win.write_stamp(&entry, 1));
+    win.protection_epoch -= 1;
+    entry.tab_id = 2;
+    assert_ne!(approved, win.write_stamp(&entry, 1));
+    entry.tab_id = 1;
+    entry.protected_grant.as_mut().unwrap().expires_at_unix = Some(0);
+    assert_ne!(approved, win.write_stamp(&entry, 1));
+    assert!(!win.write_stamp(&entry, 1).grant);
+}
+
+#[test]
+fn m6_protection_confirm_defaults_cancel_and_enforces_cooldown_and_held_guard() {
+    use super::shortcuts::{ProtectionConfirmKeyAction, evaluate_protection_confirm_key};
+
+    // 1. Default confirm_focused is false (Cancel): bare Enter MUST NOT confirm.
+    assert_eq!(
+        evaluate_protection_confirm_key("enter", false, false, std::time::Duration::from_secs(5)),
+        ProtectionConfirmKeyAction::Ignore
+    );
+
+    // 2. Held Enter MUST be rejected even when Confirm is focused and past cooldown.
+    assert_eq!(
+        evaluate_protection_confirm_key("enter", true, true, std::time::Duration::from_secs(5)),
+        ProtectionConfirmKeyAction::Ignore
+    );
+
+    // 3. Rapid <300ms Enter MUST be rejected even when Confirm is focused.
+    assert_eq!(
+        evaluate_protection_confirm_key(
+            "enter",
+            false,
+            true,
+            std::time::Duration::from_millis(299)
+        ),
+        ProtectionConfirmKeyAction::Ignore
+    );
+
+    // 4. Explicit focus movement via Tab / Left / Right and >=300ms Enter confirms.
+    assert_eq!(
+        evaluate_protection_confirm_key("tab", false, false, std::time::Duration::from_millis(10)),
+        ProtectionConfirmKeyAction::FocusConfirm
+    );
+    assert_eq!(
+        evaluate_protection_confirm_key("tab", false, true, std::time::Duration::from_millis(10)),
+        ProtectionConfirmKeyAction::FocusCancel
+    );
+    assert_eq!(
+        evaluate_protection_confirm_key(
+            "right",
+            false,
+            false,
+            std::time::Duration::from_millis(10)
+        ),
+        ProtectionConfirmKeyAction::FocusConfirm
+    );
+    assert_eq!(
+        evaluate_protection_confirm_key("left", false, true, std::time::Duration::from_millis(10)),
+        ProtectionConfirmKeyAction::FocusCancel
+    );
+    assert_eq!(
+        evaluate_protection_confirm_key(
+            "enter",
+            false,
+            true,
+            std::time::Duration::from_millis(300)
+        ),
+        ProtectionConfirmKeyAction::Confirm
+    );
+
+    // 5. Escape ALWAYS cancels immediately regardless of focus or cooldown.
+    assert_eq!(
+        evaluate_protection_confirm_key("escape", false, true, std::time::Duration::from_millis(0)),
+        ProtectionConfirmKeyAction::Cancel
+    );
+}
+
+#[test]
+fn adapter_confirmation_routes_only_to_authenticated_window() {
+    use edda::execution::{ExecutionSessionId, ExecutionTarget};
+    let (req, verdict) = confirmation_fixture();
+    let (tx1, rx1) = async_channel::bounded(1);
+    let (tx2, rx2) = async_channel::bounded(1);
+    let first = edda::protection::next_global_window_id();
+    let second = edda::protection::next_global_window_id();
+    super::register_adapter_confirm_sink(first, tx1);
+    super::register_adapter_confirm_sink(second, tx2);
+    let send = |owner: u64, target: Option<u64>| {
+        let mut request = req.clone();
+        request.session_id = ExecutionSessionId::new(format!("edda:win:{owner}:pane:1"));
+        if let Some(window_id) = target {
+            request.targets.push(ExecutionTarget::Pane {
+                window_id,
+                tab_id: 2,
+                pane_id: 1,
+                protection: edda::protection::resolve_protection(
+                    Default::default(),
+                    Default::default(),
+                    true,
+                ),
+            });
+        }
+        super::dispatch_adapter_confirm_to_ui(super::PendingAdapterConfirmEnvelope {
+            request,
+            verdict: verdict.clone(),
+            pending_id: "fixture".into(),
+            eval_policy_rev: 1,
+            preview: None,
+        })
+    };
+    send(first, None).unwrap();
+    assert!(rx1.try_recv().is_ok());
+    assert!(rx2.is_empty());
+    assert!(send(first, Some(second)).is_err());
+    drop(rx1);
+    assert!(send(first, None).is_err());
+    assert!(rx2.is_empty());
+    send(second, Some(second)).unwrap();
+    assert!(rx2.try_recv().is_ok());
+}
+
+#[test]
+fn target_rules_are_deduplicated_and_include_ungrouped_profiles() {
+    use super::PanePolicyScope;
+    use edda::execution::ExecutionHookKind::BeforeToolCall;
+    let config: EddaConfig = toml::from_str(
+        r#"
+[[security.policy.rules]]
+rule_id = "global"
+[[profiles.dev.policy.rules]]
+rule_id = "profile"
+hooks = ["before_tool_call"]
+[[groups.prod.policy.rules]]
+rule_id = "group"
+decision = "deny"
+[[groups.other.policy.rules]]
+rule_id = "wrong-group"
+"#,
+    )
+    .unwrap();
+    let profile = PanePolicyScope {
+        profile: Some("dev".into()),
+        group: None,
+    };
+    let group = PanePolicyScope {
+        profile: None,
+        group: Some("prod".into()),
+    };
+    let rules = EddaApp::rules_for_scopes(
+        &config,
+        BeforeToolCall,
+        [profile.clone(), group.clone(), profile.clone(), group],
+    );
+    assert_eq!(
+        rules.iter().map(|r| r.rule_id.as_str()).collect::<Vec<_>>(),
+        ["global", "group", "profile"]
+    );
+    assert_eq!(
+        EddaApp::rules_for_scopes(
+            &config,
+            edda::execution::ExecutionHookKind::BeforeClose,
+            [profile]
+        )
+        .len(),
+        1
+    );
+}
+
+fn confirmation_fixture() -> (
+    edda::execution::ExecutionRequest,
+    edda::execution::ExecutionEvaluationVerdict,
+) {
+    use edda::execution::{
+        CoverageDomain, ExecutionAction, ExecutionContext, ExecutionCoverage, ExecutionDecision,
+        ExecutionEvaluationVerdict, ExecutionHookKind, ExecutionOrigin, ExecutionRequest,
+        ExecutionRequestId, ExecutionSessionId, HostApplicationId, ScopeKind, ScopeRef,
+    };
+    use edda::identity::{ExecutionActor, ExecutionIdentity};
+    use edda::protection::ScopeTargetDigest;
+
+    let host_id = HostApplicationId::new("edda");
+    let session_id = ExecutionSessionId::new("edda:win:1:pane:1");
+    let identity = ExecutionIdentity::human_user();
+    let digest = ScopeTargetDigest {
+        epoch: 1,
+        scope_count: 1,
+        sha256_hex: "abc".repeat(21) + "a",
+    };
+    let req = ExecutionRequest {
+        request_id: ExecutionRequestId::next(),
+        hook: ExecutionHookKind::BeforePaste,
+        action: ExecutionAction::Paste,
+        session_id: session_id.clone(),
+        actor: ExecutionActor::new(identity.actor_id.clone(), identity.actor_kind),
+        identity: identity.clone(),
+        context: ExecutionContext {
+            host_app_id: host_id.clone(),
+            host_capabilities: Vec::new(),
+            origin: ExecutionOrigin::InteractiveUi,
+            scopes: vec![ScopeRef::new(ScopeKind::Terminal, "win:1:pane:1")],
+            active_scope: Some(ScopeRef::new(ScopeKind::Terminal, "win:1:pane:1")),
+            scope_target_digest: digest.clone(),
+            policy_epoch: 1,
+            snapshot: None,
+        },
+        targets: Vec::new(),
+        resources: Vec::new(),
+        required_capability: None,
+        payload_hash: ExecutionRequest::hash_payload(b"echo test"),
+        payload_bytes: 9,
+        preview: Some("echo test".to_owned()),
+        coverage_domain: CoverageDomain::CommandExec,
+        observed_coverage: ExecutionCoverage::Observed,
+        policy_hash: "policy-v1".to_owned(),
+        any_protected: true,
+        shell_capable_preexec: false,
+        is_protection_downgrade: false,
+        legacy_policy_request: None,
+    };
+    let verdict = ExecutionEvaluationVerdict {
+        request_id: req.request_id,
+        decision: ExecutionDecision::Confirm,
+        host_decision: ExecutionDecision::Confirm,
+        blocked_by_host_mandatory: false,
+        coverage_at_eval: ExecutionCoverage::Observed,
+        coverage_deficit: false,
+        reasons: Vec::new(),
+        scope_target_digest: digest.clone(),
+        payload_hash: req.payload_hash.clone(),
+        policy_hash: "policy-v1".to_owned(),
+    };
+    (req, verdict)
+}
+
+#[test]
+fn m6_human_authorization_token_single_use_policy_and_protection_revocation() {
+    use edda::execution::{
+        AuthorizationBinding, AuthorizationError, ExecutionAction, ExecutionCoordinator,
+    };
+    let coord = ExecutionCoordinator::new();
+    let (req, verdict) = confirmation_fixture();
+    let token = coord
+        .issue_authorization_token(&req, &verdict, std::time::Duration::from_secs(60))
+        .unwrap();
+
+    // Policy mismatch rejected without consuming token.
+    let bad_policy = AuthorizationBinding {
+        host_app_id: &req.context.host_app_id,
+        action: ExecutionAction::Paste,
+        session_id: &req.session_id,
+        actor_id: &req.identity.actor_id,
+        scope_target_digest: &req.context.scope_target_digest,
+        payload_hash: &req.payload_hash,
+        policy_hash: "policy-v2",
+        protection_protected: true,
+    };
+    assert_eq!(
+        token.consume(&bad_policy),
+        Err(AuthorizationError::PolicyMismatch)
+    );
+
+    // Protection change rejected without consuming token.
+    let bad_prot = AuthorizationBinding {
+        policy_hash: "policy-v1",
+        protection_protected: false,
+        ..bad_policy.clone()
+    };
+    assert_eq!(
+        token.consume(&bad_prot),
+        Err(AuthorizationError::ProtectionChanged)
+    );
+
+    // Valid binding consumes once; replay fails closed.
+    let valid = AuthorizationBinding {
+        protection_protected: true,
+        ..bad_prot
+    };
+    assert!(token.consume(&valid).is_ok());
+    assert_eq!(
+        token.consume(&valid),
+        Err(AuthorizationError::AlreadyConsumed)
+    );
+
+    // Explicit revoke invalidates unused tokens immediately.
+    let token2 = coord
+        .issue_authorization_token(&req, &verdict, std::time::Duration::from_secs(60))
+        .unwrap();
+    token2.revoke();
+    assert_eq!(token2.consume(&valid), Err(AuthorizationError::Revoked));
+}
+
+#[test]
+fn m6_hot_reload_preserves_shells_and_enforces_scope_precedence() {
+    let dir = std::env::temp_dir().join(format!("edda-m6-hotreload-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("config.toml");
+
+    std::fs::write(
+        &cfg_path,
+        r#"
+theme = "nord"
+[security.policy]
+[[security.policy.rules]]
+id = "global-confirm"
+enforcement = "mandatory"
+decision = "confirm"
+reason = "Global requires confirm"
+
+[workspaces.prod]
+root = "/tmp"
+[workspaces.prod.policy]
+[[workspaces.prod.policy.rules]]
+id = "ws-allow-attempt"
+enforcement = "mandatory"
+decision = "allow"
+reason = "Workspace tries allow"
+"#,
+    )
+    .unwrap();
+
+    let current = EddaConfig::default();
+    let (next, delta) = current.prepare_hot_reload_from(&cfg_path).unwrap();
+    assert!(
+        !delta.requires_shell_restart,
+        "hot-reload must not require killing shells"
+    );
+    assert!(delta.security_changed || delta.policy_revision_bump_needed);
+
+    // Global Mandatory Confirm outranks lower-scope Workspace Allow.
+    let ctx = crate::config::PolicyResolutionContext {
+        workspace: Some("prod"),
+        ..Default::default()
+    };
+    let outcome = next.resolve_scoped_policy(&ctx);
+    assert_eq!(outcome.decision, edda::policy::PolicyDecisionKind::Confirm);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn m6_zero_alloc_hot_path_and_all_19_hooks_coverage_and_audit() {
+    use edda::audit::{AuditConfig, AuditEventKind, AuditFilter, AuditLog, AuditRecord};
+    use edda::execution::{ExecutionCoordinator, ExecutionHookKind, FastPathOutcome};
+
+    let coord = ExecutionCoordinator::new();
+    for hook in ExecutionHookKind::ALL {
+        assert_eq!(
+            coord.evaluate_fast_or_skip(hook, true),
+            FastPathOutcome::AllowNoAlloc,
+            "uninterested hook {hook:?} must take AllowNoAlloc zero-alloc fast path"
+        );
+    }
+
+    coord.set_interested_hooks_mask(ExecutionHookKind::BeforeFileWrite.bit());
+    assert_eq!(
+        coord.evaluate_fast_or_skip(ExecutionHookKind::BeforeFileWrite, true),
+        FastPathOutcome::EvaluateFull
+    );
+    assert_eq!(
+        coord.evaluate_fast_or_skip(ExecutionHookKind::BeforePaste, true),
+        FastPathOutcome::AllowNoAlloc
+    );
+
+    // Verify shell transports report honest coverage and never claim pre-exec prevention.
+    for transport in [
+        crate::pty::ShellTransport::Zsh,
+        crate::pty::ShellTransport::Bash,
+        crate::pty::ShellTransport::Ssh,
+        crate::pty::ShellTransport::Tmux,
+        crate::pty::ShellTransport::Wsl,
+    ] {
+        let matrix = crate::pty::resolve_shell_capability_matrix(transport, true, None);
+        assert!(!matrix.can_prevent_command_exec);
+        let cov = matrix.execution_coverage_snapshot(false);
+        assert!(
+            !cov.get(edda::execution::CoverageDomain::CommandExec)
+                .can_block_pre_exec()
+        );
+    }
+
+    // Verify AuditLog redacts secrets during export.
+    let audit_dir = std::env::temp_dir().join(format!("edda-m6-audit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&audit_dir);
+    let log = AuditLog::open(AuditConfig::new(audit_dir.clone(), "edda")).unwrap();
+    let mut rec = AuditRecord::new("edda", AuditEventKind::ExecutionEvaluated);
+    rec.reason = Some("token=sk-proj-1234567890abcdefghijklmnop".to_owned());
+    assert!(log.record(rec));
+    let exported = log.export_redacted_ndjson(&AuditFilter::default()).unwrap();
+    assert!(!exported.contains("sk-proj-1234567890abcdefghijklmnop"));
+    let _ = std::fs::remove_dir_all(&audit_dir);
+}
+
+#[test]
+fn m6_repair_issue_token_never_converts_deny_to_confirm_and_enforces_minimum_coverage() {
+    use edda::execution::{
+        CoverageDomain, EnforcementLevel, ExecutionAction, ExecutionContext, ExecutionCoordinator,
+        ExecutionCoverage, ExecutionHookKind, ExecutionOrigin, ExecutionPolicy, ExecutionRequest,
+        ExecutionRequestId, ExecutionScope, ExecutionSessionId, HostApplicationId, ScopeKind,
+        ScopeRef,
+    };
+    use edda::identity::{ExecutionActor, ExecutionIdentity};
+    use edda::policy::{PolicyDecisionKind, PolicyEnforcement, PolicyScopeLevel, ScopedPolicyRule};
+    use edda::protection::ScopeTargetDigest;
+
+    let coord = ExecutionCoordinator::new();
+    let identity = ExecutionIdentity::human_user();
+    let digest = ScopeTargetDigest {
+        epoch: 1,
+        scope_count: 2,
+        sha256_hex: "f".repeat(64),
+    };
+    let req = ExecutionRequest {
+        request_id: ExecutionRequestId::next(),
+        hook: ExecutionHookKind::BeforePaste,
+        action: ExecutionAction::Paste,
+        session_id: ExecutionSessionId::new("edda:win:1:pane:1"),
+        actor: ExecutionActor::new(identity.actor_id.clone(), identity.actor_kind),
+        identity,
+        context: ExecutionContext {
+            host_app_id: HostApplicationId::new("edda"),
+            host_capabilities: Vec::new(),
+            origin: ExecutionOrigin::InteractiveUi,
+            scopes: vec![ScopeRef::new(ScopeKind::Terminal, "win:1:pane:1")],
+            active_scope: Some(ScopeRef::new(ScopeKind::Terminal, "win:1:pane:1")),
+            scope_target_digest: digest.clone(),
+            policy_epoch: 1,
+            snapshot: None,
+        },
+        targets: Vec::new(),
+        resources: Vec::new(),
+        required_capability: None,
+        payload_hash: ExecutionRequest::hash_payload(b"rm -rf /tmp/x"),
+        payload_bytes: 13,
+        preview: Some("rm -rf /tmp/x".to_owned()),
+        coverage_domain: CoverageDomain::CommandExec,
+        observed_coverage: ExecutionCoverage::Observed,
+        policy_hash: "rev:1:epoch:1".to_owned(),
+        any_protected: true,
+        shell_capable_preexec: false,
+        is_protection_downgrade: false,
+        legacy_policy_request: None,
+    };
+
+    // 1. Deny MUST return None (never converted into Confirm).
+    let deny_rules = vec![ScopedPolicyRule {
+        rule_id: "deny-prod".to_owned(),
+        scope_level: PolicyScopeLevel::Global,
+        scope_id: None,
+        enforcement: PolicyEnforcement::Mandatory,
+        decision: PolicyDecisionKind::Deny,
+        reason: "Denied".to_owned(),
+        reason_es: None,
+        code: None,
+    }];
+    assert!(
+        EddaApp::issue_token_for_prepared_request(&coord, &req, &[], &deny_rules, None).is_none(),
+        "Deny verdict must never be coerced into a HumanAuthorizationToken"
+    );
+
+    // 2. HostMandatory minimum_coverage above Observed also produces Deny -> None.
+    let mandatory_cov_policy = vec![ExecutionPolicy::new(
+        "min-cov",
+        ExecutionScope::Global,
+        EnforcementLevel::HostMandatory,
+        Some(ExecutionCoverage::Enforced),
+    )];
+    assert!(
+        EddaApp::issue_token_for_prepared_request(&coord, &req, &mandatory_cov_policy, &[], None)
+            .is_none(),
+        "HostMandatory minimum_coverage deficit must deny and never issue token"
+    );
+
+    // 3. Mandatory minimum_coverage above Observed produces Confirm -> valid token matching invariants.
+    let confirm_cov_policy = vec![ExecutionPolicy::new(
+        "min-cov-mandatory",
+        ExecutionScope::Global,
+        EnforcementLevel::Mandatory,
+        Some(ExecutionCoverage::Enforced),
+    )];
+    let token =
+        EddaApp::issue_token_for_prepared_request(&coord, &req, &confirm_cov_policy, &[], None)
+            .expect("Mandatory coverage deficit should issue Confirm token");
+    assert_eq!(token.scope_target_digest, digest);
+    assert_eq!(token.payload_hash, req.payload_hash);
+
+    // 4. Native host Confirm gate (Allow baseline) genuinely evaluates Confirm with matching binding.
+    let host_token = EddaApp::issue_token_for_prepared_request(&coord, &req, &[], &[], None)
+        .expect("Host confirm gate should issue single-use token");
+    assert_eq!(host_token.scope_target_digest, digest);
+    assert!(host_token.protection_protected);
+}
+
+#[test]
+fn m6_repair_strict_sandbox_refuses_pty_and_audit_config_is_honored() {
+    use edda::execution::{CoverageDomain, ExecutionCoverage};
+    use edda::sandbox::{ExecutionSandbox, SandboxLevel, SandboxPolicy};
+
+    // 1. Strict sandbox inside WSL guest / without OS PTY confinement refuses launch cleanly.
+    let sb = ExecutionSandbox::new("edda");
+    let mut policy = SandboxPolicy::strict_offline_workspace(std::env::temp_dir());
+    policy.level = SandboxLevel::Strict;
+    policy.target_is_wsl_guest = true;
+    let plan = sb.evaluate_policy(&policy);
+    assert!(!plan.can_launch, "WSL Strict sandbox must refuse launch");
+
+    // Interactive PTY coverage snapshot never claims FileSystem or Network Enforced.
+    let matrix =
+        crate::pty::resolve_shell_capability_matrix(crate::pty::ShellTransport::Zsh, true, None);
+    let snap = matrix.execution_coverage_snapshot(false);
+    assert_ne!(
+        snap.get(CoverageDomain::FileSystem),
+        ExecutionCoverage::Enforced
+    );
+    assert_ne!(
+        snap.get(CoverageDomain::Network),
+        ExecutionCoverage::Enforced
+    );
+
+    // 2. [security.audit] settings map into AuditConfig and enabled=false disables AuditLog.
+    let dir = std::env::temp_dir().join(format!("edda-m6-audit-cfg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut host_cfg = edda::plugin_host::HostAppConfig::edda_default();
+    host_cfg.config_dir = dir.join("cfg");
+    host_cfg.data_root = dir.join("data");
+    host_cfg.runtime_dir = dir.join("rt");
+    let mut audit_sec = crate::config::AuditRetentionConfig {
+        enabled: true,
+        max_file_mb: 7,
+        max_rotated_files: 9,
+        retention_days: 14,
+        redact_on_ingest: false,
+    };
+    let built = EddaApp::build_audit_config(&audit_sec, &host_cfg);
+    assert_eq!(built.max_file_bytes, 7 * 1024 * 1024);
+    assert_eq!(built.max_rotated_files, 9);
+    assert_eq!(built.max_age_secs, 14 * 86_400);
+    assert!(!built.redact_on_ingest);
+    assert!(EddaApp::audit_log_from_config(&audit_sec, &host_cfg).is_some());
+
+    audit_sec.enabled = false;
+    assert!(EddaApp::audit_log_from_config(&audit_sec, &host_cfg).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn m6_repair_confirm_never_allows_on_control_or_fs_mediation() {
+    use edda::execution::{
+        CoverageDomain, ExecutionAction, ExecutionContext, ExecutionCoordinator, ExecutionCoverage,
+        ExecutionDecision, ExecutionHookKind, ExecutionOrigin, ExecutionRequest,
+        ExecutionRequestId, ExecutionSessionId, HostApplicationId, ScopeKind, ScopeRef,
+    };
+    use edda::fs_mediation::{FsAccessKind, FsMediationDecision, FsMediator, FsPolicyConfig};
+    use edda::identity::{ExecutionActor, ExecutionActorKind, ExecutionIdentity};
+    use edda::policy::{PolicyDecisionKind, PolicyEnforcement, PolicyScopeLevel, ScopedPolicyRule};
+    use edda::protection::ScopeTargetDigest;
+
+    let coord = ExecutionCoordinator::new();
+    let ident = ExecutionIdentity::declared("mcp:client", ExecutionActorKind::McpClient);
+    let req = ExecutionRequest {
+        request_id: ExecutionRequestId::next(),
+        hook: ExecutionHookKind::BeforeToolCall,
+        action: ExecutionAction::ToolCall,
+        session_id: ExecutionSessionId::new("edda:win:1:pane:1"),
+        actor: ExecutionActor::new(ident.actor_id.clone(), ident.actor_kind),
+        identity: ident,
+        context: ExecutionContext {
+            host_app_id: HostApplicationId::new("edda"),
+            host_capabilities: Vec::new(),
+            origin: ExecutionOrigin::McpStdio,
+            scopes: vec![ScopeRef::new(ScopeKind::Terminal, "win:1:pane:1")],
+            active_scope: Some(ScopeRef::new(ScopeKind::Terminal, "win:1:pane:1")),
+            scope_target_digest: ScopeTargetDigest {
+                epoch: 1,
+                scope_count: 1,
+                sha256_hex: "0".repeat(64),
+            },
+            policy_epoch: 1,
+            snapshot: None,
+        },
+        targets: Vec::new(),
+        resources: Vec::new(),
+        required_capability: None,
+        payload_hash: ExecutionRequest::hash_payload(b"mcp_tool"),
+        payload_bytes: 8,
+        preview: Some("mcp_tool".to_owned()),
+        coverage_domain: CoverageDomain::ToolCall,
+        observed_coverage: ExecutionCoverage::Observed,
+        policy_hash: "rev:1:epoch:1".to_owned(),
+        any_protected: false,
+        shell_capable_preexec: false,
+        is_protection_downgrade: false,
+        legacy_policy_request: None,
+    };
+    let confirm_rule = vec![ScopedPolicyRule {
+        rule_id: "confirm-mcp".to_owned(),
+        scope_level: PolicyScopeLevel::Global,
+        scope_id: None,
+        enforcement: PolicyEnforcement::Mandatory,
+        decision: PolicyDecisionKind::Confirm,
+        reason: "MCP call requires confirmation".to_owned(),
+        reason_es: None,
+        code: None,
+    }];
+    let verdict = coord.evaluate(&req, &[], &confirm_rule, None);
+    assert_eq!(verdict.decision, ExecutionDecision::Confirm);
+    let resp = match verdict.decision {
+        ExecutionDecision::Allow => crate::control::ControlResponse::ok(serde_json::json!({})),
+        ExecutionDecision::Confirm => {
+            crate::control::ControlResponse::requires_confirmation("requires confirmation")
+        }
+        ExecutionDecision::Deny => crate::control::ControlResponse::protected_denied("denied"),
+    };
+    assert_eq!(resp.error_code_str(), Some("requires_confirmation"));
+
+    // FsMediator RequiresConfirmation / Denied fails closed (not treated as Allowed).
+    let root = std::env::temp_dir().join(format!("edda-m6-fs-check-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let agent_dir = root.join(".claude");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    let cfg = FsPolicyConfig {
+        allowed_roots: vec![root.clone()],
+        agent_config_dirs: vec![agent_dir.clone()],
+        ..Default::default()
+    };
+    let mediator = FsMediator::new(cfg);
+    let decision = mediator
+        .check_access(&agent_dir.join("settings.json"), FsAccessKind::Read)
+        .unwrap();
+    assert!(matches!(
+        decision,
+        FsMediationDecision::Denied { .. } | FsMediationDecision::RequiresConfirmation { .. }
+    ));
+    let _ = std::fs::remove_dir_all(&root);
 }

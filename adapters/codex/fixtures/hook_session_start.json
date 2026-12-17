@@ -1,0 +1,6 @@
+{
+  "session_id": "ses-codex-1",
+  "cwd": "/workspace/demo",
+  "hook_event_name": "SessionStart",
+  "directory_trusted": true
+}

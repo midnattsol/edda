@@ -9,7 +9,9 @@ use gpui::{
 use crate::pane::{PaneId, PaneNode, SplitAxis};
 use crate::ui::ds;
 use crate::ui::mission_control::render_mission_control;
-use crate::ui::modals::{render_close_confirm, render_diff_modal, render_proposal_bar};
+use crate::ui::modals::{
+    render_close_confirm, render_diff_modal, render_proposal_bar, render_protection_confirm,
+};
 use crate::ui::settings::render_settings_overlay;
 use crate::ui::ssh::render_ssh_overlay;
 
@@ -323,9 +325,11 @@ impl Render for EddaApp {
             && let Some(active_id) = self.active_pane_id()
             && let Some(proposal) = self.pending_proposals.get(&active_id)
         {
+            let cov = crate::ui::titlebar::pane_coverage_summary(self, Some(active_id));
             root = root.child(render_proposal_bar(
                 active_id,
                 proposal,
+                cov.headline,
                 self.font_family.clone(),
                 lang,
                 t,
@@ -345,6 +349,10 @@ impl Render for EddaApp {
 
         if let Some(history) = &self.history {
             root = root.child(crate::ui::history::render(self, history, height, t, cx));
+        }
+
+        if let Some(audit) = &self.audit_history {
+            root = root.child(crate::ui::audit_history::render(self, audit, height, t, cx));
         }
 
         if let Some(menu) = &self.context_menu {
@@ -380,7 +388,8 @@ impl Render for EddaApp {
             root = root.child(render_ssh_overlay(ssh, lang, height, t, cx));
         }
 
-        if let Some((msg, _)) = &self.toast {
+        let modal_open = self.pending_protection_confirm.is_some() || self.pending_close.is_some();
+        if !modal_open && let Some((msg, _)) = &self.toast {
             root = root.child(
                 div()
                     .absolute()
@@ -400,8 +409,35 @@ impl Render for EddaApp {
             );
         }
 
+        if !self.plugin_notifications.is_empty() {
+            let weak = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |app, cx| {
+                    let drained = app.drain_plugin_notifications();
+                    if let Some(last) = drained.last() {
+                        let msg = if last.body.trim().is_empty() {
+                            format!("[{}] {}", last.plugin_name, last.title)
+                        } else {
+                            format!("[{}] {}: {}", last.plugin_name, last.title, last.body)
+                        };
+                        app.show_toast(msg, cx);
+                    }
+                });
+            });
+        }
+
         if let Some((pending, procs)) = &self.pending_close {
             root = root.child(render_close_confirm(self, pending, procs, t, cx));
+        }
+
+        if let Some(pending) = &self.pending_protection_confirm {
+            root = root.child(render_protection_confirm(
+                self,
+                pending,
+                (viewport.width.into(), height),
+                t,
+                cx,
+            ));
         }
 
         if let Some(sb) = self.scrollbar_drag {

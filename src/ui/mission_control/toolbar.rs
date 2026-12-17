@@ -644,7 +644,12 @@ pub(super) fn render_header_bar(
     }
     if total > 1 || state.broadcast_mode {
         let broadcast_active = state.broadcast_mode;
-        let targets = cards.iter().map(|card| card.pane_id).collect::<Vec<_>>();
+        let all_panes: Vec<PaneId> = cards.iter().map(|card| card.pane_id).collect();
+        let targets: Vec<PaneId> = all_panes
+            .iter()
+            .copied()
+            .filter(|&id| app.is_mc_broadcast_pane_eligible(id, &all_panes))
+            .collect();
         let send = if app.language() == crate::i18n::Language::Es {
             "Enviar a varios"
         } else {
@@ -667,12 +672,20 @@ pub(super) fn render_header_bar(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    if let Some(mc) = this.mission_control.as_mut() {
-                        if mc.broadcast_mode {
+                    let currently_active = this
+                        .mission_control
+                        .as_ref()
+                        .is_some_and(|mc| mc.broadcast_mode);
+                    if currently_active {
+                        if let Some(mc) = this.mission_control.as_mut() {
                             mc.broadcast_mode = false;
-                        } else {
-                            mc.start_broadcast(targets.clone());
                         }
+                        this.revoke_mc_broadcast_protected_opt_in(cx);
+                        cx.notify();
+                    } else if targets.is_empty() {
+                        this.request_mc_broadcast_protected_opt_in(cx);
+                    } else if let Some(mc) = this.mission_control.as_mut() {
+                        mc.start_broadcast(targets.clone());
                         cx.notify();
                     }
                 }),
@@ -696,16 +709,7 @@ pub(super) fn render_header_bar(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    for pid in &stop_ids {
-                        if let Some(session) = this.panes.get(pid) {
-                            session.write_input(b"\x03");
-                        }
-                    }
-                    let s = crate::i18n::strings(this.language());
-                    this.show_toast(
-                        format!("{} {count} {}", s.mc_toast_ctrlc_sent, s.mc_pane_unit),
-                        cx,
-                    );
+                    this.mc_stop_panes(stop_ids.clone(), false, cx);
                 }),
             ),
         );

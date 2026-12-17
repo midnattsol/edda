@@ -3,8 +3,10 @@
 
 mod agents_shortcuts;
 mod controls;
+pub(crate) mod plugins;
 pub(crate) mod profiles;
 mod sections;
+mod security;
 mod terminal_section;
 
 use gpui::{
@@ -19,7 +21,9 @@ use crate::theme::Theme;
 use crate::ui::ds::{TITLEBAR_HEIGHT, backdrop, button, radius, space, text, tooltip};
 
 use agents_shortcuts::{render_agents, render_shortcuts};
+use plugins::render_plugins;
 use sections::render_appearance;
+use security::render_security;
 use terminal_section::render_terminal;
 pub(crate) use terminal_section::shell_profile_options;
 
@@ -41,15 +45,19 @@ pub enum SettingsTab {
     Terminal,
     Profiles,
     Agents,
+    Security,
+    Plugins,
     Shortcuts,
 }
 
 impl SettingsTab {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::Appearance,
         Self::Terminal,
         Self::Profiles,
         Self::Agents,
+        Self::Security,
+        Self::Plugins,
         Self::Shortcuts,
     ];
 
@@ -58,7 +66,9 @@ impl SettingsTab {
             Self::Appearance => Self::Terminal,
             Self::Terminal => Self::Profiles,
             Self::Profiles => Self::Agents,
-            Self::Agents => Self::Shortcuts,
+            Self::Agents => Self::Security,
+            Self::Security => Self::Plugins,
+            Self::Plugins => Self::Shortcuts,
             Self::Shortcuts => Self::Appearance,
         }
     }
@@ -69,7 +79,9 @@ impl SettingsTab {
             Self::Terminal => Self::Appearance,
             Self::Profiles => Self::Terminal,
             Self::Agents => Self::Profiles,
-            Self::Shortcuts => Self::Agents,
+            Self::Security => Self::Agents,
+            Self::Plugins => Self::Security,
+            Self::Shortcuts => Self::Plugins,
         }
     }
 
@@ -83,6 +95,10 @@ impl SettingsTab {
             (Self::Profiles, Language::Es) => "Perfiles",
             (Self::Agents, Language::En) => "AI & Agents",
             (Self::Agents, Language::Es) => "Agentes IA",
+            (Self::Security, Language::En) => "Security",
+            (Self::Security, Language::Es) => "Seguridad",
+            (Self::Plugins, Language::En) => "Plugins",
+            (Self::Plugins, Language::Es) => "Plugins",
             (Self::Shortcuts, Language::En) => "Shortcuts",
             (Self::Shortcuts, Language::Es) => "Atajos",
         }
@@ -107,6 +123,7 @@ pub enum SettingsDropdown {
 #[derive(Debug, Clone, Default)]
 pub struct SettingsOverlayState {
     pub(crate) draft: Option<profiles::Draft>,
+    pub(crate) plugins_ui: plugins::PluginsUiState,
     pub highlighted: usize,
     pub option_scroll: gpui::ScrollHandle,
     pub page_scroll: gpui::ScrollHandle,
@@ -192,8 +209,11 @@ pub fn render_settings_overlay(
                             st.page_scroll.set_offset(Default::default());
                             st.active_tab = tab;
                             st.open_dropdown = None;
-                            cx.notify();
                         }
+                        if tab == SettingsTab::Plugins {
+                            plugins::ensure_legacy_plugins_loaded_async(this, cx);
+                        }
+                        cx.notify();
                     }),
                 )
         };
@@ -286,6 +306,8 @@ pub fn render_settings_overlay(
         SettingsTab::Terminal => render_terminal(app, state, lang, t, cx),
         SettingsTab::Profiles => profiles::render(app, state, lang, t, cx),
         SettingsTab::Agents => render_agents(app, state, lang, t, cx),
+        SettingsTab::Security => render_security(app, lang, t, cx),
+        SettingsTab::Plugins => render_plugins(app, state, lang, t, cx),
         SettingsTab::Shortcuts => render_shortcuts(app, lang, t),
     };
 
@@ -383,6 +405,8 @@ mod tests {
             SettingsTab::Terminal,
             SettingsTab::Profiles,
             SettingsTab::Agents,
+            SettingsTab::Security,
+            SettingsTab::Plugins,
             SettingsTab::Shortcuts,
             SettingsTab::Appearance,
         ] {
@@ -391,6 +415,8 @@ mod tests {
         }
         assert_eq!(SettingsTab::Appearance.prev(), SettingsTab::Shortcuts);
         assert_eq!(SettingsTab::Terminal.prev(), SettingsTab::Appearance);
+        assert_eq!(SettingsTab::Security.prev(), SettingsTab::Agents);
+        assert_eq!(SettingsTab::Plugins.prev(), SettingsTab::Security);
     }
 
     #[test]

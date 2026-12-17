@@ -1,3 +1,15 @@
+[workspace]
+members = ["crates/edda-security-core", "crates/edda-plugin-host", "crates/edda-exec-runtime", "crates/edda-headless-host"]
+exclude = [
+    "sdk/edda-plugin-sdk",
+    "plugins/aws-shield",
+    "plugins/edda-arcade",
+    "plugins/hello-edda",
+    "plugins/protected-context-inspector",
+    "examples/offline-suite",
+    "patches/gpui-pre-linux",
+]
+
 [package]
 name = "edda"
 version = "0.1.0"
@@ -6,6 +18,9 @@ description = "Fast, native-feeling Rust terminal manager built on rio-vt and GP
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+edda-security-core = { path = "crates/edda-security-core" }
+edda-plugin-host = { path = "crates/edda-plugin-host" }
+edda-exec-runtime = { path = "crates/edda-exec-runtime" }
 async-channel = "2"
 gpui = { package = "gpui-pre", version = "0.3.15" }
 image = { version = "0.25.10", default-features = false }

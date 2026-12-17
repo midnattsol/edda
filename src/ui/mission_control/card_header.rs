@@ -163,6 +163,21 @@ pub(super) fn render_card_header(
                 .child("tmux"),
         );
     }
+    if card.is_protected || card.coverage_tooltip.is_some() {
+        let variant = ds::ShieldVariant::from_posture(card.is_protected, card.coverage);
+        let tip = card.coverage_tooltip.clone().unwrap_or_else(|| {
+            let eff = edda::protection::EffectiveProtection {
+                protected: card.is_protected,
+                origin: card.protection_origin,
+                override_mode: edda::protection::ProtectionOverride::Inherit,
+            };
+            crate::ui::titlebar::protection_tooltip(eff, card.group_name.as_deref(), lang)
+        });
+        title_row = title_row.child(
+            ds::shield_indicator(("mc-card-shield", pane_id.0), variant, 14.0, true, lang, t)
+                .tooltip(tooltip(tip, t)),
+        );
+    }
     title_row = title_row.child(
         div()
             .min_w_0()

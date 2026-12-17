@@ -475,6 +475,10 @@ pub struct MissionCard {
     pub history_end: Option<i64>,
     pub process_badge: Option<(String, bool)>,
     pub memory_bytes: u64,
+    pub is_protected: bool,
+    pub protection_origin: edda::protection::ProtectionOrigin,
+    pub coverage: edda::execution::ExecutionCoverage,
+    pub coverage_tooltip: Option<String>,
 }
 
 fn shorten_path_tail(display: &str) -> String {
@@ -793,6 +797,18 @@ pub fn collect_mission_cards_with_counts(
                 counts.proposals += 1;
             }
 
+            let prot = app.pane_protection(pane_id);
+            let cov = crate::ui::titlebar::pane_coverage_summary(app, Some(pane_id));
+            let coverage_tooltip = (prot.protected
+                || app.config.security.sandbox.mode != crate::config::SandboxModeConfig::Off)
+                .then(|| {
+                    crate::ui::titlebar::execution_coverage_tooltip(
+                        prot,
+                        group_name.as_deref(),
+                        &cov,
+                        app.language(),
+                    )
+                });
             base_cards.push(MissionCard {
                 tab_idx,
                 pane_id,
@@ -814,6 +830,10 @@ pub fn collect_mission_cards_with_counts(
                 history_end: None,
                 process_badge,
                 memory_bytes,
+                is_protected: prot.protected,
+                protection_origin: prot.origin,
+                coverage: cov.headline,
+                coverage_tooltip,
             });
         }
     }

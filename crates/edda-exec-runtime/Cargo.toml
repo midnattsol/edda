@@ -1,0 +1,26 @@
+[package]
+name = "edda-exec-runtime"
+version = "0.1.0"
+edition = "2024"
+description = "Reusable, host-agnostic execution runtime: bounded async audit log, event-driven process supervision, FS/net mediation, credential broker, and multiplatform sandbox"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+crc32fast = "1.5"
+edda-security-core = { path = "../edda-security-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+sysinfo = { version = "0.35", default-features = false, features = ["system"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }

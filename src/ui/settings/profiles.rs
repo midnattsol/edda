@@ -3,7 +3,7 @@ use super::{SettingsOverlayState, SettingsTab};
 use crate::ui::{
     ds::{
         button::{quiet_action, quiet_action_tone},
-        controls::{checkbox, color_swatch, row_shell, text_field},
+        controls::{color_swatch, row_shell, text_field},
         space, status_dot, text,
     },
     text_input::TextInput,
@@ -216,9 +216,9 @@ impl Draft {
     fn visible_fields(&self) -> Vec<(usize, usize)> {
         let mut order = Vec::new();
         for i in usize::from(self.original.is_some())..=HOOK {
-            order.push((i, if i <= NAME { i } else { i + 2 }));
+            order.push((i, if i <= NAME { i } else { i + 1 }));
         }
-        let mut row = 7;
+        let mut row = 6;
         for section in [&self.variables, &self.secrets] {
             row += 1;
             // Folded rows still occupy child indices while their height animates to zero.
@@ -445,6 +445,10 @@ fn save(app: &mut EddaApp, remove: bool, cx: &mut Context<EddaApp>) -> Result<()
     d.saving = true;
     d.error.clear();
     let secret_plan = (!remove).then(|| credentials::SecretPlan::from_draft(d));
+    let broker = app.credential_broker_handle();
+    let audit_log = edda::security_runtime::global_security_runtime()
+        .map(|rt| std::sync::Arc::clone(&rt.audit_log))
+        .or_else(|| app.audit_log.clone());
     app.discard_pending_config_save();
     cx.notify();
 
@@ -453,7 +457,13 @@ fn save(app: &mut EddaApp, remove: bool, cx: &mut Context<EddaApp>) -> Result<()
             .background_executor()
             .spawn(async move {
                 if let Some(plan) = secret_plan {
-                    credentials::save_plan(&plan, lang, || config.save_to(&path))?;
+                    credentials::save_plan_with_broker(
+                        &plan,
+                        lang,
+                        &broker,
+                        audit_log.as_deref(),
+                        || config.save_to(&path),
+                    )?;
                 } else {
                     config.save_to(&path)?;
                 }
@@ -520,6 +530,9 @@ pub(crate) fn handle_key(
     event: &KeyDownEvent,
     cx: &mut Context<EddaApp>,
 ) -> bool {
+    if super::plugins::handle_key(app, event, cx) {
+        return true;
+    }
     let Some(st) = app
         .settings_overlay
         .as_mut()
@@ -879,26 +892,6 @@ pub(super) fn render(
             t,
         ))
         .child(row_shell(
-            tr("Production", "Producción"),
-            Some(tr("Show PROD on tabs", "Muestra PROD en las pestañas")),
-            checkbox(
-                3,
-                "profile-prod",
-                d.profile.production,
-                t,
-                cx.listener(|app, _, _, cx| {
-                    let Some(d) = draft_mut(app) else { return };
-                    if d.saving {
-                        return;
-                    }
-                    d.profile.production = !d.profile.production;
-                    cx.notify()
-                }),
-            ),
-            false,
-            t,
-        ))
-        .child(row_shell(
             "Shell",
             shell_hint,
             field(
@@ -940,7 +933,7 @@ pub(super) fn render(
         body = entries::section(body, d, kind, lang, t, cx);
     }
     if d.original.is_some() {
-        let delete_row = (7 + d.variables.rows.len() + 2 + d.secrets.rows.len() + 2) as isize;
+        let delete_row = (6 + d.variables.rows.len() + 2 + d.secrets.rows.len() + 2) as isize;
         let del_btn = quiet_action_tone("profile-delete", t.error_hsla())
             .tab_index(delete_row)
             .focus(move |s| s.border_color(t.accent_hsla()))
@@ -1032,9 +1025,9 @@ fn folded_entries_skip_tab_navigation_without_losing_edits() {
     d.fields[key + 1].text = "sample".into();
     d.secrets.open = true;
     assert!(!d.visible_fields().iter().any(|&(i, _)| i == var));
-    assert_eq!(d.visible_fields().last(), Some(&(key + 1, 11)));
+    assert_eq!(d.visible_fields().last(), Some(&(key + 1, 10)));
     d.secrets.open = false;
-    assert_eq!(d.visible_fields().last(), Some(&(HOOK, 6)));
+    assert_eq!(d.visible_fields().last(), Some(&(HOOK, 5)));
     let (_, p) = d.data().unwrap();
     assert_eq!(p.common.env["AWS_PROFILE"], "example");
     assert_eq!(p.secrets, ["CLIENT_TOKEN"]);
@@ -1185,6 +1178,7 @@ fn apply_save_result_reconciles_hex_group_colors_and_handles_closed_overlay() {
             profile: Some("hex_edit".into()),
             color_idx: CUSTOM_COLOR_IDX,
             collapsed: false,
+            default_protected: false,
         },
         TabGroup {
             id: 11,
@@ -1192,6 +1186,7 @@ fn apply_save_result_reconciles_hex_group_colors_and_handles_closed_overlay() {
             profile: Some("hex_del".into()),
             color_idx: CUSTOM_COLOR_IDX,
             collapsed: false,
+            default_protected: false,
         },
     ];
     let mut draft = Draft::new(

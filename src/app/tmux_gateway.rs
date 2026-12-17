@@ -70,7 +70,15 @@ impl EddaApp {
                         }
                         if let Some(session) = self.panes.get(&gw_id) {
                             session.tmux_cmd_queue().clear();
+                            session.set_shell_capability_matrix(
+                                crate::pty::resolve_shell_capability_matrix(
+                                    crate::pty::ShellTransport::Tmux,
+                                    self.config.terminal.shell_integration,
+                                    None,
+                                ),
+                            );
                         }
+                        let gw_protected = self.pane_protection(gw_id).protected;
                         let group_id = self.alloc_id();
                         self.tab_groups.push(TabGroup {
                             profile: None,
@@ -78,6 +86,7 @@ impl EddaApp {
                             name: "tmux".to_owned(),
                             color_idx: 2, // green
                             collapsed: false,
+                            default_protected: gw_protected,
                         });
                         self.tmux_gateways.insert(
                             gw_id,
@@ -304,6 +313,12 @@ impl EddaApp {
                         return;
                     }
                 };
+                let session_id = self.pane_execution_session_id(Some(edda_pid));
+                let registry = self.execution_coordinator.shared_coverage_registry();
+                session
+                    .attach_coverage_registry(std::sync::Arc::clone(&registry), session_id.clone());
+                let cov_snap = session.execution_coverage_snapshot();
+                registry.set_session_snapshot(session_id, cov_snap);
                 let snap = session.snapshot();
                 self.panes.insert(edda_pid, session);
                 self.snapshots.insert(edda_pid, std::sync::Arc::new(snap));
@@ -366,6 +381,18 @@ impl EddaApp {
                         .get(&id)
                         .is_some_and(|(gw, _)| *gw == gateway_id)
             });
+            let gw_eff = self.pane_protection(gateway_id);
+            let (protection_override, protection_origin_hint) = if gw_eff.protected {
+                (
+                    edda::protection::ProtectionOverride::Protected,
+                    gw_eff.origin,
+                )
+            } else {
+                (
+                    edda::protection::ProtectionOverride::Inherit,
+                    edda::protection::ProtectionOrigin::None,
+                )
+            };
             self.tabs.insert(
                 insert_at,
                 Tab {
@@ -381,8 +408,11 @@ impl EddaApp {
                     custom_title: Some(title.unwrap_or_else(|| format!("tmux @{window_id}"))),
                     active_process: None,
                     group_id: Some(group_id),
+                    protection_override,
+                    protection_origin_hint,
                 },
             );
+            self.bump_protection_epoch();
             if let Some(gw) = self.tmux_gateways.get_mut(&gateway_id) {
                 gw.window_to_tab_id.insert(window_id, tab_id);
             }

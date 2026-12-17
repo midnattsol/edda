@@ -1,0 +1,120 @@
+schema_version = 1
+id = "com.edda.adapter.reference-harness"
+name = "Edda Reference Execution Harness"
+version = "0.1.0"
+author = "Edda Contributors"
+description = "Host-agnostic native supervised execution backend implementing edda-plugin-rpc/1 v1.1 and all 8 execution mediation hooks"
+kind = "supervised_execution_backend"
+min_edda_protocol = "1.1"
+max_edda_protocol = "1.1"
+
+[entrypoints]
+linux-x86_64 = "target/debug/edda-adapter-harness"
+linux-aarch64 = "target/debug/edda-adapter-harness"
+macos-aarch64 = "target/debug/edda-adapter-harness"
+macos-x86_64 = "target/debug/edda-adapter-harness"
+windows-x86_64 = "target/debug/edda-adapter-harness.exe"
+entrypoint = "target/debug/edda-adapter-harness"
+args = ["--plugin-rpc"]
+
+[activation]
+on_startup = false
+on_command = true
+on_workspace = []
+on_protected_mode = false
+on_event = []
+
+[capabilities]
+requested = [
+  "commands.register",
+  "agent.register",
+  "agent.session",
+  "agent.observe",
+  "agent.authorize",
+  "agent.tool_call",
+  "execution.evaluate",
+  "execution.coverage",
+]
+events = []
+policies = [
+  "before_process_spawn",
+  "before_tool_call",
+  "before_file_read",
+  "before_file_write",
+  "before_file_delete",
+  "before_network_request",
+  "before_secret_access",
+  "after_action",
+]
+
+[contributions]
+[[contributions.commands]]
+id = "status"
+title_en = "Reference Harness: Status & Coverage Posture"
+title_es = "Arnés de referencia: Estado y postura de cobertura"
+
+[[contributions.commands]]
+id = "limitations"
+title_en = "Reference Harness: Documented Coverage Rules"
+title_es = "Arnés de referencia: Reglas documentadas de cobertura"
+
+[[contributions.commands]]
+id = "run_sample_plan"
+title_en = "Reference Harness: Run Deterministic Offline Plan"
+title_es = "Arnés de referencia: Ejecutar plan determinista sin conexión"
+
+[[contributions.policy_confirmations]]
+hook = "before_process_spawn"
+title_en = "Harness Process Spawn Gate"
+title_es = "Puerta de creación de procesos del arnés"
+detail_en = "Execution harness requested approval to spawn a child process."
+detail_es = "El arnés de ejecución solicitó aprobación para iniciar un proceso hijo."
+
+[[contributions.policy_confirmations]]
+hook = "before_tool_call"
+title_en = "Harness Tool Call Gate"
+title_es = "Puerta de llamada a herramienta del arnés"
+detail_en = "Execution harness requested approval for a structured tool invocation."
+detail_es = "El arnés de ejecución solicitó aprobación para una invocación estructurada de herramienta."
+
+[[contributions.policy_confirmations]]
+hook = "before_file_read"
+title_en = "Harness File Read Gate"
+title_es = "Puerta de lectura de archivo del arnés"
+detail_en = "Execution harness requested approval to read a file."
+detail_es = "El arnés de ejecución solicitó aprobación para leer un archivo."
+
+[[contributions.policy_confirmations]]
+hook = "before_file_write"
+title_en = "Harness File Write Gate"
+title_es = "Puerta de escritura de archivo del arnés"
+detail_en = "Execution harness requested approval to write a file."
+detail_es = "El arnés de ejecución solicitó aprobación para escribir un archivo."
+
+[[contributions.policy_confirmations]]
+hook = "before_file_delete"
+title_en = "Harness File Delete Gate"
+title_es = "Puerta de eliminación de archivo del arnés"
+detail_en = "Execution harness requested approval to delete a file."
+detail_es = "El arnés de ejecución solicitó aprobación para eliminar un archivo."
+
+[[contributions.policy_confirmations]]
+hook = "before_network_request"
+title_en = "Harness Network Request Gate"
+title_es = "Puerta de solicitud de red del arnés"
+detail_en = "Execution harness requested approval for an outbound network endpoint."
+detail_es = "El arnés de ejecución solicitó aprobación para un destino de red saliente."
+
+[[contributions.policy_confirmations]]
+hook = "before_secret_access"
+title_en = "Harness Secret Access Gate"
+title_es = "Puerta de acceso a secretos del arnés"
+detail_en = "Execution harness requested a reference-only secret lease."
+detail_es = "El arnés de ejecución solicitó un permiso de solo referencia a un secreto."
+
+[[contributions.policy_confirmations]]
+hook = "after_action"
+title_en = "Harness Post-Action Audit"
+title_es = "Auditoría post-acción del arnés"
+detail_en = "Post-action observation records immutable outcome metadata (Observed)."
+detail_es = "La observación post-acción registra metadatos inmutables de resultado (Observado)."

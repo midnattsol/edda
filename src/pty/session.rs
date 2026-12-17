@@ -16,11 +16,12 @@ use rio_vt::performer::handler::{Handler, Processor};
 use crate::tmux::TmuxEvent;
 
 use super::extract::{make_crosswords_size, normalize_size};
-use super::osc133::{Osc133State, OscStreamScanner};
+use super::osc133::{Osc133State, OscCommitCtx, OscStreamScanner, PtyTelemetryEvent};
 use super::query::{
     extract_last_command_block_from_lines, extract_plain_line, recent_plain_text_locked,
 };
 use super::radar::{EddaEventListener, SyncTiming, TextureMap};
+use super::shell_integration::ShellCapabilityMatrix;
 use super::{
     BURST_SETTLE_MS, MAX_COALESCE_MS, Osc7Location, ProgressStatus, REDRAW_GRACE_MS, TermLine,
     TermSnapshot,
@@ -48,6 +49,14 @@ fn run_kill_sync(
         return;
     }
     crate::daemon::client::kill_pane_sync(id, timeout);
+}
+
+#[derive(Default)]
+pub(super) struct PtySandboxMetadata {
+    pub(super) session_id: Option<edda::execution::ExecutionSessionId>,
+    pub(super) sandbox_report: Option<edda::sandbox::SandboxAppliedReport>,
+    pub(super) process_registration: Option<edda::process_supervision::ProcessRegistration>,
+    pub(super) coverage_registry: Option<Arc<edda::execution::CoverageRegistry>>,
 }
 
 pub struct PtySession {
@@ -84,6 +93,7 @@ pub struct PtySession {
     pub(super) shell_pid: Option<u32>,
     pub(super) direct_command: bool,
     pub(super) wsl_distro: Option<String>,
+    pub(super) sandbox_meta: Arc<Mutex<PtySandboxMetadata>>,
 }
 
 /// Cloneable handle to a pane's terminal state for off-main-thread scrollback search / live filter.
@@ -136,7 +146,53 @@ impl PtyTermHandle {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct PtyIoHandle {
+    term: Arc<Mutex<Crosswords<EddaEventListener>>>,
+    cached_mode: Arc<AtomicU32>,
+    exited: Arc<AtomicBool>,
+    writer: super::writer::PtyWriter,
+}
+
+impl PtyIoHandle {
+    pub(crate) fn recent_plain_text(&self, max_lines: usize) -> String {
+        let guard = self
+            .term
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        recent_plain_text_locked(&guard, max_lines)
+    }
+
+    pub(crate) fn try_write_paste(&self, text: &str) -> std::io::Result<()> {
+        if self.exited.load(Ordering::Acquire) {
+            return Err(std::io::Error::other("PTY has exited"));
+        }
+        if text.is_empty() {
+            return Ok(());
+        }
+        let mode = Mode::from_bits_truncate(self.cached_mode.load(Ordering::Acquire));
+        if mode.contains(Mode::BRACKETED_PASTE) {
+            let mut buf = Vec::with_capacity(text.len() + 12);
+            buf.extend_from_slice(b"\x1b[200~");
+            super::input::sanitize_bracketed_paste_into(text, &mut buf);
+            buf.extend_from_slice(b"\x1b[201~");
+            self.writer.input(Arc::from(buf))
+        } else {
+            self.writer.input(Arc::from(text.as_bytes()))
+        }
+    }
+}
+
 impl PtySession {
+    pub(crate) fn io_handle(&self) -> PtyIoHandle {
+        PtyIoHandle {
+            term: Arc::clone(&self.term),
+            cached_mode: Arc::clone(&self.cached_mode),
+            exited: Arc::clone(&self.exited),
+            writer: self.writer.clone(),
+        }
+    }
+
     pub fn term_handle(&self, request: &Arc<()>) -> PtyTermHandle {
         PtyTermHandle {
             request: Arc::downgrade(request),
@@ -355,6 +411,138 @@ impl PtySession {
             .unwrap_or_default()
     }
 
+    pub fn shell_capability_matrix(&self) -> ShellCapabilityMatrix {
+        self.osc133
+            .lock()
+            .map(|s| s.shell_capability)
+            .unwrap_or_default()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn daemon_protection(
+        &self,
+    ) -> Option<(
+        edda::protection::ProtectionOverride,
+        edda::protection::ProtectionOrigin,
+        bool,
+    )> {
+        self.osc133.lock().ok().and_then(|s| s.daemon_protection)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn daemon_coverage(&self) -> Option<edda::execution::SessionCoverageSnapshot> {
+        self.osc133
+            .lock()
+            .ok()
+            .and_then(|s| s.daemon_coverage.clone())
+    }
+
+    pub fn sandbox_applied_report(&self) -> Option<edda::sandbox::SandboxAppliedReport> {
+        self.sandbox_meta
+            .lock()
+            .ok()
+            .and_then(|meta| meta.sandbox_report.clone())
+    }
+
+    pub fn daemon_process_registration(
+        &self,
+    ) -> Option<edda::process_supervision::ProcessRegistration> {
+        self.sandbox_meta
+            .lock()
+            .ok()
+            .and_then(|meta| meta.process_registration.clone())
+    }
+
+    pub fn execution_session_id(&self) -> Option<edda::execution::ExecutionSessionId> {
+        self.sandbox_meta
+            .lock()
+            .ok()
+            .and_then(|meta| meta.session_id.clone())
+    }
+
+    pub fn attach_coverage_registry(
+        &self,
+        registry: Arc<edda::execution::CoverageRegistry>,
+        session_id: edda::execution::ExecutionSessionId,
+    ) {
+        if let Ok(mut meta) = self.sandbox_meta.lock() {
+            if let Some(old_sid) = meta.session_id.as_ref()
+                && old_sid != &session_id
+            {
+                registry.remove_session(old_sid);
+            }
+            meta.session_id = Some(session_id.clone());
+            if let Some(report) = meta.sandbox_report.as_mut() {
+                report.session_id = session_id.clone();
+            }
+            if let Some(reg) = meta.process_registration.as_mut() {
+                reg.session_id = session_id.clone();
+            }
+            if let Some(report) = meta.sandbox_report.as_ref()
+                && registry.snapshot(&session_id).domains.is_empty()
+                && !report.coverage.domains.is_empty()
+            {
+                registry.set_session_snapshot(session_id, report.coverage.clone());
+            }
+            meta.coverage_registry = Some(registry);
+        }
+    }
+
+    /// Returns the honest per-domain `SessionCoverageSnapshot` for this PTY pane.
+    pub fn execution_coverage_snapshot(&self) -> edda::execution::SessionCoverageSnapshot {
+        if let Ok(meta) = self.sandbox_meta.lock() {
+            if let (Some(reg), Some(sid)) = (&meta.coverage_registry, &meta.session_id) {
+                let live = reg.snapshot(sid);
+                if !live.domains.is_empty() {
+                    return live;
+                }
+            }
+            if let Some(report) = &meta.sandbox_report
+                && !report.coverage.domains.is_empty()
+            {
+                return report.coverage.clone();
+            }
+        }
+        #[cfg(unix)]
+        if let Some(cov) = self.daemon_coverage() {
+            return cov;
+        }
+        let mut matrix = self.shell_capability_matrix();
+        if self.is_virtual() {
+            matrix.transport = super::shell_integration::ShellTransport::Tmux;
+        }
+        #[cfg(unix)]
+        let daemon_backed = self.daemon_handle.is_some();
+        #[cfg(not(unix))]
+        let daemon_backed = false;
+        matrix.execution_coverage_snapshot(daemon_backed)
+    }
+
+    pub fn set_shell_capability_matrix(&self, matrix: ShellCapabilityMatrix) {
+        if let Ok(mut s) = self.osc133.lock() {
+            s.shell_capability = matrix;
+        }
+    }
+
+    pub(crate) fn drain_telemetry_events(&self) -> Vec<PtyTelemetryEvent> {
+        let bus = edda::plugin_host::global_plugin_host().event_bus();
+        if !bus.has_subscribers(edda::plugin_host::PluginEventKind::TerminalCommandLifecycle)
+            && !bus.has_subscribers(edda::plugin_host::PluginEventKind::TerminalCwdChanged)
+        {
+            return Vec::new();
+        }
+        self.osc133
+            .lock()
+            .map(|mut s| {
+                if s.telemetry_events.is_empty() {
+                    Vec::new()
+                } else {
+                    std::mem::take(&mut s.telemetry_events)
+                }
+            })
+            .unwrap_or_default()
+    }
+
     /// Feeds raw VT output bytes into a virtual `PtySession` (e.g. from `%output` in `tmux -CC`).
     pub fn feed_output(&self, bytes: &[u8]) {
         if bytes.is_empty() {
@@ -371,7 +559,28 @@ impl PtySession {
                     (self.osc133.lock(), self.progress.lock(), self.osc7.lock())
             {
                 let host = self.local_host.as_deref();
-                osc_scanner.feed(bytes, &mut st, &mut prog, &mut o7, host, now);
+                let bus = edda::plugin_host::global_plugin_host().event_bus();
+                let want_telemetry = bus
+                    .has_subscribers(edda::plugin_host::PluginEventKind::TerminalCommandLifecycle)
+                    || bus.has_subscribers(edda::plugin_host::PluginEventKind::TerminalCwdChanged);
+                if want_telemetry {
+                    let mut out = std::mem::take(&mut st.telemetry_events);
+                    osc_scanner.feed_ctx(
+                        bytes,
+                        OscCommitCtx {
+                            osc133: &mut st,
+                            progress: &mut prog,
+                            osc7: &mut o7,
+                            local_host: host,
+                            now,
+                            telemetry_out: Some(&mut out),
+                            bus: Some(bus),
+                        },
+                    );
+                    st.telemetry_events = out;
+                } else {
+                    osc_scanner.feed(bytes, &mut st, &mut prog, &mut o7, host, now);
+                }
                 osc_fed = true;
             }
             let new_burst = {

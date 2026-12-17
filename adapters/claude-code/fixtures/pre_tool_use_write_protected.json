@@ -1,0 +1,12 @@
+{
+  "session_id": "ses-claude-fixture-1",
+  "cwd": "/workspace/prod",
+  "permission_mode": "default",
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Write",
+  "tool_input": {
+    "file_path": "/workspace/prod/.env.production",
+    "content": "SECRET=synthetic"
+  },
+  "tool_use_id": "toolu_01write"
+}

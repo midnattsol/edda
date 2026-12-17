@@ -19,10 +19,12 @@ use crate::daemon::protocol::{ClientReq, DaemonResp};
 use crate::tmux::TmuxControlParser;
 
 use super::extract::{make_crosswords_size, normalize_size};
-use super::osc133::{Osc133State, OscStreamScanner};
+use super::osc133::{Osc133State, OscCommitCtx, OscStreamScanner};
 use super::radar::{EddaEventListener, SyncTiming};
-use super::session::{DaemonHandle, PtySession};
-use super::shell_integration::prepare_shell_launch;
+use super::session::{DaemonHandle, PtySandboxMetadata, PtySession};
+use super::shell_integration::{
+    ShellCapabilityMatrix, prepare_shell_launch, shell_capability_matrix_for_program,
+};
 
 pub(super) struct AttachmentSize {
     pub(super) cols: u16,
@@ -33,9 +35,10 @@ pub(super) struct AttachmentSize {
     pub(super) height_px: u16,
 }
 impl PtySession {
-    /// Spawns a new PTY hosted on `edda daemon` so the shell/agent survives closing Edda.
-    /// Falls back transparently to a local PTY if the daemon is unavailable.
-    pub fn spawn_persistent(
+    /// Spawns a new sandbox-governed PTY hosted on `edda daemon` (or falls back cleanly to
+    /// `spawn_with_sandbox` when the daemon is unavailable). Fails closed before spawn when
+    /// `launch_plan.policy.level == SandboxLevel::Strict` and prerequisites are missing.
+    pub fn spawn_persistent_with_sandbox(
         cwd: &Path,
         crate::pty::TerminalSize {
             cols,
@@ -51,11 +54,26 @@ impl PtySession {
             shell_integration,
             wsl_cwd,
         }: crate::pty::ShellOptions<'_>,
+        launch_plan: &edda::sandbox::SandboxLaunchPlan,
         wake_tx: async_channel::Sender<()>,
         detached_ttl_days: u64,
     ) -> Result<Self, String> {
+        if launch_plan.policy.level == edda::sandbox::SandboxLevel::Strict
+            && !launch_plan.can_launch()
+        {
+            let reasons = if launch_plan.plan.missing_requirements.is_empty() {
+                "strict requirements unavailable".to_owned()
+            } else {
+                launch_plan.plan.missing_requirements.join(", ")
+            };
+            return Err(format!(
+                "strict sandbox launch refused for {:?}: {reasons}",
+                launch_plan.target
+            ));
+        }
+
         let Some(stream) = connect_for_spawn(detached_ttl_days) else {
-            return Self::spawn_with_shell_integration(
+            return Self::spawn_with_sandbox(
                 cwd,
                 crate::pty::TerminalSize {
                     cols,
@@ -71,6 +89,7 @@ impl PtySession {
                     shell_integration,
                     wsl_cwd,
                 },
+                launch_plan,
                 wake_tx,
             );
         };
@@ -109,13 +128,54 @@ impl PtySession {
             ("COLORTERM".to_owned(), "truecolor".to_owned()),
             ("TERM_PROGRAM".to_owned(), "edda".to_owned()),
         ];
-        env.extend(si_env);
+        env.extend(si_env.iter().cloned());
         for &(k, v) in extra_env {
             env.push((k.to_owned(), v.to_owned()));
         }
 
+        let mut effective_policy = launch_plan.policy.clone();
+        if crate::wsl::is_wsl_executable(&program) && !effective_policy.target_is_wsl_guest {
+            effective_policy.target_is_wsl_guest = true;
+            let re_eval =
+                edda::sandbox::ExecutionSandbox::new("edda").evaluate_policy(&effective_policy);
+            if effective_policy.level == edda::sandbox::SandboxLevel::Strict && !re_eval.can_launch
+            {
+                let reasons = if re_eval.missing_requirements.is_empty() {
+                    "wsl_guest_isolation_unsupported".to_owned()
+                } else {
+                    re_eval.missing_requirements.join(", ")
+                };
+                return Err(format!(
+                    "strict sandbox launch refused for WSL guest {:?}: {reasons}",
+                    launch_plan.target
+                ));
+            }
+        }
+        if !si_env.is_empty()
+            && effective_policy.include_system_read_paths
+            && effective_policy.level >= edda::sandbox::SandboxLevel::Restricted
+            && let Some(cache_dir) = crate::platform::cache_dir()
+        {
+            let si_dir = cache_dir.join("edda").join("shell-integration");
+            if si_dir.exists() && !effective_policy.readable_paths.contains(&si_dir) {
+                effective_policy.readable_paths.push(si_dir);
+            }
+        }
+
+        let is_ssh_cmd = Path::new(&program)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("ssh") || n.eq_ignore_ascii_case("ssh.exe"));
+        let shell_capability = shell_capability_matrix_for_program(
+            &program,
+            shell_integration,
+            is_ssh_cmd,
+            false,
+            wsl_cwd,
+        );
         let direct_command =
             command.is_some() && !extra_env.iter().any(|(k, _)| *k == "EDDA_PROFILE_INIT");
+        let spawn_coverage = shell_capability.execution_coverage_snapshot(true);
         let mut attachment = submit_spawn(
             stream,
             &ClientReq::Spawn {
@@ -128,11 +188,18 @@ impl PtySession {
                 program,
                 args: cmd_args,
                 env,
+                protection_override: Default::default(),
+                protection_origin: Default::default(),
+                effective_protected: false,
+                coverage: Some(spawn_coverage),
+                session_id: Some(launch_plan.session_id.clone()),
+                sandbox_policy: Some(Box::new(effective_policy)),
+                launch_target: Some(launch_plan.target.clone()),
             },
         )?;
         // A running daemon from an older release may omit the new flag.
         attachment.direct_command = direct_command;
-        Self::from_daemon_attachment(
+        let session = Self::from_daemon_attachment(
             title,
             attachment,
             AttachmentSize {
@@ -145,7 +212,9 @@ impl PtySession {
             },
             scrollback_lines,
             wake_tx,
-        )
+        )?;
+        session.set_shell_capability_matrix(shell_capability);
+        Ok(session)
     }
 
     /// Re-attaches to an existing live PTY on `edda daemon` and replays its recent VT ring buffer.
@@ -241,7 +310,14 @@ impl PtySession {
         let osc52_clipboard = Arc::new(Mutex::new(None));
         let exited = Arc::new(AtomicBool::new(!attachment.alive));
         let timing = Arc::new(Mutex::new(SyncTiming::default()));
-        let osc133 = Arc::new(Mutex::new(Osc133State::default()));
+        let mut initial_osc133 = Osc133State::with_capability(ShellCapabilityMatrix::default());
+        initial_osc133.daemon_protection = Some((
+            attachment.protection_override,
+            attachment.protection_origin,
+            attachment.effective_protected,
+        ));
+        initial_osc133.daemon_coverage = attachment.coverage.clone();
+        let osc133 = Arc::new(Mutex::new(initial_osc133));
         let progress = Arc::new(Mutex::new(None));
         let osc7 = Arc::new(Mutex::new(None));
         let local_host = crate::platform::local_hostname();
@@ -254,6 +330,12 @@ impl PtySession {
         let killed_on_drop = Arc::new(AtomicBool::new(false));
         let history_epoch = Arc::new(AtomicU64::new(0));
         let replaying = Arc::new(AtomicBool::new(!attachment.replay.is_empty()));
+        let sandbox_meta = Arc::new(Mutex::new(PtySandboxMetadata {
+            session_id: attachment.session_id.clone(),
+            sandbox_report: attachment.sandbox_applied.clone(),
+            process_registration: attachment.process_registration.clone(),
+            coverage_registry: None,
+        }));
 
         let listener = EddaEventListener {
             writer: writer.clone(),
@@ -288,14 +370,35 @@ impl PtySession {
             if let (Ok(mut st), Ok(mut prog), Ok(mut o7)) =
                 (osc133.lock(), progress.lock(), osc7.lock())
             {
-                osc_scanner.feed(
-                    &attachment.replay,
-                    &mut st,
-                    &mut prog,
-                    &mut o7,
-                    local_host.as_deref(),
-                    now,
-                );
+                let bus = edda::plugin_host::global_plugin_host().event_bus();
+                let want_telemetry = bus
+                    .has_subscribers(edda::plugin_host::PluginEventKind::TerminalCommandLifecycle)
+                    || bus.has_subscribers(edda::plugin_host::PluginEventKind::TerminalCwdChanged);
+                if want_telemetry {
+                    let mut telem = std::mem::take(&mut st.telemetry_events);
+                    osc_scanner.feed_ctx(
+                        &attachment.replay,
+                        OscCommitCtx {
+                            osc133: &mut st,
+                            progress: &mut prog,
+                            osc7: &mut o7,
+                            local_host: local_host.as_deref(),
+                            now,
+                            telemetry_out: Some(&mut telem),
+                            bus: Some(bus),
+                        },
+                    );
+                    st.telemetry_events = telem;
+                } else {
+                    osc_scanner.feed(
+                        &attachment.replay,
+                        &mut st,
+                        &mut prog,
+                        &mut o7,
+                        local_host.as_deref(),
+                        now,
+                    );
+                }
             }
             parser.advance(&mut cw, &attachment.replay);
             cw.send_graphics_updates();
@@ -322,6 +425,7 @@ impl PtySession {
         let daemon_pane_id = attachment.daemon_pane_id;
         let shared_writer = Arc::clone(&attachment.writer);
         let writer_bg = writer.clone();
+        let sandbox_meta_bg = Arc::clone(&sandbox_meta);
         let session_alive = Arc::downgrade(&detach_on_drop);
         let mut reader = attachment.reader;
         let mut consumed = attachment.replay_end;
@@ -376,14 +480,37 @@ impl PtySession {
                                     && let (Ok(mut st), Ok(mut prog), Ok(mut o7)) =
                                         (osc133_bg.lock(), progress_bg.lock(), osc7_bg.lock())
                                 {
-                                    osc_scanner.feed(
-                                        bytes_slice,
-                                        &mut st,
-                                        &mut prog,
-                                        &mut o7,
-                                        local_host_bg.as_deref(),
-                                        now,
+                                    let bus = edda::plugin_host::global_plugin_host().event_bus();
+                                    let want_telemetry = bus.has_subscribers(
+                                        edda::plugin_host::PluginEventKind::TerminalCommandLifecycle,
+                                    ) || bus.has_subscribers(
+                                        edda::plugin_host::PluginEventKind::TerminalCwdChanged,
                                     );
+                                    if want_telemetry {
+                                        let mut telem = std::mem::take(&mut st.telemetry_events);
+                                        osc_scanner.feed_ctx(
+                                            bytes_slice,
+                                            OscCommitCtx {
+                                                osc133: &mut st,
+                                                progress: &mut prog,
+                                                osc7: &mut o7,
+                                                local_host: local_host_bg.as_deref(),
+                                                now,
+                                                telemetry_out: Some(&mut telem),
+                                                bus: Some(bus),
+                                            },
+                                        );
+                                        st.telemetry_events = telem;
+                                    } else {
+                                        osc_scanner.feed(
+                                            bytes_slice,
+                                            &mut st,
+                                            &mut prog,
+                                            &mut o7,
+                                            local_host_bg.as_deref(),
+                                            now,
+                                        );
+                                    }
                                     true
                                 } else {
                                     false
@@ -474,6 +601,37 @@ impl PtySession {
                             }
 
                             if let Some(new_att) = reattached {
+                                if let Ok(mut st) = osc133_bg.lock() {
+                                    st.daemon_protection = Some((
+                                        new_att.protection_override,
+                                        new_att.protection_origin,
+                                        new_att.effective_protected,
+                                    ));
+                                    st.daemon_coverage = new_att.coverage.clone();
+                                }
+                                if let Ok(mut meta) = sandbox_meta_bg.lock() {
+                                    let canonical_sid = if meta.coverage_registry.is_some() {
+                                        meta.session_id.clone().or(new_att.session_id.clone())
+                                    } else {
+                                        new_att
+                                            .session_id
+                                            .clone()
+                                            .or_else(|| meta.session_id.clone())
+                                    };
+                                    meta.session_id = canonical_sid.clone();
+                                    if let Some(mut report) = new_att.sandbox_applied {
+                                        if let Some(ref sid) = canonical_sid {
+                                            report.session_id = sid.clone();
+                                        }
+                                        meta.sandbox_report = Some(report);
+                                    }
+                                    if let Some(mut reg) = new_att.process_registration {
+                                        if let Some(ref sid) = canonical_sid {
+                                            reg.session_id = sid.clone();
+                                        }
+                                        meta.process_registration = Some(reg);
+                                    }
+                                }
                                 if let (Ok(mut dst), Ok(mut src)) =
                                     (shared_writer.lock(), new_att.writer.lock())
                                 {
@@ -573,6 +731,7 @@ impl PtySession {
             profile: attachment.profile,
             direct_command: attachment.direct_command,
             wsl_distro: None,
+            sandbox_meta,
         })
     }
 }
@@ -600,6 +759,13 @@ mod tests {
                 replay,
                 reader: client,
                 writer: Arc::new(Mutex::new(writer_clone)),
+                protection_override: Default::default(),
+                protection_origin: Default::default(),
+                effective_protected: false,
+                coverage: None,
+                session_id: None,
+                sandbox_applied: None,
+                process_registration: None,
             },
             server,
         )
@@ -748,5 +914,98 @@ mod tests {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn attach_coverage_registry_unifies_daemon_reattach_session_id() {
+        use edda::execution::{
+            CoverageDomain, CoverageRegistry, ExecutionCoverage, ExecutionSessionId,
+            SessionCoverageSnapshot,
+        };
+        use edda::process_supervision::{
+            ProcessRegistration, ProcessSupervisor, ProcessTransport, SupervisionBackendKind,
+        };
+        use edda::sandbox::{LaunchTarget, SandboxAppliedReport, SandboxLevel};
+
+        let old_sid = ExecutionSessionId::new("pane-old-5");
+        let new_sid = ExecutionSessionId::new("pane-new-1");
+
+        let mut cov = SessionCoverageSnapshot::with_uniform(ExecutionCoverage::Enforced);
+        cov.update(
+            CoverageDomain::Network,
+            ExecutionCoverage::Cooperative,
+            "brokered",
+        );
+
+        let (mut att, _srv) = make_attachment(55, Vec::new());
+        att.session_id = Some(old_sid.clone());
+        att.sandbox_applied = Some(SandboxAppliedReport {
+            session_id: old_sid.clone(),
+            target: LaunchTarget::DaemonPty,
+            requested_level: SandboxLevel::Strict,
+            applied_level: SandboxLevel::Strict,
+            applied_primitives: vec!["landlock_fs".to_owned()],
+            degraded_reasons: Vec::new(),
+            coverage: cov.clone(),
+            broker_addr: None,
+        });
+        att.process_registration = Some(ProcessRegistration {
+            session_id: old_sid.clone(),
+            fingerprint: ProcessSupervisor::read_fingerprint(std::process::id()).unwrap(),
+            pgid: Some(4242),
+            program: "/bin/sh".to_owned(),
+            transport: ProcessTransport::DaemonPty,
+            coverage: ExecutionCoverage::Enforced,
+            backend: SupervisionBackendKind::LinuxPidfd,
+        });
+
+        let (wake_tx, _wake_rx) = async_channel::unbounded();
+        let session = PtySession::from_daemon_attachment_with(
+            "test".into(),
+            att,
+            AttachmentSize {
+                cols: 80,
+                rows: 24,
+                cell_w: 8,
+                cell_h: 16,
+                width_px: 640,
+                height_px: 384,
+            },
+            1000,
+            wake_tx,
+            |_, _, _, _, _| Err("gone".to_owned()),
+        )
+        .unwrap();
+
+        let reg = Arc::new(CoverageRegistry::new());
+        reg.set_session_snapshot(old_sid.clone(), cov.clone());
+        session.attach_coverage_registry(Arc::clone(&reg), new_sid.clone());
+
+        assert_eq!(session.execution_session_id().as_ref(), Some(&new_sid));
+        assert_eq!(
+            session.sandbox_applied_report().unwrap().session_id,
+            new_sid
+        );
+        assert_eq!(
+            session.daemon_process_registration().unwrap().session_id,
+            new_sid
+        );
+        assert!(reg.snapshot(&old_sid).domains.is_empty());
+        assert_eq!(
+            reg.snapshot(&new_sid).get(CoverageDomain::FileSystem),
+            ExecutionCoverage::Enforced
+        );
+        reg.update_domain(
+            &new_sid,
+            CoverageDomain::ProcessTree,
+            ExecutionCoverage::Degraded,
+            "pgid escape",
+        );
+        assert_eq!(
+            session
+                .execution_coverage_snapshot()
+                .get(CoverageDomain::ProcessTree),
+            ExecutionCoverage::Degraded
+        );
     }
 }

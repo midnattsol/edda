@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":11,"method":"item/commandExecution/requestApproval","params":{"threadId":"thr-1","turnId":"turn-1","itemId":"item-cmd-2","command":"aws ec2 terminate-instances --instance-ids i-0123456789abcdef0","cwd":"/workspace/prod","reason":"Terminate instance"}}

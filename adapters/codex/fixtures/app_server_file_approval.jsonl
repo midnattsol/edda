@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":12,"method":"item/fileChange/requestApproval","params":{"threadId":"thr-1","turnId":"turn-1","itemId":"item-file-1","reason":"Update production config","changes":[{"path":"/workspace/prod/.env.production","kind":"modify"}]}}

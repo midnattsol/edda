@@ -1,0 +1,43 @@
+schema_version = 1
+id = "com.example.edda-go-plugin"
+name = "Go Context Probe"
+version = "0.2.0"
+author = "Edda Contributors"
+description = "Minimal Go stdlib-only reference plugin supporting edda-plugin-rpc/1 v1.0 & v1.1 host capability negotiation over stdio NDJSON"
+kind = "utility_plugin"
+min_edda_protocol = "1.0"
+max_edda_protocol = "1.1"
+
+[entrypoints]
+linux-x86_64 = "bin/go-plugin"
+linux-aarch64 = "bin/go-plugin"
+macos-aarch64 = "bin/go-plugin"
+macos-x86_64 = "bin/go-plugin"
+windows-x86_64 = "bin/go-plugin.exe"
+entrypoint = "bin/go-plugin"
+args = []
+
+[activation]
+on_startup = false
+on_command = true
+on_workspace = []
+on_protected_mode = false
+on_event = []
+
+[capabilities]
+requested = ["context.read", "execution.coverage", "ui.notify", "commands.register"]
+events = ["tab.protection_changed", "execution.coverage_changed"]
+policies = []
+
+[contributions]
+[[contributions.commands]]
+id = "inspect_context"
+title_en = "Go Plugin: Inspect Host & Scope Context"
+title_es = "Plugin Go: Inspeccionar contexto del host y ámbitos"
+
+[[contributions.context_menu]]
+target = "tab"
+command_id = "inspect_context"
+title_en = "Inspect with Go Plugin"
+title_es = "Inspeccionar con Plugin Go"
+when_protected = "any"

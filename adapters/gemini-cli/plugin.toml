@@ -1,0 +1,50 @@
+schema_version = 1
+id = "com.edda.adapter.gemini-cli"
+name = "Gemini CLI Adapter"
+version = "0.1.0"
+author = "Edda Contributors"
+description = "Official hook adapter for Google Gemini CLI (BeforeTool, AfterTool, BeforeAgent, AfterAgent) bridged over authenticated local IPC"
+kind = "adapter"
+min_edda_protocol = "1.1"
+max_edda_protocol = "1.1"
+
+[entrypoints]
+linux-x86_64 = "target/debug/edda-adapter-gemini-cli"
+linux-aarch64 = "target/debug/edda-adapter-gemini-cli"
+macos-aarch64 = "target/debug/edda-adapter-gemini-cli"
+macos-x86_64 = "target/debug/edda-adapter-gemini-cli"
+windows-x86_64 = "target/debug/edda-adapter-gemini-cli.exe"
+entrypoint = "target/debug/edda-adapter-gemini-cli"
+args = ["--plugin-rpc"]
+
+[activation]
+on_startup = false
+on_command = true
+on_workspace = []
+on_protected_mode = false
+on_event = []
+
+[capabilities]
+requested = [
+  "commands.register",
+  "agent.register",
+  "agent.session",
+  "agent.observe",
+  "agent.authorize",
+  "agent.tool_call",
+  "execution.evaluate",
+  "execution.coverage",
+]
+events = []
+policies = []
+
+[contributions]
+[[contributions.commands]]
+id = "status"
+title_en = "Gemini CLI Adapter: Status & Honest Coverage"
+title_es = "Adaptador Gemini CLI: Estado y cobertura honesta"
+
+[[contributions.commands]]
+id = "limitations"
+title_en = "Gemini CLI Adapter: Documented Limitations"
+title_es = "Adaptador Gemini CLI: Limitaciones documentadas"

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::EddaConfig;
 use crate::pane::SplitAxis;
+use crate::protection::{ProtectionOrigin, ProtectionOverride};
 
 pub const SESSION_SCHEMA_VERSION: u32 = 1;
 
@@ -77,6 +78,8 @@ pub struct SavedTabGroup {
     pub color_idx: u8,
     #[serde(default)]
     pub collapsed: bool,
+    #[serde(default)]
+    pub default_protected: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -89,6 +92,10 @@ pub struct SavedTab {
     pub group_id: Option<u64>,
     #[serde(default)]
     pub zoomed: bool,
+    #[serde(default)]
+    pub protection_override: ProtectionOverride,
+    #[serde(default)]
+    pub protection_origin: Option<ProtectionOrigin>,
     pub root: SavedPaneNode,
 }
 
@@ -233,17 +240,16 @@ pub fn save_window_session_to(
     if let Some(first_epoch) = merged_windows.first().map(|w| w.epoch).filter(|&e| e != 0) {
         window.epoch = first_epoch;
     }
+    let active_tab = window.active_tab;
+    let tab_groups = window.tab_groups.clone();
+    let tabs = window.tabs.clone();
     merged_windows.push(window);
 
-    let primary = merged_windows
-        .last()
-        .cloned()
-        .expect("merged_windows is non-empty");
     let session = SavedSession {
         version: SESSION_SCHEMA_VERSION,
-        active_tab: primary.active_tab,
-        tab_groups: primary.tab_groups,
-        tabs: primary.tabs,
+        active_tab,
+        tab_groups,
+        tabs,
         windows: merged_windows,
     };
     save_session_to(path, &session)
@@ -308,6 +314,8 @@ mod tests {
             custom_title: None,
             group_id: None,
             zoomed: false,
+            protection_override: ProtectionOverride::Inherit,
+            protection_origin: None,
             root: SavedPaneNode::Leaf {
                 profile: None,
                 cwd: PathBuf::from(cwd),
@@ -331,6 +339,7 @@ mod tests {
                 name: "Backend".to_owned(),
                 color_idx: 2,
                 collapsed: false,
+                default_protected: true,
             }],
             tabs: vec![
                 SavedTab {
@@ -338,6 +347,8 @@ mod tests {
                     custom_title: Some("API".to_owned()),
                     group_id: Some(10),
                     zoomed: false,
+                    protection_override: ProtectionOverride::Protected,
+                    protection_origin: Some(ProtectionOrigin::WorkspaceRule),
                     root: SavedPaneNode::Split {
                         axis: SavedSplitAxis::Horizontal,
                         ratio: 0.45,
@@ -362,6 +373,8 @@ mod tests {
                     custom_title: None,
                     group_id: None,
                     zoomed: true,
+                    protection_override: ProtectionOverride::Unprotected,
+                    protection_origin: None,
                     root: SavedPaneNode::Leaf {
                         profile: None,
                         cwd: PathBuf::from("/"),
@@ -397,10 +410,18 @@ mod tests {
         let v1_json = r#"{
             "version": 1,
             "active_tab": 0,
-            "tab_groups": [],
+            "tab_groups": [
+                {
+                    "id": 5,
+                    "name": "Legacy",
+                    "color_idx": 1,
+                    "collapsed": false
+                }
+            ],
             "tabs": [
                 {
                     "keep_alive": false,
+                    "group_id": 5,
                     "root": { "type": "leaf", "cwd": "/tmp", "focused": true }
                 }
             ]
@@ -412,6 +433,12 @@ mod tests {
         let wins = loaded.effective_windows();
         assert_eq!(wins.len(), 1);
         assert_eq!(wins[0].tabs.len(), 1);
+        assert!(!wins[0].tab_groups[0].default_protected);
+        assert_eq!(
+            wins[0].tabs[0].protection_override,
+            ProtectionOverride::Inherit
+        );
+        assert_eq!(wins[0].tabs[0].protection_origin, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -434,6 +461,7 @@ mod tests {
                 name: "W1Group".into(),
                 color_idx: 1,
                 collapsed: false,
+                default_protected: false,
             }],
             tabs: vec![sample_tab("/tmp", Some(11))],
         };
@@ -448,6 +476,7 @@ mod tests {
                 name: "W2Group".into(),
                 color_idx: 2,
                 collapsed: false,
+                default_protected: false,
             }],
             tabs: vec![sample_tab("/var", Some(22))],
         };

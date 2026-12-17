@@ -1,6 +1,10 @@
 //! Terminal profiles. Only variable names cross the config boundary for secrets.
+//!
+//! Profile configuration resolution (`resolve`, `resolve_launch_config`) is strictly
+//! separated from secret material resolution (`secret_ref_ids` + `launch_with_leases`
+//! backed exclusively by `CredentialBroker` leases).
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -19,8 +23,14 @@ pub struct Overrides {
 pub struct Profile {
     pub name: String,
     pub color: String,
+    /// Deprecated: migrated one-time into `SecurityConfig.auto_protect_profile_ids` on config load.
+    /// Retained for backward-compatible `[profiles.<id>]` deserialization without `PROD` UI badges.
     pub production: bool,
     pub secrets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<crate::config::ScopedPolicyConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<crate::config::SandboxConfig>,
     #[serde(flatten)]
     pub common: Overrides,
     #[serde(skip_serializing_if = "empty")]
@@ -43,6 +53,8 @@ impl Default for Profile {
             color: "blue".into(),
             production: false,
             secrets: vec![],
+            policy: None,
+            sandbox: None,
             common: Overrides::default(),
             linux: Overrides::default(),
             macos: Overrides::default(),
@@ -65,77 +77,6 @@ pub fn valid_key(s: &str) -> bool {
         && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
         && !s.to_ascii_uppercase().starts_with("EDDA_")
         && !s.eq_ignore_ascii_case("WSLENV")
-}
-static CREDENTIAL_STORE_READY: Mutex<bool> = Mutex::new(false);
-
-fn ensure_store_with(
-    ready: &Mutex<bool>,
-    init: impl FnOnce() -> keyring_core::Result<Arc<keyring_core::CredentialStore>>,
-    install: impl FnOnce(Arc<keyring_core::CredentialStore>),
-) -> Result<(), String> {
-    let mut guard = ready.lock().unwrap_or_else(|e| e.into_inner());
-    if *guard || keyring_core::get_default_store().is_some() {
-        return Ok(());
-    }
-    let store = init().map_err(|_| "Credential store unavailable".to_owned())?;
-    install(store);
-    *guard = true;
-    Ok(())
-}
-
-/// Initializes the platform credential store on first success, retrying on later calls if a
-/// previous attempt failed (e.g. D-Bus Secret Service was temporarily unavailable).
-pub fn ensure_credential_store() -> Result<(), String> {
-    if keyring_core::get_default_store().is_some() {
-        return Ok(());
-    }
-    ensure_store_with(
-        &CREDENTIAL_STORE_READY,
-        || {
-            #[cfg(target_os = "macos")]
-            {
-                apple_native_keyring_store::keychain::Store::new()
-                    .map(|s| s as Arc<keyring_core::CredentialStore>)
-            }
-            #[cfg(target_os = "windows")]
-            {
-                windows_native_keyring_store::Store::new()
-                    .map(|s| s as Arc<keyring_core::CredentialStore>)
-            }
-            #[cfg(all(
-                unix,
-                not(any(target_os = "macos", target_os = "ios", target_os = "android"))
-            ))]
-            {
-                zbus_secret_service_keyring_store::Store::new()
-                    .map(|s| s as Arc<keyring_core::CredentialStore>)
-            }
-            #[cfg(not(any(
-                target_os = "macos",
-                target_os = "windows",
-                all(
-                    unix,
-                    not(any(target_os = "macos", target_os = "ios", target_os = "android"))
-                )
-            )))]
-            {
-                Err(keyring_core::Error::NoDefaultStore)
-            }
-        },
-        keyring_core::set_default_store,
-    )
-}
-
-pub fn credential(id: &str, key: &str) -> Result<keyring_core::Entry, String> {
-    if !valid_id(id) || !valid_key(key) {
-        return Err("Invalid profile or variable name".into());
-    }
-    ensure_credential_store()
-        .and_then(|()| {
-            keyring_core::Entry::new(&format!("edda.profile.{id}"), key)
-                .map_err(|_| format!("{id}: credential store unavailable"))
-        })
-        .map_err(|_| format!("{id}: credential store unavailable"))
 }
 
 impl Profile {
@@ -225,19 +166,138 @@ impl Profile {
         }
         Ok(result)
     }
-    pub fn launch(&self, id: &str, default_shell: &str) -> Result<Overrides, String> {
+    /// Resolves non-secret profile launch configuration (`shell`, `cwd`, `startup`, non-secret
+    /// `env`, and `EDDA_PROFILE`) without touching any secret store.
+    pub fn resolve_launch_config(
+        &self,
+        id: &str,
+        default_shell: &str,
+    ) -> Result<Overrides, String> {
         let mut r = self.resolve(id, std::env::consts::OS, default_shell)?;
-        for k in &self.secrets {
-            let value = credential(id, k)?
-                .get_password()
-                .map_err(|_| format!("{id}: missing or locked secret {k}"))?;
-            if value.contains('\0') {
-                return Err(format!("{id}: invalid secret {k}"));
-            }
-            r.env.insert(k.clone(), value);
-        }
         r.env.insert("EDDA_PROFILE".into(), id.to_owned());
         Ok(r)
+    }
+
+    /// Maps all declared secret variable names to canonical [`SecretRefId`] references.
+    pub fn secret_ref_ids(
+        &self,
+        id: &str,
+    ) -> Result<Vec<(String, edda::credential_broker::SecretRefId)>, String> {
+        if !valid_id(id) {
+            return Err("Invalid profile ID".into());
+        }
+        let mut refs = Vec::with_capacity(self.secrets.len());
+        for key in &self.secrets {
+            if !valid_key(key) {
+                return Err(format!("{id}: invalid variable {key}"));
+            }
+            let ref_id = edda::credential_broker::SecretRefId::for_profile(id, key)
+                .map_err(|e| format!("{id}: invalid secret reference {key}: {e}"))?;
+            refs.push((key.clone(), ref_id));
+        }
+        Ok(refs)
+    }
+
+    /// Resolves profile configuration and consumes single-use [`SecretLease`]s issued by
+    /// `CredentialBroker` right at launch. Never accesses `keyring_core` directly.
+    pub fn launch_with_leases(
+        &self,
+        id: &str,
+        default_shell: &str,
+        leases: &[(String, Arc<edda::credential_broker::SecretLease>)],
+    ) -> Result<Overrides, String> {
+        let mut r = self.resolve_launch_config(id, default_shell)?;
+        for key in &self.secrets {
+            let expected_ref = edda::credential_broker::SecretRefId::for_profile(id, key)
+                .map_err(|e| format!("{id}: invalid secret reference {key}: {e}"))?;
+            let (_, lease) = leases
+                .iter()
+                .find(|(k, l)| k == key && l.ref_id == expected_ref)
+                .ok_or_else(|| format!("{id}: missing broker lease for secret {key}"))?;
+            let secret_val = lease
+                .take_secret()
+                .map_err(|_| format!("{id}: missing or locked secret {key}"))?;
+            let raw = secret_val
+                .expose_for_injection()
+                .map_err(|_| format!("{id}: invalid secret {key}"))?;
+            if raw.contains('\0') {
+                return Err(format!("{id}: invalid secret {key}"));
+            }
+            r.env.insert(key.clone(), raw.to_owned());
+        }
+        Ok(r)
+    }
+
+    /// Launches a secret-free profile (`self.secrets.is_empty()`). Profiles declaring secrets
+    /// fail closed here and must be launched via `CredentialBroker` + [`Self::launch_with_leases`].
+    pub fn launch(&self, id: &str, default_shell: &str) -> Result<Overrides, String> {
+        if !self.secrets.is_empty() {
+            return Err(format!(
+                "{id}: profile secrets must be resolved through CredentialBroker"
+            ));
+        }
+        self.resolve_launch_config(id, default_shell)
+    }
+
+    /// Refuses plaintext secret literals in profile `env` overrides.
+    pub fn validate_no_plaintext_secrets(&self, id: &str) -> Result<(), String> {
+        for section in [
+            &self.common.env,
+            &self.linux.env,
+            &self.macos.env,
+            &self.windows.env,
+            &self.wsl.env,
+        ] {
+            for (k, v) in section {
+                if self.secrets.iter().any(|s| s.eq_ignore_ascii_case(k)) {
+                    return Err(format!(
+                        "profile '{id}' env variable '{k}' duplicates a keyring secret; \
+                         remove the plaintext value from config.toml"
+                    ));
+                }
+                if edda::llm::redact_secrets(v).1 > 0 {
+                    return Err(format!(
+                        "profile '{id}' env variable '{k}' contains a plaintext secret pattern; \
+                         move it to [profiles.{id}.secrets]"
+                    ));
+                }
+                let assignment = format!("{k}={v}");
+                if edda::llm::redact_secrets(&assignment).1 > 0 {
+                    return Err(format!(
+                        "profile '{id}' env variable '{k}' looks like a plaintext credential; \
+                         move it to [profiles.{id}.secrets]"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Redacts any accidental plaintext secret literals in profile `env` overrides in memory.
+    pub fn redact_plaintext_secrets(&mut self) -> usize {
+        let mut count = 0usize;
+        for section in [
+            &mut self.common.env,
+            &mut self.linux.env,
+            &mut self.macos.env,
+            &mut self.windows.env,
+            &mut self.wsl.env,
+        ] {
+            for (k, v) in section.iter_mut() {
+                let (clean, n) = edda::llm::redact_secrets(v);
+                if n > 0 {
+                    *v = clean;
+                    count += n;
+                    continue;
+                }
+                let assignment = format!("{k}={v}");
+                if edda::llm::redact_secrets(&assignment).1 > 0 {
+                    *v = "[REDACTED]".to_owned();
+                    count += 1;
+                }
+            }
+        }
+        count
     }
 }
 
@@ -338,50 +398,109 @@ mod tests {
     }
 
     #[test]
-    fn credential_store_init_retries_after_failure() {
-        let ready = Mutex::new(false);
-        let mut attempts = 0usize;
-        let mut installed = 0usize;
-
-        // First attempt fails (e.g. Secret Service unreachable): must not poison state.
-        let err = ensure_store_with(
-            &ready,
-            || {
-                attempts += 1;
-                Err(keyring_core::Error::NoDefaultStore)
-            },
-            |_| installed += 1,
+    fn launch_without_secrets_resolves_config_and_fails_closed_when_secrets_declared() {
+        let plain = Profile {
+            name: "Plain".into(),
+            ..Default::default()
+        };
+        let cfg = plain.launch("plain", "bash").unwrap();
+        assert_eq!(
+            cfg.env.get("EDDA_PROFILE").map(String::as_str),
+            Some("plain")
         );
-        assert!(err.is_err());
-        assert_eq!(attempts, 1);
-        assert_eq!(installed, 0);
-        assert!(!*ready.lock().unwrap());
 
-        // Second attempt succeeds and caches readiness.
-        let ok1 = ensure_store_with(
-            &ready,
-            || {
-                attempts += 1;
-                keyring_core::mock::Store::new().map(|s| s as Arc<keyring_core::CredentialStore>)
-            },
-            |_| installed += 1,
-        );
-        assert!(ok1.is_ok());
-        assert_eq!(attempts, 2);
-        assert_eq!(installed, 1);
-        assert!(*ready.lock().unwrap());
+        let secret_prof = Profile {
+            name: "Secret".into(),
+            secrets: vec!["API_KEY".into()],
+            ..Default::default()
+        };
+        let err = secret_prof.launch("sec", "bash").unwrap_err();
+        assert!(err.contains("CredentialBroker"));
+    }
 
-        // Third attempt uses cached readiness without re-initializing.
-        let ok2 = ensure_store_with(
-            &ready,
-            || {
-                attempts += 1;
-                keyring_core::mock::Store::new().map(|s| s as Arc<keyring_core::CredentialStore>)
+    #[test]
+    fn launch_with_leases_consumes_single_use_broker_leases_once() {
+        use edda::credential_broker::{
+            CredentialBroker, InMemorySecretStore, SecretLeaseRequest, SecretRefId,
+        };
+        use edda::execution::{
+            ExecutionContext, ExecutionCoordinator, ExecutionCoverage, ExecutionOrigin,
+            ExecutionSessionId, HostApplicationId, ScopeRef, SensitivityTier,
+        };
+        use edda::identity::{ExecutionActor, ExecutionActorKind, ExecutionIdentity};
+        use edda::policy::{
+            PolicyDecisionKind, PolicyEnforcement, PolicyScopeLevel, ScopedPolicyRule,
+        };
+        use edda::protection::{ScopeTargetDigest, sha256_hex};
+
+        let store = Arc::new(InMemorySecretStore::new());
+        let ref_id = SecretRefId::for_profile("prod", "API_KEY").unwrap();
+        store
+            .insert_literal(ref_id.as_str(), "synthetic-profile-secret-123")
+            .unwrap();
+        let coord = Arc::new(ExecutionCoordinator::new());
+        let broker = CredentialBroker::new("edda", store, coord);
+
+        let prof = Profile {
+            name: "Prod".into(),
+            secrets: vec!["API_KEY".into()],
+            ..Default::default()
+        };
+        let refs = prof.secret_ref_ids("prod").unwrap();
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].1, ref_id);
+
+        let scope = ScopeRef::custom("profile", "prod");
+        let lease_req = SecretLeaseRequest {
+            ref_id: ref_id.clone(),
+            session_id: ExecutionSessionId::new("ses-prof"),
+            actor: ExecutionActor::new("human:local", ExecutionActorKind::HumanUser),
+            identity: ExecutionIdentity::human_user(),
+            context: ExecutionContext {
+                host_app_id: HostApplicationId::new("edda"),
+                host_capabilities: Vec::new(),
+                origin: ExecutionOrigin::InteractiveUi,
+                scopes: vec![scope.clone()],
+                active_scope: Some(scope.clone()),
+                scope_target_digest: ScopeTargetDigest::compute(1, &[]),
+                policy_epoch: 1,
+                snapshot: None,
             },
-            |_| installed += 1,
+            scope,
+            sensitivity: SensitivityTier::Restricted,
+            observed_coverage: ExecutionCoverage::Observed,
+            policy_hash: sha256_hex(b"p"),
+            any_protected: false,
+            ttl: std::time::Duration::from_secs(30),
+            single_use: true,
+        };
+        let allow = vec![ScopedPolicyRule {
+            rule_id: "allow".into(),
+            scope_level: PolicyScopeLevel::Profile,
+            scope_id: Some("prod".into()),
+            enforcement: PolicyEnforcement::Mandatory,
+            decision: PolicyDecisionKind::Allow,
+            reason: "allowed".into(),
+            reason_es: None,
+            code: None,
+        }];
+        let lease = broker
+            .request_secret_lease(&lease_req, &[], &allow, None, None)
+            .unwrap();
+        let leases = vec![("API_KEY".to_owned(), Arc::clone(&lease))];
+
+        let launched = prof.launch_with_leases("prod", "bash", &leases).unwrap();
+        assert_eq!(
+            launched.env.get("API_KEY").map(String::as_str),
+            Some("synthetic-profile-secret-123")
         );
-        assert!(ok2.is_ok());
-        assert_eq!(attempts, 2);
-        assert_eq!(installed, 1);
+        assert_eq!(
+            launched.env.get("EDDA_PROFILE").map(String::as_str),
+            Some("prod")
+        );
+        assert!(lease.is_consumed());
+
+        // Second launch with the same single-use lease MUST fail closed.
+        assert!(prof.launch_with_leases("prod", "bash", &leases).is_err());
     }
 }

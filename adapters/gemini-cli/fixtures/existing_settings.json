@@ -1,0 +1,19 @@
+{
+  "general": {
+    "vimMode": true
+  },
+  "hooks": {
+    "BeforeTool": [
+      {
+        "matcher": "read_file",
+        "hooks": [
+          {
+            "name": "user-audit",
+            "type": "command",
+            "command": "/usr/local/bin/user-gemini-hook"
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::pane::{PaneId, PaneNode, SplitId};
@@ -46,6 +46,26 @@ fn process_session_epoch() -> u64 {
             .map_or(1, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
         (nanos ^ (u64::from(std::process::id()) << 16)).max(1)
     })
+}
+
+pub(super) fn root_has_migrated_profile(
+    node: &PaneNode,
+    panes: &HashMap<PaneId, PtySession>,
+    security: &crate::config::SecurityConfig,
+) -> bool {
+    if security.auto_protect_profile_ids.is_empty() {
+        return false;
+    }
+    let mut found = false;
+    node.for_each_leaf(&mut |pid| {
+        if !found
+            && let Some(profile_id) = panes.get(&pid).and_then(|s| s.profile.as_deref())
+            && security.auto_protect_profile_ids.contains(profile_id)
+        {
+            found = true;
+        }
+    });
+    found
 }
 
 pub(super) fn window_session_meta() -> WindowSessionMeta {
@@ -106,6 +126,9 @@ impl EddaApp {
                 tab.root.for_each_leaf(&mut |id| {
                     if let Some(session) = self.panes.get(&id) {
                         session.mark_detach_on_drop();
+                        if let Some(id) = session.daemon_pane_id() {
+                            self.emit_session_event(id, false);
+                        }
                     }
                 });
             } else {
@@ -156,6 +179,10 @@ impl EddaApp {
                 custom_title: tab.custom_title.clone(),
                 group_id: tab.group_id,
                 zoomed: tab.zoomed,
+                protection_override: tab.protection_override,
+                protection_origin: (tab.protection_origin_hint
+                    != edda::protection::ProtectionOrigin::None)
+                    .then_some(tab.protection_origin_hint),
                 root,
             });
         }
@@ -176,6 +203,7 @@ impl EddaApp {
                 name: g.name.clone(),
                 color_idx: g.color_idx,
                 collapsed: g.collapsed,
+                default_protected: g.default_protected,
             })
             .collect();
 
@@ -253,13 +281,294 @@ impl EddaApp {
         }
     }
 
-    /// Restores the last saved workspace if available. Returns `true` if at least one tab was restored.
-    pub(super) fn try_restore_workspace_session(
+    /// Restores the last saved workspace if available. Returns `true` if at least one tab was restored
+    /// or a confirmation prompt was queued.
+    pub(super) fn try_restore_workspace_session_interactive(
         &mut self,
         win: SavedWindow,
         prepared: &super::profiles::Prepared,
         fallback: &Path,
+        cx: &mut gpui::Context<Self>,
     ) -> bool {
+        let actor = (
+            edda::identity::ExecutionIdentity::human_user(),
+            edda::execution::ExecutionOrigin::InteractiveUi,
+        );
+        let fallback_str = fallback.to_string_lossy().into_owned();
+        if self
+            .execution_coordinator
+            .is_hook_interested(edda::execution::ExecutionHookKind::BeforeFileRead)
+        {
+            let fallback_buf = fallback.to_path_buf();
+            let prepared_owned = prepared.clone();
+            self.evaluate_execution_hook_async(
+                (
+                    edda::execution::ExecutionHookKind::BeforeFileRead,
+                    edda::execution::ExecutionAction::FileRead,
+                    None,
+                    actor,
+                ),
+                (
+                    fallback_str.into_bytes(),
+                    Some("session restore".to_owned()),
+                ),
+                cx,
+                move |app, req, verdict, cx| match verdict.decision {
+                    edda::execution::ExecutionDecision::Allow => {
+                        if !app.restore_workspace_session_verified(
+                            win,
+                            &prepared_owned,
+                            &fallback_buf,
+                            cx,
+                        ) && app.tabs.is_empty()
+                        {
+                            app.spawn_tab_with_command(&fallback_buf, None, cx);
+                        }
+                        app.bump_layout_version();
+                        app.ensure_cursor_blink_task(cx);
+                        app.sync_titlebar(cx);
+                        cx.notify();
+                    }
+                    edda::execution::ExecutionDecision::Confirm => {
+                        app.enqueue_pending_operation(
+                            req,
+                            verdict,
+                            (
+                                "Confirm workspace session restore".to_owned(),
+                                "Restoring saved session requires confirmation by policy"
+                                    .to_owned(),
+                                fallback_buf.display().to_string(),
+                                Vec::new(),
+                            ),
+                            super::PendingOperationKind::SessionRestore {
+                                state_path: fallback_buf,
+                            },
+                            cx,
+                        );
+                    }
+                    edda::execution::ExecutionDecision::Deny => {
+                        app.record_audit_event(
+                            edda::audit::AuditEventKind::ExecutionEvaluated,
+                            (
+                                Some(edda::execution::ExecutionHookKind::BeforeFileRead),
+                                Some(edda::execution::ExecutionAction::FileRead),
+                                Some(edda::execution::ExecutionDecision::Deny),
+                            ),
+                            None,
+                            Some(verdict.coverage_at_eval),
+                            Some(fallback_buf.display().to_string()),
+                            verdict.reasons.first().map(|r| r.reason.clone()),
+                        );
+                        if app.tabs.is_empty() {
+                            app.spawn_tab_with_command(&fallback_buf, None, cx);
+                        }
+                    }
+                },
+            );
+            return true;
+        }
+        let (req, verdict) = self.evaluate_execution_hook_full(
+            edda::execution::ExecutionHookKind::BeforeFileRead,
+            edda::execution::ExecutionAction::FileRead,
+            None,
+            actor,
+            fallback_str.as_bytes(),
+            Some("session restore"),
+        );
+        match verdict.decision {
+            edda::execution::ExecutionDecision::Allow => {
+                self.restore_workspace_session_verified(win, prepared, fallback, cx)
+            }
+            edda::execution::ExecutionDecision::Confirm => {
+                self.enqueue_pending_operation(
+                    req,
+                    verdict,
+                    (
+                        "Confirm workspace session restore".to_owned(),
+                        "Restoring saved session requires confirmation by policy".to_owned(),
+                        fallback.display().to_string(),
+                        Vec::new(),
+                    ),
+                    super::PendingOperationKind::SessionRestore {
+                        state_path: fallback.to_path_buf(),
+                    },
+                    cx,
+                );
+                true
+            }
+            edda::execution::ExecutionDecision::Deny => {
+                self.record_audit_event(
+                    edda::audit::AuditEventKind::ExecutionEvaluated,
+                    (
+                        Some(edda::execution::ExecutionHookKind::BeforeFileRead),
+                        Some(edda::execution::ExecutionAction::FileRead),
+                        Some(edda::execution::ExecutionDecision::Deny),
+                    ),
+                    None,
+                    Some(verdict.coverage_at_eval),
+                    Some(fallback.display().to_string()),
+                    verdict.reasons.first().map(|r| r.reason.clone()),
+                );
+                false
+            }
+        }
+    }
+
+    pub(crate) fn execute_confirmed_session_restore(
+        &mut self,
+        fallback: PathBuf,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let Some(saved) = crate::session::load_session() else {
+            return;
+        };
+        let Some(win) = saved.effective_windows().into_iter().next() else {
+            return;
+        };
+        let mut ids = Vec::new();
+        for tab in &win.tabs {
+            tab.root.collect_profiles(&mut ids);
+        }
+        let requested: std::collections::BTreeMap<_, _> = ids
+            .into_iter()
+            .filter_map(|id| {
+                let profile = self.config.profiles.get(&id)?;
+                (!profile.secrets.is_empty()).then(|| (id, profile.clone()))
+            })
+            .collect();
+        if requested.is_empty() {
+            let empty = super::profiles::Prepared::new();
+            let _ = self.restore_workspace_session_verified(win, &empty, &fallback, cx);
+            self.sync_titlebar(cx);
+            cx.notify();
+            return;
+        }
+        let input = self.build_prepare_profile_secrets_input(requested, None);
+        let broker = super::profiles::app_credential_broker(self);
+        let coordinator = Arc::clone(&self.execution_coordinator);
+        cx.spawn(async move |this, cx| {
+            let (input, outcome, challenge) = cx
+                .background_executor()
+                .spawn(async move {
+                    let evaluator: Option<&dyn edda::execution::ExecutionPluginEvaluator> =
+                        if coordinator.is_hook_interested(
+                            edda::execution::ExecutionHookKind::BeforeSecretAccess,
+                        ) {
+                            Some(edda::plugin_host::global_plugin_host())
+                        } else {
+                            None
+                        };
+                    let (outcome, challenge) =
+                        super::profiles::prepare_profile_secrets_with_challenge(
+                            &input,
+                            &broker,
+                            evaluator,
+                            &[],
+                        );
+                    (input, outcome, challenge)
+                })
+                .await;
+            let ready_bundle = match this.update(cx, |app, cx| match outcome {
+                super::profiles::PreparedProfileSecrets::Ready(bundle) => Some(bundle),
+                super::profiles::PreparedProfileSecrets::NeedsConfirmation(pending) => {
+                    if let Some(ch) = challenge {
+                        let target_panes = input.target_pane_id.into_iter().collect();
+                        let title = format!(
+                            "Confirm secret access ({})",
+                            ch.launch.profile_ids.join(", ")
+                        );
+                        let preview = ch.ref_id.to_string();
+                        app.enqueue_pending_operation(
+                            ch.request,
+                            ch.verdict,
+                            (title, ch.reason, preview, target_panes),
+                            super::PendingOperationKind::SecretAccess {
+                                launch: Box::new(ch.launch),
+                                secret_ids: vec![ch.ref_id],
+                                continuation: Box::new(super::ProfileLaunchContinuation::Workspace),
+                            },
+                            cx,
+                        );
+                    } else {
+                        let _ = pending;
+                        app.show_toast(
+                            "Secret access requires confirmation by policy.".to_owned(),
+                            cx,
+                        );
+                    }
+                    None
+                }
+                super::profiles::PreparedProfileSecrets::Denied { reason } => {
+                    app.show_toast(reason, cx);
+                    None
+                }
+            }) {
+                Ok(Some(bundle)) => bundle,
+                _ => return,
+            };
+            let Ok(broker_consume) =
+                this.update(cx, |app, _| super::profiles::app_credential_broker(app))
+            else {
+                return;
+            };
+            let Ok(coord_consume) =
+                this.update(cx, |app, _| Arc::clone(&app.execution_coordinator))
+            else {
+                return;
+            };
+            let mut prepared = cx
+                .background_executor()
+                .spawn(async move {
+                    let evaluator: Option<&dyn edda::execution::ExecutionPluginEvaluator> =
+                        if coord_consume.is_hook_interested(
+                            edda::execution::ExecutionHookKind::BeforeSecretAccess,
+                        ) {
+                            Some(edda::plugin_host::global_plugin_host())
+                        } else {
+                            None
+                        };
+                    ready_bundle.consume_into_prepared(&broker_consume, evaluator, true)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let _ = app.restore_workspace_session_verified(win, &prepared, &fallback, cx);
+                for ov in prepared.values_mut().flatten() {
+                    ov.env.clear();
+                }
+                prepared.clear();
+                app.bump_layout_version();
+                app.ensure_cursor_blink_task(cx);
+                app.sync_titlebar(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn restore_workspace_session_verified(
+        &mut self,
+        win: SavedWindow,
+        prepared: &super::profiles::Prepared,
+        fallback: &Path,
+        cx: &mut gpui::Context<Self>,
+    ) -> bool {
+        if let Err(reason) =
+            self.check_fs_mediation(fallback, edda::fs_mediation::FsAccessKind::Read)
+        {
+            self.record_audit_event(
+                edda::audit::AuditEventKind::ExecutionEvaluated,
+                (
+                    Some(edda::execution::ExecutionHookKind::BeforeFileRead),
+                    Some(edda::execution::ExecutionAction::FileRead),
+                    Some(edda::execution::ExecutionDecision::Deny),
+                ),
+                None,
+                None,
+                Some(fallback.display().to_string()),
+                Some(reason),
+            );
+            return false;
+        }
         let (vp_w, vp_h) = self.config.load_window_size();
         let avail_w = (vp_w - 2.0).max(200.0);
         let avail_h = (vp_h - TITLEBAR_HEIGHT - 2.0).max(100.0);
@@ -279,10 +588,17 @@ impl EddaApp {
                 name: g.name.clone(),
                 color_idx: g.color_idx,
                 collapsed: g.collapsed,
+                default_protected: g.default_protected,
             });
         }
 
+        let mut tabs = Vec::new();
+        let mut launches = Vec::new();
         for saved_tab in &win.tabs {
+            let restored_group_id = saved_tab
+                .group_id
+                .and_then(|old| group_id_map.get(&old).copied());
+
             let mut focused_pane: Option<PaneId> = None;
             let Some(root) = self.restore_pane_node(
                 &saved_tab.root,
@@ -290,12 +606,17 @@ impl EddaApp {
                 &mut focused_pane,
                 (avail_w, avail_h),
                 prepared,
+                (restored_group_id, &mut launches),
             ) else {
                 continue;
             };
             let focused = focused_pane.unwrap_or_else(|| root.first_leaf());
             let tab_id = self.alloc_id();
-            self.tabs.push(Tab {
+            let protection_override = saved_tab.protection_override;
+            let protection_origin_hint = saved_tab
+                .protection_origin
+                .unwrap_or(edda::protection::ProtectionOrigin::None);
+            tabs.push(Tab {
                 keep_alive: saved_tab.keep_alive,
                 id: tab_id,
                 root,
@@ -307,21 +628,15 @@ impl EddaApp {
                 progress: None,
                 custom_title: saved_tab.custom_title.clone(),
                 active_process: None,
-                group_id: saved_tab
-                    .group_id
-                    .and_then(|old| group_id_map.get(&old).copied()),
+                group_id: restored_group_id,
+                protection_override,
+                protection_origin_hint,
             });
         }
-        if self.tabs.is_empty() {
-            self.tab_groups.clear();
-            return false;
-        }
-
-        self.prune_empty_tab_groups();
-        self.active_tab = win.active_tab.min(self.tabs.len() - 1);
-        self.restored_session = Some(win);
-        self.bump_layout_version();
-        true
+        self.launch_planned_tabs(tabs, launches, cx, move |app, _| {
+            app.active_tab = win.active_tab.min(app.tabs.len() - 1);
+            app.restored_session = Some(win);
+        })
     }
 
     fn restore_pane_node(
@@ -331,6 +646,7 @@ impl EddaApp {
         focused_out: &mut Option<PaneId>,
         pane_px: (f32, f32),
         prepared: &super::profiles::Prepared,
+        batch: (Option<u64>, &mut Vec<super::panes::PlannedLaunch>),
     ) -> Option<PaneNode> {
         match saved {
             SavedPaneNode::Leaf {
@@ -377,6 +693,9 @@ impl EddaApp {
                                 pane.profile = profile.clone();
                             }
                         }
+                        if let Some(daemon_id) = daemon_pane_id {
+                            self.emit_session_event(*daemon_id, true);
+                        }
                         (id, true)
                     }
                     #[cfg(unix)]
@@ -385,15 +704,27 @@ impl EddaApp {
                         return None;
                     }
                     DaemonAttachOutcome::Unavailable => {
-                        let id = self
-                            .spawn_configured(
+                        let req = self
+                            .build_configured_launch_request(
                                 dir,
+                                None,
                                 None,
                                 effective_profile_owned.as_deref().map(|id| (id, prepared)),
                                 false,
                             )
-                            .map_err(|e| eprintln!("edda: restore failed: {e}"))
+                            .map_err(|e| eprintln!("edda: restore failed: {}", e.into_message()))
                             .ok()?;
+                        let spawn = edda::security_runtime::PendingSpawnRequest {
+                            cwd: dir.to_owned(),
+                            wsl_cwd: None,
+                            command: None,
+                            profile: effective_profile_owned,
+                            group_id: batch.0,
+                            use_profile_dir: false,
+                            target: req.target.clone(),
+                            title: None,
+                        };
+                        let id = self.plan_launch(batch.1, req, spawn);
                         (id, false)
                     }
                 };
@@ -430,10 +761,22 @@ impl EddaApp {
                         ((pane_px.0, h1), (pane_px.0, usable - h1))
                     }
                 };
-                let first_node =
-                    self.restore_pane_node(first, fallback, focused_out, first_px, prepared);
-                let second_node =
-                    self.restore_pane_node(second, fallback, focused_out, second_px, prepared);
+                let first_node = self.restore_pane_node(
+                    first,
+                    fallback,
+                    focused_out,
+                    first_px,
+                    prepared,
+                    (batch.0, batch.1),
+                );
+                let second_node = self.restore_pane_node(
+                    second,
+                    fallback,
+                    focused_out,
+                    second_px,
+                    prepared,
+                    batch,
+                );
                 match (first_node, second_node) {
                     (Some(a), Some(b)) => Some(PaneNode::Split {
                         id: SplitId(self.alloc_id()),
@@ -445,6 +788,73 @@ impl EddaApp {
                     (Some(only), None) | (None, Some(only)) => Some(only),
                     (None, None) => None,
                 }
+            }
+        }
+    }
+
+    fn register_attached_daemon_pane_security(&self, pane_id: PaneId, session: &PtySession) {
+        let session_id = self.pane_execution_session_id(Some(pane_id));
+        let registry = self.execution_coordinator.shared_coverage_registry();
+        session.attach_coverage_registry(Arc::clone(&registry), session_id.clone());
+        let unified_sid = session.execution_session_id().unwrap_or(session_id);
+        let mut sandbox_enforced = session
+            .sandbox_applied_report()
+            .as_ref()
+            .is_some_and(|r| r.is_os_enforced());
+        if let Some(report) = session.sandbox_applied_report() {
+            self.execution_sandbox.record_applied_report(&report);
+        } else {
+            let cov_snap = session.execution_coverage_snapshot();
+            registry.set_session_snapshot(unified_sid.clone(), cov_snap);
+        }
+        if let Some(sup) = &self.process_supervisor {
+            if let Some(reg) = session.daemon_process_registration() {
+                sandbox_enforced |= reg.coverage.is_os_enforced();
+                if let Err(err) = sup.attach_existing(
+                    unified_sid.clone(),
+                    reg.fingerprint,
+                    &reg.program,
+                    reg.transport,
+                    sandbox_enforced,
+                ) {
+                    registry.update_domain(
+                        &unified_sid,
+                        edda::execution::CoverageDomain::ProcessTree,
+                        edda::execution::ExecutionCoverage::Degraded,
+                        format!("daemon pane supervision attach failed: {err}"),
+                    );
+                    self.record_audit_event(
+                        edda::audit::AuditEventKind::SupervisionLost,
+                        (None, None, None),
+                        Some(pane_id),
+                        Some(edda::execution::ExecutionCoverage::Degraded),
+                        Some(reg.program),
+                        Some(err.to_string()),
+                    );
+                }
+            } else if let Some(pid) = session.shell_pid()
+                && let Err(err) = sup.register_process(
+                    unified_sid.clone(),
+                    pid,
+                    "daemon-pty",
+                    edda::process_supervision::ProcessTransport::DaemonPty,
+                    sandbox_enforced,
+                )
+            {
+                registry.update_domain(
+                    &unified_sid,
+                    edda::execution::CoverageDomain::ProcessTree,
+                    edda::execution::ExecutionCoverage::Degraded,
+                    format!("daemon pane process registration failed: {err}"),
+                );
+                self.record_audit_event(
+                    edda::audit::AuditEventKind::SupervisionLost,
+                    (None, None, None),
+                    Some(pane_id),
+                    Some(edda::execution::ExecutionCoverage::Degraded),
+                    Some("daemon-pty".to_owned()),
+                    Some(err.to_string()),
+                );
             }
         }
     }
@@ -476,6 +886,7 @@ impl EddaApp {
             ) {
                 Ok(session) => {
                     let pane_id = PaneId(self.alloc_id());
+                    self.register_attached_daemon_pane_security(pane_id, &session);
                     let snap = session.snapshot();
                     self.panes.insert(pane_id, session);
                     self.snapshots.insert(pane_id, std::sync::Arc::new(snap));
@@ -503,25 +914,36 @@ impl EddaApp {
             cx.spawn(async move |this, cx| {
                 // The launcher needs only the live daemon inventory. Do not gate it on
                 // a system-wide process scan or publish partially populated filter results.
-                let (status, detached) = cx
+                let (status, detached, prot_map) = cx
                     .background_executor()
                     .spawn(async move {
                         let (status, panes) =
                             crate::daemon::client::inventory(&crate::daemon::daemon_socket_path());
+                        let mut prot_map = HashMap::new();
                         let mut sessions: Vec<_> = panes
                             .into_iter()
                             .filter(|p| p.alive && p.attached_clients == Some(0))
-                            .map(|p| super::DetachedSessionInfo {
-                                daemon_pane_id: p.id,
-                                shell_pid: p.shell_pid,
-                                detached_secs: p.detached_secs,
-                                process_name: None,
-                                cwd: None,
-                                memory_bytes: 0,
+                            .map(|p| {
+                                prot_map.insert(
+                                    p.id,
+                                    (
+                                        p.protection_override,
+                                        p.protection_origin,
+                                        p.effective_protected,
+                                    ),
+                                );
+                                super::DetachedSessionInfo {
+                                    daemon_pane_id: p.id,
+                                    shell_pid: p.shell_pid,
+                                    detached_secs: p.detached_secs,
+                                    process_name: None,
+                                    cwd: None,
+                                    memory_bytes: 0,
+                                }
                             })
                             .collect();
                         crate::ui::mission_control::sort_detached_sessions(&mut sessions);
-                        (status, sessions)
+                        (status, sessions, prot_map)
                     })
                     .await;
                 let need_details = this
@@ -530,6 +952,17 @@ impl EddaApp {
                             return false;
                         }
                         app.daemon_status = status;
+                        for (daemon_id, (ov, orig, eff)) in prot_map {
+                            if eff || ov != edda::protection::ProtectionOverride::Inherit {
+                                app.detached_protection.insert(daemon_id, (ov, orig, eff));
+                            } else if let Some(fallback) =
+                                app.daemon_protection_fallback.get(&daemon_id)
+                            {
+                                app.detached_protection.insert(daemon_id, *fallback);
+                            } else {
+                                app.detached_protection.insert(daemon_id, (ov, orig, eff));
+                            }
+                        }
                         if detached.is_empty() {
                             app.detached_sessions.clear();
                             cx.notify();
@@ -699,6 +1132,41 @@ impl EddaApp {
                                     .profile
                                     .as_deref()
                                     .and_then(|id| app.profile_group(id));
+                                let (det_ov, det_orig, det_eff) = {
+                                    let existing = app.detached_session_protection(id);
+                                    if existing.2
+                                        || existing.0
+                                            != edda::protection::ProtectionOverride::Inherit
+                                    {
+                                        existing
+                                    } else {
+                                        session.daemon_protection().unwrap_or(existing)
+                                    }
+                                };
+                                let dest_group_default = group_id
+                                    .and_then(|gid| app.tab_group(gid))
+                                    .is_some_and(|g| g.default_protected);
+                                let (mut protection_override, mut protection_origin_hint) =
+                                    edda::protection::reopen_protection_for_destination(
+                                        det_ov,
+                                        det_orig,
+                                        det_eff,
+                                        dest_group_default,
+                                    );
+                                if protection_override
+                                    == edda::protection::ProtectionOverride::Inherit
+                                    && protection_origin_hint
+                                        == edda::protection::ProtectionOrigin::None
+                                    && session
+                                        .profile
+                                        .as_deref()
+                                        .is_some_and(|pid| app.is_migrated_protected_profile(pid))
+                                {
+                                    protection_override =
+                                        edda::protection::ProtectionOverride::Protected;
+                                    protection_origin_hint =
+                                        edda::protection::ProtectionOrigin::MigratedProfile;
+                                }
                                 let index = group_id
                                     .and_then(|gid| {
                                         app.tabs.iter().rposition(|t| t.group_id == Some(gid))
@@ -707,6 +1175,7 @@ impl EddaApp {
                                 if app.active_tab >= index && !app.tabs.is_empty() {
                                     app.active_tab += 1;
                                 }
+                                app.register_attached_daemon_pane_security(pane_id, &session);
                                 app.panes.insert(pane_id, session);
                                 app.snapshots.insert(pane_id, std::sync::Arc::new(snap));
                                 let tab_id = app.alloc_id();
@@ -725,8 +1194,13 @@ impl EddaApp {
                                         progress: None,
                                         is_working: false,
                                         title_activity: Default::default(),
+                                        protection_override,
+                                        protection_origin_hint,
                                     },
                                 );
+                                app.sync_tab_panes_daemon_protection(index);
+                                app.bump_protection_epoch();
+                                app.emit_session_event(id,true);
                                 // A delayed handshake must not steal focus after the
                                 // user switches windows, starts editing or leaves this view.
                                 if window.is_window_active()

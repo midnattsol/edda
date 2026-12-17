@@ -394,7 +394,76 @@ pub(super) fn populate_pane_menu(
         ));
     }
 
-    // 4. Destructive action at bottom
+    // 4. Security, Plugin contributions & destructive action at bottom
+    let pane_protected = app.pane_protection(pane_id).protected;
+    let tab_idx_for_pane = app.tabs.iter().position(|tb| tb.root.contains(pane_id));
+    popup = popup
+        .child(rows.separator(t))
+        .child(parent_item!(rows, parent_tab_stop, cx, mono_font, t;
+            "ctx-pane-protect-toggle",
+            if pane_protected {
+                s.ctx_tab_protect_disable
+            } else {
+                s.ctx_tab_protect_enable
+            },
+            String::new(),
+            tab_idx_for_pane.is_some(),
+            false,
+            false,
+            Box::new(move |this, _, cx| {
+                if let Some(idx) = this.tabs.iter().position(|tb| tb.root.contains(pane_id)) {
+                    this.toggle_tab_protection(idx, cx);
+                }
+            }),
+        ))
+        .child(parent_item!(rows, parent_tab_stop, cx, mono_font, t;
+            "ctx-audit-history",
+            s.ctx_audit_history,
+            "Ctrl+Shift+A".to_owned(),
+            true,
+            false,
+            false,
+            Box::new(|this, _, cx| {
+                this.open_audit_history(cx);
+            }),
+        ))
+        .child(parent_item!(rows, parent_tab_stop, cx, mono_font, t;
+            "ctx-security-settings",
+            s.ctx_security_settings,
+            String::new(),
+            true,
+            false,
+            false,
+            Box::new(|this, _, cx| {
+                if this.settings_overlay.is_none() {
+                    this.toggle_settings(cx);
+                }
+                if let Some(st) = this.settings_overlay.as_mut() {
+                    st.active_tab = crate::ui::settings::SettingsTab::Security;
+                    st.open_dropdown = None;
+                    cx.notify();
+                }
+            }),
+        ));
+
+    let plugin_items = super::collect_plugin_menu_items(
+        edda::plugin_host::ContextMenuTarget::Pane,
+        pane_protected,
+        app.language(),
+    );
+    let ext_pane_id = edda::protection::format_external_id(
+        edda::protection::ExternalEntityId::pane(app.window_id, pane_id.0),
+    );
+    popup = super::render_plugin_menu_rows(
+        popup,
+        &rows,
+        parent_tab_stop,
+        plugin_items,
+        serde_json::json!({ "pane_id": ext_pane_id, "protected": pane_protected }),
+        t,
+        cx,
+    );
+
     popup
         .child(rows.separator(t))
         .child(parent_item!(rows, parent_tab_stop, cx, mono_font, t;

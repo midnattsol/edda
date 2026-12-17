@@ -1,0 +1,231 @@
+schema_version = 1
+id = "com.edda.aws-shield"
+name = "AWS Shield"
+version = "0.2.0"
+author = "Edda Contributors"
+description = "Cross-host offline policy plugin (v1.1) guarding AWS CLI, Terraform/OpenTofu, kubectl, network egress, sensitive files, and secret references (100% offline, zero AWS credentials or network calls)"
+kind = "policy_plugin"
+min_edda_protocol = "1.0"
+max_edda_protocol = "1.1"
+
+[entrypoints]
+linux-x86_64 = "target/debug/aws-shield"
+linux-aarch64 = "target/debug/aws-shield"
+macos-aarch64 = "target/debug/aws-shield"
+macos-x86_64 = "target/debug/aws-shield"
+windows-x86_64 = "target/debug/aws-shield.exe"
+entrypoint = "target/debug/aws-shield"
+args = []
+
+[activation]
+on_startup = false
+on_command = true
+on_workspace = []
+on_protected_mode = true
+on_event = ["tab.protection_changed", "execution.coverage_changed"]
+
+[capabilities]
+requested = [
+  "context.read",
+  "policy.evaluate",
+  "policy.observe",
+  "execution.evaluate",
+  "execution.observe",
+  "execution.coverage",
+  "ui.notify",
+  "commands.register",
+]
+events = ["tab.protection_changed", "execution.coverage_changed"]
+policies = [
+  "before_paste",
+  "before_broadcast",
+  "before_external_write",
+  "before_agent_write",
+  "before_command",
+  "before_tool_call",
+  "before_process_spawn",
+  "before_file_write",
+  "before_file_delete",
+  "before_network_request",
+  "before_secret_access",
+  "after_action",
+]
+
+[contributions]
+[[contributions.commands]]
+id = "audit_rules"
+title_en = "AWS Shield: Show Active Guardrail Rules"
+title_es = "AWS Shield: Mostrar reglas de protección activas"
+
+[[contributions.commands]]
+id = "evaluate_sample"
+title_en = "AWS Shield: Run Synthetic Policy Self-Check"
+title_es = "AWS Shield: Ejecutar autocomprobación sintética de políticas"
+
+[[contributions.context_menu]]
+target = "tab"
+command_id = "audit_rules"
+title_en = "AWS Shield: Active Policy Rules"
+title_es = "AWS Shield: Reglas de política activas"
+when_protected = "protected"
+
+[[contributions.actions]]
+id = "aws_shield_audit"
+command_id = "audit_rules"
+label_en = "AWS Shield Rules"
+label_es = "Reglas de AWS Shield"
+surface = "palette"
+
+[[contributions.policy_confirmations]]
+hook = "before_paste"
+title_en = "AWS Shield Paste Guardrail"
+title_es = "Salvaguarda de pegado de AWS Shield"
+detail_en = "Destructive cloud or IaC pattern detected before pasting into a protected scope."
+detail_es = "Se detectó un patrón destructivo de nube o IaC antes de pegar en un ámbito protegido."
+
+[[contributions.policy_confirmations]]
+hook = "before_broadcast"
+title_en = "AWS Shield Broadcast Guardrail"
+title_es = "Salvaguarda de envío colectivo de AWS Shield"
+detail_en = "Broadcast targets protected scopes; review targets and payload carefully."
+detail_es = "El envío colectivo incluye ámbitos protegidos; revisa destinos y contenido."
+
+[[contributions.policy_confirmations]]
+hook = "before_external_write"
+title_en = "AWS Shield External Write Guardrail"
+title_es = "Salvaguarda de escritura externa de AWS Shield"
+detail_en = "External or automated write targeting a protected scope requires review."
+detail_es = "Una escritura externa o automatizada hacia un ámbito protegido requiere revisión."
+
+[[contributions.policy_confirmations]]
+hook = "before_agent_write"
+title_en = "AWS Shield Agent Write Guardrail"
+title_es = "Salvaguarda de escritura de agente de AWS Shield"
+detail_en = "AI agent write targeting a protected scope requires review."
+detail_es = "Una escritura de agente IA hacia un ámbito protegido requiere revisión."
+
+[[contributions.policy_confirmations]]
+hook = "before_command"
+title_en = "AWS Shield Command Guardrail"
+title_es = "Salvaguarda de comandos de AWS Shield"
+detail_en = "High-risk infrastructure command detected prior to execution."
+detail_es = "Se detectó un comando de infraestructura de alto riesgo antes de su ejecución."
+
+[[contributions.policy_confirmations]]
+hook = "before_tool_call"
+title_en = "AWS Shield Tool Call Guardrail"
+title_es = "Salvaguarda de llamada a herramienta de AWS Shield"
+detail_en = "Agent tool invocation involves guarded cloud, IaC, filesystem, network, or secret rules."
+detail_es = "La llamada a herramienta del agente activa reglas de nube, IaC, archivos, red o secretos."
+
+[[contributions.policy_confirmations]]
+hook = "before_process_spawn"
+title_en = "AWS Shield Process Spawn Guardrail"
+title_es = "Salvaguarda de inicio de proceso de AWS Shield"
+detail_en = "Subprocess spawn command matches high-risk cloud or destructive infrastructure patterns."
+detail_es = "El proceso a iniciar coincide con patrones destructivos de nube o infraestructura."
+
+[[contributions.policy_confirmations]]
+hook = "before_file_write"
+title_en = "AWS Shield File Write Guardrail"
+title_es = "Salvaguarda de escritura de archivo de AWS Shield"
+detail_en = "Target path matches protected cloud credentials, IaC state, or key material."
+detail_es = "La ruta destino coincide con credenciales de nube, estado IaC o claves protegidas."
+
+[[contributions.policy_confirmations]]
+hook = "before_file_delete"
+title_en = "AWS Shield File Delete Guardrail"
+title_es = "Salvaguarda de borrado de archivo de AWS Shield"
+detail_en = "Deleting protected cloud credentials, IaC state, or key material requires approval."
+detail_es = "Eliminar credenciales de nube, estado IaC o claves protegidas requiere aprobación."
+
+[[contributions.policy_confirmations]]
+hook = "before_network_request"
+title_en = "AWS Shield Network Request Guardrail"
+title_es = "Salvaguarda de red de AWS Shield"
+detail_en = "Outbound network endpoint requires verification or blocks cloud metadata SSRF."
+detail_es = "El destino de red saliente requiere verificación o bloquea SSRF a metadatos cloud."
+
+[[contributions.policy_confirmations]]
+hook = "before_secret_access"
+title_en = "AWS Shield Secret Access Guardrail"
+title_es = "Salvaguarda de acceso a secretos de AWS Shield"
+detail_en = "Brokered secret lease request requires explicit single-use human authorization."
+detail_es = "La solicitud de acceso a un secreto requiere autorización humana explícita de un solo uso."
+
+[[contributions.policy_confirmations]]
+hook = "after_action"
+title_en = "AWS Shield Post-Action Observation"
+title_es = "Observación post-acción de AWS Shield"
+detail_en = "Post-hoc audit telemetry hook (never blocks execution)."
+detail_es = "Hook de telemetría de auditoría posterior (nunca bloquea la ejecución)."
+
+[[contributions.settings]]
+key = "strict_destructive_block"
+kind = "bool"
+default = true
+label_en = "Deny critical destructive patterns on protected scopes"
+label_es = "Denegar patrones destructivos críticos en ámbitos protegidos"
+
+[[contributions.settings]]
+key = "require_confirm_on_unprotected"
+kind = "bool"
+default = false
+label_en = "Also require confirmation on unprotected scopes for destructive patterns"
+label_es = "Solicitar confirmación también en ámbitos no protegidos para patrones destructivos"
+
+[[contributions.settings]]
+key = "monitor_aws_cli"
+kind = "bool"
+default = true
+label_en = "Inspect AWS CLI destructive command patterns"
+label_es = "Inspeccionar patrones destructivos de AWS CLI"
+
+[[contributions.settings]]
+key = "monitor_terraform"
+kind = "bool"
+default = true
+label_en = "Inspect Terraform / OpenTofu / CDK destroy & auto-approve patterns"
+label_es = "Inspeccionar patrones destroy y auto-approve de Terraform / OpenTofu / CDK"
+
+[[contributions.settings]]
+key = "monitor_kubectl"
+kind = "bool"
+default = false
+label_en = "Inspect destructive kubectl / Helm patterns"
+label_es = "Inspeccionar patrones destructivos de kubectl / Helm"
+
+[[contributions.settings]]
+key = "monitor_network"
+kind = "bool"
+default = true
+label_en = "Inspect outbound network endpoints and cloud metadata SSRF"
+label_es = "Inspeccionar destinos de red salientes y SSRF a metadatos cloud"
+
+[[contributions.settings]]
+key = "monitor_secrets"
+kind = "bool"
+default = true
+label_en = "Gate secret reference access and detect inline cloud secret literals"
+label_es = "Controlar acceso a referencias de secretos y detectar literales de secretos en línea"
+
+[[contributions.settings]]
+key = "monitor_filesystem"
+kind = "bool"
+default = true
+label_en = "Guard sensitive cloud config, IaC state, and key files"
+label_es = "Proteger configuración cloud sensible, estado IaC y archivos de claves"
+
+[[contributions.settings]]
+key = "coverage_strict_mode"
+kind = "bool"
+default = false
+label_en = "Fail closed when execution coverage is Observed, Degraded, or Unavailable"
+label_es = "Bloquear de forma segura cuando la cobertura sea Observada, Degradada o No disponible"
+
+[[contributions.settings]]
+key = "custom_deny_keywords"
+kind = "string"
+default = ""
+label_en = "Additional comma-separated keywords to guard"
+label_es = "Palabras clave adicionales separadas por comas a vigilar"

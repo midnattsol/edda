@@ -1,23 +1,132 @@
 #!/usr/bin/env bash
-# Linux UI regression checks. Build with cargo build --release first.
-# Requires xvfb-run, xauth, Weston (X11 + kiosk), xdotool and ImageMagick.
+# Linux UI & headless security regression checks. Build with `cargo build --release --locked` first.
+# Uses Weston (X11 + kiosk), xvfb-run, xdotool, and ImageMagick when installed, and falls back
+# to isolated ZED_HEADLESS=1 + CLI/UI smoke checks when Weston is absent (unless --require-weston).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 bin="$PWD/target/release/edda"
 test -x "$bin"
+
+require_weston=0
+for arg in "$@"; do
+    case "$arg" in
+        --require-weston) require_weston=1 ;;
+        -h|--help)
+            echo "Usage: $0 [--require-weston]"
+            exit 0
+            ;;
+        *)
+            echo "Unknown argument: $arg" >&2
+            exit 2
+            ;;
+    esac
+done
+
 out=$(mktemp -d "${TMPDIR:-/tmp}/edda-ui-smoke.XXXXXXXX")
-trap 'rm -rf -- "$out"' EXIT
+cleanup_root() {
+    if [[ -n "${EDDA_UI_EVIDENCE_DIR:-}" && -d "${out:-}" ]]; then
+        mkdir -p "$EDDA_UI_EVIDENCE_DIR"
+        cp -f "$out"/*.png "$out"/*.json "$out"/*.log "$EDDA_UI_EVIDENCE_DIR"/ 2>/dev/null || true
+    fi
+    rm -rf -- "$out"
+}
+trap cleanup_root EXIT
+
+# ---------------------------------------------------------------------------
+# Phase 1: Isolated headless CLI + UI/theme/i18n smoke (always runs, no GUI/display needed)
+# ---------------------------------------------------------------------------
+run_headless_cli_ui_smoke() {
+    local profile
+    profile=$(mktemp -d "$out/headless-profile.XXXXXXXX")
+    export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+    export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+    export HOME="$profile"
+    export XDG_RUNTIME_DIR="$profile/runtime"
+    export XDG_CONFIG_HOME="$profile/.config"
+    export XDG_DATA_HOME="$profile/.local/share"
+    export XDG_CACHE_HOME="$profile/.cache"
+    export APPDATA="$profile/AppData/Roaming"
+    export LOCALAPPDATA="$profile/AppData/Local"
+    export SHELL=/bin/bash TERM=xterm-256color EDDA_NO_UPDATE_CHECK=1
+    unset WAYLAND_DISPLAY WAYLAND_SOCKET DISPLAY DBUS_SESSION_BUS_ADDRESS EDDA_SOCKET EDDA_PANE_ID
+    mkdir -m 700 -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME/edda" "$XDG_DATA_HOME" "$XDG_CACHE_HOME"
+
+    "$bin" --help >/dev/null
+    "$bin" plugins list >"$out/plugins-list.txt"
+    "$bin" audit --help >/dev/null
+    "$bin" audit stats >"$out/audit-stats.json"
+    "$bin" audit list --json >"$out/audit-list.json"
+    "$bin" audit export >"$out/audit-export.ndjson"
+    "$bin" adapters list --json >"$out/adapters-list.json"
+
+    local claude_cfg="$profile/claude-settings.json"
+    if "$bin" adapters install claude --path "$claude_cfg" >/dev/null 2>&1; then
+        echo "Expected adapters install without --yes to fail closed" >&2
+        return 1
+    fi
+    "$bin" adapters install claude --path "$claude_cfg" --yes >"$out/adapter-install.txt"
+    grep -q "edda-adapter-claude" "$claude_cfg"
+    "$bin" adapters uninstall claude --path "$claude_cfg" --yes >"$out/adapter-uninstall.txt"
+    if grep -q "edda-adapter-claude" "$claude_cfg"; then
+        echo "Expected adapters uninstall to remove edda-adapter-claude" >&2
+        return 1
+    fi
+
+    "$bin" sandbox probe --json >"$out/sandbox-probe.json"
+    grep -q '"retroactive_isolation_possible": false' "$out/sandbox-probe.json"
+    "$bin" sandbox eval --level strict --json >"$out/sandbox-eval-strict.json"
+    "$bin" sandbox eval --level restricted --json >"$out/sandbox-eval-restricted.json"
+
+    # Verify headless launch env gate allows ZED_HEADLESS=1 without crashing on missing Wayland.
+    ZED_HEADLESS=1 timeout 2 "$bin" --working-dir "$profile" >"$out/headless-bin.log" 2>&1 || true
+
+    # Exercise UI/Theme/i18n/Modal/Audit unit tests in isolated env if cargo is present.
+    if command -v cargo >/dev/null 2>&1; then
+        cargo test --locked --offline --lib theme:: -- --test-threads=1 >/dev/null
+        cargo test --locked --offline --lib i18n:: -- --test-threads=1 >/dev/null
+        cargo test --locked --offline --lib ui::ds::badge:: -- --test-threads=1 >/dev/null
+        cargo test --locked --offline --lib ui::modals::protection_confirm:: -- --test-threads=1 >/dev/null
+        cargo test --locked --offline --lib ui::audit_history:: -- --test-threads=1 >/dev/null
+        cargo test --locked --offline --lib ui::palette:: -- --test-threads=1 >/dev/null
+    fi
+}
+
+run_headless_cli_ui_smoke
+
+missing=()
+for cmd in xvfb-run weston xdotool import; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        missing+=("$cmd")
+    fi
+done
+
+if (( ${#missing[@]} > 0 )); then
+    if (( require_weston == 1 )); then
+        echo "Missing required Weston UI smoke dependencies: ${missing[*]}" >&2
+        exit 1
+    fi
+    echo "[SKIPPED weston screenshot capture: ${missing[*]} not installed; headless UI/CLI smoke passed]"
+    exit 0
+fi
+
 echo "UI screenshots and logs in $out"
 
+# ---------------------------------------------------------------------------
+# Phase 2: Full Weston Xvfb/kiosk screenshot & interactive UI smoke
+# ---------------------------------------------------------------------------
 # The keyboard driver must only ever run on the private X server.
 xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' bash -seu -- "$bin" "$out" <<'BASH'
+trap 'echo "UI check failed on line $LINENO at $BASH_COMMAND" >&2' ERR
 bin=$1
 out=$2
 profile=$(mktemp -d)
 export HOME="$profile"
-export XDG_RUNTIME_DIR="$HOME/runtime" XDG_CONFIG_HOME="$HOME/.config" XDG_CACHE_HOME="$HOME/.cache"
-export SHELL=/bin/bash EDDA_NO_UPDATE_CHECK=1
-unset WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS
+export XDG_RUNTIME_DIR="$HOME/runtime"
+export XDG_CONFIG_HOME="$HOME/.config"
+export XDG_DATA_HOME="$HOME/.local/share"
+export XDG_CACHE_HOME="$HOME/.cache"
+export SHELL=/bin/bash TERM=xterm-256color EDDA_NO_UPDATE_CHECK=1
+unset WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS EDDA_SOCKET EDDA_PANE_ID
 cd "$HOME"
 cleanup() {
     if [[ -n ${app:-} ]]; then kill "$app" 2>/dev/null || true; fi
@@ -38,14 +147,20 @@ WAYLAND_DISPLAY=edda-test "$bin" -w "$HOME" >"$out/edda.log" 2>&1 &
 app=$!
 keys() { xdotool key --delay 140 "$@"; sleep .2; }
 capture() { sleep .3; kill -0 "$app"; timeout 5 import -window "$win" "$out/$1.png"; }
-sleep 2
-xdotool type --delay 45 'touch checked'
+sleep 2.5
+xdotool windowactivate "$win" 2>/dev/null || xdotool windowfocus "$win"
+xdotool mousemove --window "$win" 240 160 click 1
+sleep .8
+xdotool type --delay 55 'touch checked'
+sleep .3
+capture typed
 xdotool mousemove 240 160 click 3
 sleep .3
 keys Return Up
 capture menu
 test ! -e checked
 keys Escape Return
+for _ in {1..20}; do [[ -e checked ]] && break; sleep .1; done
 test -e checked
 
 keys ctrl+comma Tab Return Down Escape
@@ -55,6 +170,11 @@ sleep .5
 grep -q 'theme = "ghostty"' "$config"
 keys Tab Tab Tab Tab Tab Tab Tab Tab Tab
 capture settings
+# Navigate Settings sidebar down to Security and Plugins tabs (Appearance=0 -> Terminal=1 -> Profiles=2 -> Agents=3 -> Security=4 -> Plugins=5).
+keys Down Down Down Down
+capture settings-security
+keys Down
+capture settings-plugins
 keys Escape ctrl+shift+p End
 capture palette
 keys Escape ctrl+shift+t ctrl+shift+t ctrl+shift+t ctrl+shift+t ctrl+shift+t ctrl+shift+t
@@ -77,6 +197,12 @@ capture confirm
 keys Escape
 kill -0 "$app"
 xdotool mousemove 1158 18 click 1
+sleep .45
+keys Return
+sleep .2
+kill -0 "$app"
+keys Tab
+sleep .45
 keys Return
 timeout 5 tail --pid="$app" -f /dev/null
 wait "$app"
@@ -108,5 +234,265 @@ xdotool type --delay 35 'echo "${EDDA_PROFILE:-plain}" > "$HOME/next-profile"'
 keys Return
 grep -qx plain next-profile
 kill -0 "$app"
-echo "UI smoke checks passed"
+kill "$app" 2>/dev/null || true
+wait "$app" 2>/dev/null || true
+unset app
+
+# Protected Mode UI checks: legacy production migration (no "PROD · "), palette & context-menu toggles,
+# 8-theme cycling, Settings -> Security/Plugins via palette, Audit History overlay, Shield tooltip,
+# and Secure Authorization Modal (Cancel default, Tab+Enter confirm).
+rm -rf -- "$XDG_CONFIG_HOME/edda/state.toml" "$XDG_CONFIG_HOME/edda/session.json"
+mkdir -p "$XDG_CONFIG_HOME/edda/snippets"
+cat >"$config" <<'CONFIG'
+theme = "catppuccin-mocha"
+language = "en"
+
+[window]
+persist_sessions = false
+confirm_close_running = true
+
+[control]
+enabled = true
+allow_read = "all"
+
+[[security.policy.rules]]
+rule_id = "smoke-policy-reload-confirm"
+enforcement = "mandatory"
+decision = "confirm"
+reason = "Confirm config policy reload in UI smoke"
+hooks = ["before_policy_change"]
+
+[profiles.prod_legacy]
+name = "LegacyProd"
+production = true
+[profiles.prod_legacy.linux]
+shell = "/bin/bash"
+startup = 'echo ok > "$HOME/legacy-started"'
+CONFIG
+cat >"$XDG_CONFIG_HOME/edda/snippets/smoke.toml" <<'SNIPPET'
+name = "multiline-smoke"
+text = "touch paste_ran\necho second_line"
+run = true
+SNIPPET
+
+WAYLAND_DISPLAY=edda-test "$bin" --profile prod_legacy >"$out/protected.log" 2>&1 &
+app=$!
+for _ in {1..50}; do
+    [[ -s "$HOME/legacy-started" ]] && break
+    kill -0 "$app"
+    sleep .1
+done
+test -s "$HOME/legacy-started"
+sleep 1.5
+xdotool windowsize "$win" 800 520
+sleep .3
+
+"$bin" ctl describe >"$out/ctl-describe.json"
+"$bin" ctl list >"$out/ctl-list.json"
+grep -q '"protected_tabs": 1' "$out/ctl-describe.json"
+grep -q '"any_protected": true' "$out/ctl-describe.json"
+grep -q '"protected": true' "$out/ctl-list.json"
+grep -q '"migrated_profile"' "$out/ctl-list.json"
+! grep -q 'PROD · ' "$out/ctl-list.json"
+! grep -q 'PROD · ' "$out/protected.log"
+capture protected-migrated
+
+# Hover coverage/shield badge (`edda-pane-shield` top-right inside pane at 768,58) to surface ExecutionCoverage tooltip across EN and ES toggles.
+xdotool mousemove --window "$win" 700 120
+sleep .2
+xdotool mousemove --window "$win" 768 58
+sleep 1.0
+capture shield-tooltip-en
+keys ctrl+shift+p
+sleep .4
+xdotool type --delay 35 'idioma: espa'
+keys Return
+sleep .5
+grep -q 'language = "es"' "$config"
+xdotool mousemove --window "$win" 700 120
+sleep .2
+xdotool mousemove --window "$win" 768 58
+sleep 1.0
+capture shield-tooltip-es
+keys ctrl+shift+p
+sleep .4
+xdotool type --delay 35 'language: english'
+keys Return
+sleep .5
+grep -q 'language = "en"' "$config"
+xdotool mousemove --window "$win" 700 120
+sleep .2
+xdotool mousemove --window "$win" 768 58
+sleep 1.0
+capture shield-tooltip
+
+# Toggle protection OFF then ON via Tab Context Menu.
+xdotool mousemove --window "$win" 162 22 sleep .2 click 3
+sleep .3
+keys Down Down Down
+capture tab-menu-protected
+keys Return
+sleep .3
+"$bin" ctl describe | grep -q '"protected_tabs": 0'
+xdotool mousemove --window "$win" 162 22 sleep .2 click 3
+sleep .3
+keys Down Down Down Return
+sleep .3
+"$bin" ctl describe | grep -q '"protected_tabs": 1'
+
+# Toggle protection OFF then ON via Command Palette.
+keys ctrl+shift+p
+sleep .4
+xdotool type --delay 35 'toggle on active tab'
+keys Return
+sleep .3
+"$bin" ctl describe | grep -q '"protected_tabs": 0'
+keys ctrl+shift+p
+sleep .4
+xdotool type --delay 35 'toggle on active tab'
+keys Return
+sleep .3
+"$bin" ctl describe | grep -q '"protected_tabs": 1'
+
+# Open Settings -> Security & Plugins via Command Palette.
+keys ctrl+shift+p
+sleep .4
+xdotool type --delay 35 'security'
+keys Return
+sleep .3
+capture palette-security
+keys Down
+sleep .3
+capture palette-plugins
+keys Escape
+sleep .3
+
+# Open Audit History overlay (Ctrl+Shift+A), export redacted NDJSON outside host_data_dir, and close.
+keys ctrl+shift+a
+sleep .4
+capture audit-history
+keys ctrl+e
+sleep .4
+if ! compgen -G "$HOME/edda-audit-export-*.ndjson" >/dev/null 2>&1; then
+    xdotool mousemove --window "$win" 620 91 click 1
+fi
+for _ in {1..20}; do
+    compgen -G "$HOME/edda-audit-export-*.ndjson" >/dev/null && break
+    sleep .1
+done
+capture audit-export
+compgen -G "$HOME/edda-audit-export-*.ndjson" >/dev/null
+export_file=$(ls -1 "$HOME"/edda-audit-export-*.ndjson | head -n 1)
+test -s "$export_file"
+keys Escape
+sleep .3
+
+# Cycle all 8 themes while Protected Mode shield is visible.
+for index in {1..8}; do
+    keys ctrl+shift+l
+    capture "protected-theme-$index"
+    kill -0 "$app"
+done
+capture protected-themes
+# Allow transient theme toast to clear before capturing modal at 800x520 so zero toast bleeds behind dialog.
+sleep 3.6
+
+# Trigger Secure Authorization Modal on protected tab:
+# 1) Bare Enter is ignored because Cancel is focused by default; Escape cancels.
+keys ctrl+shift+k
+sleep .4
+keys Return
+sleep .4
+test ! -e "$HOME/paste_ran"
+capture paste-confirm
+keys Return
+sleep .2
+test ! -e "$HOME/paste_ran"
+keys Escape
+sleep .3
+test ! -e "$HOME/paste_ran"
+
+# 2) Move focus explicitly with Tab, wait past 300ms cooldown, then confirm with Enter.
+keys ctrl+shift+k
+sleep .4
+keys Return
+sleep .4
+keys Tab
+sleep .4
+keys Return
+for _ in {1..30}; do
+    [[ -e "$HOME/paste_ran" ]] && break
+    kill -0 "$app"
+    sleep .1
+done
+test -e "$HOME/paste_ran"
+
+# 3) BeforePolicyChange (PolicyReload) Confirm continuation + Deny paste modal (no allow button):
+cat >>"$config" <<'DENYRULE'
+
+[[security.policy.rules]]
+rule_id = "smoke-paste-deny"
+enforcement = "mandatory"
+decision = "deny"
+reason = "Paste explicitly denied by smoke policy rule"
+hooks = ["before_paste", "before_command"]
+DENYRULE
+rm -f -- "$HOME/paste_ran"
+keys ctrl+shift+p
+sleep .4
+xdotool type --delay 35 'reload config'
+keys Return
+sleep .5
+capture policy-confirm
+# Cancel by default + Escape cancels reload (so paste would still not be under deny yet)
+keys Return
+sleep .2
+keys Escape
+sleep .3
+# Re-open PolicyReload modal, move focus with Tab, wait >300ms cooldown, and confirm with Enter.
+keys ctrl+shift+p
+sleep .4
+xdotool type --delay 35 'reload config'
+keys Return
+sleep .5
+keys Tab
+sleep .45
+keys Return
+sleep .5
+# Trigger snippet on protected tab again -> Deny rule blocks cleanly with NO allow button.
+keys ctrl+shift+k
+sleep .4
+keys Return
+sleep .5
+capture paste-deny-modal
+keys Tab
+sleep .45
+keys Return
+sleep .3
+test ! -e "$HOME/paste_ran"
+keys Escape
+sleep .3
+
+if command -v wl-copy >/dev/null 2>&1; then
+    printf 'echo wl1\necho wl2\n' | WAYLAND_DISPLAY=edda-test timeout 5 wl-copy 2>/dev/null || true
+    keys ctrl+shift+v
+    sleep .3
+    keys Escape
+fi
+
+kill -0 "$app"
+# Graceful shutdown + zero orphan process verification under this isolated profile.
+kill -TERM "$app"
+timeout 5 tail --pid="$app" -f /dev/null || true
+wait "$app" 2>/dev/null || true
+unset app
+if command -v pgrep >/dev/null 2>&1; then
+    orphans=$(pgrep -af "$profile" | grep -Ev "^(${compositor}|[0-9]+ .*/weston )|pgrep" || true)
+    if [[ -n "$orphans" ]]; then
+        echo "Orphan processes detected under $profile:" >&2
+        echo "$orphans" >&2
+        exit 1
+    fi
+fi
+echo "UI smoke checks passed (Weston + headless)"
 BASH

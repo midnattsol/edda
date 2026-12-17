@@ -2,7 +2,7 @@
 
 use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, ScrollEvent,
-    SharedString, Styled, Window, div, px,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 
 use crate::app::EddaApp;
@@ -64,8 +64,19 @@ pub enum PaletteAction {
     ReopenClosedTab,
     DetachPaneToTab,
     SendToAgent,
+    ToggleTabProtection,
+    ProtectActiveGroup,
+    UnprotectActiveGroup,
+    OpenSecuritySettings,
+    OpenPluginsSettings,
+    OpenAuditHistory,
     RunSnippet(SnippetConfig),
     LaunchPlugin(String, std::path::PathBuf),
+    PluginCommand {
+        plugin_id: String,
+        command_id: String,
+        title: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -261,6 +272,36 @@ impl PaletteState {
                 PaletteAction::OpenSettings,
             ),
             PaletteEntry::new(
+                s.pal_open_security,
+                s.pal_hint_security,
+                PaletteAction::OpenSecuritySettings,
+            ),
+            PaletteEntry::new(
+                s.pal_open_plugins,
+                s.pal_hint_plugins,
+                PaletteAction::OpenPluginsSettings,
+            ),
+            PaletteEntry::new(
+                s.pal_audit_history,
+                format!("Ctrl+Shift+A · {}", s.pal_hint_audit),
+                PaletteAction::OpenAuditHistory,
+            ),
+            PaletteEntry::new(
+                s.pal_toggle_tab_protection,
+                s.pal_hint_protected,
+                PaletteAction::ToggleTabProtection,
+            ),
+            PaletteEntry::new(
+                s.pal_protect_group_all,
+                s.pal_hint_protected,
+                PaletteAction::ProtectActiveGroup,
+            ),
+            PaletteEntry::new(
+                s.pal_unprotect_group_all,
+                s.pal_hint_protected,
+                PaletteAction::UnprotectActiveGroup,
+            ),
+            PaletteEntry::new(
                 s.pal_reload_config,
                 format_shortcut(&kb.reload_config),
                 PaletteAction::ReloadConfig,
@@ -344,6 +385,61 @@ impl PaletteState {
                 PaletteAction::LaunchPlugin(plugin.name, plugin.path),
             ));
         }
+        for plugin in edda::plugin_host::global_plugin_host().list_plugins() {
+            if !plugin.enabled
+                || !matches!(
+                    plugin.state,
+                    edda::plugin_host::PluginState::Available
+                        | edda::plugin_host::PluginState::Active
+                )
+                || !plugin
+                    .capabilities
+                    .contains(&edda::plugin_host::PluginCapability::CommandsRegister)
+            {
+                continue;
+            }
+            let Some(manifest) = &plugin.manifest else {
+                continue;
+            };
+            let mut seen_cmd_ids = std::collections::BTreeSet::new();
+            for act in &manifest.contributions.actions {
+                if act.surface != edda::plugin_host::ActionSurface::Palette {
+                    continue;
+                }
+                let title = match lang {
+                    Language::En => act.label_en.clone(),
+                    Language::Es => act.label_es.clone(),
+                };
+                seen_cmd_ids.insert(act.command_id.clone());
+                entries.push(PaletteEntry::new(
+                    format!("{}: {title}", plugin.name),
+                    plugin.id.clone(),
+                    PaletteAction::PluginCommand {
+                        plugin_id: plugin.id.clone(),
+                        command_id: act.command_id.clone(),
+                        title,
+                    },
+                ));
+            }
+            for cmd in &manifest.contributions.commands {
+                if seen_cmd_ids.contains(&cmd.id) {
+                    continue;
+                }
+                let title = match lang {
+                    Language::En => cmd.title_en.clone(),
+                    Language::Es => cmd.title_es.clone(),
+                };
+                entries.push(PaletteEntry::new(
+                    title.clone(),
+                    plugin.name.clone(),
+                    PaletteAction::PluginCommand {
+                        plugin_id: plugin.id.clone(),
+                        command_id: cmd.id.clone(),
+                        title,
+                    },
+                ));
+            }
+        }
 
         let filtered = (0..entries.len()).collect();
         Self {
@@ -372,9 +468,8 @@ impl PaletteState {
     pub fn add_profiles(&mut self, config: &crate::config::EddaConfig, lang: Language) {
         let s = strings(lang);
         for (id, p) in &config.profiles {
-            let prod = if p.production { "PROD · " } else { "" };
             self.entries.push(PaletteEntry::new(
-                format!("{} · {prod}{}", s.pal_open_profile, p.label(id)),
+                format!("{} · {}", s.pal_open_profile, p.label(id)),
                 id,
                 PaletteAction::OpenProfile(id.clone()),
             ));
@@ -548,8 +643,105 @@ pub fn execute_action(
             }
         }
         PaletteAction::SendToAgent => app.send_active_to_first_agent(window, cx),
+        PaletteAction::ToggleTabProtection => {
+            app.toggle_tab_protection(app.active_tab, cx);
+        }
+        PaletteAction::ProtectActiveGroup => {
+            if let Some(gid) = app.tabs.get(app.active_tab).and_then(|t| t.group_id) {
+                app.protect_all_tabs_in_group(gid, cx);
+            } else {
+                let eff = app.tab_protection(app.active_tab);
+                if !eff.protected {
+                    app.toggle_tab_protection(app.active_tab, cx);
+                }
+            }
+        }
+        PaletteAction::UnprotectActiveGroup => {
+            if let Some(gid) = app.tabs.get(app.active_tab).and_then(|t| t.group_id) {
+                app.unprotect_group_and_inherited_tabs(gid, cx);
+            } else {
+                let eff = app.tab_protection(app.active_tab);
+                if eff.protected {
+                    app.toggle_tab_protection(app.active_tab, cx);
+                }
+            }
+        }
+        PaletteAction::OpenSecuritySettings => {
+            if app.settings_overlay.is_none() {
+                app.toggle_settings(cx);
+            }
+            if let Some(st) = app.settings_overlay.as_mut() {
+                st.active_tab = crate::ui::settings::SettingsTab::Security;
+                st.open_dropdown = None;
+                cx.notify();
+            }
+        }
+        PaletteAction::OpenPluginsSettings => {
+            if app.settings_overlay.is_none() {
+                app.toggle_settings(cx);
+            }
+            if let Some(st) = app.settings_overlay.as_mut() {
+                st.active_tab = crate::ui::settings::SettingsTab::Plugins;
+                st.open_dropdown = None;
+            }
+            crate::ui::settings::plugins::ensure_legacy_plugins_loaded_async(app, cx);
+            cx.notify();
+        }
+        PaletteAction::OpenAuditHistory => {
+            app.open_audit_history(cx);
+        }
         PaletteAction::RunSnippet(snippet) => app.run_snippet(&snippet, cx),
         PaletteAction::LaunchPlugin(name, path) => app.launch_plugin(name, &path, window, cx),
+        PaletteAction::PluginCommand {
+            plugin_id,
+            command_id,
+            title,
+        } => {
+            let active_tab_ext = app.tabs.get(app.active_tab).map(|tab| {
+                edda::protection::format_external_id(edda::protection::ExternalEntityId::tab(
+                    app.window_id,
+                    tab.id,
+                ))
+            });
+            let active_pane_ext = app.active_pane_id().map(|pid| {
+                edda::protection::format_external_id(edda::protection::ExternalEntityId::pane(
+                    app.window_id,
+                    pid.0,
+                ))
+            });
+            let prot = app.tab_protection(app.active_tab);
+            app.sync_bridge_snapshot();
+            let args = serde_json::json!({
+                "tab_id": active_tab_ext,
+                "pane_id": active_pane_ext,
+                "protected": prot.protected,
+            });
+            cx.spawn(async move |this, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        edda::plugin_host::global_plugin_host().trigger_command(
+                            &plugin_id,
+                            &command_id,
+                            args,
+                        )
+                    })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    let notifs = edda::plugin_host::global_plugin_host().drain_notifications();
+                    for n in &notifs {
+                        app.show_toast(format!("{}: {}", n.title, n.body), cx);
+                    }
+                    if let Err(err) = res {
+                        app.show_toast(format!("{title}: {err}"), cx);
+                    } else if notifs.is_empty() {
+                        app.show_toast(title, cx);
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
     }
 }
 
@@ -577,11 +769,31 @@ pub fn render(
 
     let mut list = picker::list();
 
+    let active_tab_prot = app.tab_protection(app.active_tab);
+    let active_cov = crate::ui::titlebar::pane_coverage_summary(app, app.active_pane_id());
+    let active_group_prot = app
+        .tabs
+        .get(app.active_tab)
+        .and_then(|tb| tb.group_id)
+        .is_some_and(|gid| {
+            app.group_protection_summary(gid) != edda::protection::GroupProtectionSummary::None
+        });
+
     for (vis_idx, &entry_idx) in state.filtered[window_start..window_end].iter().enumerate() {
         let idx = window_start + vis_idx;
         let entry = &state.entries[entry_idx];
         let is_sel = idx == selected;
         let action = entry.action.clone();
+        let show_shield = match &entry.action {
+            PaletteAction::ToggleTabProtection => active_tab_prot.protected,
+            PaletteAction::ProtectActiveGroup | PaletteAction::UnprotectActiveGroup => {
+                active_group_prot
+            }
+            PaletteAction::OpenProfile(id) => {
+                app.config.security.auto_protect_profile_ids.contains(id)
+            }
+            _ => false,
+        };
         let preview = match (&entry.action, state.snippets_only) {
             (PaletteAction::RunSnippet(snip), true) => Some(snip.text.replace('\n', " ")),
             _ => None,
@@ -600,6 +812,16 @@ pub fn render(
                     window.focus(&this.focus, cx);
                 }),
             );
+        if show_shield {
+            row = row.child(ds::shield_indicator(
+                ("edda-pal-item-shield", entry_idx),
+                ds::ShieldVariant::from_posture(true, active_cov.headline),
+                14.0,
+                false,
+                app.language(),
+                t,
+            ));
+        }
         row = if let Some(prev) = preview {
             row.py(space::sm()).child(
                 div()
@@ -665,58 +887,91 @@ pub fn render(
         format!("{}/{total} · {}", selected + 1, s.pal_footer_hint)
     };
 
-    let modal =
-        picker::panel("edda-palette", px(480.0), t)
-            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
-                cx.stop_propagation();
-                let delta = scroll_delta_steps(event.delta);
-                if delta != 0
-                    && let Some(st) = this.palette.as_mut()
-                    && st.move_selection(delta, false)
-                {
-                    cx.notify();
-                }
-            }))
-            .child(
-                picker::search(t).child(div().flex_1().min_w_0().child(
-                    state.input.render_scrollable(
-                        "palette-input",
-                        Some(if state.profiles_only {
-                            s.pal_search_profiles
-                        } else if state.snippets_only {
-                            s.pal_search_snippets
-                        } else {
-                            s.pal_placeholder
-                        }),
-                        true,
-                        t,
-                    ),
-                )),
-            )
-            .child(list)
-            .child(picker::footer(footer_text, t));
+    let modal = picker::panel("edda-palette", px(480.0), t)
+        .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+            cx.stop_propagation();
+            let delta = scroll_delta_steps(event.delta);
+            if delta != 0
+                && let Some(st) = this.palette.as_mut()
+                && st.move_selection(delta, false)
+            {
+                cx.notify();
+            }
+        }))
+        .child(
+            picker::search(t)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(state.input.render_scrollable(
+                            "palette-input",
+                            Some(if state.profiles_only {
+                                s.pal_search_profiles
+                            } else if state.snippets_only {
+                                s.pal_search_snippets
+                            } else {
+                                s.pal_placeholder
+                            }),
+                            true,
+                            t,
+                        )),
+                )
+                .when(active_tab_prot.protected, |bar| {
+                    let group_name = app
+                        .tabs
+                        .get(app.active_tab)
+                        .and_then(|tb| tb.group_id)
+                        .and_then(|gid| app.tab_group(gid))
+                        .map(|g| g.name.as_str());
+                    let cov = &active_cov;
+                    let tip = crate::ui::titlebar::execution_coverage_tooltip(
+                        active_tab_prot,
+                        group_name,
+                        cov,
+                        app.language(),
+                    );
+                    let variant = ds::ShieldVariant::from_posture(true, cov.headline);
+                    bar.child(
+                        ds::shield_indicator(
+                            "edda-palette-active-shield",
+                            variant,
+                            14.0,
+                            true,
+                            app.language(),
+                            t,
+                        )
+                        .tooltip(ds::tooltip(tip, t)),
+                    )
+                }),
+        )
+        .child(list)
+        .child(picker::footer(footer_text, t));
 
-    ds::surface::fade_in(
-        "palette-open",
-        picker::backdrop("edda-palette-backdrop", space::palette_top())
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.palette = None;
-                    window.focus(&this.focus, cx);
-                    cx.notify();
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|this, _, window, cx| {
-                    this.palette = None;
-                    window.focus(&this.focus, cx);
-                    cx.notify();
-                }),
-            )
-            .child(modal),
-    )
+    let backdrop = picker::backdrop("edda-palette-backdrop", space::palette_top())
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, window, cx| {
+                this.palette = None;
+                window.focus(&this.focus, cx);
+                cx.notify();
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _, window, cx| {
+                this.palette = None;
+                window.focus(&this.focus, cx);
+                cx.notify();
+            }),
+        )
+        .child(modal);
+
+    if app.config.security.reduced_motion.is_reduced() {
+        backdrop.into_any_element()
+    } else {
+        ds::surface::fade_in("palette-open", backdrop).into_any_element()
+    }
 }
 
 #[cfg(test)]

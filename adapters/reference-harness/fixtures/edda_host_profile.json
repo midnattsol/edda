@@ -1,0 +1,8 @@
+{
+  "host_app_id": "edda",
+  "host_capabilities": ["workspace", "session", "agent", "terminal", "tab", "group", "process", "pty"],
+  "workspace_id": "edda-ws-1",
+  "session_id": "ses-harness-edda-1",
+  "protected_scope": false,
+  "sandbox_posture": "observe_or_off"
+}

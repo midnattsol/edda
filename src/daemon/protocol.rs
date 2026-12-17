@@ -8,11 +8,20 @@
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
+use edda::execution::{ExecutionSessionId, SessionCoverageSnapshot};
+use edda::process_supervision::ProcessRegistration;
+use edda::protection::{ProtectionOrigin, ProtectionOverride};
+use edda::sandbox::{LaunchTarget, SandboxAppliedReport, SandboxPolicy};
 use serde::{Deserialize, Serialize};
 
 // Only bump for incompatible wire changes. Additive features are negotiated by name.
 pub const KILL_DETACHED: &str = "kill_detached";
 pub const RETIRE_WHEN_IDLE: &str = "retire_when_idle";
+pub const CAP_PROTECTION_METADATA: &str = "protection_metadata";
+pub const CAP_COVERAGE_TRACKING: &str = "coverage_tracking";
+pub const CAP_CONFIRM_DEDUP: &str = "confirm_dedup";
+pub const CAP_SANDBOX_ENFORCEMENT: &str = "sandbox_enforcement";
+pub const CAP_PROCESS_SUPERVISION: &str = "process_supervision";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonInfo {
@@ -27,7 +36,15 @@ impl DaemonInfo {
         Self {
             app_version: env!("CARGO_PKG_VERSION").into(),
             build_id: env!("EDDA_BUILD_ID").into(),
-            capabilities: vec![KILL_DETACHED.into(), RETIRE_WHEN_IDLE.into()],
+            capabilities: vec![
+                KILL_DETACHED.into(),
+                RETIRE_WHEN_IDLE.into(),
+                CAP_PROTECTION_METADATA.into(),
+                CAP_COVERAGE_TRACKING.into(),
+                CAP_CONFIRM_DEDUP.into(),
+                CAP_SANDBOX_ENFORCEMENT.into(),
+                CAP_PROCESS_SUPERVISION.into(),
+            ],
         }
     }
 
@@ -70,6 +87,41 @@ pub enum ClientReq {
         program: String,
         args: Vec<String>,
         env: Vec<(String, String)>,
+        #[serde(default)]
+        protection_override: ProtectionOverride,
+        #[serde(default)]
+        protection_origin: ProtectionOrigin,
+        #[serde(default)]
+        effective_protected: bool,
+        #[serde(default)]
+        coverage: Option<SessionCoverageSnapshot>,
+        #[serde(default)]
+        session_id: Option<ExecutionSessionId>,
+        #[serde(default)]
+        sandbox_policy: Option<Box<SandboxPolicy>>,
+        #[serde(default)]
+        launch_target: Option<LaunchTarget>,
+    },
+    SetProtection {
+        id: u64,
+        #[serde(default)]
+        protection_override: ProtectionOverride,
+        #[serde(default)]
+        protection_origin: ProtectionOrigin,
+        #[serde(default)]
+        effective_protected: bool,
+    },
+    SetCoverage {
+        id: u64,
+        coverage: SessionCoverageSnapshot,
+    },
+    ClaimConfirmPrompt {
+        prompt_key: String,
+        window_id: u64,
+        pane_id: u64,
+    },
+    ReleaseConfirmPrompt {
+        prompt_key: String,
     },
     DeviceReply {
         text: String,
@@ -105,6 +157,20 @@ pub struct DaemonPaneInfo {
     pub attached_clients: Option<usize>,
     #[serde(default)]
     pub detached_secs: Option<u64>,
+    #[serde(default)]
+    pub protection_override: ProtectionOverride,
+    #[serde(default)]
+    pub protection_origin: ProtectionOrigin,
+    #[serde(default)]
+    pub effective_protected: bool,
+    #[serde(default)]
+    pub coverage: Option<SessionCoverageSnapshot>,
+    #[serde(default)]
+    pub session_id: Option<ExecutionSessionId>,
+    #[serde(default)]
+    pub sandbox_applied: Option<SandboxAppliedReport>,
+    #[serde(default)]
+    pub process_registration: Option<ProcessRegistration>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,6 +202,24 @@ pub enum DaemonResp {
         /// Absolute PTY byte offset at the snapshot/live boundary (absent on older daemons).
         #[serde(default)]
         replay_end: Option<u64>,
+        #[serde(default)]
+        protection_override: ProtectionOverride,
+        #[serde(default)]
+        protection_origin: ProtectionOrigin,
+        #[serde(default)]
+        effective_protected: bool,
+        #[serde(default)]
+        coverage: Option<SessionCoverageSnapshot>,
+        #[serde(default)]
+        session_id: Option<ExecutionSessionId>,
+        #[serde(default)]
+        sandbox_applied: Option<Box<SandboxAppliedReport>>,
+        #[serde(default)]
+        process_registration: Option<Box<ProcessRegistration>>,
+    },
+    ConfirmClaim {
+        accepted: bool,
+        owner_window_id: u64,
     },
     Exited {
         id: u64,

@@ -240,6 +240,137 @@ pub(super) fn menu_item(
     row
 }
 
+pub(super) struct PluginMenuContribution {
+    pub(super) plugin_id: String,
+    pub(super) command_id: String,
+    pub(super) label: String,
+}
+
+pub(super) fn collect_plugin_menu_items(
+    target: edda::plugin_host::ContextMenuTarget,
+    is_protected: bool,
+    lang: crate::i18n::Language,
+) -> Vec<PluginMenuContribution> {
+    let mut out = Vec::new();
+    for plugin in edda::plugin_host::global_plugin_host().list_plugins() {
+        if !plugin.enabled
+            || !matches!(
+                plugin.state,
+                edda::plugin_host::PluginState::Available | edda::plugin_host::PluginState::Active
+            )
+            || !plugin
+                .capabilities
+                .contains(&edda::plugin_host::PluginCapability::CommandsRegister)
+        {
+            continue;
+        }
+        let Some(manifest) = &plugin.manifest else {
+            continue;
+        };
+        for item in &manifest.contributions.context_menu {
+            if item.target != target {
+                continue;
+            }
+            let prot_ok = match item.when_protected {
+                edda::plugin_host::ProtectionFilter::Any => true,
+                edda::plugin_host::ProtectionFilter::Protected => is_protected,
+                edda::plugin_host::ProtectionFilter::Unprotected => !is_protected,
+            };
+            if !prot_ok {
+                continue;
+            }
+            let label = match lang {
+                crate::i18n::Language::En => item.title_en.clone(),
+                crate::i18n::Language::Es => item.title_es.clone(),
+            };
+            out.push(PluginMenuContribution {
+                plugin_id: plugin.id.clone(),
+                command_id: item.command_id.clone(),
+                label,
+            });
+        }
+    }
+    out
+}
+
+pub(super) fn trigger_plugin_command_async(
+    app: &mut EddaApp,
+    plugin_id: String,
+    command_id: String,
+    label: String,
+    args: serde_json::Value,
+    cx: &mut Context<EddaApp>,
+) {
+    app.sync_bridge_snapshot();
+    cx.spawn(async move |this, cx| {
+        let result = cx
+            .background_executor()
+            .spawn(async move {
+                edda::plugin_host::global_plugin_host().trigger_command(
+                    &plugin_id,
+                    &command_id,
+                    args,
+                )
+            })
+            .await;
+        let _ = this.update(cx, |app, cx| {
+            let notifs = edda::plugin_host::global_plugin_host().drain_notifications();
+            for n in &notifs {
+                app.show_toast(format!("{}: {}", n.title, n.body), cx);
+            }
+            if let Err(err) = result {
+                app.show_toast(format!("{label}: {err}"), cx);
+            } else if notifs.is_empty() {
+                app.show_toast(label, cx);
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+pub(super) fn render_plugin_menu_rows(
+    mut popup: Stateful<Div>,
+    rows: &ds::surface::MenuRows,
+    parent_tab_stop: bool,
+    items: Vec<PluginMenuContribution>,
+    args: serde_json::Value,
+    t: Theme,
+    cx: &mut Context<EddaApp>,
+) -> Stateful<Div> {
+    if items.is_empty() {
+        return popup;
+    }
+    popup = popup.child(rows.separator(t));
+    for (idx, item) in items.into_iter().enumerate() {
+        let plugin_id = item.plugin_id;
+        let command_id = item.command_id;
+        let label = item.label;
+        let args = args.clone();
+        let mut row = ds::menu_row(rows.next(), ("ctx-plugin-item", idx), true, false, t)
+            .child(div().min_w_0().truncate().child(label.clone()))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.context_menu = None;
+                trigger_plugin_command_async(
+                    this,
+                    plugin_id.clone(),
+                    command_id.clone(),
+                    label.clone(),
+                    args.clone(),
+                    cx,
+                );
+                window.focus(&this.focus, cx);
+                cx.notify();
+            }));
+        if !parent_tab_stop {
+            row = row.tab_stop(false);
+        }
+        popup = popup.child(row);
+    }
+    popup
+}
+
 pub fn render(
     app: &EddaApp,
     menu: &ContextMenuState,
@@ -259,7 +390,7 @@ pub fn render(
                 || app.pane_groups.contains_key(&pane_id)
                 || app.panes.len() > 1;
             let show_diff = app.pane_diff_baselines.contains_key(&pane_id);
-            let mut rows = 9usize; // 4 clipboard + 3 inspect + 1 split row + 1 close
+            let mut rows = 12usize; // 4 clipboard + 3 inspect + 1 split row + 3 security/audit + 1 close
             if let Some(link) = &menu.link {
                 rows += 1 + usize::from(matches!(link, crate::pty::DetectedLink::Url { .. }));
             }
@@ -278,23 +409,66 @@ pub fn render(
             if app.config.control.enabled {
                 rows += 1; // AI access menu
             }
+            let plugin_rows = collect_plugin_menu_items(
+                edda::plugin_host::ContextMenuTarget::Pane,
+                app.pane_protection(pane_id).protected,
+                app.language(),
+            )
+            .len();
+            if plugin_rows > 0 {
+                rows += plugin_rows + 1;
+            }
             (276.0f32, 14.0 + rows as f32 * 29.0 + 3.0 * 9.0)
         }
         ContextMenuTarget::Tab(tab_id) => {
-            let Some(tab) = Tab::index_by_id(&app.tabs, tab_id).and_then(|i| app.tabs.get(i))
-            else {
+            let Some(tab_idx) = Tab::index_by_id(&app.tabs, tab_id) else {
                 return div().id("edda-context-backdrop");
             };
+            let tab = &app.tabs[tab_idx];
             let leave_row = usize::from(tab.group_id.is_some());
             let keep_row = usize::from(tab_menu::show_keep_alive(app));
-            let rows = 3 + leave_row + keep_row;
-            (268.0f32, 12.0 + rows as f32 * 33.0 + 11.0)
+            let prot = app.tab_protection(tab_idx);
+            let in_prot_grp = tab
+                .group_id
+                .and_then(|gid| app.tab_group(gid))
+                .is_some_and(|g| g.default_protected);
+            let inherit_extra = usize::from(
+                in_prot_grp
+                    && prot.protected
+                    && prot.override_mode == edda::protection::ProtectionOverride::Protected,
+            );
+            let plugin_rows = collect_plugin_menu_items(
+                edda::plugin_host::ContextMenuTarget::Tab,
+                prot.protected,
+                app.language(),
+            )
+            .len();
+            let rows = 5
+                + leave_row
+                + keep_row
+                + inherit_extra
+                + if plugin_rows > 0 { plugin_rows + 1 } else { 0 };
+            (272.0f32, 12.0 + rows as f32 * 33.0 + 24.0)
         }
         ContextMenuTarget::TabGroup(group_id) => {
-            if app.tab_group(group_id).is_none() {
+            let Some(group) = app.tab_group(group_id) else {
                 return div().id("edda-context-backdrop");
-            }
-            (268.0f32, 265.0f32)
+            };
+            let is_prot = group.default_protected
+                || app.group_protection_summary(group_id)
+                    != edda::protection::GroupProtectionSummary::None;
+            let plugin_rows = collect_plugin_menu_items(
+                edda::plugin_host::ContextMenuTarget::Group,
+                is_prot,
+                app.language(),
+            )
+            .len();
+            let extra = if plugin_rows > 0 {
+                (plugin_rows as f32 + 0.5) * 30.0
+            } else {
+                0.0
+            };
+            (292.0f32, 360.0f32 + extra)
         }
     };
     let max_x = (f32::from(vp.width) - menu_w - 10.0).max(10.0);

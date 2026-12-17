@@ -1,0 +1,10 @@
+{
+  "session_id": "ses-gemini-1",
+  "cwd": "/workspace/prod",
+  "hook_event_name": "BeforeTool",
+  "tool_name": "write_file",
+  "tool_input": {
+    "file_path": "/workspace/prod/secrets.env",
+    "content": "SYNTHETIC=1"
+  }
+}

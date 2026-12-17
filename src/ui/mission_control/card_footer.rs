@@ -46,9 +46,7 @@ pub(super) fn render_card_footer(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        if let Some(session) = this.panes.get(&pane_id) {
-                            session.write_input(bytes);
-                        }
+                        this.mc_quick_write(pane_id, bytes, cx);
                         cx.notify();
                     }),
                 )
@@ -94,6 +92,11 @@ pub(super) fn render_card_footer(
         )
     } else if let Some(proposal) = &card.proposal {
         let who = proposal.agent_name.as_deref().unwrap_or(s.agent_fallback);
+        let accent = if proposal.is_protected {
+            t.danger_hsla()
+        } else {
+            amber
+        };
         Some(
             div()
                 .flex_shrink_0()
@@ -104,21 +107,39 @@ pub(super) fn render_card_footer(
                 .px(ds::space::md())
                 .py(ds::space::xs())
                 .rounded(ds::radius::md())
-                .bg(amber.opacity(0.11))
+                .bg(accent.opacity(0.11))
                 .border_1()
-                .border_color(amber.opacity(0.45))
+                .border_color(accent.opacity(0.45))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     div()
                         .flex_1()
                         .min_w(px(0.0))
-                        .truncate()
-                        .text_size(ds::text::xs())
-                        .text_color(t.fg_hsla())
-                        .child(SharedString::from(format!(
-                            "⚡ {who}: {}",
-                            proposal.text.trim()
-                        ))),
+                        .flex()
+                        .items_center()
+                        .gap(ds::space::xs())
+                        .children(proposal.is_protected.then(|| {
+                            ds::shield_indicator(
+                                ("mc-prop-shield", pane_id.0),
+                                ds::ShieldVariant::from_posture(true, card.coverage),
+                                12.0,
+                                false,
+                                lang,
+                                t,
+                            )
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(ds::text::xs())
+                                .text_color(t.fg_hsla())
+                                .child(SharedString::from(format!(
+                                    "⚡ {who}: {}",
+                                    proposal.text.trim()
+                                ))),
+                        ),
                 )
                 .child(
                     div()

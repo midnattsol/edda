@@ -550,6 +550,7 @@ impl EddaApp {
         if titlebar_dirty {
             self.sync_titlebar(cx);
         }
+        self.pump_plugin_telemetry_and_bridge(cx);
 
         if (published || filter_pane_updated)
             && let Some(srv) = &self.control_server
@@ -963,6 +964,8 @@ mod tests {
             custom_title: None,
             active_process: None,
             group_id,
+            protection_override: Default::default(),
+            protection_origin_hint: Default::default(),
         }
     }
 
@@ -1008,6 +1011,7 @@ mod tests {
             name: "Collapsed".to_owned(),
             color_idx: 0,
             collapsed: true,
+            default_protected: false,
         }];
         tabs[50].is_working = true;
         tabs[75].active_process = Some("nvim".to_owned());

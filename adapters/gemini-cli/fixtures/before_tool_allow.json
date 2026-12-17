@@ -1,0 +1,9 @@
+{
+  "session_id": "ses-gemini-1",
+  "cwd": "/workspace/demo",
+  "hook_event_name": "BeforeTool",
+  "tool_name": "run_shell_command",
+  "args": {
+    "command": "git status"
+  }
+}

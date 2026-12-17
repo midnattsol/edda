@@ -1,0 +1,6 @@
+{
+  "session_id": "ses-claude-fixture-1",
+  "cwd": "/workspace/demo",
+  "hook_event_name": "Stop",
+  "stop_hook_active": true
+}

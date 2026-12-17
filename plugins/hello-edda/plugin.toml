@@ -1,0 +1,62 @@
+schema_version = 1
+id = "com.edda.hello-edda"
+name = "Hello Edda"
+version = "0.1.0"
+author = "Edda Contributors"
+description = "Minimal reference plugin demonstrating context inspection, notifications, and protection events"
+min_edda_protocol = "1.0"
+max_edda_protocol = "1.0"
+
+[entrypoints]
+linux-x86_64 = "target/debug/hello-edda"
+linux-aarch64 = "target/debug/hello-edda"
+macos-aarch64 = "target/debug/hello-edda"
+macos-x86_64 = "target/debug/hello-edda"
+windows-x86_64 = "target/debug/hello-edda.exe"
+entrypoint = "target/debug/hello-edda"
+args = []
+
+[activation]
+on_startup = false
+on_command = true
+on_workspace = []
+on_protected_mode = false
+on_event = ["tab.protection_changed"]
+
+[capabilities]
+requested = ["context.read", "ui.notify", "commands.register"]
+events = ["tab.protection_changed"]
+policies = []
+
+[contributions]
+[[contributions.commands]]
+id = "greet"
+title_en = "Hello Edda: Inspect Active Tab"
+title_es = "Hello Edda: Inspeccionar pestaña activa"
+
+[[contributions.context_menu]]
+target = "tab"
+command_id = "greet"
+title_en = "Inspect with Hello Edda"
+title_es = "Inspeccionar con Hello Edda"
+when_protected = "any"
+
+[[contributions.actions]]
+id = "greet_action"
+command_id = "greet"
+label_en = "Hello Edda Greet"
+label_es = "Saludo de Hello Edda"
+surface = "palette"
+
+[[contributions.notifications]]
+id = "greeting"
+level = "info"
+title_en = "Hello from Edda Plugin"
+title_es = "Hola desde el plugin de Edda"
+
+[[contributions.settings]]
+key = "notify_on_protection_change"
+kind = "bool"
+default = true
+label_en = "Notify on tab protection changes"
+label_es = "Notificar cambios de protección de pestaña"

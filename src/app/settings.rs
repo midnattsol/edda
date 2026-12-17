@@ -212,6 +212,7 @@ impl EddaApp {
             || self.settings_overlay.is_some()
             || self.ssh_overlay.is_some()
             || self.pending_close.is_some()
+            || self.pending_protection_confirm.is_some()
             || self.renaming.is_some()
     }
 
@@ -382,7 +383,9 @@ impl EddaApp {
         let key = event.keystroke.key.as_str();
         if let Some(kind) = st.open_dropdown {
             let count = self.dropdown_position(kind).1;
-            let st = self.settings_overlay.as_mut().unwrap();
+            let Some(st) = self.settings_overlay.as_mut() else {
+                return true;
+            };
             match key {
                 "escape" | "tab" => st.open_dropdown = None,
                 "enter" | "space" if count > 0 => {
@@ -428,7 +431,9 @@ impl EddaApp {
                 cx.notify();
             }
             "up" | "down" => {
-                let st = self.settings_overlay.as_mut().unwrap();
+                let Some(st) = self.settings_overlay.as_mut() else {
+                    return true;
+                };
                 st.active_tab = if key == "up" {
                     st.active_tab.prev()
                 } else {

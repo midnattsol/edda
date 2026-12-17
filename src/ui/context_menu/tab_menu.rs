@@ -71,6 +71,11 @@ pub(super) fn populate_tab_menu(
     let parent_tab_stop = parent_row_tab_stop(menu.has_submenu());
     let s = strings(app.language());
     let current_gid = app.tabs.get(tab_idx).and_then(|tb| tb.group_id);
+    let eff = app.tab_protection(tab_idx);
+    let in_protected_group = current_gid
+        .and_then(|gid| app.tab_group(gid))
+        .is_some_and(|g| g.default_protected);
+
     popup = popup.child(navigation_row(
         rows.next(),
         s.ctx_tab_move_group,
@@ -92,6 +97,78 @@ pub(super) fn populate_tab_menu(
             Box::new(move |this, _, cx| {
                 if let Some(idx) = Tab::index_by_id(&this.tabs, tab_id) {
                     this.assign_tab_to_group(idx, None, cx);
+                }
+            }),
+        ));
+    }
+
+    popup = popup.child(rows.separator(t));
+    if in_protected_group {
+        if eff.protected {
+            popup = popup.child(item!(rows, parent_tab_stop, cx, mono_font, t;
+                "ctx-tab-protect-toggle",
+                s.ctx_tab_unprotect_only,
+                String::new(),
+                true,
+                false,
+                false,
+                Box::new(move |this, _, cx| {
+                    if let Some(idx) = Tab::index_by_id(&this.tabs, tab_id) {
+                        this.toggle_tab_protection(idx, cx);
+                    }
+                }),
+            ));
+            if eff.override_mode == edda::protection::ProtectionOverride::Protected {
+                popup = popup.child(item!(rows, parent_tab_stop, cx, mono_font, t;
+                    "ctx-tab-protect-inherit",
+                    s.ctx_tab_inherit_group,
+                    String::new(),
+                    true,
+                    false,
+                    false,
+                    Box::new(move |this, _, cx| {
+                        if let Some(idx) = Tab::index_by_id(&this.tabs, tab_id) {
+                            this.set_tab_protection_override(
+                                idx,
+                                edda::protection::ProtectionOverride::Inherit,
+                                edda::protection::ProtectionOrigin::None,
+                                cx,
+                            );
+                        }
+                    }),
+                ));
+            }
+        } else {
+            popup = popup.child(item!(rows, parent_tab_stop, cx, mono_font, t;
+                "ctx-tab-protect-inherit",
+                s.ctx_tab_inherit_group,
+                String::new(),
+                true,
+                false,
+                false,
+                Box::new(move |this, _, cx| {
+                    if let Some(idx) = Tab::index_by_id(&this.tabs, tab_id) {
+                        this.toggle_tab_protection(idx, cx);
+                    }
+                }),
+            ));
+        }
+    } else {
+        let label = if eff.protected {
+            s.ctx_tab_protect_disable
+        } else {
+            s.ctx_tab_protect_enable
+        };
+        popup = popup.child(item!(rows, parent_tab_stop, cx, mono_font, t;
+            "ctx-tab-protect-toggle",
+            label,
+            String::new(),
+            true,
+            false,
+            false,
+            Box::new(move |this, _, cx| {
+                if let Some(idx) = Tab::index_by_id(&this.tabs, tab_id) {
+                    this.toggle_tab_protection(idx, cx);
                 }
             }),
         ));
@@ -138,19 +215,51 @@ pub(super) fn populate_tab_menu(
             }),
         ));
     }
-    popup = popup.child(item!(rows, parent_tab_stop, cx, mono_font, t;
-        "ctx-tab-close",
-        s.ctx_tab_close,
-        String::new(),
-        true,
-        true,
-        false,
-        Box::new(move |this, window, cx| {
-            if let Some(idx) = Tab::index_by_id(&this.tabs, tab_id) {
-                this.close_tab(idx, window, cx);
-            }
-        }),
+    let plugin_items = super::collect_plugin_menu_items(
+        edda::plugin_host::ContextMenuTarget::Tab,
+        eff.protected,
+        app.language(),
+    );
+    let ext_tab_id = edda::protection::format_external_id(edda::protection::ExternalEntityId::tab(
+        app.window_id,
+        tab_id,
     ));
+    popup = super::render_plugin_menu_rows(
+        popup,
+        &rows,
+        parent_tab_stop,
+        plugin_items,
+        serde_json::json!({ "tab_id": ext_tab_id, "protected": eff.protected }),
+        t,
+        cx,
+    );
+    popup = popup
+        .child(rows.separator(t))
+        .child(item!(rows, parent_tab_stop, cx, mono_font, t;
+            "ctx-tab-audit-history",
+            s.ctx_audit_history,
+            "Ctrl+Shift+A".to_owned(),
+            true,
+            false,
+            false,
+            Box::new(|this, _, cx| {
+                this.open_audit_history(cx);
+            }),
+        ))
+        .child(rows.separator(t))
+        .child(item!(rows, parent_tab_stop, cx, mono_font, t;
+            "ctx-tab-close",
+            s.ctx_tab_close,
+            String::new(),
+            true,
+            true,
+            false,
+            Box::new(move |this, window, cx| {
+                if let Some(idx) = Tab::index_by_id(&this.tabs, tab_id) {
+                    this.close_tab(idx, window, cx);
+                }
+            }),
+        ));
 
     popup
 }
@@ -170,6 +279,10 @@ pub(super) fn populate_tab_group_menu(
     if let Some(group) = app.tab_group(group_id) {
         let current_color = (group.color_idx < TAB_GROUP_COLOR_COUNT).then_some(group.color_idx);
         let collapsed = group.collapsed;
+        let default_protected = group.default_protected;
+        let summary = app.group_protection_summary(group_id);
+        let is_group_protected =
+            default_protected || summary != edda::protection::GroupProtectionSummary::None;
 
         let color_idx = rows.next();
         let mut color_row = div()
@@ -266,6 +379,40 @@ pub(super) fn populate_tab_group_menu(
             ))
             .child(rows.separator(t))
             .child(item!(rows, parent_tab_stop, cx, mono_font, t;
+                "ctx-grp-protect-default",
+                s.ctx_grp_protect_default,
+                if default_protected { "✓".to_owned() } else { String::new() },
+                true,
+                false,
+                false,
+                Box::new(move |this, _, cx| {
+                    this.set_group_default_protected(group_id, !default_protected, cx);
+                }),
+            ))
+            .child(item!(rows, parent_tab_stop, cx, mono_font, t;
+                "ctx-grp-protect-all",
+                s.ctx_grp_protect_all,
+                String::new(),
+                true,
+                false,
+                false,
+                Box::new(move |this, _, cx| {
+                    this.protect_all_tabs_in_group(group_id, cx);
+                }),
+            ))
+            .child(item!(rows, parent_tab_stop, cx, mono_font, t;
+                "ctx-grp-unprotect-all",
+                s.ctx_grp_unprotect_all,
+                String::new(),
+                is_group_protected,
+                false,
+                false,
+                Box::new(move |this, _, cx| {
+                    this.unprotect_group_and_inherited_tabs(group_id, cx);
+                }),
+            ))
+            .child(rows.separator(t))
+            .child(item!(rows, parent_tab_stop, cx, mono_font, t;
                 "ctx-grp-ungroup",
                 s.ctx_grp_ungroup,
                 String::new(),
@@ -287,6 +434,24 @@ pub(super) fn populate_tab_group_menu(
                     this.close_tab_group(group_id, window, cx);
                 }),
             ));
+
+        let plugin_items = super::collect_plugin_menu_items(
+            edda::plugin_host::ContextMenuTarget::Group,
+            is_group_protected,
+            app.language(),
+        );
+        let ext_gid = edda::protection::format_external_id(
+            edda::protection::ExternalEntityId::group(app.window_id, group_id),
+        );
+        popup = super::render_plugin_menu_rows(
+            popup,
+            &rows,
+            parent_tab_stop,
+            plugin_items,
+            serde_json::json!({ "group_id": ext_gid, "protected": is_group_protected }),
+            t,
+            cx,
+        );
     }
 
     popup

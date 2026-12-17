@@ -1,0 +1,11 @@
+[package]
+name = "protected-context-inspector"
+version = "0.1.0"
+edition = "2024"
+description = "Read-only diagnostic inspector for Edda Protected Mode context, shell capabilities, and redacted buffers"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+edda-plugin-sdk = { path = "../../sdk/edda-plugin-sdk" }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"

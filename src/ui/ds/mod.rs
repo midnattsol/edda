@@ -15,7 +15,10 @@ pub mod surface;
 pub mod tokens;
 pub mod toolbar;
 
-pub use badge::{shortcut_badge, status_dot, tinted_badge};
+pub use badge::{
+    ShieldVariant, shield_badge, shield_indicator, shortcut_badge, status_dot, subtle_badge,
+    tinted_badge,
+};
 pub use button::{ButtonTone, action_button, compact_button};
 pub use surface::{menu_row, modal_backdrop, modal_shell, popover_shell, submenu_row, tooltip};
 pub use tokens::{TITLEBAR_HEIGHT, backdrop, radius, shadow, space, text};

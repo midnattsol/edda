@@ -96,7 +96,7 @@ pub(crate) fn seg_btn(
 
 pub(crate) fn checkbox(
     row: isize,
-    id: &'static str,
+    id: impl Into<gpui::ElementId>,
     enabled: bool,
     t: Theme,
     on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,

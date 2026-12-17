@@ -1,0 +1,10 @@
+{
+  "session_id": "ses-codex-1",
+  "cwd": "/workspace/prod",
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "terraform destroy -auto-approve"
+  },
+  "directory_trusted": true
+}

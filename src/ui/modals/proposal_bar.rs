@@ -14,18 +14,30 @@ use crate::ui::ds::{ButtonTone, action_button, radius, shadow, space, text};
 pub fn render_proposal_bar(
     pane_id: PaneId,
     proposal: &PaneProposal,
+    coverage: edda::execution::ExecutionCoverage,
     mono_font: SharedString,
     lang: Language,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> impl IntoElement {
     let s = strings(lang);
-    let amber = t.warning_hsla();
+    let accent = if proposal.is_protected {
+        t.danger_hsla()
+    } else {
+        t.warning_hsla()
+    };
     let who = proposal.agent_name.as_deref().unwrap_or(s.agent_fallback);
     let header_label = match proposal.reason.as_deref().filter(|r| !r.trim().is_empty()) {
         Some(reason) => format!("⚡ {} ({who}) · {reason}", s.proposal_prefix),
         None => format!("⚡ {} ({who})", s.proposal_prefix),
     };
+    let prot_badge = proposal.is_protected.then(|| {
+        format!(
+            "{} · {}",
+            s.prot_badge_label,
+            super::protection_confirm::origin_label(proposal.protection_origin, lang)
+        )
+    });
 
     div()
         .id("edda-proposal-bar")
@@ -39,7 +51,7 @@ pub fn render_proposal_bar(
         .rounded(radius::lg())
         .bg(t.bar_hsla())
         .border_1()
-        .border_color(amber.opacity(0.85))
+        .border_color(accent.opacity(0.85))
         .shadow(shadow::toast())
         .flex()
         .items_center()
@@ -56,12 +68,44 @@ pub fn render_proposal_bar(
                 .gap(space::xs())
                 .child(
                     div()
+                        .flex()
+                        .items_center()
+                        .gap(space::sm())
                         .min_w_0()
-                        .truncate()
-                        .text_size(text::xs())
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(amber)
-                        .child(SharedString::from(header_label)),
+                        .children(prot_badge.map(|lbl| {
+                            div()
+                                .flex_shrink_0()
+                                .px(space::sm())
+                                .py(space::xxs())
+                                .rounded(radius::sm())
+                                .bg(t.danger_hsla().opacity(0.18))
+                                .border_1()
+                                .border_color(t.danger_hsla().opacity(0.55))
+                                .flex()
+                                .items_center()
+                                .gap(space::xs())
+                                .text_size(text::xxs())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.danger_hsla())
+                                .child(crate::ui::ds::shield_indicator(
+                                    ("edda-proposal-shield", pane_id.0),
+                                    crate::ui::ds::ShieldVariant::from_posture(true, coverage),
+                                    12.0,
+                                    false,
+                                    lang,
+                                    t,
+                                ))
+                                .child(SharedString::from(lbl))
+                        }))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(text::xs())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(accent)
+                                .child(SharedString::from(header_label)),
+                        ),
                 )
                 .child(
                     div()

@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::EddaConfig;
+use edda::policy::ResolvedPolicyOutcome;
+
+use crate::config::{EddaConfig, PolicyResolutionContext, SandboxConfig, ScopedPolicyConfig};
 use crate::pane::SplitAxis;
 use crate::theme::TAB_GROUP_COLOR_COUNT;
 
@@ -67,6 +69,11 @@ pub struct WorkspaceTabConfig {
     pub title: Option<String>,
     pub group: Option<String>,
     pub color: Option<u8>,
+    pub protected: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<ScopedPolicyConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<SandboxConfig>,
     pub cwd: Option<String>,
     pub command: Option<String>,
     pub split: Option<WorkspaceSplitAxis>,
@@ -79,12 +86,18 @@ pub struct WorkspaceTabConfig {
 #[serde(default)]
 pub struct WorkspaceConfig {
     pub root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<ScopedPolicyConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<SandboxConfig>,
     pub tabs: Vec<WorkspaceTabConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedWorkspace {
     pub name: String,
+    pub policy: Option<ScopedPolicyConfig>,
+    pub sandbox: Option<SandboxConfig>,
     pub tabs: Vec<ResolvedWorkspaceTab>,
 }
 
@@ -94,6 +107,11 @@ pub struct ResolvedWorkspaceTab {
     pub title: Option<String>,
     pub group: Option<String>,
     pub color_idx: Option<u8>,
+    pub protected: Option<bool>,
+    pub policy: Option<ScopedPolicyConfig>,
+    pub sandbox: Option<SandboxConfig>,
+    pub effective_policy: ResolvedPolicyOutcome,
+    pub effective_sandbox: SandboxConfig,
     pub root: ResolvedWorkspaceNode,
 }
 
@@ -266,11 +284,29 @@ pub fn resolve_workspace_plan(
                     focus: true,
                 }
             };
+            let effective_policy = config.resolve_scoped_policy(&PolicyResolutionContext {
+                workspace: Some(name),
+                profile: tab.profile.as_deref(),
+                group: clean_opt(tab.group.as_deref()).as_deref(),
+                tab_policy: tab.policy.as_ref(),
+                ..Default::default()
+            });
+            let effective_sandbox = config.effective_sandbox(
+                Some(name),
+                tab.profile.as_deref(),
+                clean_opt(tab.group.as_deref()).as_deref(),
+                tab.sandbox.as_ref(),
+            );
             ResolvedWorkspaceTab {
                 profile: tab.profile.clone(),
                 title: clean_opt(tab.title.as_deref()),
                 group: clean_opt(tab.group.as_deref()),
                 color_idx: tab.color.map(|c| c % TAB_GROUP_COLOR_COUNT),
+                protected: tab.protected,
+                policy: tab.policy.clone(),
+                sandbox: tab.sandbox.clone(),
+                effective_policy,
+                effective_sandbox,
                 root,
             }
         })
@@ -278,6 +314,8 @@ pub fn resolve_workspace_plan(
 
     Ok(ResolvedWorkspace {
         name: name.to_owned(),
+        policy: ws.policy.clone(),
+        sandbox: ws.sandbox.clone(),
         tabs,
     })
 }
@@ -431,4 +469,26 @@ fn workspace_profile_and_wsl_command() {
     let (program, args) = workspace_command_args("wsl:Ubuntu", "echo test");
     assert_eq!(program, "wsl.exe");
     assert_eq!(args, ["-d", "Ubuntu", "--exec", "bash", "-lc", "echo test"]);
+}
+
+#[test]
+fn workspace_tab_protected_flag_is_optional_and_preserved() {
+    let cfg: EddaConfig = toml::from_str(
+        r#"
+[workspaces.prod]
+[[workspaces.prod.tabs]]
+title = "Prod Shell"
+protected = true
+[[workspaces.prod.tabs]]
+title = "Readonly Check"
+protected = false
+[[workspaces.prod.tabs]]
+title = "Legacy Tab"
+"#,
+    )
+    .expect("valid workspace with protected field");
+    let plan = resolve_workspace_plan(&cfg, "prod", Path::new("/tmp")).expect("resolved");
+    assert_eq!(plan.tabs[0].protected, Some(true));
+    assert_eq!(plan.tabs[1].protected, Some(false));
+    assert_eq!(plan.tabs[2].protected, None);
 }

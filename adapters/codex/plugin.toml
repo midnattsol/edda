@@ -1,0 +1,50 @@
+schema_version = 1
+id = "com.edda.adapter.codex"
+name = "OpenAI Codex CLI Adapter"
+version = "0.1.0"
+author = "Edda Contributors"
+description = "Official adapter for OpenAI Codex CLI (app-server JSON-RPC 2.0 approval bridge and hooks.json) over authenticated local IPC"
+kind = "adapter"
+min_edda_protocol = "1.1"
+max_edda_protocol = "1.1"
+
+[entrypoints]
+linux-x86_64 = "target/debug/edda-adapter-codex"
+linux-aarch64 = "target/debug/edda-adapter-codex"
+macos-aarch64 = "target/debug/edda-adapter-codex"
+macos-x86_64 = "target/debug/edda-adapter-codex"
+windows-x86_64 = "target/debug/edda-adapter-codex.exe"
+entrypoint = "target/debug/edda-adapter-codex"
+args = ["--plugin-rpc"]
+
+[activation]
+on_startup = false
+on_command = true
+on_workspace = []
+on_protected_mode = false
+on_event = []
+
+[capabilities]
+requested = [
+  "commands.register",
+  "agent.register",
+  "agent.session",
+  "agent.observe",
+  "agent.authorize",
+  "agent.tool_call",
+  "execution.evaluate",
+  "execution.coverage",
+]
+events = []
+policies = []
+
+[contributions]
+[[contributions.commands]]
+id = "status"
+title_en = "Codex Adapter: Status & Honest Coverage"
+title_es = "Adaptador Codex: Estado y cobertura honesta"
+
+[[contributions.commands]]
+id = "limitations"
+title_en = "Codex Adapter: Documented Limitations"
+title_es = "Adaptador Codex: Limitaciones documentadas"

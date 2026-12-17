@@ -208,7 +208,12 @@ impl Theme {
         THEMES
             .iter()
             .position(|t| t.id.eq_ignore_ascii_case(name) || t.label.eq_ignore_ascii_case(name))
-            .unwrap_or_else(|| THEMES.iter().position(|t| t.id == DEFAULT_THEME).unwrap())
+            .unwrap_or_else(|| {
+                THEMES
+                    .iter()
+                    .position(|t| t.id == DEFAULT_THEME)
+                    .unwrap_or(0)
+            })
     }
 
     pub fn bg_hsla(&self) -> Hsla {
@@ -255,7 +260,7 @@ impl Theme {
 
     /// Foreground on a solid destructive action, including pointer hover.
     pub fn on_danger_hsla(&self) -> Hsla {
-        rgb(ensure_contrast_rgb(self.bar, self.danger, 4.5)).into()
+        rgb(ensure_contrast_rgb(self.bar, self.danger_rgb(), 4.5)).into()
     }
 
     pub fn muted_hsla(&self) -> Hsla {
@@ -266,8 +271,12 @@ impl Theme {
         rgb(self.accent).into()
     }
 
+    fn danger_rgb(&self) -> u32 {
+        ensure_contrast_rgb(self.danger, self.tab_active, 3.1)
+    }
+
     pub fn danger_hsla(&self) -> Hsla {
-        rgb(self.danger).into()
+        rgb(self.danger_rgb()).into()
     }
 
     pub fn success_hsla(&self) -> Hsla {
@@ -712,6 +721,44 @@ mod tests {
                     theme.resolve_span_colors(TermColor::Ansi(idx), None);
                 assert_eq!(resolved_fg, expected);
                 assert!(resolved_bg.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn protected_shield_danger_and_warning_meet_contrast_across_all_8_themes() {
+        assert_eq!(THEMES.len(), 8);
+        let luminance = |color: Hsla| {
+            let rgb = color.to_rgb();
+            rel_luminance_u8(to_u8(rgb.r), to_u8(rgb.g), to_u8(rgb.b))
+        };
+        for t in THEMES {
+            let active_tab_bg = t.bg_hsla();
+            let inactive_tab_bg = t.bg_hsla().blend(gpui::hsla(0.0, 0.0, 0.0, 0.34));
+            let titlebar_bg = t.bar_hsla().blend(t.bg_hsla().opacity(0.3));
+            let tab_active_surface = t.tab_active_hsla();
+
+            for (surface_name, bg) in [
+                ("active_tab_bg", active_tab_bg),
+                ("inactive_tab_bg", inactive_tab_bg),
+                ("titlebar_bg", titlebar_bg),
+                ("tab_active", tab_active_surface),
+            ] {
+                for (role, color) in [
+                    ("danger", t.danger_hsla()),
+                    ("warning", t.warning_hsla()),
+                    ("success", t.success_hsla()),
+                    ("info", t.info_hsla()),
+                    ("accent", t.accent_hsla()),
+                    ("muted", t.muted_hsla()),
+                ] {
+                    let ratio = contrast_ratio(luminance(color), luminance(bg));
+                    assert!(
+                        ratio >= 3.0,
+                        "theme {} {role} contrast on {surface_name} too low: {ratio:.2}",
+                        t.id
+                    );
+                }
             }
         }
     }

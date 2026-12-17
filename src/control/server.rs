@@ -10,15 +10,122 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::protocol::{
-    ControlRequest, ControlResponse, PendingControlRequest, control_request_to_tieline,
-    control_to_tieline_response, tieline_to_control_request,
+    ControlErrorCode, ControlExecutionMetadata, ControlRequest, ControlResponse,
+    PendingConfirmSnapshot, PendingConfirmStatus, PendingControlRequest,
+    build_control_metadata_from_request, control_request_to_tieline_with_metadata,
+    control_to_tieline_response, tieline_to_control_envelope,
 };
 use super::{CLIENT_TIMEOUT, MAX_REQUEST_BYTES, WAIT_PROGRESS_INTERVAL, runtime_dir};
 
 const GRANT_OWNER_CACHE_TTL: Duration = Duration::from_secs(2);
 const GRANT_OWNER_CACHE_CAP: usize = 256;
 const PANE_WINDOW_CACHE_CAP: usize = 1024;
+const PENDING_CONFIRM_CAP: usize = 256;
+const PENDING_CONFIRM_RESOLVED_RETENTION: Duration = Duration::from_secs(300);
 const MAX_EINTR_RETRIES: usize = 16;
+
+struct PendingConfirmEntry {
+    pending_id: String,
+    status: PendingConfirmStatus,
+    summary: String,
+    detail: Option<String>,
+    expires_at: Instant,
+    updated_at: Instant,
+}
+
+#[derive(Default)]
+struct PendingConfirmRegistry {
+    entries: HashMap<String, PendingConfirmEntry>,
+    next_seq: u64,
+}
+
+impl PendingConfirmRegistry {
+    fn prune(&mut self, now: Instant) {
+        for entry in self.entries.values_mut() {
+            if entry.status == PendingConfirmStatus::Pending && now > entry.expires_at {
+                entry.status = PendingConfirmStatus::Expired;
+                entry.updated_at = now;
+            }
+        }
+        self.entries.retain(|_, entry| {
+            entry.status == PendingConfirmStatus::Pending
+                || now.saturating_duration_since(entry.updated_at)
+                    < PENDING_CONFIRM_RESOLVED_RETENTION
+        });
+        while self.entries.len() >= PENDING_CONFIRM_CAP {
+            let oldest_key = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| (e.status == PendingConfirmStatus::Pending, e.updated_at))
+                .map(|(k, _)| k.clone());
+            match oldest_key {
+                Some(k) => {
+                    self.entries.remove(&k);
+                }
+                None => break,
+            }
+        }
+    }
+
+    fn register(&mut self, summary: &str, ttl: Duration, now: Instant) -> String {
+        self.prune(now);
+        self.next_seq = self.next_seq.saturating_add(1);
+        let pending_id = format!("pending-ctrl-{}", self.next_seq);
+        self.entries.insert(
+            pending_id.clone(),
+            PendingConfirmEntry {
+                pending_id: pending_id.clone(),
+                status: PendingConfirmStatus::Pending,
+                summary: summary.to_owned(),
+                detail: None,
+                expires_at: now + ttl,
+                updated_at: now,
+            },
+        );
+        pending_id
+    }
+
+    fn resolve(
+        &mut self,
+        pending_id: &str,
+        status: PendingConfirmStatus,
+        detail: Option<String>,
+        now: Instant,
+    ) -> bool {
+        self.prune(now);
+        let Some(entry) = self.entries.get_mut(pending_id) else {
+            return false;
+        };
+        entry.status = status;
+        entry.detail = detail;
+        entry.updated_at = now;
+        true
+    }
+
+    fn cancel_all_pending(&mut self, reason: &str, now: Instant) -> bool {
+        let mut changed = false;
+        for entry in self.entries.values_mut() {
+            if entry.status == PendingConfirmStatus::Pending {
+                entry.status = PendingConfirmStatus::Cancelled;
+                entry.detail = Some(reason.to_owned());
+                entry.updated_at = now;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn snapshot(&mut self, pending_id: &str, now: Instant) -> Option<PendingConfirmSnapshot> {
+        self.prune(now);
+        let entry = self.entries.get(pending_id)?;
+        Some(PendingConfirmSnapshot {
+            pending_id: entry.pending_id.clone(),
+            status: entry.status,
+            summary: entry.summary.clone(),
+            detail: entry.detail.clone(),
+        })
+    }
+}
 
 #[derive(Clone, Copy)]
 struct CachedGrantOwner {
@@ -78,6 +185,66 @@ fn parse_proc_stat(raw: &str) -> Option<(u32, u64)> {
 #[cfg(target_os = "linux")]
 fn parse_proc_cmdline_arg1_is_ctl(bytes: &[u8]) -> bool {
     bytes.split(|&b| b == 0).nth(1) == Some(b"ctl")
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proc_cmdline_arg1_is_mcp(bytes: &[u8]) -> bool {
+    bytes.split(|&b| b == 0).nth(1) == Some(b"mcp")
+}
+
+fn is_mcp_peer_pid(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if std::fs::read(format!("/proc/{pid}/cmdline"))
+            .is_ok_and(|bytes| parse_proc_cmdline_arg1_is_mcp(&bytes))
+            && std::env::current_exe().is_ok_and(|own| {
+                std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| exe == own)
+            })
+        {
+            return true;
+        }
+    }
+    let _ = pid;
+    false
+}
+
+fn resolve_control_peer(
+    raw_pid: Option<u32>,
+) -> (
+    Option<u32>,
+    Option<edda::identity::ExecutionIdentity>,
+    edda::execution::ExecutionOrigin,
+) {
+    let Some(pid) = raw_pid else {
+        return (None, None, edda::execution::ExecutionOrigin::ControlSocket);
+    };
+    let is_mcp = is_mcp_peer_pid(pid);
+    let owner_pid = if is_mcp { pid } else { grant_owner(pid) };
+    let fp = edda::process_supervision::ProcessSupervisor::read_fingerprint(owner_pid);
+    let name = super::protocol::resolve_peer_name(owner_pid);
+    let origin = if is_mcp {
+        edda::execution::ExecutionOrigin::McpStdio
+    } else {
+        edda::execution::ExecutionOrigin::ControlSocket
+    };
+    let (actor_kind, prefix) = if is_mcp {
+        (edda::identity::ExecutionActorKind::McpClient, "mcp")
+    } else {
+        (edda::identity::ExecutionActorKind::ControlClient, "ctl")
+    };
+    let actor_label = name.clone().unwrap_or_else(|| format!("pid-{owner_pid}"));
+    let identity = edda::identity::ExecutionIdentity {
+        actor_id: edda::identity::ActorId::new(format!("{prefix}:{actor_label}:{owner_pid}")),
+        actor_kind,
+        trust: edda::identity::IdentityTrust::VerifiedOs,
+        os_pid: Some(owner_pid),
+        process_start_time: fp.map(|f| f.start_time),
+        parent_pid: None,
+        executable_path: name,
+        channel_id: Some("tieline".to_owned()),
+        adapter_id: None,
+    };
+    (Some(owner_pid), Some(identity), origin)
 }
 
 // ctl is short lived. Bind its grants to the invoking process, while MCP and
@@ -183,6 +350,7 @@ struct SharedControlServer {
     windows: Mutex<Vec<(u64, async_channel::Sender<PendingControlRequest>)>>,
     next_window_id: AtomicU64,
     pane_window_cache: Mutex<HashMap<u64, u64>>,
+    pending_confirms: Mutex<PendingConfirmRegistry>,
 }
 
 impl SharedControlServer {
@@ -195,11 +363,17 @@ impl SharedControlServer {
     }
 
     fn unregister_window(&self, window_id: u64) {
-        if let Ok(mut guard) = self.windows.lock() {
+        let empty = if let Ok(mut guard) = self.windows.lock() {
             guard.retain(|(id, _)| *id != window_id);
-        }
+            guard.is_empty()
+        } else {
+            false
+        };
         if let Ok(mut cache) = self.pane_window_cache.lock() {
             cache.retain(|_, wid| *wid != window_id);
+        }
+        if empty && let Ok(mut reg) = self.pending_confirms.lock() {
+            reg.cancel_all_pending("edda window closed", Instant::now());
         }
         self.notify_state_changed();
     }
@@ -232,9 +406,19 @@ impl SharedControlServer {
         }
     }
 
+    fn pending_confirmation_status(&self, pending_id: &str) -> Option<PendingConfirmSnapshot> {
+        self.pending_confirms
+            .lock()
+            .ok()
+            .and_then(|mut reg| reg.snapshot(pending_id, Instant::now()))
+    }
+
     fn dispatch_to_window(
         request: ControlRequest,
         peer_pid: Option<u32>,
+        peer_identity: Option<edda::identity::ExecutionIdentity>,
+        origin: edda::execution::ExecutionOrigin,
+        metadata: ControlExecutionMetadata,
         tx: &async_channel::Sender<PendingControlRequest>,
     ) -> ControlResponse {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
@@ -242,6 +426,9 @@ impl SharedControlServer {
             .send_blocking(PendingControlRequest {
                 request,
                 peer_pid,
+                peer_identity,
+                origin,
+                metadata,
                 reply: reply_tx,
             })
             .is_err()
@@ -270,13 +457,27 @@ impl SharedControlServer {
         windows
     }
 
-    fn dispatch_single(&self, request: ControlRequest, peer_pid: Option<u32>) -> ControlResponse {
+    fn dispatch_single(
+        &self,
+        request: ControlRequest,
+        peer_pid: Option<u32>,
+        peer_identity: Option<edda::identity::ExecutionIdentity>,
+        origin: edda::execution::ExecutionOrigin,
+        metadata: ControlExecutionMetadata,
+    ) -> ControlResponse {
         let windows = self.window_senders();
         if windows.is_empty() {
             return ControlResponse::err("edda window closed");
         }
         if windows.len() == 1 {
-            return Self::dispatch_to_window(request, peer_pid, &windows[0].1);
+            return Self::dispatch_to_window(
+                request,
+                peer_pid,
+                peer_identity,
+                origin,
+                metadata,
+                &windows[0].1,
+            );
         }
 
         match &request {
@@ -287,7 +488,14 @@ impl SharedControlServer {
                 let mut fallback_ok: Option<ControlResponse> = None;
 
                 for (_wid, tx) in &windows {
-                    let resp = Self::dispatch_to_window(ControlRequest::List, peer_pid, tx);
+                    let resp = Self::dispatch_to_window(
+                        ControlRequest::List,
+                        peer_pid,
+                        peer_identity.clone(),
+                        origin,
+                        metadata.clone(),
+                        tx,
+                    );
                     if let ControlResponse::Ok { data, .. } = resp {
                         any_ok = true;
                         if let Some(panes) = data.get("panes").and_then(Value::as_array) {
@@ -328,7 +536,14 @@ impl SharedControlServer {
                 let candidates = self.ordered_candidates(Some(target_id));
                 let not_found_msg = format!("pane {target_id} not found");
                 for (wid, tx) in candidates {
-                    let resp = Self::dispatch_to_window(request.clone(), peer_pid, &tx);
+                    let resp = Self::dispatch_to_window(
+                        request.clone(),
+                        peer_pid,
+                        peer_identity.clone(),
+                        origin,
+                        metadata.clone(),
+                        &tx,
+                    );
                     match &resp {
                         ControlResponse::Error { error, .. }
                             if error == &not_found_msg || error == "edda window closed" =>
@@ -360,6 +575,12 @@ impl SharedControlServer {
                             pane_id: Some(target_id),
                         },
                         peer_pid,
+                        peer_identity.clone(),
+                        origin,
+                        ControlRequest::Status {
+                            pane_id: Some(target_id),
+                        }
+                        .default_metadata(),
                         tx,
                     );
                     match &probe {
@@ -376,29 +597,57 @@ impl SharedControlServer {
                     }
                 }
                 if let Some(tx) = owner_tx.or(first_live) {
-                    Self::dispatch_to_window(request, peer_pid, tx)
+                    Self::dispatch_to_window(request, peer_pid, peer_identity, origin, metadata, tx)
                 } else {
                     ControlResponse::err("edda window closed")
                 }
             }
             ControlRequest::Read { pane_id: None, .. }
             | ControlRequest::Status { pane_id: None } => {
-                for (_wid, tx) in &windows {
-                    let resp = Self::dispatch_to_window(request.clone(), peer_pid, tx);
+                let preferred_pane = metadata.target_panes.first().copied();
+                let candidates = self.ordered_candidates(preferred_pane);
+                let mut last_not_found: Option<ControlResponse> = None;
+                for (wid, tx) in candidates {
+                    let resp = Self::dispatch_to_window(
+                        request.clone(),
+                        peer_pid,
+                        peer_identity.clone(),
+                        origin,
+                        metadata.clone(),
+                        &tx,
+                    );
                     match &resp {
                         ControlResponse::Error { error, .. }
                             if error == "no active pane" || error == "edda window closed" =>
                         {
                             continue;
                         }
-                        _ => return resp,
+                        ControlResponse::Error { error, .. }
+                            if error.starts_with("pane ") && error.ends_with(" not found") =>
+                        {
+                            last_not_found = Some(resp);
+                            continue;
+                        }
+                        _ => {
+                            if let Some(pid) = preferred_pane {
+                                self.cache_pane_window(pid, wid);
+                            }
+                            return resp;
+                        }
                     }
                 }
-                ControlResponse::err("no active pane")
+                last_not_found.unwrap_or_else(|| ControlResponse::err("no active pane"))
             }
             _ => {
                 for (_wid, tx) in &windows {
-                    let resp = Self::dispatch_to_window(request.clone(), peer_pid, tx);
+                    let resp = Self::dispatch_to_window(
+                        request.clone(),
+                        peer_pid,
+                        peer_identity.clone(),
+                        origin,
+                        metadata.clone(),
+                        tx,
+                    );
                     match &resp {
                         ControlResponse::Error { error, .. } if error == "edda window closed" => {
                             continue;
@@ -415,6 +664,9 @@ impl SharedControlServer {
         &self,
         request: ControlRequest,
         peer_pid: Option<u32>,
+        peer_identity: Option<edda::identity::ExecutionIdentity>,
+        origin: edda::execution::ExecutionOrigin,
+        metadata: ControlExecutionMetadata,
         events: Option<&tieline::EventSender>,
     ) -> ControlResponse {
         if let ControlRequest::Wait {
@@ -427,12 +679,12 @@ impl SharedControlServer {
                 pane_id,
                 &until,
                 timeout_secs.clamp(1, 300),
-                peer_pid,
+                (peer_pid, peer_identity, origin, metadata),
                 self,
                 events,
             );
         }
-        self.dispatch_single(request, peer_pid)
+        self.dispatch_single(request, peer_pid, peer_identity, origin, metadata)
     }
 }
 
@@ -521,6 +773,7 @@ impl ControlServer {
             windows: Mutex::new(Vec::new()),
             next_window_id: AtomicU64::new(1),
             pane_window_cache: Mutex::new(HashMap::new()),
+            pending_confirms: Mutex::new(PendingConfirmRegistry::default()),
         });
 
         let mut cfg = tieline::ServerConfig::new(socket_path)
@@ -538,11 +791,18 @@ impl ControlServer {
                 )
                 .with_id(req_id);
             };
-            match tieline_to_control_request(&req) {
-                Ok(request) => {
+            let (peer_pid, peer_identity, mut origin) = resolve_control_peer(peer.pid);
+            match tieline_to_control_envelope(&req, peer_pid, peer_identity.as_ref(), origin) {
+                Ok(env) => {
+                    if env.metadata.origin.as_deref() == Some("mcp") {
+                        origin = edda::execution::ExecutionOrigin::McpStdio;
+                    }
                     let ctrl_resp = srv.dispatch_with_streaming(
-                        request,
-                        peer.pid.map(grant_owner),
+                        env.request,
+                        peer_pid,
+                        peer_identity,
+                        origin,
+                        env.metadata,
                         Some(events),
                     );
                     control_to_tieline_response(ctrl_resp, req_id)
@@ -578,6 +838,43 @@ impl ControlServer {
     /// Returns the number of currently active `EventBus` subscriptions.
     pub fn subscriber_count(&self) -> usize {
         self.shared.event_bus.subscriber_count()
+    }
+
+    /// Registers a deferred confirmation entry for `ControlRequest::Wait { until: "confirmed:<id>" }`.
+    pub fn register_pending_confirmation(&self, summary: impl AsRef<str>, ttl: Duration) -> String {
+        let now = Instant::now();
+        let pending_id = self
+            .shared
+            .pending_confirms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .register(summary.as_ref(), ttl, now);
+        self.shared.notify_state_changed();
+        pending_id
+    }
+
+    /// Resolves a registered pending confirmation entry and wakes any blocked `wait` callers.
+    pub fn resolve_pending_confirmation(
+        &self,
+        pending_id: &str,
+        status: PendingConfirmStatus,
+        detail: Option<String>,
+    ) -> bool {
+        let ok = self
+            .shared
+            .pending_confirms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .resolve(pending_id, status, detail, Instant::now());
+        if ok {
+            self.shared.notify_state_changed();
+        }
+        ok
+    }
+
+    /// Queries the current status of a registered pending confirmation entry.
+    pub fn pending_confirmation_status(&self, pending_id: &str) -> Option<PendingConfirmSnapshot> {
+        self.shared.pending_confirmation_status(pending_id)
     }
 }
 
@@ -630,14 +927,122 @@ fn restore_latest_symlink(symlink_dir: &Path, tieline_dir: &Path, dropped_socket
     }
 }
 
+fn execute_confirmed_wait_loop(
+    pending_id: &str,
+    timeout_secs: u64,
+    router: &SharedControlServer,
+    events: Option<&tieline::EventSender>,
+) -> ControlResponse {
+    let pid = pending_id.trim();
+    if pid.is_empty() {
+        return ControlResponse::err_with_code(
+            ControlErrorCode::InvalidRequest,
+            "confirmed:<pending_id> requires a non-empty pending_id",
+        );
+    }
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(timeout_secs);
+    let (lock, cvar) = &*router.wait_signal;
+    let mut last_progress_sent: Option<Instant> = None;
+
+    loop {
+        if events.is_some_and(tieline::EventSender::is_cancelled) {
+            return ControlResponse::err_with_code(ControlErrorCode::Cancelled, "wait cancelled");
+        }
+        let seen_seq = lock.lock().map_or(0, |g| *g);
+        let Some(snap) = router.pending_confirmation_status(pid) else {
+            return ControlResponse::err_with_code(
+                ControlErrorCode::NotFound,
+                format!("pending confirmation '{pid}' not found"),
+            );
+        };
+        match snap.status {
+            PendingConfirmStatus::Approved => {
+                return ControlResponse::ok(json!({
+                    "pending_id": snap.pending_id,
+                    "matched": true,
+                    "status": "confirmed",
+                    "outcome": "approved",
+                    "detail": snap.detail,
+                }));
+            }
+            PendingConfirmStatus::Denied => {
+                return ControlResponse::protected_denied(
+                    snap.detail
+                        .unwrap_or_else(|| format!("pending confirmation '{pid}' denied")),
+                );
+            }
+            PendingConfirmStatus::Cancelled | PendingConfirmStatus::Invalidated => {
+                return ControlResponse::err_with_code(
+                    ControlErrorCode::Cancelled,
+                    snap.detail
+                        .unwrap_or_else(|| format!("pending confirmation '{pid}' cancelled")),
+                );
+            }
+            PendingConfirmStatus::Expired => {
+                return ControlResponse::err_with_code(
+                    ControlErrorCode::Timeout,
+                    snap.detail
+                        .unwrap_or_else(|| format!("pending confirmation '{pid}' expired")),
+                );
+            }
+            PendingConfirmStatus::Pending => {}
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            return ControlResponse::ok(json!({
+                "pending_id": snap.pending_id,
+                "matched": false,
+                "timed_out": true,
+                "status": "pending_confirmation",
+            }));
+        }
+
+        if let Some(ev_tx) = events {
+            let due = last_progress_sent
+                .is_none_or(|prev| now.duration_since(prev) >= WAIT_PROGRESS_INTERVAL);
+            if due {
+                let elapsed_secs = now.duration_since(started).as_secs();
+                let _ = ev_tx.send(&tieline::Event::new(
+                    "progress",
+                    json!({
+                        "pending_id": snap.pending_id,
+                        "status": "pending_confirmation",
+                        "elapsed_secs": elapsed_secs,
+                        "message": snap.summary,
+                    }),
+                ));
+                last_progress_sent = Some(now);
+            }
+        }
+
+        let wait_for = (deadline - now).min(Duration::from_millis(200));
+        if let Ok(guard) = lock.lock()
+            && *guard == seen_seq
+        {
+            let _ = cvar.wait_timeout(guard, wait_for);
+        }
+    }
+}
+
 fn execute_wait_loop(
     pane_id: Option<u64>,
     until: &str,
     timeout_secs: u64,
-    peer_pid: Option<u32>,
+    peer: (
+        Option<u32>,
+        Option<edda::identity::ExecutionIdentity>,
+        edda::execution::ExecutionOrigin,
+        ControlExecutionMetadata,
+    ),
     router: &SharedControlServer,
     events: Option<&tieline::EventSender>,
 ) -> ControlResponse {
+    if let Some(pending_id) = until.strip_prefix("confirmed:") {
+        return execute_confirmed_wait_loop(pending_id, timeout_secs, router, events);
+    }
+    let (peer_pid, peer_identity, origin, metadata) = peer;
     let started = Instant::now();
     let deadline = started + Duration::from_secs(timeout_secs);
     let match_pat = until.strip_prefix("match:").map(str::to_ascii_lowercase);
@@ -652,7 +1057,21 @@ fn execute_wait_loop(
             return ControlResponse::err("wait cancelled");
         }
         let seen_seq = lock.lock().map_or(0, |g| *g);
-        let resp = router.dispatch_single(ControlRequest::Status { pane_id }, peer_pid);
+        let status_req = ControlRequest::Status { pane_id };
+        let mut status_meta = status_req.default_metadata();
+        if pane_id.is_none() {
+            status_meta.target_panes = metadata.target_panes.clone();
+            status_meta.target_groups = metadata.target_groups.clone();
+            status_meta.target_profile = metadata.target_profile.clone();
+            status_meta.target_tab = metadata.target_tab;
+        }
+        let resp = router.dispatch_single(
+            status_req,
+            peer_pid,
+            peer_identity.clone(),
+            origin,
+            status_meta,
+        );
         match resp {
             ControlResponse::Error { error, .. } => return ControlResponse::err(error),
             ControlResponse::Ok { data, .. } => {
@@ -860,7 +1279,19 @@ where
 
 /// Sends a single `ControlRequest` to a running Edda instance over `tieline/1`.
 pub fn send_request(socket: &Path, req: &ControlRequest) -> Result<ControlResponse, String> {
-    let tl_req = control_request_to_tieline(req).with_id(1);
+    static NEXT_CLI_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = NEXT_CLI_SEQ.fetch_add(1, Ordering::Relaxed);
+    let corr_id = format!("cli:{}:{seq}", std::process::id());
+    let cli_meta = build_control_metadata_from_request(
+        req,
+        None,
+        "cli",
+        Some("edda_ctl"),
+        Some("edda-cli"),
+        Some("edda-ctl"),
+        Some(&corr_id),
+    );
+    let tl_req = control_request_to_tieline_with_metadata(req, &cli_meta).with_id(1);
     validate_request_size(&tl_req)?;
     let call_timeout = match req {
         ControlRequest::Wait { timeout_secs, .. } => {
@@ -895,10 +1326,57 @@ pub fn send_request(socket: &Path, req: &ControlRequest) -> Result<ControlRespon
     if resp.ok {
         Ok(ControlResponse::ok(resp.data.unwrap_or(Value::Null)))
     } else {
-        let msg = resp
-            .error
-            .map_or_else(|| "unknown error".to_owned(), |e| e.message);
-        Ok(ControlResponse::err(msg))
+        let pending_id = resp
+            .data
+            .as_ref()
+            .and_then(|d| d.get("pending_id"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let (tl_code, msg) = resp.error.map_or_else(
+            || (tieline::ErrorCode::Internal, "unknown error".to_owned()),
+            |e| (e.code, e.message),
+        );
+        if let Some(stripped) = msg.strip_prefix("[protected_denied] ") {
+            Ok(ControlResponse::protected_denied(stripped))
+        } else if let Some(stripped) = msg.strip_prefix("[requires_confirmation] ") {
+            if let Some(pid) = pending_id {
+                Ok(ControlResponse::requires_confirmation_with_pending(
+                    stripped, pid,
+                ))
+            } else {
+                Ok(ControlResponse::requires_confirmation(stripped))
+            }
+        } else {
+            match tl_code {
+                tieline::ErrorCode::NotFound => Ok(ControlResponse::err_with_code(
+                    ControlErrorCode::NotFound,
+                    msg,
+                )),
+                tieline::ErrorCode::Cancelled => Ok(ControlResponse::err_with_code(
+                    ControlErrorCode::Cancelled,
+                    msg,
+                )),
+                tieline::ErrorCode::Timeout => Ok(ControlResponse::err_with_code(
+                    ControlErrorCode::Timeout,
+                    msg,
+                )),
+                tieline::ErrorCode::InvalidRequest => Ok(ControlResponse::err_with_code(
+                    ControlErrorCode::InvalidRequest,
+                    msg,
+                )),
+                tieline::ErrorCode::Denied => {
+                    let code = if msg.contains("private") {
+                        ControlErrorCode::PrivatePane
+                    } else {
+                        ControlErrorCode::ProtectedDenied
+                    };
+                    Ok(ControlResponse::err_with_code(code, msg))
+                }
+                tieline::ErrorCode::Busy | tieline::ErrorCode::Internal => {
+                    Ok(ControlResponse::err(msg))
+                }
+            }
+        }
     }
 }
 
@@ -1319,6 +1797,205 @@ mod tests {
             other => panic!("expected pane 1 private error, got {other:?}"),
         }
 
+        drop(srv2);
+        drop(srv1);
+        let _ = h1.join();
+        let _ = h2.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wait_confirmed_pending_id_wakes_immediately_on_approval_or_denial() {
+        let dir = std::env::temp_dir().join(format!("edda-wait-confirm-{}", std::process::id()));
+        let tieline_dir = dir.join("tieline");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (tx, rx) = async_channel::unbounded::<PendingControlRequest>();
+        let responder = std::thread::spawn(move || {
+            while let Ok(p) = rx.recv_blocking() {
+                let resp = match p.request {
+                    ControlRequest::Send { pane_id: 7, .. } => {
+                        ControlResponse::requires_confirmation_with_pending(
+                            "confirm needed",
+                            "pending-ctrl-1",
+                        )
+                    }
+                    _ => ControlResponse::ok(json!({})),
+                };
+                let _ = p.reply.send(resp);
+            }
+        });
+
+        let srv = ControlServer::start_in_dir(&dir, &tieline_dir, tx).unwrap();
+        let sock = dir.join("edda.sock");
+
+        // 1. Register pending confirmation and verify send_request preserves pending_id + RequiresConfirmation.
+        let pid1 = srv.register_pending_confirmation("send to pane 7", Duration::from_secs(30));
+        assert_eq!(pid1, "pending-ctrl-1");
+        assert_eq!(
+            srv.pending_confirmation_status(&pid1).map(|s| s.status),
+            Some(PendingConfirmStatus::Pending)
+        );
+        let r = send_request(
+            &sock,
+            &ControlRequest::Send {
+                pane_id: 7,
+                text: "echo hi".to_owned(),
+            },
+        )
+        .unwrap();
+        assert_eq!(r.error_code(), Some(ControlErrorCode::RequiresConfirmation));
+        assert_eq!(r.pending_id(), Some("pending-ctrl-1"));
+
+        // 2. Spawn resolver thread that approves after a brief delay; Wait must resolve immediately.
+        let shared = Arc::clone(&srv.shared);
+        let resolver = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            let ok = shared.pending_confirms.lock().unwrap().resolve(
+                "pending-ctrl-1",
+                PendingConfirmStatus::Approved,
+                Some("approved by human".to_owned()),
+                Instant::now(),
+            );
+            assert!(ok);
+            shared.notify_state_changed();
+        });
+
+        let wait_resp = send_request(
+            &sock,
+            &ControlRequest::Wait {
+                pane_id: None,
+                until: "confirmed:pending-ctrl-1".to_owned(),
+                timeout_secs: 5,
+            },
+        )
+        .unwrap();
+        match wait_resp {
+            ControlResponse::Ok { data, .. } => {
+                assert_eq!(data["matched"], true);
+                assert_eq!(data["status"], "confirmed");
+                assert_eq!(data["outcome"], "approved");
+                assert_eq!(data["pending_id"], "pending-ctrl-1");
+            }
+            other => panic!("expected confirmed Ok response, got {other:?}"),
+        }
+        let _ = resolver.join();
+
+        // 3. Denied pending confirmation surfaces ProtectedDenied, unknown surfaces NotFound.
+        let pid2 = srv.register_pending_confirmation("blocked op", Duration::from_secs(30));
+        assert!(srv.resolve_pending_confirmation(
+            &pid2,
+            PendingConfirmStatus::Denied,
+            Some("denied by user".to_owned())
+        ));
+        let denied_wait = send_request(
+            &sock,
+            &ControlRequest::Wait {
+                pane_id: None,
+                until: format!("confirmed:{pid2}"),
+                timeout_secs: 2,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            denied_wait.error_code(),
+            Some(ControlErrorCode::ProtectedDenied)
+        );
+
+        let missing_wait = send_request(
+            &sock,
+            &ControlRequest::Wait {
+                pane_id: None,
+                until: "confirmed:does-not-exist".to_owned(),
+                timeout_secs: 2,
+            },
+        )
+        .unwrap();
+        assert_eq!(missing_wait.error_code(), Some(ControlErrorCode::NotFound));
+
+        drop(srv);
+        let _ = responder.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_window_read_without_pane_id_continues_when_window1_returns_not_found() {
+        let dir =
+            std::env::temp_dir().join(format!("edda-router-read-none-{}", std::process::id()));
+        let tieline_dir = dir.join("tieline");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (tx1, rx1) = async_channel::unbounded::<PendingControlRequest>();
+        let (tx2, rx2) = async_channel::unbounded::<PendingControlRequest>();
+
+        let h1 = std::thread::spawn(move || {
+            while let Ok(p) = rx1.recv_blocking() {
+                let resp = match p.request {
+                    ControlRequest::Read { pane_id: None, .. } => {
+                        if let Some(&pid) = p.metadata.target_panes.first() {
+                            ControlResponse::err(format!("pane {pid} not found"))
+                        } else {
+                            ControlResponse::err("no active pane")
+                        }
+                    }
+                    _ => ControlResponse::ok(json!({})),
+                };
+                let _ = p.reply.send(resp);
+            }
+        });
+
+        let h2 = std::thread::spawn(move || {
+            while let Ok(p) = rx2.recv_blocking() {
+                let resp = match p.request {
+                    ControlRequest::Read { pane_id: None, .. } => {
+                        if p.metadata.target_panes == vec![22] {
+                            ControlResponse::ok(
+                                json!({ "pane_id": 22, "text": "from win2 via meta" }),
+                            )
+                        } else {
+                            ControlResponse::err("pane not found")
+                        }
+                    }
+                    _ => ControlResponse::ok(json!({})),
+                };
+                let _ = p.reply.send(resp);
+            }
+        });
+
+        let srv1 = ControlServer::start_in_dir(&dir, &tieline_dir, tx1).unwrap();
+        let wid2 = srv1.shared.register_window(tx2);
+        let srv2 = ControlServer {
+            shared: Arc::clone(&srv1.shared),
+            window_id: wid2,
+        };
+
+        let tl_req = tieline::Request::new(
+            "read",
+            json!({
+                "pane_ids": [22],
+                "lines": 10,
+                "redact": true,
+            }),
+        )
+        .with_id(77);
+        let mut session =
+            connect_session_retry_eintr(srv1.socket_path(), Duration::from_secs(5)).unwrap();
+        let tl_resp =
+            call_session_retry_eintr(&mut session, &tl_req, Duration::from_secs(5), |_| {})
+                .unwrap();
+        assert!(tl_resp.ok, "expected window 2 read to succeed: {tl_resp:?}");
+        assert_eq!(
+            tl_resp
+                .data
+                .as_ref()
+                .and_then(|d| d.get("text"))
+                .and_then(Value::as_str),
+            Some("from win2 via meta")
+        );
+
+        drop(session);
         drop(srv2);
         drop(srv1);
         let _ = h1.join();

@@ -40,7 +40,8 @@ pub fn run_ctl_cli(args: &[String]) -> i32 {
         }
     };
 
-    match send_request(&socket, &req) {
+    let resp = send_request(&socket, &req);
+    match resp {
         Ok(ControlResponse::Ok { data, .. }) => {
             if let Some(text) = data.get("text").and_then(Value::as_str)
                 && matches!(req, ControlRequest::Read { .. })
@@ -54,8 +55,12 @@ pub fn run_ctl_cli(args: &[String]) -> i32 {
             }
             0
         }
-        Ok(ControlResponse::Error { error, .. }) => {
-            eprintln!("edda ctl error: {error}");
+        Ok(ref err_resp @ ControlResponse::Error { ref error, .. }) => {
+            if let Some(code) = err_resp.error_code_str() {
+                eprintln!("edda ctl error [{code}]: {error}");
+            } else {
+                eprintln!("edda ctl error: {error}");
+            }
             1
         }
         Err(err) => {

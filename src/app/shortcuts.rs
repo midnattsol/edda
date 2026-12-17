@@ -110,6 +110,76 @@ impl TerminalKeys {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProtectionConfirmKeyAction {
+    Cancel,
+    FocusCancel,
+    FocusConfirm,
+    Confirm,
+    Ignore,
+}
+
+/// Evaluates keyboard input when `PendingProtectionConfirm` is open:
+/// - `Escape` ALWAYS cancels.
+/// - Default focus is Cancel (`confirm_focused = false`).
+/// - Held `Enter`, `<300ms` post-open rapid `Enter`, or `Enter` while Cancel is focused are rejected.
+/// - `Tab`, `Left`, `Right` explicitly move focus between Cancel (`false`) and Confirm (`true`).
+#[cfg(test)]
+pub(crate) fn evaluate_protection_confirm_key(
+    key: &str,
+    is_held: bool,
+    confirm_focused: bool,
+    elapsed: Duration,
+) -> ProtectionConfirmKeyAction {
+    evaluate_protection_confirm_key_with_auth(key, is_held, confirm_focused, elapsed, true)
+}
+
+/// Evaluates keyboard input for R6 protection confirmation modals while enforcing
+/// `can_authorize` (`ExecutionDecision::Deny` has zero confirm path).
+pub(crate) fn evaluate_protection_confirm_key_with_auth(
+    key: &str,
+    is_held: bool,
+    confirm_focused: bool,
+    elapsed: Duration,
+    can_authorize: bool,
+) -> ProtectionConfirmKeyAction {
+    match key {
+        "escape" => ProtectionConfirmKeyAction::Cancel,
+        "left" => ProtectionConfirmKeyAction::FocusCancel,
+        "right" => {
+            if can_authorize {
+                ProtectionConfirmKeyAction::FocusConfirm
+            } else {
+                ProtectionConfirmKeyAction::FocusCancel
+            }
+        }
+        "tab" => {
+            if can_authorize && !confirm_focused {
+                ProtectionConfirmKeyAction::FocusConfirm
+            } else {
+                ProtectionConfirmKeyAction::FocusCancel
+            }
+        }
+        "enter" if !is_held => {
+            if can_authorize && confirm_focused && elapsed >= Duration::from_millis(300) {
+                ProtectionConfirmKeyAction::Confirm
+            } else {
+                ProtectionConfirmKeyAction::Ignore
+            }
+        }
+        _ => ProtectionConfirmKeyAction::Ignore,
+    }
+}
+
+pub(crate) fn evaluate_close_confirm_key(
+    key: &str,
+    is_held: bool,
+    confirm_focused: bool,
+    elapsed: Duration,
+) -> ProtectionConfirmKeyAction {
+    evaluate_protection_confirm_key_with_auth(key, is_held, confirm_focused, elapsed, true)
+}
+
 impl EddaApp {
     pub(super) fn handle_key_up(
         &mut self,
@@ -174,17 +244,74 @@ impl EddaApp {
         }
         self.terminal_keys.begin_key(event);
         let clicked_tab_id = self.clicked_tab_id.take();
+        if let Some(pending) = self.pending_protection_confirm.as_ref() {
+            let can_authorize = self
+                .active_pending_op_id
+                .and_then(|id| self.pending_operations.get(&id))
+                .is_none_or(|op| {
+                    op.verdict.decision != edda::execution::ExecutionDecision::Deny
+                        && op.display.can_authorize
+                });
+            let action = evaluate_protection_confirm_key_with_auth(
+                event.keystroke.key.as_str(),
+                event.is_held,
+                pending.confirm_focused,
+                pending.opened_at.elapsed(),
+                can_authorize,
+            );
+            match action {
+                ProtectionConfirmKeyAction::Cancel => {
+                    self.dismiss_pending_protection(cx);
+                }
+                ProtectionConfirmKeyAction::FocusCancel => {
+                    self.set_protection_confirm_focus(false, cx);
+                }
+                ProtectionConfirmKeyAction::FocusConfirm if can_authorize => {
+                    self.set_protection_confirm_focus(true, cx);
+                }
+                ProtectionConfirmKeyAction::FocusConfirm => {
+                    self.set_protection_confirm_focus(false, cx);
+                }
+                ProtectionConfirmKeyAction::Confirm if can_authorize => {
+                    self.confirm_pending_protection(cx);
+                }
+                ProtectionConfirmKeyAction::Confirm | ProtectionConfirmKeyAction::Ignore => {}
+            }
+            return true;
+        }
         if self.pending_close.is_some() {
-            match event.keystroke.key.as_str() {
-                "escape" => {
+            let opened_at = self.pending_close_opened_at();
+            let confirm_focused =
+                crate::ui::modals::close_confirm::close_confirm_is_confirm_focused(opened_at);
+            let elapsed = opened_at.map_or(Duration::ZERO, |opened| opened.elapsed());
+            match evaluate_close_confirm_key(
+                event.keystroke.key.as_str(),
+                event.is_held,
+                confirm_focused,
+                elapsed,
+            ) {
+                ProtectionConfirmKeyAction::Cancel => {
                     self.pending_close = None;
+                    self.pending_close_protection = None;
+                    self.pending_close_opened_at = None;
+                    self.pending_close_revalidation = None;
+                    crate::ui::modals::close_confirm::set_close_confirm_focus(None, false);
                     self.prune_exited_panes(window, cx);
                     cx.notify();
                 }
-                "enter" if !event.is_held => {
+                ProtectionConfirmKeyAction::FocusCancel => {
+                    crate::ui::modals::close_confirm::set_close_confirm_focus(opened_at, false);
+                    cx.notify();
+                }
+                ProtectionConfirmKeyAction::FocusConfirm => {
+                    crate::ui::modals::close_confirm::set_close_confirm_focus(opened_at, true);
+                    cx.notify();
+                }
+                ProtectionConfirmKeyAction::Confirm => {
+                    crate::ui::modals::close_confirm::set_close_confirm_focus(None, false);
                     self.confirm_pending_close(window, cx);
                 }
-                _ => {}
+                ProtectionConfirmKeyAction::Ignore => {}
             }
             return true;
         }
@@ -313,6 +440,10 @@ impl EddaApp {
             return true;
         }
 
+        if self.handle_audit_history_key(event, window, cx) {
+            return true;
+        }
+
         if matches_shortcut(event, &self.config.keybindings.history_search) {
             let in_alt_screen = self
                 .active_pane_id()
@@ -360,6 +491,16 @@ impl EddaApp {
         }
 
         if self.handle_search_key(event, cx) {
+            return true;
+        }
+
+        if event.keystroke.modifiers.control
+            && event.keystroke.modifiers.shift
+            && !event.keystroke.modifiers.alt
+            && !event.keystroke.modifiers.platform
+            && event.keystroke.key == "a"
+        {
+            self.open_audit_history(cx);
             return true;
         }
 
@@ -1107,5 +1248,137 @@ mod key_tests {
         assert_eq!(fallback.origin.y, px(50.0 + 2.0 * 16.0));
         assert_eq!(fallback.size.width, px(8.0));
         assert_eq!(fallback.size.height, px(16.0));
+    }
+
+    #[test]
+    fn r6_protection_confirm_keys_enforce_cooldown_held_and_deny_lockout() {
+        // Default Cancel focus: Enter does nothing even after 500ms.
+        assert_eq!(
+            evaluate_protection_confirm_key_with_auth(
+                "enter",
+                false,
+                false,
+                Duration::from_millis(500),
+                true,
+            ),
+            ProtectionConfirmKeyAction::Ignore
+        );
+        // 300ms arming cooldown blocks early Enter even when Confirm is focused.
+        assert_eq!(
+            evaluate_protection_confirm_key_with_auth(
+                "enter",
+                false,
+                true,
+                Duration::from_millis(299),
+                true,
+            ),
+            ProtectionConfirmKeyAction::Ignore
+        );
+        // Held Enter is always rejected.
+        assert_eq!(
+            evaluate_protection_confirm_key_with_auth(
+                "enter",
+                true,
+                true,
+                Duration::from_millis(500),
+                true,
+            ),
+            ProtectionConfirmKeyAction::Ignore
+        );
+        // Once >=300ms and Confirm focused and can_authorize=true, Confirm succeeds.
+        assert_eq!(
+            evaluate_protection_confirm_key_with_auth(
+                "enter",
+                false,
+                true,
+                Duration::from_millis(300),
+                true,
+            ),
+            ProtectionConfirmKeyAction::Confirm
+        );
+        // ExecutionDecision::Deny (can_authorize=false): impossible to focus or confirm.
+        assert_eq!(
+            evaluate_protection_confirm_key_with_auth(
+                "right",
+                false,
+                false,
+                Duration::from_millis(500),
+                false,
+            ),
+            ProtectionConfirmKeyAction::FocusCancel
+        );
+        assert_eq!(
+            evaluate_protection_confirm_key_with_auth(
+                "tab",
+                false,
+                false,
+                Duration::from_millis(500),
+                false,
+            ),
+            ProtectionConfirmKeyAction::FocusCancel
+        );
+        assert_eq!(
+            evaluate_protection_confirm_key_with_auth(
+                "enter",
+                false,
+                true,
+                Duration::from_millis(500),
+                false,
+            ),
+            ProtectionConfirmKeyAction::Ignore
+        );
+        // Escape always cancels.
+        assert_eq!(
+            evaluate_protection_confirm_key_with_auth(
+                "escape",
+                false,
+                true,
+                Duration::from_millis(10),
+                false,
+            ),
+            ProtectionConfirmKeyAction::Cancel
+        );
+    }
+
+    #[test]
+    fn pending_close_keys_default_cancel_and_enforce_300ms_cooldown() {
+        // Default Cancel focus rejects bare Enter even after 500ms.
+        assert_eq!(
+            evaluate_close_confirm_key("enter", false, false, Duration::from_millis(500)),
+            ProtectionConfirmKeyAction::Ignore
+        );
+        // Tab / Right focus Confirm, Left focuses Cancel.
+        assert_eq!(
+            evaluate_close_confirm_key("tab", false, false, Duration::from_millis(50)),
+            ProtectionConfirmKeyAction::FocusConfirm
+        );
+        assert_eq!(
+            evaluate_close_confirm_key("right", false, false, Duration::from_millis(50)),
+            ProtectionConfirmKeyAction::FocusConfirm
+        );
+        assert_eq!(
+            evaluate_close_confirm_key("left", false, true, Duration::from_millis(50)),
+            ProtectionConfirmKeyAction::FocusCancel
+        );
+        // <300ms arming cooldown blocks Enter even when Confirm is focused.
+        assert_eq!(
+            evaluate_close_confirm_key("enter", false, true, Duration::from_millis(299)),
+            ProtectionConfirmKeyAction::Ignore
+        );
+        // Held Enter is rejected.
+        assert_eq!(
+            evaluate_close_confirm_key("enter", true, true, Duration::from_millis(500)),
+            ProtectionConfirmKeyAction::Ignore
+        );
+        // >=300ms + Confirm focused + non-held Enter confirms.
+        assert_eq!(
+            evaluate_close_confirm_key("enter", false, true, Duration::from_millis(300)),
+            ProtectionConfirmKeyAction::Confirm
+        );
+        // Escape always cancels.
+        assert_eq!(
+            evaluate_close_confirm_key("escape", false, true, Duration::from_millis(0)),
+            ProtectionConfirmKeyAction::Cancel
+        );
     }
 }

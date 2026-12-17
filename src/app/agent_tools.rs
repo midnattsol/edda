@@ -350,25 +350,12 @@ impl EddaApp {
         let line_count = raw.lines().count();
         let (md, redacted) = format_for_llm(cwd.as_deref(), &raw);
 
-        if let Some(target_session) = self.panes.get(&target_pane) {
-            target_session.write_paste(&md);
-            if let Some(tab_idx) = self
+        if self.panes.contains_key(&target_pane) {
+            let tab_idx_opt = self
                 .tabs
                 .iter()
-                .position(|tb| tb.root.contains(target_pane))
-            {
-                if let Some(tb) = self.tabs.get_mut(tab_idx) {
-                    tb.zoomed = false;
-                }
-                self.focus_tab_and_pane(tab_idx, target_pane, window, cx);
-            } else {
-                window.focus(&self.focus, cx);
-            }
-            self.record_agent_audit(
-                None,
-                "route",
-                format!("#{} → {target_label} ({line_count}L)", source_pane.0),
-            );
+                .position(|tb| tb.root.contains(target_pane));
+            let audit_detail = format!("#{} → {target_label} ({line_count}L)", source_pane.0);
             let msg = match self.language {
                 Language::En if redacted > 0 => {
                     format!(
@@ -383,7 +370,23 @@ impl EddaApp {
                 }
                 Language::Es => format!("Enviado a {target_label} · {line_count} líneas"),
             };
-            self.show_toast(msg, cx);
+            let _ = window;
+            let _ = self.gate_write_operation_with_followup(
+                vec![target_pane],
+                md,
+                super::WriteGateOptions {
+                    send_cr: false,
+                    as_paste: true,
+                    source: edda::policy::WriteSource::Paste,
+                    is_broadcast: false,
+                },
+                super::WriteFollowUp {
+                    toast: Some(msg),
+                    audit: Some(("route", audit_detail)),
+                    focus_tab_pane: tab_idx_opt.map(|idx| (idx, target_pane)),
+                },
+                cx,
+            );
         }
     }
 
@@ -436,6 +439,36 @@ impl EddaApp {
         }
         let procs = self.cached_process_names_for_pending(&target);
         let is_detached = matches!(target, super::PendingClose::Detached(_));
+        if self.pending_close_revalidation.is_none() {
+            let pane_ids = self.pending_close_pane_ids(&target);
+            match self.build_host_confirm_eval(
+                (
+                    edda::execution::ExecutionHookKind::BeforeClose,
+                    edda::execution::ExecutionAction::CloseSession,
+                ),
+                &pane_ids,
+                b"",
+                Some("PendingClose"),
+                "host:close_confirm",
+                "Close confirmation required",
+            ) {
+                Ok((req, verdict)) => {
+                    let reval = edda::execution::ConfirmationRevalidationSnapshot::from_request(
+                        &req,
+                        std::time::Instant::now()
+                            + super::state::PendingProtectionConfirm::default_ttl(),
+                    );
+                    self.pending_close_revalidation = Some((req, verdict, reval));
+                }
+                Err(err) => {
+                    self.show_toast(err, cx);
+                    return;
+                }
+            }
+        }
+        self.pending_close_opened_at = Some(std::time::Instant::now());
+        self.pending_close_protection =
+            Some(self.compute_pending_close_protection(&target, !procs.is_empty()));
         self.pending_close = Some((target, procs));
         self.pending_close_gen = self.pending_close_gen.wrapping_add(1);
         if is_detached {
@@ -466,7 +499,38 @@ impl EddaApp {
         .detach();
     }
 
-    fn pending_close_pane_ids(&self, pending: &super::PendingClose) -> Vec<PaneId> {
+    fn compute_pending_close_protection(
+        &self,
+        pending: &super::PendingClose,
+        has_running_processes: bool,
+    ) -> super::PendingCloseProtectionInfo {
+        let mut protected_tabs = std::collections::HashSet::new();
+        let mut primary_origin = edda::protection::ProtectionOrigin::None;
+        for pid in self.pending_close_pane_ids(pending) {
+            if let Some((idx, tab)) = self
+                .tabs
+                .iter()
+                .enumerate()
+                .find(|(_, t)| t.root.contains(pid))
+            {
+                let eff = self.tab_protection(idx);
+                if eff.protected {
+                    protected_tabs.insert(tab.id);
+                    if primary_origin == edda::protection::ProtectionOrigin::None {
+                        primary_origin = eff.origin;
+                    }
+                }
+            }
+        }
+        super::PendingCloseProtectionInfo {
+            any_protected: !protected_tabs.is_empty(),
+            protected_tab_count: protected_tabs.len(),
+            primary_origin,
+            has_running_processes,
+        }
+    }
+
+    pub(super) fn pending_close_pane_ids(&self, pending: &super::PendingClose) -> Vec<PaneId> {
         let mut pane_ids = Vec::new();
         match pending {
             super::PendingClose::Window(jobs) => pane_ids.extend_from_slice(jobs),
@@ -568,7 +632,6 @@ impl EddaApp {
         cx: &mut Context<Self>,
     ) {
         let cwd = self.active_cwd();
-        let pane_id = PaneId(self.alloc_id());
         let cell_w_f = self.cell_width_px();
         let cell_h_f = self.line_height_px();
         let vp = window.viewport_size();
@@ -583,70 +646,100 @@ impl EddaApp {
             cell_w_f,
             cell_h_f,
         );
-        let mut extra_env_owned: Vec<(String, String)> = Vec::new();
-        if let Some(server) = &self.control_server {
-            extra_env_owned.push((
-                "EDDA_SOCKET".to_owned(),
-                server.socket_path().to_string_lossy().into_owned(),
-            ));
-            extra_env_owned.push(("EDDA_PANE_ID".to_owned(), pane_id.0.to_string()));
-        }
-        let extra_env: Vec<(&str, &str)> = extra_env_owned
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        let prog = path.to_string_lossy();
-        match PtySession::spawn_with_shell_integration(
-            &cwd,
-            crate::pty::TerminalSize {
-                cols,
-                rows,
-                cell_w: cell_w_f.round() as u16,
-                cell_h: cell_h_f.round() as u16,
-            },
-            self.config.terminal.effective_scrollback_lines(),
-            crate::pty::ShellOptions {
-                shell_override: self.config.terminal.shell.as_deref(),
-                command: Some((prog.as_ref(), &[])),
-                extra_env: &extra_env,
-                shell_integration: self.config.terminal.shell_integration,
+        let prog = path.to_string_lossy().into_owned();
+        let target = edda::sandbox::LaunchTarget::PluginCommand {
+            plugin_id: name.clone(),
+        };
+        let sync_done = std::rc::Rc::new(std::cell::Cell::new(false));
+        let sync_done_cb = std::rc::Rc::clone(&sync_done);
+        self.launch_supervised_pty_interactive(
+            super::panes::LaunchPtyRequest {
+                pane_id: None,
+                cwd: cwd.clone(),
                 wsl_cwd: None,
+                shell_override: self.config.terminal.shell.clone(),
+                command: Some((prog.clone(), Vec::new())),
+                extra_env: Vec::new(),
+                size: crate::pty::TerminalSize {
+                    cols,
+                    rows,
+                    cell_w: cell_w_f.round() as u16,
+                    cell_h: cell_h_f.round() as u16,
+                },
+                shell_integration: self.config.terminal.shell_integration,
+                allow_daemon: false,
+                profile: None,
+                group_name: None,
+                target: target.clone(),
+                skip_process_spawn_hook: false,
+                actor_identity: edda::identity::ExecutionIdentity::human_user(),
+                origin: edda::execution::ExecutionOrigin::InteractiveUi,
             },
-            self.wake_tx.clone(),
-        ) {
-            Ok(session) => {
-                let snap = session.snapshot();
-                self.panes.insert(pane_id, session);
-                self.snapshots.insert(pane_id, std::sync::Arc::new(snap));
-                self.push_pane_tab(pane_id);
-                if let Some(tab) = self.tabs.last_mut() {
-                    tab.custom_title = Some(name);
+            cx,
+            move |app, res, cx| match res {
+                Ok(pane_id) => {
+                    sync_done_cb.set(true);
+                    app.push_pane_tab(pane_id);
+                    if let Some(tab) = app.tabs.last_mut() {
+                        tab.custom_title = Some(name);
+                    }
+                    app.bump_layout_version();
+                    app.ensure_cursor_blink_task(cx);
+                    app.sync_titlebar(cx);
+                    cx.notify();
                 }
-            }
-            Err(err) => {
-                eprintln!("edda: plugin launch failed: {err}");
-                self.show_toast(
-                    crate::i18n::strings(self.language())
-                        .pty_spawn_failed
-                        .to_owned(),
-                    cx,
-                );
-            }
+                Err(super::panes::LaunchPtyError::NeedsConfirmation {
+                    request,
+                    verdict,
+                    program,
+                }) => {
+                    app.enqueue_spawn_confirmation(
+                        *request,
+                        *verdict,
+                        program,
+                        edda::security_runtime::PendingSpawnRequest {
+                            cwd,
+                            wsl_cwd: None,
+                            command: Some((prog, Vec::new())),
+                            profile: None,
+                            group_id: None,
+                            use_profile_dir: false,
+                            target,
+                            title: Some(name),
+                        },
+                        super::SpawnPlacement::Plugin { pane_id: None },
+                        cx,
+                    );
+                }
+                Err(super::panes::LaunchPtyError::Failed(err)) => {
+                    eprintln!("edda: plugin launch failed: {err}");
+                    app.show_toast(
+                        crate::i18n::strings(app.language())
+                            .pty_spawn_failed
+                            .to_owned(),
+                        cx,
+                    );
+                }
+            },
+        );
+        if sync_done.get() {
+            self.commit_layout_change(window, cx);
+            window.focus(&self.focus, cx);
         }
-        self.commit_layout_change(window, cx);
-        window.focus(&self.focus, cx);
     }
 
     /// Pastes (and optionally executes) a configured snippet in the active pane
-    /// (respecting Broadcast mode).
+    /// (respecting Broadcast mode and Protected Mode confirmation gates).
     pub fn run_snippet(&mut self, snippet: &crate::config::SnippetConfig, cx: &mut Context<Self>) {
         if snippet.text.is_empty() {
             return;
         }
-        self.write_paste_to_active_targets(&snippet.text);
-        if snippet.run {
-            self.write_to_active_targets(b"\r");
-        }
+        self.write_paste_or_execute_to_active_targets(
+            &snippet.text,
+            snippet.run,
+            edda::policy::WriteSource::Snippet,
+            cx,
+        );
         cx.notify();
     }
 
@@ -675,7 +768,12 @@ impl EddaApp {
                 .iter()
                 .map(|p| super::render::shell_escape_path(&p.to_string_lossy()))
                 .collect();
-            self.write_paste_to_active_targets(&format!("{} ", escaped.join(" ")));
+            self.write_paste_or_execute_to_active_targets(
+                &format!("{} ", escaped.join(" ")),
+                false,
+                edda::policy::WriteSource::Drop,
+                cx,
+            );
             return;
         };
 
@@ -746,86 +844,192 @@ impl EddaApp {
         let Some(info) = self.pane_ssh.get(&pane_id).cloned() else {
             return;
         };
-        let (prog, args) = crate::ui::ssh::build_ssh_command(&info.target, info.auto_tmux);
+        let actor = (
+            edda::identity::ExecutionIdentity::human_user(),
+            edda::execution::ExecutionOrigin::InteractiveUi,
+        );
+        if self
+            .execution_coordinator
+            .is_hook_interested(edda::execution::ExecutionHookKind::BeforeNetworkRequest)
+        {
+            let target_str = info.target.clone();
+            let auto_tmux = info.auto_tmux;
+            self.evaluate_execution_hook_async(
+                (
+                    edda::execution::ExecutionHookKind::BeforeNetworkRequest,
+                    edda::execution::ExecutionAction::NetworkRequest,
+                    Some(pane_id),
+                    actor,
+                ),
+                (target_str.as_bytes().to_vec(), Some(target_str.clone())),
+                cx,
+                move |app, req, verdict, cx| match verdict.decision {
+                    edda::execution::ExecutionDecision::Allow => {
+                        if app.launch_ssh_reconnect_pane(pane_id, &target_str, auto_tmux, cx) {
+                            app.bump_layout_version();
+                            app.ensure_cursor_blink_task(cx);
+                            app.sync_titlebar(cx);
+                            cx.notify();
+                        }
+                    }
+                    edda::execution::ExecutionDecision::Confirm => {
+                        app.enqueue_pending_operation(
+                            req,
+                            verdict,
+                            (
+                                format!("Confirm SSH reconnect ({target_str})"),
+                                "SSH reconnect requires confirmation by policy".to_owned(),
+                                target_str.clone(),
+                                vec![pane_id],
+                            ),
+                            super::PendingOperationKind::NetworkConnect {
+                                target: super::NetworkConfirmTarget::SshReconnect {
+                                    pane_id,
+                                    target: target_str,
+                                    auto_tmux,
+                                },
+                            },
+                            cx,
+                        );
+                    }
+                    edda::execution::ExecutionDecision::Deny => {
+                        app.show_toast("SSH reconnect blocked by policy".to_owned(), cx);
+                    }
+                },
+            );
+            return;
+        }
+        let (req, verdict) = self.evaluate_execution_hook_full(
+            edda::execution::ExecutionHookKind::BeforeNetworkRequest,
+            edda::execution::ExecutionAction::NetworkRequest,
+            Some(pane_id),
+            actor,
+            info.target.as_bytes(),
+            Some(&info.target),
+        );
+        match verdict.decision {
+            edda::execution::ExecutionDecision::Allow => {}
+            edda::execution::ExecutionDecision::Confirm => {
+                self.enqueue_pending_operation(
+                    req,
+                    verdict,
+                    (
+                        format!("Confirm SSH reconnect ({})", info.target),
+                        "SSH reconnect requires confirmation by policy".to_owned(),
+                        info.target.clone(),
+                        vec![pane_id],
+                    ),
+                    super::PendingOperationKind::NetworkConnect {
+                        target: super::NetworkConfirmTarget::SshReconnect {
+                            pane_id,
+                            target: info.target,
+                            auto_tmux: info.auto_tmux,
+                        },
+                    },
+                    cx,
+                );
+                return;
+            }
+            edda::execution::ExecutionDecision::Deny => {
+                self.show_toast("SSH reconnect blocked by policy".to_owned(), cx);
+                return;
+            }
+        }
+        if self.launch_ssh_reconnect_pane(pane_id, &info.target, info.auto_tmux, cx) {
+            self.commit_layout_change(window, cx);
+        }
+    }
+
+    pub(crate) fn launch_ssh_reconnect_pane(
+        &mut self,
+        pane_id: PaneId,
+        target: &str,
+        auto_tmux: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (prog, args) = crate::ui::ssh::build_ssh_command(target, auto_tmux);
         let cwd = crate::platform::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/"));
         let cell_w = self.cell_width_px().round() as u16;
         let cell_h = self.line_height_px().round() as u16;
-        #[cfg(unix)]
-        let use_daemon = self.config.window.persist_sessions.uses_daemon();
-        #[cfg(not(unix))]
-        let use_daemon = false;
-        let session_res = if use_daemon {
-            #[cfg(unix)]
-            {
-                PtySession::spawn_persistent(
-                    &cwd,
-                    crate::pty::TerminalSize {
-                        cols: 100,
-                        rows: 30,
-                        cell_w,
-                        cell_h,
-                    },
-                    self.config.terminal.effective_scrollback_lines(),
-                    crate::pty::ShellOptions {
-                        shell_override: self.config.terminal.shell.as_deref(),
-                        command: Some((&prog, &args)),
-                        extra_env: &[],
-                        shell_integration: false,
-                        wsl_cwd: None,
-                    },
-                    self.wake_tx.clone(),
-                    self.config.window.daemon_detached_ttl_days,
-                )
-            }
-            #[cfg(not(unix))]
-            {
-                unreachable!()
-            }
-        } else {
-            PtySession::spawn_with_shell_integration(
-                &cwd,
-                crate::pty::TerminalSize {
+        let sb_target = edda::sandbox::LaunchTarget::SshSession {
+            destination: target.to_owned(),
+        };
+        let target_owned = target.to_owned();
+        let sync_ok = std::rc::Rc::new(std::cell::Cell::new(false));
+        let sync_ok_cb = std::rc::Rc::clone(&sync_ok);
+        self.launch_supervised_pty_interactive(
+            super::panes::LaunchPtyRequest {
+                pane_id: Some(pane_id),
+                cwd: cwd.clone(),
+                wsl_cwd: None,
+                shell_override: self.config.terminal.shell.clone(),
+                command: Some((prog.clone(), args.clone())),
+                extra_env: Vec::new(),
+                size: crate::pty::TerminalSize {
                     cols: 100,
                     rows: 30,
                     cell_w,
                     cell_h,
                 },
-                self.config.terminal.effective_scrollback_lines(),
-                crate::pty::ShellOptions {
-                    shell_override: self.config.terminal.shell.as_deref(),
-                    command: Some((&prog, &args)),
-                    extra_env: &[],
-                    shell_integration: false,
-                    wsl_cwd: None,
-                },
-                self.wake_tx.clone(),
-            )
-        };
-        match session_res {
-            Ok(session) => {
-                self.teardown_tmux_gateway(pane_id, None, cx);
-                let snap = session.snapshot();
-                if let Some(old) = self.panes.insert(pane_id, session) {
-                    self.pending_dropped_images.extend(old.drain_all_textures());
+                shell_integration: false,
+                allow_daemon: true,
+                profile: None,
+                group_name: None,
+                target: sb_target.clone(),
+                skip_process_spawn_hook: false,
+                actor_identity: edda::identity::ExecutionIdentity::human_user(),
+                origin: edda::execution::ExecutionOrigin::InteractiveUi,
+            },
+            cx,
+            move |app, res, cx| match res {
+                Ok(_) => {
+                    sync_ok_cb.set(true);
+                    app.teardown_tmux_gateway(pane_id, None, cx);
+                    let msg = if app.language() == Language::En {
+                        format!("Reconnecting SSH: {target_owned}")
+                    } else {
+                        format!("Reconectando SSH: {target_owned}")
+                    };
+                    app.show_toast(msg, cx);
+                    app.bump_layout_version();
+                    app.ensure_cursor_blink_task(cx);
+                    app.sync_titlebar(cx);
+                    cx.notify();
                 }
-                self.snapshots.insert(pane_id, std::sync::Arc::new(snap));
-                self.commit_layout_change(window, cx);
-                let msg = if self.language() == Language::En {
-                    format!("Reconnecting SSH: {}", info.target)
-                } else {
-                    format!("Reconectando SSH: {}", info.target)
-                };
-                self.show_toast(msg, cx);
-            }
-            Err(err) => {
-                let msg = if self.language() == Language::En {
-                    format!("SSH reconnect failed: {err}")
-                } else {
-                    format!("Error al reconectar SSH: {err}")
-                };
-                self.show_toast(msg, cx);
-            }
-        }
+                Err(super::panes::LaunchPtyError::NeedsConfirmation {
+                    request,
+                    verdict,
+                    program,
+                }) => {
+                    app.enqueue_spawn_confirmation(
+                        *request,
+                        *verdict,
+                        program,
+                        edda::security_runtime::PendingSpawnRequest {
+                            cwd,
+                            wsl_cwd: None,
+                            command: Some((prog, args)),
+                            profile: None,
+                            group_id: None,
+                            use_profile_dir: false,
+                            target: sb_target,
+                            title: None,
+                        },
+                        super::SpawnPlacement::SshReconnect { pane_id },
+                        cx,
+                    );
+                }
+                Err(super::panes::LaunchPtyError::Failed(err)) => {
+                    let msg = if app.language() == Language::En {
+                        format!("SSH reconnect failed: {err}")
+                    } else {
+                        format!("Error al reconectar SSH: {err}")
+                    };
+                    app.show_toast(msg, cx);
+                }
+            },
+        );
+        sync_ok.get()
     }
 }
 

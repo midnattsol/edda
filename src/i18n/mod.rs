@@ -302,6 +302,140 @@ define_ui_strings!(
     mc_sc_hide_shortcuts,
     mc_sc_more_shortcuts,
     mc_ghost_new_pane,
+    // Protected Mode & Plugins UI
+    prot_tip_tab,
+    prot_tip_group_prefix,
+    prot_tip_workspace,
+    prot_tip_migrated,
+    prot_tip_group_full_prefix,
+    prot_tip_group_full_suffix,
+    prot_tip_group_partial_prefix,
+    prot_tip_group_partial_suffix,
+    prot_origin_tab,
+    prot_origin_group,
+    prot_origin_workspace,
+    prot_origin_migrated,
+    prot_badge_label,
+    ctx_tab_protect_enable,
+    ctx_tab_protect_disable,
+    ctx_tab_unprotect_only,
+    ctx_tab_inherit_group,
+    ctx_grp_protect_default,
+    ctx_grp_protect_all,
+    ctx_grp_unprotect_all,
+    pal_toggle_tab_protection,
+    pal_protect_group_all,
+    pal_unprotect_group_all,
+    pal_open_security,
+    pal_open_plugins,
+    pal_hint_security,
+    pal_hint_plugins,
+    pal_hint_protected,
+    prot_confirm_btn,
+    prot_paste_btn,
+    prot_include_btn,
+    prot_stop_btn,
+    prot_ctrl_chars_badge,
+    prot_targets_heading,
+    prot_reasons_heading,
+    prot_close_protected_label,
+    mc_broadcast_excluded,
+    mc_broadcast_include_btn,
+    mc_broadcast_included_btn,
+    // Coverage & Shield variants
+    cov_enforced,
+    cov_cooperative,
+    cov_observed,
+    cov_degraded,
+    cov_unavailable,
+    cov_unsupported,
+    cov_unknown,
+    cov_off,
+    cov_badge_enforced,
+    cov_badge_cooperative,
+    cov_badge_observed,
+    cov_badge_degraded,
+    cov_badge_unavailable,
+    cov_badge_unsupported,
+    cov_badge_unknown,
+    cov_badge_off,
+    cov_tip_header,
+    cov_tip_sandbox,
+    cov_tip_supervision,
+    cov_tip_adapter,
+    cov_tip_limits,
+    cov_tip_no_preexec,
+    cov_tip_degraded_remote,
+    // Context menus & Palette additions
+    ctx_audit_history,
+    ctx_security_settings,
+    pal_audit_history,
+    pal_hint_audit,
+    // Secure Authorization Modal
+    prot_host_auth_banner,
+    prot_deny_banner,
+    prot_meta_actor,
+    prot_meta_app_adapter,
+    prot_meta_profile,
+    prot_meta_session,
+    prot_meta_action,
+    prot_meta_severity,
+    prot_meta_plugin,
+    prot_meta_targets,
+    prot_meta_coverage,
+    prot_meta_breakdown,
+    prot_meta_redacted_preview,
+    prot_meta_expires,
+    prot_meta_expired,
+    prot_sev_critical,
+    prot_sev_high,
+    prot_sev_medium,
+    prot_sev_low,
+    prot_close_btn,
+    prot_arming_wait,
+    prot_masking_risk_warn,
+    prot_low_coverage_warn,
+    prot_focus_cancel_hint,
+    prot_focus_confirm_hint,
+    prot_focused_tag,
+    // Audit History View
+    audit_title,
+    audit_placeholder,
+    audit_loading,
+    audit_empty,
+    audit_filter_all,
+    audit_filter_allow,
+    audit_filter_confirm,
+    audit_filter_deny,
+    audit_filter_degraded,
+    audit_dropped_prefix,
+    audit_dropped_suffix,
+    audit_refresh_btn,
+    audit_export_btn,
+    audit_clear_btn,
+    audit_footer_hint,
+    // Settings Security & Plugins
+    sec_concepts_title,
+    sec_concepts_body,
+    sec_live_coverage_heading,
+    sec_sandbox_heading,
+    sec_sandbox_level,
+    sec_sandbox_level_hint,
+    sec_sandbox_net,
+    sec_sandbox_net_hint,
+    sec_min_coverage,
+    sec_min_coverage_hint,
+    sec_allow_ws_writes,
+    sec_reload_cfg_btn,
+    sec_audit_heading,
+    sec_open_audit_btn,
+    pl_host_isolation_heading,
+    pl_adapters_heading,
+    pl_adapter_installed,
+    pl_adapter_not_installed,
+    pl_adapter_install,
+    pl_adapter_uninstall,
+    pl_live_coverage_label,
 );
 
 #[cfg(test)]
@@ -319,6 +453,30 @@ mod tests {
                     lang
                 );
             }
+        }
+    }
+
+    #[test]
+    fn en_and_es_have_exact_field_count_parity_and_localized_prose() {
+        let en_fields = strings(Language::En).all_fields();
+        let es_fields = strings(Language::Es).all_fields();
+        assert_eq!(en_fields.len(), es_fields.len());
+        for ((en_key, en_val), (es_key, es_val)) in en_fields.iter().zip(es_fields.iter()) {
+            assert_eq!(en_key, es_key);
+            assert!(!en_val.trim().is_empty());
+            assert!(!es_val.trim().is_empty());
+        }
+        // Spot-check that newly added security/audit/modal strings are genuinely localized.
+        for key in [
+            "audit_title",
+            "prot_host_auth_banner",
+            "sec_sandbox_level",
+            "pl_adapters_heading",
+            "cov_enforced",
+        ] {
+            let en_v = en_fields.iter().find(|(k, _)| *k == key).expect(key).1;
+            let es_v = es_fields.iter().find(|(k, _)| *k == key).expect(key).1;
+            assert_ne!(en_v, es_v, "key '{key}' should differ between EN and ES");
         }
     }
 

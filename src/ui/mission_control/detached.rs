@@ -158,6 +158,26 @@ pub(super) fn session_cards(
                     }),
                 )
             }));
+        #[cfg(unix)]
+        let detached_prot = app.detached_session_protection(id);
+        #[cfg(not(unix))]
+        let detached_prot = (
+            edda::protection::ProtectionOverride::Inherit,
+            edda::protection::ProtectionOrigin::None,
+            false,
+        );
+        let (prot_override, prot_origin, is_protected) = detached_prot;
+        let prot_tip = is_protected.then(|| {
+            crate::ui::titlebar::protection_tooltip(
+                edda::protection::EffectiveProtection {
+                    protected: true,
+                    origin: prot_origin,
+                    override_mode: prot_override,
+                },
+                None,
+                app.language(),
+            )
+        });
         let row = div()
             .id(("mc-session", id))
             .size_full()
@@ -178,7 +198,36 @@ pub(super) fn session_cards(
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().truncate().child(process))
+                    .gap(ds::space::xs())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(ds::space::xs())
+                            .min_w_0()
+                            .children(prot_tip.map(|tip| {
+                                let sid = edda::execution::ExecutionSessionId::new(format!(
+                                    "daemon-pane-{id}"
+                                ));
+                                let snap =
+                                    app.execution_coordinator.coverage_registry().snapshot(&sid);
+                                let headline = if app.daemon_status.inventory_unknown() {
+                                    edda::execution::ExecutionCoverage::Unknown
+                                } else {
+                                    edda::execution::aggregate_coverage_headline(&snap).headline
+                                };
+                                ds::shield_indicator(
+                                    ("mc-detached-shield", id),
+                                    ds::ShieldVariant::from_posture(true, headline),
+                                    14.0,
+                                    false,
+                                    app.language(),
+                                    t,
+                                )
+                                .tooltip(ds::tooltip(tip, t))
+                            }))
+                            .child(div().min_w_0().truncate().child(process)),
+                    )
                     .child(
                         div()
                             .id(("mc-session-id", id))

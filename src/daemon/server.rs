@@ -8,13 +8,26 @@ use std::net::Shutdown;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+#[cfg(test)]
+use portable_pty::native_pty_system;
+use portable_pty::{Child, MasterPty, PtySize};
+
+use edda::audit::{AuditConfig, AuditLog};
+use edda::execution::{
+    CoverageDomain, CoverageRegistry, ExecutionCoverage, ExecutionSessionId,
+    SessionCoverageSnapshot,
+};
+use edda::process_supervision::{ProcessRegistration, ProcessSupervisor, ProcessTransport};
+use edda::protection::{ProtectionOrigin, ProtectionOverride};
+use edda::sandbox::{
+    ExecutionSandbox, LaunchTarget, SandboxAppliedReport, SandboxLevel, SandboxPolicy,
+};
 
 use crate::pty::PtyWriter;
 
@@ -39,7 +52,7 @@ const OUTBOX_STALL_TIMEOUT: Duration = Duration::from_millis(500);
 const OUTBOX_WAIT_SLICE: Duration = Duration::from_millis(25);
 
 enum Outgoing {
-    Response(DaemonResp),
+    Response(Box<DaemonResp>),
     Data(Arc<[u8]>),
 }
 
@@ -57,10 +70,17 @@ pub(super) struct PtyCommand<'a> {
     pub(super) env: &'a [(String, String)],
 }
 
+pub(super) struct PtySandboxOptions {
+    pub(super) session_id: Option<ExecutionSessionId>,
+    pub(super) sandbox_policy: Option<SandboxPolicy>,
+    pub(super) launch_target: Option<LaunchTarget>,
+    pub(super) client_coverage: Option<SessionCoverageSnapshot>,
+}
+
 impl Outgoing {
     fn write_to(&self, stream: &mut UnixStream) -> std::io::Result<()> {
         match self {
-            Self::Response(response) => write_json(stream, response),
+            Self::Response(response) => write_json(stream, response.as_ref()),
             Self::Data(bytes) => write_data(stream, bytes),
         }
     }
@@ -397,6 +417,7 @@ struct ReplayBuffer {
 struct DaemonPty {
     profile: Option<String>,
     id: u64,
+    session_id: Option<ExecutionSessionId>,
     shell_pid: Option<u32>,
     direct_command: bool,
     alive: Arc<AtomicBool>,
@@ -406,6 +427,10 @@ struct DaemonPty {
     replay: Arc<Mutex<ReplayBuffer>>,
     subscribers: Arc<Mutex<Vec<Subscriber>>>,
     detached_since: Arc<Mutex<Option<Instant>>>,
+    protection: Mutex<(ProtectionOverride, ProtectionOrigin, bool)>,
+    coverage: Mutex<SessionCoverageSnapshot>,
+    sandbox_applied: Option<SandboxAppliedReport>,
+    process_registration: Option<ProcessRegistration>,
 }
 
 impl DaemonPty {
@@ -424,7 +449,9 @@ impl DaemonPty {
             .unwrap_or_default();
         for sub in drained {
             if let Ok(mut s) = sub.stream.lock() {
-                let _ = s.send(Outgoing::Response(DaemonResp::Exited { id: self.id }));
+                let _ = s.send(Outgoing::Response(Box::new(DaemonResp::Exited {
+                    id: self.id,
+                })));
             }
         }
     }
@@ -483,8 +510,132 @@ impl DaemonPty {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PendingConfirmClaim {
+    window_id: u64,
+    pane_id: u64,
+    claimed_at: Instant,
+}
+
+fn default_daemon_pty_coverage() -> SessionCoverageSnapshot {
+    let mut snap = SessionCoverageSnapshot::with_uniform(ExecutionCoverage::Unavailable);
+    let _ = snap.update(
+        CoverageDomain::ProcessTree,
+        ExecutionCoverage::Observed,
+        "Daemon PTY host tracking",
+    );
+    snap
+}
+
+struct DaemonSecurityRuntime {
+    sandbox: ExecutionSandbox,
+    process_supervisor: Option<ProcessSupervisor>,
+    coverage_registry: Arc<CoverageRegistry>,
+    audit_log: Option<Arc<AuditLog>>,
+    #[cfg(test)]
+    temp_audit_dir: Option<PathBuf>,
+}
+
+impl DaemonSecurityRuntime {
+    fn open(audit_dir: Option<PathBuf>, #[cfg(test)] temp_audit_dir: Option<PathBuf>) -> Self {
+        let coverage_registry = Arc::new(CoverageRegistry::new());
+        let mut sandbox = ExecutionSandbox::new("edda-daemon")
+            .with_coverage_registry(Arc::clone(&coverage_registry));
+
+        let process_supervisor = ProcessSupervisor::new("edda-daemon").ok();
+        if let Some(ref sup) = process_supervisor {
+            sup.attach_coverage_registry(Arc::clone(&coverage_registry));
+        }
+
+        let audit_log = audit_dir.and_then(|dir| {
+            let mut cfg = AuditConfig::new(dir, "edda-daemon");
+            cfg.channel_capacity = 256;
+            AuditLog::open(cfg).ok().map(Arc::new)
+        });
+        if let Some(ref log) = audit_log {
+            sandbox = sandbox.with_audit_log(Arc::clone(log));
+            if let Some(ref sup) = process_supervisor {
+                sup.attach_audit_log(Arc::clone(log));
+            }
+        }
+
+        Self {
+            sandbox,
+            process_supervisor,
+            coverage_registry,
+            audit_log,
+            #[cfg(test)]
+            temp_audit_dir,
+        }
+    }
+
+    fn for_socket_path(socket_path: &Path) -> Self {
+        let is_prod_socket =
+            crate::platform::cache_dir().is_some_and(|cache| socket_path.starts_with(&cache));
+        let audit_dir = if is_prod_socket
+            && !crate::config::EddaConfig::load_existing()
+                .security
+                .audit
+                .enabled
+        {
+            None
+        } else if is_prod_socket {
+            Some(
+                edda::plugin_host::HostAppConfig::edda_default()
+                    .audit_dir()
+                    .join("daemon"),
+            )
+        } else {
+            socket_path.parent().map(|p| p.join("daemon-audit"))
+        };
+        Self::open(
+            audit_dir,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    fn ephemeral_for_test() -> Self {
+        static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "edda-daemon-audit-test-{}-{seq}",
+            std::process::id()
+        ));
+        Self::open(Some(dir.clone()), Some(dir))
+    }
+
+    fn terminate_pane(&self, pty: &DaemonPty) {
+        if let (Some(sup), Some(sid)) = (&self.process_supervisor, &pty.session_id) {
+            let _ = sup.terminate_tree(sid, Duration::from_millis(150));
+        }
+        pty.kill();
+    }
+
+    fn shutdown(&self) {
+        if let Some(ref sup) = self.process_supervisor {
+            sup.shutdown();
+        }
+        if let Some(ref log) = self.audit_log {
+            let _ = log.flush();
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for DaemonSecurityRuntime {
+    fn drop(&mut self) {
+        self.shutdown();
+        if let Some(ref dir) = self.temp_audit_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
 struct ServerState {
     panes: Mutex<HashMap<u64, Arc<DaemonPty>>>,
+    pending_confirm_prompts: Mutex<HashMap<String, PendingConfirmClaim>>,
     next_pane_id: AtomicU64,
     next_sub_id: AtomicU64,
     active_conns: AtomicUsize,
@@ -494,6 +645,7 @@ struct ServerState {
     spawn_gate: RwLock<()>,
     shutdown_done: (Mutex<Option<Result<(), String>>>, Condvar),
     shutdown_replies_pending: (Mutex<usize>, Condvar),
+    security: DaemonSecurityRuntime,
 }
 
 struct ShutdownReplyGuard<'a>(&'a ServerState);
@@ -517,9 +669,10 @@ impl Drop for ActiveConnGuard {
 }
 
 impl ServerState {
-    fn new(wake_write: OwnedFd) -> Self {
+    fn new(wake_write: OwnedFd, security: DaemonSecurityRuntime) -> Self {
         Self {
             panes: Mutex::new(HashMap::new()),
+            pending_confirm_prompts: Mutex::new(HashMap::new()),
             // Session files outlive daemon processes. Give each daemon its own
             // ID range while keeping IDs representable as exact JSON numbers.
             next_pane_id: AtomicU64::new({
@@ -534,6 +687,7 @@ impl ServerState {
             spawn_gate: RwLock::new(()),
             shutdown_done: (Mutex::new(None), Condvar::new()),
             shutdown_replies_pending: (Mutex::new(0), Condvar::new()),
+            security,
         }
     }
 
@@ -618,54 +772,133 @@ impl ServerState {
             args,
             env,
         }: PtyCommand<'_>,
+        PtySandboxOptions {
+            session_id,
+            sandbox_policy,
+            launch_target,
+            client_coverage,
+        }: PtySandboxOptions,
         initial: Subscriber,
     ) -> Result<Arc<DaemonPty>, String> {
         // Keep the permit until registration. Shutdown drains only after all
         // admitted spawns have either registered their PTY or failed.
         let _permit = self.enter_spawn()?;
-        let pty_system = native_pty_system();
-        let pair = pty_system
-            .openpty(PtySize {
-                rows: rows.max(4),
-                cols: cols.max(10),
-                pixel_width: width_px,
-                pixel_height: height_px,
-            })
-            .map_err(|e| format!("openpty failed: {e}"))?;
-
-        let mut cmd = CommandBuilder::new(program);
-        for a in args {
-            cmd.arg(a);
-        }
-        if cwd.is_dir() {
-            cmd.cwd(cwd);
-        }
-        cmd.env_remove("EDDA_PROFILE");
-        cmd.env_remove("EDDA_PROFILE_INIT");
-        for (k, v) in env {
-            cmd.env(k, v);
-        }
-
-        let mut reader = pair
-            .master
-            .try_clone_reader()
-            .map_err(|e| format!("clone reader failed: {e}"))?;
-        // A blocked PTY must never prevent the socket loop from reading Kill or Detach.
-        let sink = pair
-            .master
-            .take_writer()
-            .map_err(|e| format!("take writer failed: {e}"))?;
-        let master = Arc::new(Mutex::new(pair.master));
-        let writer = PtyWriter::for_master(sink, None, &master)?;
-
-        let child = pair
-            .slave
-            .spawn_command(cmd)
-            .map_err(|e| format!("spawn {program} failed: {e}"))?;
-        let shell_pid = child.process_id();
-        drop(pair.slave);
-
         let id = self.next_pane_id.fetch_add(1, Ordering::Relaxed);
+        let eff_session_id =
+            session_id.unwrap_or_else(|| ExecutionSessionId::new(format!("daemon-pane-{id}")));
+        let eff_target = launch_target.unwrap_or(LaunchTarget::DaemonPty);
+        let eff_policy = sandbox_policy.unwrap_or_else(|| SandboxPolicy {
+            level: SandboxLevel::Off,
+            ..SandboxPolicy::default()
+        });
+
+        let launch_plan = self
+            .security
+            .sandbox
+            .prepare_launch_plan(eff_session_id.clone(), eff_target, eff_policy)
+            .map_err(|e| format!("sandbox launch refused: {e}"))?;
+
+        let mut spawn_envs: Vec<(String, String)> = env
+            .iter()
+            .filter(|(k, _)| {
+                !launch_plan
+                    .scrub_env_keys
+                    .iter()
+                    .any(|scrub| k.eq_ignore_ascii_case(scrub))
+            })
+            .cloned()
+            .collect();
+        for (k, v) in &launch_plan.extra_env {
+            spawn_envs.push((k.clone(), v.clone()));
+        }
+        let mut scrub_keys = vec!["EDDA_PROFILE".to_owned(), "EDDA_PROFILE_INIT".to_owned()];
+        scrub_keys.extend(launch_plan.scrub_env_keys.iter().cloned());
+
+        let (master_pty, mut child, applied_report) =
+            crate::pty::PtySession::spawn_sandboxed_pty_pair(
+                program,
+                args,
+                cwd.is_dir().then_some(cwd),
+                &spawn_envs,
+                &scrub_keys,
+                PtySize {
+                    rows: rows.max(4),
+                    cols: cols.max(10),
+                    pixel_width: width_px,
+                    pixel_height: height_px,
+                },
+                &launch_plan,
+            )?;
+
+        let mut reader = match master_pty.try_clone_reader() {
+            Ok(r) => r,
+            Err(e) => {
+                if child.kill().is_ok() {
+                    let _ = child.wait();
+                }
+                return Err(format!("clone reader failed: {e}"));
+            }
+        };
+        // A blocked PTY must never prevent the socket loop from reading Kill or Detach.
+        let sink = match master_pty.take_writer() {
+            Ok(w) => w,
+            Err(e) => {
+                if child.kill().is_ok() {
+                    let _ = child.wait();
+                }
+                return Err(format!("take writer failed: {e}"));
+            }
+        };
+        let master = Arc::new(Mutex::new(master_pty));
+        let writer = match PtyWriter::for_master(sink, None, &master) {
+            Ok(w) => w,
+            Err(e) => {
+                if child.kill().is_ok() {
+                    let _ = child.wait();
+                }
+                return Err(e);
+            }
+        };
+
+        let shell_pid = child.process_id();
+        self.security.sandbox.record_applied_report(&applied_report);
+
+        let process_registration =
+            if let (Some(sup), Some(pid)) = (&self.security.process_supervisor, shell_pid) {
+                sup.register_process(
+                    eff_session_id.clone(),
+                    pid,
+                    program,
+                    ProcessTransport::DaemonPty,
+                    applied_report.is_os_enforced(),
+                )
+                .ok()
+            } else {
+                None
+            };
+
+        let effective_coverage = if applied_report.requested_level >= SandboxLevel::Restricted {
+            let live = self.security.coverage_registry.snapshot(&eff_session_id);
+            if live.domains.is_empty() {
+                applied_report.coverage.clone()
+            } else {
+                live
+            }
+        } else {
+            let cov = client_coverage.unwrap_or_else(|| {
+                let live = self.security.coverage_registry.snapshot(&eff_session_id);
+                if live.domains.is_empty() {
+                    default_daemon_pty_coverage()
+                } else {
+                    live
+                }
+            });
+            self.security
+                .coverage_registry
+                .set_session_snapshot(eff_session_id.clone(), cov.clone());
+            cov
+        };
+
         let alive = Arc::new(AtomicBool::new(true));
         let replay = Arc::new(Mutex::new(ReplayBuffer::default()));
         let subscribers = Arc::new(Mutex::new(vec![initial]));
@@ -677,6 +910,7 @@ impl ServerState {
                 .find(|(k, _)| k == "EDDA_PROFILE")
                 .map(|(_, v)| v.clone()),
             id,
+            session_id: Some(eff_session_id),
             shell_pid,
             direct_command,
             alive: Arc::clone(&alive),
@@ -686,6 +920,10 @@ impl ServerState {
             replay: Arc::clone(&replay),
             subscribers: Arc::clone(&subscribers),
             detached_since: Arc::clone(&detached_since),
+            protection: Mutex::new((ProtectionOverride::Inherit, ProtectionOrigin::None, false)),
+            coverage: Mutex::new(effective_coverage),
+            sandbox_applied: Some(applied_report),
+            process_registration,
         });
 
         // Background PTY reader: stores in ring buffer + fans out to live subscribers.
@@ -817,7 +1055,7 @@ impl ServerState {
                     .unwrap_or_default();
                 for sub in drained {
                     if let Ok(mut s) = sub.stream.lock() {
-                        let _ = s.send(Outgoing::Response(DaemonResp::Exited { id }));
+                        let _ = s.send(Outgoing::Response(Box::new(DaemonResp::Exited { id })));
                     }
                 }
             })
@@ -890,7 +1128,7 @@ impl ServerState {
             reaped = map.len() < before;
         }
         for pty in &to_kill {
-            pty.kill();
+            self.security.terminate_pane(pty);
         }
         drop(to_kill);
         if reaped {
@@ -898,7 +1136,16 @@ impl ServerState {
         }
     }
 
+    fn release_confirm_prompts_for_pane(&self, pane_id: u64) {
+        if let Ok(mut map) = self.pending_confirm_prompts.lock() {
+            map.retain(|_, claim| claim.pane_id != pane_id);
+        }
+    }
+
     fn kill_all_panes(&self) {
+        if let Ok(mut map) = self.pending_confirm_prompts.lock() {
+            map.clear();
+        }
         let all = {
             let mut panes = self
                 .panes
@@ -907,7 +1154,7 @@ impl ServerState {
             std::mem::take(&mut *panes)
         };
         for pty in all.into_values() {
-            pty.kill();
+            self.security.terminate_pane(&pty);
         }
     }
 }
@@ -1031,7 +1278,8 @@ pub fn run_daemon_server(socket_path: &Path, detached_ttl: Option<Duration>) -> 
     let (wake_read, wake_write) = create_wake_pipe()?;
     let listener_fd = listener.as_raw_fd();
     let wake_read_fd = wake_read.as_raw_fd();
-    let state = Arc::new(ServerState::new(wake_write));
+    let security = DaemonSecurityRuntime::for_socket_path(socket_path);
+    let state = Arc::new(ServerState::new(wake_write, security));
     let mut idle_since: Option<Instant> = None;
 
     while !state.shutdown.load(Ordering::Acquire) {
@@ -1135,6 +1383,7 @@ pub fn run_daemon_server(socket_path: &Path, detached_ttl: Option<Duration>) -> 
             .unwrap_or_else(std::sync::PoisonError::into_inner),
     );
     state.kill_all_panes();
+    state.security.shutdown();
     state.signal_shutdown_done(result.clone());
     state.wait_shutdown_replies(Duration::from_millis(200));
     result
@@ -1207,12 +1456,33 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                             .lock()
                             .map(|map| {
                                 map.values()
-                                    .map(|p| DaemonPaneInfo {
-                                        id: p.id,
-                                        shell_pid: p.shell_pid,
-                                        alive: p.alive.load(Ordering::Acquire),
-                                        attached_clients: Some(p.attached_count()),
-                                        detached_secs: p.detached_elapsed().map(|d| d.as_secs()),
+                                    .map(|p| {
+                                        let (
+                                            protection_override,
+                                            protection_origin,
+                                            effective_protected,
+                                        ) = p.protection.lock().map(|g| *g).unwrap_or((
+                                            ProtectionOverride::Inherit,
+                                            ProtectionOrigin::None,
+                                            false,
+                                        ));
+                                        let coverage = p.coverage.lock().ok().map(|g| g.clone());
+                                        DaemonPaneInfo {
+                                            id: p.id,
+                                            shell_pid: p.shell_pid,
+                                            alive: p.alive.load(Ordering::Acquire),
+                                            attached_clients: Some(p.attached_count()),
+                                            detached_secs: p
+                                                .detached_elapsed()
+                                                .map(|d| d.as_secs()),
+                                            protection_override,
+                                            protection_origin,
+                                            effective_protected,
+                                            coverage,
+                                            session_id: p.session_id.clone(),
+                                            sandbox_applied: p.sandbox_applied.clone(),
+                                            process_registration: p.process_registration.clone(),
+                                        }
                                     })
                                     .collect()
                             })
@@ -1229,6 +1499,13 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                         program,
                         args,
                         env,
+                        protection_override,
+                        protection_origin,
+                        effective_protected,
+                        coverage,
+                        session_id,
+                        sandbox_policy,
+                        launch_target,
                     } => {
                         if let Some(prev) = attached.take() {
                             prev.detach_subscriber(sub_id);
@@ -1259,9 +1536,28 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                                 args: &args,
                                 env: &env,
                             },
+                            PtySandboxOptions {
+                                session_id,
+                                sandbox_policy: sandbox_policy.map(|b| *b),
+                                launch_target,
+                                client_coverage: coverage,
+                            },
                             initial,
                         ) {
                             Ok(pty) => {
+                                if let Ok(mut prot) = pty.protection.lock() {
+                                    *prot = (
+                                        protection_override,
+                                        protection_origin,
+                                        effective_protected,
+                                    );
+                                }
+                                let effective_cov = pty
+                                    .coverage
+                                    .lock()
+                                    .ok()
+                                    .map(|g| g.clone())
+                                    .unwrap_or_else(default_daemon_pty_coverage);
                                 let response = DaemonResp::Attached {
                                     id: pty.id,
                                     profile: pty.profile.clone(),
@@ -1271,13 +1567,23 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                                     device_replies: true,
                                     replay_len: 0,
                                     replay_end: Some(0),
+                                    protection_override,
+                                    protection_origin,
+                                    effective_protected,
+                                    coverage: Some(effective_cov),
+                                    session_id: pty.session_id.clone(),
+                                    sandbox_applied: pty.sandbox_applied.clone().map(Box::new),
+                                    process_registration: pty
+                                        .process_registration
+                                        .clone()
+                                        .map(Box::new),
                                 };
                                 attached = Some(pty);
                                 response
                             }
                             Err(message) => DaemonResp::Error { message },
                         };
-                        if s.send(Outgoing::Response(response)).is_err() {
+                        if s.send(Outgoing::Response(Box::new(response))).is_err() {
                             break;
                         }
                     }
@@ -1349,6 +1655,13 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                             if alive {
                                 attached = Some(Arc::clone(&pty));
                             }
+                            let (protection_override, protection_origin, effective_protected) =
+                                pty.protection.lock().map(|g| *g).unwrap_or((
+                                    ProtectionOverride::Inherit,
+                                    ProtectionOrigin::None,
+                                    false,
+                                ));
+                            let coverage = pty.coverage.lock().ok().map(|g| g.clone());
                             let response = DaemonResp::Attached {
                                 id: pty.id,
                                 profile: pty.profile.clone(),
@@ -1358,20 +1671,32 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                                 device_replies: true,
                                 replay_len: replay.len(),
                                 replay_end: Some(end),
+                                protection_override,
+                                protection_origin,
+                                effective_protected,
+                                coverage,
+                                session_id: pty.session_id.clone(),
+                                sandbox_applied: pty.sandbox_applied.clone().map(Box::new),
+                                process_registration: pty
+                                    .process_registration
+                                    .clone()
+                                    .map(Box::new),
                             };
-                            if s.send(Outgoing::Response(response)).is_err()
+                            if s.send(Outgoing::Response(Box::new(response))).is_err()
                                 || (!replay.is_empty()
                                     && s.send(Outgoing::Data(replay.into())).is_err())
                             {
                                 break;
                             }
                             if !alive {
-                                let _ =
-                                    s.send(Outgoing::Response(DaemonResp::Exited { id: pty.id }));
+                                let _ = s.send(Outgoing::Response(Box::new(DaemonResp::Exited {
+                                    id: pty.id,
+                                })));
                             }
                         }
                     }
-                    ClientReq::Detach { .. } => {
+                    ClientReq::Detach { id } => {
+                        state.release_confirm_prompts_for_pane(id);
                         if let Some(prev) = attached.take() {
                             prev.detach_subscriber(sub_id);
                         }
@@ -1379,6 +1704,7 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                         break;
                     }
                     ClientReq::KillDetached { id, shell_pid } => {
+                        state.release_confirm_prompts_for_pane(id);
                         let target = state.panes.lock().ok().and_then(|mut map| {
                             let pty = map.get(&id)?;
                             if pty.shell_pid != shell_pid
@@ -1389,7 +1715,7 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                             map.remove(&id)
                         });
                         let reply = if let Some(pty) = target {
-                            pty.kill();
+                            state.security.terminate_pane(&pty);
                             drop(pty);
                             trim_allocator();
                             DaemonResp::Ok
@@ -1402,12 +1728,13 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                         break;
                     }
                     ClientReq::Kill { id } => {
+                        state.release_confirm_prompts_for_pane(id);
                         if let Some(prev) = attached.take() {
                             prev.detach_subscriber(sub_id);
                         }
                         let target = state.panes.lock().ok().and_then(|mut map| map.remove(&id));
                         if let Some(pty) = target {
-                            pty.kill();
+                            state.security.terminate_pane(&pty);
                             drop(pty);
                             trim_allocator();
                         }
@@ -1438,6 +1765,88 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                         let _ = send_resp(&write_stream, &reply);
                         break;
                     }
+                    ClientReq::SetProtection {
+                        id,
+                        protection_override,
+                        protection_origin,
+                        effective_protected,
+                    } => {
+                        let response = if let Ok(panes) = state.panes.lock()
+                            && let Some(pty) = panes.get(&id)
+                        {
+                            if let Ok(mut prot) = pty.protection.lock() {
+                                *prot =
+                                    (protection_override, protection_origin, effective_protected);
+                            }
+                            DaemonResp::Ok
+                        } else {
+                            DaemonResp::Error {
+                                message: format!("pane {id} not found"),
+                            }
+                        };
+                        let _ = send_resp(&write_stream, &response);
+                    }
+                    ClientReq::SetCoverage { id, coverage } => {
+                        let response = if let Ok(panes) = state.panes.lock()
+                            && let Some(pty) = panes.get(&id)
+                        {
+                            if let Ok(mut cov) = pty.coverage.lock() {
+                                *cov = coverage.clone();
+                            }
+                            if let Some(ref sid) = pty.session_id {
+                                state
+                                    .security
+                                    .coverage_registry
+                                    .set_session_snapshot(sid.clone(), coverage);
+                            }
+                            DaemonResp::Ok
+                        } else {
+                            DaemonResp::Error {
+                                message: format!("pane {id} not found"),
+                            }
+                        };
+                        let _ = send_resp(&write_stream, &response);
+                    }
+                    ClientReq::ClaimConfirmPrompt {
+                        prompt_key,
+                        window_id,
+                        pane_id,
+                    } => {
+                        let response = if let Ok(mut map) = state.pending_confirm_prompts.lock() {
+                            let ttl = Duration::from_secs(125);
+                            map.retain(|_, c| c.claimed_at.elapsed() < ttl);
+                            if let Some(existing) = map.get(&prompt_key) {
+                                DaemonResp::ConfirmClaim {
+                                    accepted: existing.window_id == window_id,
+                                    owner_window_id: existing.window_id,
+                                }
+                            } else {
+                                map.insert(
+                                    prompt_key,
+                                    PendingConfirmClaim {
+                                        window_id,
+                                        pane_id,
+                                        claimed_at: Instant::now(),
+                                    },
+                                );
+                                DaemonResp::ConfirmClaim {
+                                    accepted: true,
+                                    owner_window_id: window_id,
+                                }
+                            }
+                        } else {
+                            DaemonResp::Error {
+                                message: "confirm deduplication lock poisoned".to_owned(),
+                            }
+                        };
+                        let _ = send_resp(&write_stream, &response);
+                    }
+                    ClientReq::ReleaseConfirmPrompt { prompt_key } => {
+                        if let Ok(mut map) = state.pending_confirm_prompts.lock() {
+                            map.remove(&prompt_key);
+                        }
+                        let _ = send_resp(&write_stream, &DaemonResp::Ok);
+                    }
                     ClientReq::Shutdown => {
                         if let Some(prev) = attached.take() {
                             prev.detach_subscriber(sub_id);
@@ -1451,7 +1860,7 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                             Err(message) => DaemonResp::Error { message },
                         };
                         if let Ok(mut s) = write_stream.lock() {
-                            let _ = s.send(Outgoing::Response(response));
+                            let _ = s.send(Outgoing::Response(Box::new(response)));
                             s.flush_and_close();
                         }
                         break;
@@ -1463,6 +1872,9 @@ fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
 
     if let Some(prev) = attached.take() {
         prev.detach_subscriber(sub_id);
+        if prev.attached_count() == 0 {
+            state.release_confirm_prompts_for_pane(prev.id);
+        }
     }
 }
 
@@ -1470,7 +1882,7 @@ fn send_resp(stream: &Arc<Mutex<Outbox>>, resp: &DaemonResp) -> std::io::Result<
     stream
         .lock()
         .map_err(|_| std::io::Error::other("stream mutex poisoned"))
-        .and_then(|mut s| s.send(Outgoing::Response(resp.clone())))
+        .and_then(|mut s| s.send(Outgoing::Response(Box::new(resp.clone()))))
 }
 
 #[cfg(test)]
@@ -1484,7 +1896,10 @@ impl TestServerHarness {
     pub(super) fn new() -> Self {
         let (wake_read, wake_write) = create_wake_pipe().expect("wake pipe");
         Self {
-            state: Arc::new(ServerState::new(wake_write)),
+            state: Arc::new(ServerState::new(
+                wake_write,
+                DaemonSecurityRuntime::ephemeral_for_test(),
+            )),
             _wake_read: wake_read,
         }
     }
@@ -1506,6 +1921,7 @@ impl TestServerHarness {
         let id = self.state.next_pane_id.fetch_add(1, Ordering::Relaxed);
         let pty = Arc::new(DaemonPty {
             id,
+            session_id: None,
             profile: None,
             shell_pid: child.process_id(),
             direct_command: true,
@@ -1516,6 +1932,10 @@ impl TestServerHarness {
             replay: Arc::new(Mutex::new(ReplayBuffer::default())),
             subscribers: Arc::new(Mutex::new(Vec::new())),
             detached_since: Arc::new(Mutex::new(None)),
+            protection: Mutex::new((ProtectionOverride::Inherit, ProtectionOrigin::None, false)),
+            coverage: Mutex::new(default_daemon_pty_coverage()),
+            sandbox_applied: None,
+            process_registration: None,
         });
         self.state.panes.lock().unwrap().insert(id, pty);
         id
@@ -1533,7 +1953,7 @@ mod shutdown_tests {
     #[test]
     fn closing_rejects_spawns_and_never_acknowledges_unconfirmed_shutdown() {
         let (_read, write) = create_wake_pipe().unwrap();
-        let state = ServerState::new(write);
+        let state = ServerState::new(write, DaemonSecurityRuntime::ephemeral_for_test());
         let permit = state.enter_spawn().unwrap();
         assert!(!state.retire_if_empty(0));
         state.shutdown.store(true, Ordering::Release);
@@ -1558,7 +1978,9 @@ mod shutdown_tests {
 
         let mut outbox = Outbox::new(srv);
         outbox.start().unwrap();
-        outbox.send(Outgoing::Response(DaemonResp::Ok)).unwrap();
+        outbox
+            .send(Outgoing::Response(Box::new(DaemonResp::Ok)))
+            .unwrap();
 
         // Dropping Outbox without explicit flush_and_close must wake and join
         // `edda-daemon-output` and close its cloned UnixStream FD so peer sees EOF.

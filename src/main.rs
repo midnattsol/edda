@@ -1,15 +1,17 @@
 //! Edda — fast, native-feeling Rust terminal manager built on `rio-vt` and GPUI.
 
+use edda::{audit, execution, llm, plugin_host, policy, protection, sandbox};
+
 mod app;
 mod bench;
 mod config;
 mod control;
+mod credential_broker;
 mod daemon;
 mod gpu;
 mod history;
 mod i18n;
 mod keys;
-mod llm;
 mod pane;
 mod platform;
 mod plugins;
@@ -37,6 +39,539 @@ use gpui::{
 
 use crate::app::{EddaApp, LaunchArgs};
 use crate::config::EddaConfig;
+
+fn run_audit_cli(args: &[String]) -> i32 {
+    let sub = args.first().map(String::as_str).unwrap_or("stats");
+    let rest = args.get(1..).unwrap_or(&[]);
+    if matches!(sub, "help" | "-h" | "--help") {
+        println!(
+            "edda audit — inspect, query, and export redacted Edda execution audit logs\n\
+             \n\
+             Usage:\n\
+             \x20 edda audit [stats|status]\n\
+             \x20 edda audit list [--limit N] [--session ID] [--query Q] [--json]\n\
+             \x20 edda audit export [--out <path>] [--limit N] [--query Q]\n\
+             \x20 edda audit clear --yes"
+        );
+        return 0;
+    }
+
+    let host_cfg = plugin_host::HostAppConfig::edda_default();
+    let audit_cfg = audit::AuditConfig::new(
+        host_cfg.audit_dir(),
+        execution::HostApplicationId::new("edda"),
+    );
+    let log = match audit::AuditLog::open(audit_cfg) {
+        Ok(l) => l,
+        Err(err) => {
+            eprintln!("edda audit error: {err}");
+            return 1;
+        }
+    };
+
+    match sub {
+        "stats" | "status" => {
+            let stats = log.stats();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "audit_dir": host_cfg.audit_dir(),
+                    "active_file_bytes": stats.active_file_bytes,
+                    "rotated_files_count": stats.rotated_files_count,
+                    "total_records_written": stats.total_records_written,
+                    "dropped_events_count": stats.dropped_events_count,
+                }))
+                .unwrap_or_default()
+            );
+            0
+        }
+        "list" | "query" => {
+            let mut filter = audit::AuditFilter {
+                newest_first: true,
+                limit: Some(50),
+                ..Default::default()
+            };
+            let mut json_out = false;
+            let mut i = 0usize;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--limit" => {
+                        let Some(val) = rest.get(i + 1) else {
+                            eprintln!("edda audit list: --limit requires a number");
+                            return 2;
+                        };
+                        let Ok(n) = val.parse::<usize>() else {
+                            eprintln!("edda audit list: invalid --limit '{val}'");
+                            return 2;
+                        };
+                        filter.limit = Some(n);
+                        i += 2;
+                    }
+                    "--session" => {
+                        let Some(val) = rest.get(i + 1) else {
+                            eprintln!("edda audit list: --session requires an ID");
+                            return 2;
+                        };
+                        filter.session_id = Some(execution::ExecutionSessionId::new(val));
+                        i += 2;
+                    }
+                    "--query" => {
+                        let Some(val) = rest.get(i + 1) else {
+                            eprintln!("edda audit list: --query requires text");
+                            return 2;
+                        };
+                        filter.text_query = Some(val.clone());
+                        i += 2;
+                    }
+                    "--json" => {
+                        json_out = true;
+                        i += 1;
+                    }
+                    other => {
+                        eprintln!("edda audit list: unknown flag '{other}'");
+                        return 2;
+                    }
+                }
+            }
+            match log.query(&filter) {
+                Ok(res) => {
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "records": res.records,
+                                "total_matched": res.total_matched,
+                                "dropped_events_count": res.dropped_events_count,
+                            }))
+                            .unwrap_or_default()
+                        );
+                    } else if res.records.is_empty() {
+                        println!(
+                            "No audit records matched (dropped: {}).",
+                            res.dropped_events_count
+                        );
+                    } else {
+                        for rec in &res.records {
+                            println!(
+                                "{}  {:?}  action={:?}  decision={:?}  coverage={:?}  {}",
+                                rec.timestamp_ms,
+                                rec.event_kind,
+                                rec.action,
+                                rec.decision,
+                                rec.coverage,
+                                rec.reason
+                                    .as_deref()
+                                    .or(rec.target_summary.as_deref())
+                                    .unwrap_or("")
+                            );
+                        }
+                    }
+                    0
+                }
+                Err(err) => {
+                    eprintln!("edda audit list failed: {err}");
+                    1
+                }
+            }
+        }
+        "export" => {
+            let mut filter = audit::AuditFilter {
+                newest_first: true,
+                ..Default::default()
+            };
+            let mut out_path: Option<PathBuf> = None;
+            let mut i = 0usize;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--out" => {
+                        let Some(val) = rest.get(i + 1) else {
+                            eprintln!("edda audit export: --out requires a file path");
+                            return 2;
+                        };
+                        out_path = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    "--limit" => {
+                        let Some(val) = rest.get(i + 1) else {
+                            eprintln!("edda audit export: --limit requires a number");
+                            return 2;
+                        };
+                        let Ok(n) = val.parse::<usize>() else {
+                            eprintln!("edda audit export: invalid --limit '{val}'");
+                            return 2;
+                        };
+                        filter.limit = Some(n);
+                        i += 2;
+                    }
+                    "--query" => {
+                        let Some(val) = rest.get(i + 1) else {
+                            eprintln!("edda audit export: --query requires text");
+                            return 2;
+                        };
+                        filter.text_query = Some(val.clone());
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("edda audit export: unknown flag '{other}'");
+                        return 2;
+                    }
+                }
+            }
+            if let Some(path) = out_path {
+                match log.export_redacted_to_path(&filter, &path) {
+                    Ok(count) => {
+                        println!(
+                            "Exported {count} redacted audit records to {}",
+                            path.display()
+                        );
+                        0
+                    }
+                    Err(err) => {
+                        eprintln!("edda audit export failed: {err}");
+                        1
+                    }
+                }
+            } else {
+                match log.export_redacted_ndjson(&filter) {
+                    Ok(ndjson) => {
+                        print!("{ndjson}");
+                        0
+                    }
+                    Err(err) => {
+                        eprintln!("edda audit export failed: {err}");
+                        1
+                    }
+                }
+            }
+        }
+        "clear" => {
+            if !rest.iter().any(|a| a == "--yes") {
+                eprintln!("edda audit clear: pass --yes to confirm deleting audit segments");
+                return 2;
+            }
+            match log.clear() {
+                Ok(removed) => {
+                    println!("Cleared {removed} audit segments.");
+                    0
+                }
+                Err(err) => {
+                    eprintln!("edda audit clear failed: {err}");
+                    1
+                }
+            }
+        }
+        other => {
+            eprintln!("edda audit: unknown subcommand '{other}' (try 'edda audit --help')");
+            2
+        }
+    }
+}
+
+fn adapter_hook_command(target: &str) -> String {
+    let bin = match target {
+        "claude" | "claude-code" => "edda-adapter-claude-code",
+        "gemini" | "gemini-cli" => "edda-adapter-gemini-cli",
+        "codex" => "edda-adapter-codex",
+        _ => "edda-adapter-claude-code",
+    };
+    let resolved = std::env::current_exe()
+        .ok()
+        .and_then(|exe| {
+            exe.parent()
+                .map(|dir| dir.join(format!("{bin}{}", std::env::consts::EXE_SUFFIX)))
+        })
+        .filter(|path| path.is_file())
+        .map_or_else(
+            || bin.to_owned(),
+            |path| path.to_string_lossy().into_owned(),
+        );
+    format!("{resolved} hook")
+}
+
+fn adapter_default_target(kind: &str) -> Option<(PathBuf, &'static str, &'static str)> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))?;
+    match kind {
+        "claude" | "claude-code" => Some((
+            home.join(".claude").join("settings.json"),
+            "edda-adapter-claude",
+            "PreToolUse",
+        )),
+        "gemini" | "gemini-cli" => Some((
+            home.join(".gemini").join("settings.json"),
+            "edda-adapter-gemini",
+            "BeforeTool",
+        )),
+        "codex" => Some((
+            home.join(".codex").join("hooks.json"),
+            "edda-adapter-codex",
+            "PreToolUse",
+        )),
+        _ => None,
+    }
+}
+
+fn run_adapters_cli(args: &[String]) -> i32 {
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    let rest = args.get(1..).unwrap_or(&[]);
+    if matches!(sub, "help" | "-h" | "--help") {
+        println!(
+            "edda adapters — inspect and manage external agent adapter integrations\n\
+             \n\
+             Usage:\n\
+             \x20 edda adapters list [--json]\n\
+             \x20 edda adapters install <claude|gemini|codex> [--path <file>] --yes\n\
+             \x20 edda adapters uninstall <claude|gemini|codex> [--path <file>] --yes"
+        );
+        return 0;
+    }
+
+    match sub {
+        "list" => {
+            let json_out = rest.iter().any(|a| a == "--json");
+            let mut entries = Vec::new();
+            for name in ["claude", "gemini", "codex"] {
+                if let Some((path, adapter_id, hook_event)) = adapter_default_target(name) {
+                    entries.push(serde_json::json!({
+                        "agent": name,
+                        "adapter_id": adapter_id,
+                        "hook_event": hook_event,
+                        "config_path": path,
+                        "config_exists": path.exists(),
+                    }));
+                }
+            }
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "adapters": entries }))
+                        .unwrap_or_default()
+                );
+            } else {
+                for item in &entries {
+                    println!(
+                        "{:<8} id={:<22} event={:<12} exists={} path={}",
+                        item["agent"].as_str().unwrap_or(""),
+                        item["adapter_id"].as_str().unwrap_or(""),
+                        item["hook_event"].as_str().unwrap_or(""),
+                        item["config_exists"].as_bool().unwrap_or(false),
+                        item["config_path"].as_str().unwrap_or(""),
+                    );
+                }
+            }
+            0
+        }
+        "install" => {
+            let Some(target) = rest.first().map(String::as_str) else {
+                eprintln!("edda adapters install: specify <claude|gemini|codex>");
+                return 2;
+            };
+            let Some((default_path, adapter_id, hook_event)) = adapter_default_target(target)
+            else {
+                eprintln!("edda adapters install: unknown adapter '{target}'");
+                return 2;
+            };
+            let mut path = default_path;
+            let mut yes = false;
+            let mut i = 1usize;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--path" => {
+                        let Some(val) = rest.get(i + 1) else {
+                            eprintln!("edda adapters install: --path requires a file path");
+                            return 2;
+                        };
+                        path = PathBuf::from(val);
+                        i += 2;
+                    }
+                    "--yes" => {
+                        yes = true;
+                        i += 1;
+                    }
+                    other => {
+                        eprintln!("edda adapters install: unknown flag '{other}'");
+                        return 2;
+                    }
+                }
+            }
+            let consent = if yes {
+                plugin_host::InstallConsent::allow_update()
+            } else {
+                plugin_host::InstallConsent::denied()
+            };
+            let hook_command = adapter_hook_command(target);
+            let hook_entry = serde_json::json!({
+                "matcher": "*",
+                "hooks": [{
+                    "type": "command",
+                    "command": hook_command
+                }]
+            });
+            match plugin_host::install_json_hook_entry(
+                &path, adapter_id, hook_event, hook_entry, &consent,
+            ) {
+                Ok(res) => {
+                    println!(
+                        "Installed {adapter_id} ({hook_event}) at {} (modified={})",
+                        res.target_path.display(),
+                        res.modified
+                    );
+                    0
+                }
+                Err(err) => {
+                    eprintln!("edda adapters install failed: {err}");
+                    if matches!(err, plugin_host::InstallError::ConsentRequired) {
+                        2
+                    } else {
+                        1
+                    }
+                }
+            }
+        }
+        "uninstall" => {
+            let Some(target) = rest.first().map(String::as_str) else {
+                eprintln!("edda adapters uninstall: specify <claude|gemini|codex>");
+                return 2;
+            };
+            let Some((default_path, adapter_id, hook_event)) = adapter_default_target(target)
+            else {
+                eprintln!("edda adapters uninstall: unknown adapter '{target}'");
+                return 2;
+            };
+            let mut path = default_path;
+            let mut yes = false;
+            let mut i = 1usize;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--path" => {
+                        let Some(val) = rest.get(i + 1) else {
+                            eprintln!("edda adapters uninstall: --path requires a file path");
+                            return 2;
+                        };
+                        path = PathBuf::from(val);
+                        i += 2;
+                    }
+                    "--yes" => {
+                        yes = true;
+                        i += 1;
+                    }
+                    other => {
+                        eprintln!("edda adapters uninstall: unknown flag '{other}'");
+                        return 2;
+                    }
+                }
+            }
+            let consent = if yes {
+                plugin_host::InstallConsent::allow_update()
+            } else {
+                plugin_host::InstallConsent::denied()
+            };
+            match plugin_host::uninstall_json_hook_entry(&path, adapter_id, hook_event, &consent) {
+                Ok(res) => {
+                    println!(
+                        "Uninstalled {adapter_id} from {} (modified={})",
+                        res.target_path.display(),
+                        res.modified
+                    );
+                    0
+                }
+                Err(err) => {
+                    eprintln!("edda adapters uninstall failed: {err}");
+                    1
+                }
+            }
+        }
+        other => {
+            eprintln!("edda adapters: unknown subcommand '{other}' (try 'edda adapters --help')");
+            2
+        }
+    }
+}
+
+fn run_sandbox_cli(args: &[String]) -> i32 {
+    let sub = args.first().map(String::as_str).unwrap_or("probe");
+    let rest = args.get(1..).unwrap_or(&[]);
+    if matches!(sub, "help" | "-h" | "--help") {
+        println!(
+            "edda sandbox — probe unprivileged OS sandbox capabilities and evaluate policies\n\
+             \n\
+             Usage:\n\
+             \x20 edda sandbox [probe|status|caps] [--json]\n\
+             \x20 edda sandbox eval [--level off|observe|restricted|strict] [--json]"
+        );
+        return 0;
+    }
+
+    let sb = sandbox::ExecutionSandbox::new("edda");
+    match sub {
+        "probe" | "status" | "caps" => {
+            let caps = sb.probe_capabilities();
+            if rest.iter().any(|a| a == "--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&caps).unwrap_or_default()
+                );
+            } else {
+                println!("{caps:#?}");
+            }
+            0
+        }
+        "eval" => {
+            let mut level = sandbox::SandboxLevel::Restricted;
+            let mut json_out = false;
+            let mut i = 0usize;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--level" => {
+                        let Some(val) = rest.get(i + 1) else {
+                            eprintln!(
+                                "edda sandbox eval: --level requires off|observe|restricted|strict"
+                            );
+                            return 2;
+                        };
+                        level = match val.as_str() {
+                            "off" => sandbox::SandboxLevel::Off,
+                            "observe" => sandbox::SandboxLevel::Observe,
+                            "restricted" => sandbox::SandboxLevel::Restricted,
+                            "strict" => sandbox::SandboxLevel::Strict,
+                            _ => {
+                                eprintln!("edda sandbox eval: invalid --level '{val}'");
+                                return 2;
+                            }
+                        };
+                        i += 2;
+                    }
+                    "--json" => {
+                        json_out = true;
+                        i += 1;
+                    }
+                    other => {
+                        eprintln!("edda sandbox eval: unknown flag '{other}'");
+                        return 2;
+                    }
+                }
+            }
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let mut policy = sandbox::SandboxPolicy::strict_offline_workspace(cwd);
+            policy.level = level;
+            let plan = sb.evaluate_policy(&policy);
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&plan).unwrap_or_default()
+                );
+            } else {
+                println!("{plan:#?}");
+            }
+            0
+        }
+        other => {
+            eprintln!("edda sandbox: unknown subcommand '{other}' (try 'edda sandbox --help')");
+            2
+        }
+    }
+}
 
 fn app_icon() -> Option<Arc<image::RgbaImage>> {
     static ICON: OnceLock<Option<Arc<image::RgbaImage>>> = OnceLock::new();
@@ -100,6 +635,18 @@ fn parse_cli_args_from(
         if first == "daemon" {
             return Err(daemon::run_daemon_cli(&raw_args[1..]));
         }
+        if first == "plugins" {
+            return Err(plugins::run_plugins_cli(&raw_args[1..]));
+        }
+        if first == "audit" {
+            return Err(run_audit_cli(&raw_args[1..]));
+        }
+        if first == "adapters" {
+            return Err(run_adapters_cli(&raw_args[1..]));
+        }
+        if first == "sandbox" {
+            return Err(run_sandbox_cli(&raw_args[1..]));
+        }
         if first == "ssh" {
             let mut auto_tmux = true;
             let mut target_parts = Vec::new();
@@ -153,6 +700,10 @@ fn parse_cli_args_from(
                        edda mcp                       Run stdio MCP server for AI agents\n  \
                        edda bench                     Run terminal throughput & latency micro-benchmarks\n  \
                        edda daemon [status|ls|stop]   Run or manage persistent PTY session daemon\n  \
+                       edda plugins [list|validate]   List or validate external plugins\n  \
+                       edda audit [stats|list|export] Inspect or export redacted execution audit logs\n  \
+                       edda adapters [list|install]   Manage external AI agent adapter hooks\n  \
+                       edda sandbox [probe|eval]      Inspect OS sandbox capabilities and policy\n  \
                        edda <plugin> [ARGS...]        Run an external plugin from ~/.config/edda/plugins/\n\n\
                      OPTIONS:\n  \
                        -w, --working-dir <DIR>   Start in the given working directory\n      \
@@ -289,13 +840,13 @@ impl WindowLaunch {
 }
 
 pub fn open_window(cx: &mut App) {
-    open_window_with_args(cx, WindowLaunch::NewWindow);
+    open_window_with_args(cx, WindowLaunch::NewWindow, EddaConfig::load_or_create());
 }
 
-fn open_window_with_args(cx: &mut App, origin: WindowLaunch) {
-    let config = EddaConfig::load_or_create();
+fn open_window_with_args(cx: &mut App, origin: WindowLaunch, config: EddaConfig) {
+    let _ = init_edda_security_runtime(&config);
     #[cfg(any(target_os = "macos", test))]
-    if matches!(origin, WindowLaunch::Startup(_)) {
+    if matches!(origin, WindowLaunch::Startup(..)) {
         app::mac_menu::install(config.language, cx);
     }
     let restore_on_open = origin.should_restore(&config);
@@ -377,6 +928,55 @@ fn open_workspace_window(
     cx.activate(false);
 }
 
+pub(crate) fn build_fs_policy_for_config(
+    config: &EddaConfig,
+    host_cfg: &plugin_host::HostAppConfig,
+) -> edda::fs_mediation::FsPolicyConfig {
+    let mut allowed_roots = Vec::new();
+    for ws in config.workspaces.values() {
+        if let Some(root) = ws.root.as_deref().filter(|s| !s.trim().is_empty()) {
+            allowed_roots.push(PathBuf::from(root));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        allowed_roots.push(cwd);
+    }
+    edda::fs_mediation::FsPolicyConfig {
+        allowed_roots,
+        host_config_dirs: vec![host_cfg.config_dir.clone()],
+        host_data_dirs: vec![host_cfg.data_root.clone(), host_cfg.runtime_dir.clone()],
+        ..edda::fs_mediation::FsPolicyConfig::default()
+    }
+}
+
+pub(crate) fn init_edda_security_runtime(
+    config: &EddaConfig,
+) -> Option<Arc<edda::security_runtime::ProductionSecurityRuntime>> {
+    let host_cfg = plugin_host::HostAppConfig::edda_default();
+    let audit_cfg = EddaApp::build_audit_config(&config.security.audit, &host_cfg);
+    let fs_policy = build_fs_policy_for_config(config, &host_cfg);
+    let secret_store: Arc<dyn edda::credential_broker::SecretStoreBackend> =
+        Arc::new(crate::credential_broker::KeyringSecretStore::new());
+    edda::security_runtime::init_or_get_security_runtime(
+        host_cfg,
+        audit_cfg,
+        fs_policy,
+        secret_store,
+    )
+    .ok()
+}
+
+pub(crate) fn shutdown_edda_security_runtime() {
+    crate::app::stop_supervision_drainer();
+    if let Some(rt) = edda::security_runtime::global_security_runtime() {
+        let _ = rt
+            .process_supervisor
+            .terminate_all_local_trees(std::time::Duration::from_millis(500));
+        plugin_host::stop_adapter_bridge_for_runtime(&rt);
+        rt.shutdown();
+    }
+}
+
 fn main() {
     let launch = match parse_cli_args() {
         Ok(args) => args,
@@ -394,16 +994,32 @@ fn main() {
         std::process::exit(1);
     }
 
+    // Discover consented policy hooks before any window can launch a PTY.
+    // Plugin activation itself stays lazy and off the UI thread.
+    let startup_config = EddaConfig::load_or_create();
+    plugin_host::global_plugin_host().reload(plugins::build_plugin_host_config(&startup_config));
     gpu::prefer_integrated_vulkan_icd();
     gpui_platform::application().run(move |cx| {
+        cx.on_app_quit(|_cx| {
+            shutdown_edda_security_runtime();
+            plugin_host::shutdown_global_host();
+            async {}
+        })
+        .detach();
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
             }
         })
         .detach();
-        open_window_with_args(cx, WindowLaunch::Startup(launch.clone()));
+        open_window_with_args(
+            cx,
+            WindowLaunch::Startup(launch.clone()),
+            startup_config.clone(),
+        );
     });
+    shutdown_edda_security_runtime();
+    plugin_host::shutdown_global_host();
 }
 
 #[cfg(test)]
@@ -556,5 +1172,140 @@ title = "Server"
         );
         assert!(!cfg_path.exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cli_dispatches_plugins_subcommand() {
+        assert_eq!(
+            parse_cli_args_from(
+                vec!["plugins".to_owned(), "--help".to_owned()],
+                EddaConfig::default
+            )
+            .unwrap_err(),
+            0
+        );
+        assert_eq!(
+            parse_cli_args_from(
+                vec!["plugins".to_owned(), "badcmd".to_owned()],
+                EddaConfig::default
+            )
+            .unwrap_err(),
+            2
+        );
+    }
+
+    #[test]
+    fn cli_dispatches_audit_adapters_sandbox_subcommands() {
+        for sub in ["audit", "adapters", "sandbox"] {
+            assert_eq!(
+                parse_cli_args_from(
+                    vec![sub.to_owned(), "--help".to_owned()],
+                    EddaConfig::default
+                )
+                .unwrap_err(),
+                0,
+                "{sub} --help should exit 0"
+            );
+            assert_eq!(
+                parse_cli_args_from(
+                    vec![sub.to_owned(), "unknown-subcmd".to_owned()],
+                    EddaConfig::default
+                )
+                .unwrap_err(),
+                2,
+                "{sub} unknown-subcmd should exit 2"
+            );
+        }
+        assert_eq!(
+            parse_cli_args_from(
+                vec![
+                    "sandbox".to_owned(),
+                    "probe".to_owned(),
+                    "--json".to_owned()
+                ],
+                EddaConfig::default
+            )
+            .unwrap_err(),
+            0
+        );
+        assert_eq!(
+            parse_cli_args_from(
+                vec![
+                    "sandbox".to_owned(),
+                    "eval".to_owned(),
+                    "--level".to_owned(),
+                    "strict".to_owned(),
+                    "--json".to_owned()
+                ],
+                EddaConfig::default
+            )
+            .unwrap_err(),
+            0
+        );
+
+        let dir = std::env::temp_dir().join(format!("edda-m6-adapters-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("claude-settings.json");
+        let cfg_str = cfg.to_string_lossy().into_owned();
+        // Without --yes, adapters install must fail closed (consent required, exit 2).
+        assert_eq!(
+            parse_cli_args_from(
+                vec![
+                    "adapters".to_owned(),
+                    "install".to_owned(),
+                    "claude".to_owned(),
+                    "--path".to_owned(),
+                    cfg_str.clone(),
+                ],
+                EddaConfig::default
+            )
+            .unwrap_err(),
+            2
+        );
+        // With --yes, installs atomically and --yes uninstall cleans it up.
+        assert_eq!(
+            parse_cli_args_from(
+                vec![
+                    "adapters".to_owned(),
+                    "install".to_owned(),
+                    "claude".to_owned(),
+                    "--path".to_owned(),
+                    cfg_str.clone(),
+                    "--yes".to_owned(),
+                ],
+                EddaConfig::default
+            )
+            .unwrap_err(),
+            0
+        );
+        assert!(cfg.exists());
+        let raw_installed = std::fs::read_to_string(&cfg).unwrap();
+        assert!(
+            raw_installed.contains("edda-adapter-claude-code") && raw_installed.contains(" hook"),
+            "installed adapter hook must point to edda-adapter-claude-code hook, got: {raw_installed}"
+        );
+        assert!(
+            !raw_installed.contains("edda ctl describe"),
+            "installed adapter hook must NOT invoke edda ctl describe"
+        );
+        assert!(adapter_hook_command("gemini").contains("edda-adapter-gemini-cli hook"));
+        assert!(adapter_hook_command("codex").contains("edda-adapter-codex hook"));
+        assert_eq!(
+            parse_cli_args_from(
+                vec![
+                    "adapters".to_owned(),
+                    "uninstall".to_owned(),
+                    "claude".to_owned(),
+                    "--path".to_owned(),
+                    cfg_str,
+                    "--yes".to_owned(),
+                ],
+                EddaConfig::default
+            )
+            .unwrap_err(),
+            0
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

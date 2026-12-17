@@ -1,0 +1,13 @@
+[workspace]
+
+[package]
+name = "edda-adapter-gemini-cli"
+version = "0.1.0"
+edition = "2024"
+description = "Edda external agent adapter for Google Gemini CLI hooks (BeforeTool, AfterTool, BeforeAgent, AfterAgent) and edda-plugin-rpc/1 v1.1"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+edda-plugin-sdk = { path = "../../sdk/edda-plugin-sdk" }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"

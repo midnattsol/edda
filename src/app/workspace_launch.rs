@@ -40,6 +40,7 @@ impl EddaApp {
         name: &str,
         fallback_dir: &Path,
         prepared: &super::profiles::Prepared,
+        cx: &mut gpui::Context<Self>,
     ) -> bool {
         let plan = match resolve_workspace_plan(&self.config, name, fallback_dir) {
             Ok(plan) => plan,
@@ -49,6 +50,8 @@ impl EddaApp {
             }
         };
 
+        let mut tabs: Vec<Tab> = Vec::new();
+        let mut launches = Vec::new();
         for ws_tab in &plan.tabs {
             let group_id = ws_tab.group.as_ref().map(|group_name| {
                 if let Some(existing) = self
@@ -71,6 +74,7 @@ impl EddaApp {
                         name: group_name.clone(),
                         color_idx,
                         collapsed: false,
+                        default_protected: false,
                     });
                     gid
                 }
@@ -88,15 +92,41 @@ impl EddaApp {
                 fallback_dir,
                 &mut focused_pane,
                 ws_tab.profile.as_deref().map(|id| (id, prepared)),
+                (group_id, ws_tab.title.as_deref()),
+                &mut launches,
             ) else {
                 continue;
             };
             let focused = focused_pane.unwrap_or_else(|| root.first_leaf());
             let insert_at = group_id
-                .and_then(|gid| self.tabs.iter().rposition(|t| t.group_id == Some(gid)))
-                .map_or(self.tabs.len(), |last| last + 1);
+                .and_then(|gid| tabs.iter().rposition(|t| t.group_id == Some(gid)))
+                .map_or(tabs.len(), |last| last + 1);
             let tab_id = self.alloc_id();
-            self.tabs.insert(
+            let (protection_override, protection_origin_hint) = match ws_tab.protected {
+                Some(true) => (
+                    edda::protection::ProtectionOverride::Protected,
+                    edda::protection::ProtectionOrigin::WorkspaceRule,
+                ),
+                Some(false) => (
+                    edda::protection::ProtectionOverride::Unprotected,
+                    edda::protection::ProtectionOrigin::WorkspaceRule,
+                ),
+                None if ws_tab
+                    .profile
+                    .as_deref()
+                    .is_some_and(|pid| self.is_migrated_protected_profile(pid)) =>
+                {
+                    (
+                        edda::protection::ProtectionOverride::Protected,
+                        edda::protection::ProtectionOrigin::MigratedProfile,
+                    )
+                }
+                None => (
+                    edda::protection::ProtectionOverride::Inherit,
+                    edda::protection::ProtectionOrigin::None,
+                ),
+            };
+            tabs.insert(
                 insert_at,
                 Tab {
                     keep_alive: false,
@@ -111,19 +141,17 @@ impl EddaApp {
                     custom_title: ws_tab.title.clone(),
                     active_process: None,
                     group_id,
+                    protection_override,
+                    protection_origin_hint,
                 },
             );
         }
 
-        if self.tabs.is_empty() {
-            self.tab_groups.clear();
-            return false;
-        }
-
-        self.prune_empty_tab_groups();
-        self.active_tab = 0;
-        self.bump_layout_version();
-        true
+        let name = name.to_owned();
+        self.launch_planned_tabs(tabs, launches, cx, move |app, _| {
+            app.active_tab = 0;
+            app.trigger_workspace_plugin_activation(&name);
+        })
     }
 
     fn spawn_workspace_node(
@@ -132,7 +160,10 @@ impl EddaApp {
         fallback_dir: &Path,
         focused_out: &mut Option<PaneId>,
         profile: Option<(&str, &super::profiles::Prepared)>,
+        tab_ctx: (Option<u64>, Option<&str>),
+        launches: &mut Vec<super::panes::PlannedLaunch>,
     ) -> Option<PaneNode> {
+        let (group_id, tab_title) = tab_ctx;
         match node {
             ResolvedWorkspaceNode::Leaf {
                 cwd,
@@ -144,7 +175,7 @@ impl EddaApp {
                 } else {
                     fallback_dir
                 };
-                let result = if let Some(cmd) = command {
+                let (cmd_owned, linux_dir, result) = if let Some(cmd) = command {
                     let shell = self
                         .config
                         .terminal
@@ -167,12 +198,39 @@ impl EddaApp {
                         let linux_dir = workspace_wsl_cwd_for_dir(dir);
                         crate::wsl::append_wsl_cd_arg(&prog, &mut args, linux_dir.as_deref());
                     }
-                    self.spawn_configured(dir, Some((&prog, &args)), profile, false)
+                    let res = self.build_configured_launch_request(
+                        dir,
+                        None,
+                        Some((&prog, &args)),
+                        profile,
+                        false,
+                    );
+                    (Some((prog, args)), None, res)
                 } else {
                     let linux_dir = workspace_wsl_cwd_for_dir(dir);
-                    self.spawn_configured_with_wsl_cwd(dir, linux_dir, None, profile, false)
+                    let res = self.build_configured_launch_request(
+                        dir,
+                        linux_dir.clone(),
+                        None,
+                        profile,
+                        false,
+                    );
+                    (None, linux_dir, res)
                 };
-                let pane_id = result.map_err(|e| eprintln!("edda: {e}")).ok()?;
+                let req = result
+                    .map_err(|e| eprintln!("edda: {}", e.into_message()))
+                    .ok()?;
+                let spawn = edda::security_runtime::PendingSpawnRequest {
+                    cwd: dir.to_owned(),
+                    wsl_cwd: linux_dir,
+                    command: cmd_owned,
+                    profile: profile.map(|(id, _)| id.to_owned()),
+                    group_id,
+                    use_profile_dir: false,
+                    target: req.target.clone(),
+                    title: tab_title.map(str::to_owned),
+                };
+                let pane_id = self.plan_launch(launches, req, spawn);
                 if *focus && focused_out.is_none() {
                     *focused_out = Some(pane_id);
                 }
@@ -184,10 +242,22 @@ impl EddaApp {
                 first,
                 second,
             } => {
-                let first_node =
-                    self.spawn_workspace_node(first, fallback_dir, focused_out, profile);
-                let second_node =
-                    self.spawn_workspace_node(second, fallback_dir, focused_out, profile);
+                let first_node = self.spawn_workspace_node(
+                    first,
+                    fallback_dir,
+                    focused_out,
+                    profile,
+                    (group_id, tab_title),
+                    launches,
+                );
+                let second_node = self.spawn_workspace_node(
+                    second,
+                    fallback_dir,
+                    focused_out,
+                    profile,
+                    (group_id, tab_title),
+                    launches,
+                );
                 match (first_node, second_node) {
                     (Some(a), Some(b)) => Some(PaneNode::Split {
                         id: SplitId(self.alloc_id()),

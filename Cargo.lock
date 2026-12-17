@@ -1287,6 +1287,9 @@ version = "0.1.0"
 dependencies = [
  "apple-native-keyring-store",
  "async-channel",
+ "edda-exec-runtime",
+ "edda-plugin-host",
+ "edda-security-core",
  "gpui-pre",
  "gpui-pre-platform",
  "image",
@@ -1306,6 +1309,52 @@ dependencies = [
  "unicode-width",
  "windows-native-keyring-store",
  "zbus-secret-service-keyring-store",
+]
+
+[[package]]
+name = "edda-exec-runtime"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "edda-security-core",
+ "libc",
+ "serde",
+ "serde_json",
+ "sysinfo 0.35.2",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "edda-headless-host"
+version = "0.1.0"
+dependencies = [
+ "edda-exec-runtime",
+ "edda-plugin-host",
+ "edda-security-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "edda-plugin-host"
+version = "0.1.0"
+dependencies = [
+ "edda-security-core",
+ "getrandom 0.3.4",
+ "libc",
+ "serde",
+ "serde_json",
+ "toml 0.8.23",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "edda-security-core"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

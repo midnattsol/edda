@@ -1,6 +1,9 @@
-//! Optional automatic shell integration (`zsh`, `bash`, `fish`, `pwsh`) emitting OSC 133 + OSC 7.
+//! Optional automatic shell integration (`zsh`, `bash`, `fish`, `pwsh`) emitting OSC 133 + OSC 7,
+//! plus the honest cross-platform shell telemetry capability matrix.
 
 use std::path::Path;
+
+use edda::plugin_host::ShellTelemetryCapability;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShellKind {
@@ -8,6 +11,321 @@ pub enum ShellKind {
     Bash,
     Fish,
     Pwsh,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellTransport {
+    Zsh,
+    Bash,
+    Fish,
+    Pwsh,
+    Cmd,
+    Ssh,
+    Wsl,
+    Tmux,
+    Unknown,
+}
+
+impl ShellTransport {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Zsh => "zsh",
+            Self::Bash => "bash",
+            Self::Fish => "fish",
+            Self::Pwsh => "pwsh",
+            Self::Cmd => "cmd",
+            Self::Ssh => "ssh",
+            Self::Wsl => "wsl",
+            Self::Tmux => "tmux",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TelemetryFidelity {
+    Exact,
+    Partial,
+    None,
+}
+
+/// Honest per-pane shell telemetry and blocking capability matrix.
+///
+/// Edda never fakes `before_command` guarantees by intercepting raw `Enter` keystrokes,
+/// so `can_prevent_command_exec` is strictly `false` across all transports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShellCapabilityMatrix {
+    pub transport: ShellTransport,
+    pub shell_integration_enabled: bool,
+    pub osc133_prompt: TelemetryFidelity,
+    pub osc133_preexec: TelemetryFidelity,
+    pub command_text: TelemetryFidelity,
+    pub osc7_cwd: TelemetryFidelity,
+    pub can_prevent_command_exec: bool,
+    pub capability: ShellTelemetryCapability,
+}
+
+impl ShellCapabilityMatrix {
+    /// Computes an honest per-domain `SessionCoverageSnapshot` for this shell transport.
+    /// Interactive PTY transports cannot intercept typed shell lines pre-execution, so
+    /// `CommandExec` is never reported as `Enforced` or `Cooperative`.
+    pub fn execution_coverage_snapshot(
+        self,
+        _daemon_backed: bool,
+    ) -> edda::execution::SessionCoverageSnapshot {
+        use edda::execution::{CoverageDomain, ExecutionCoverage, SessionCoverageSnapshot};
+
+        let mut snap = SessionCoverageSnapshot::default();
+        let command_exec = match self.transport {
+            ShellTransport::Zsh
+            | ShellTransport::Bash
+            | ShellTransport::Fish
+            | ShellTransport::Pwsh => {
+                if self.shell_integration_enabled && self.osc133_preexec != TelemetryFidelity::None
+                {
+                    ExecutionCoverage::Observed
+                } else {
+                    ExecutionCoverage::Unsupported
+                }
+            }
+            ShellTransport::Ssh | ShellTransport::Tmux => ExecutionCoverage::Degraded,
+            ShellTransport::Wsl => {
+                if self.shell_integration_enabled && self.osc133_preexec != TelemetryFidelity::None
+                {
+                    ExecutionCoverage::Degraded
+                } else {
+                    ExecutionCoverage::Unsupported
+                }
+            }
+            ShellTransport::Cmd | ShellTransport::Unknown => ExecutionCoverage::Unsupported,
+        };
+        let process_tree = match self.transport {
+            ShellTransport::Zsh
+            | ShellTransport::Bash
+            | ShellTransport::Fish
+            | ShellTransport::Pwsh
+            | ShellTransport::Cmd => ExecutionCoverage::Observed,
+            ShellTransport::Wsl | ShellTransport::Ssh | ShellTransport::Tmux => {
+                ExecutionCoverage::Degraded
+            }
+            ShellTransport::Unknown => ExecutionCoverage::Unavailable,
+        };
+        let fs_cov = match self.transport {
+            ShellTransport::Ssh | ShellTransport::Tmux | ShellTransport::Wsl => {
+                ExecutionCoverage::Degraded
+            }
+            _ => ExecutionCoverage::Unsupported,
+        };
+        snap.update(
+            CoverageDomain::CommandExec,
+            command_exec,
+            "interactive PTY transport coverage",
+        );
+        snap.update(
+            CoverageDomain::ToolCall,
+            ExecutionCoverage::Unsupported,
+            "no active cooperative adapter attached to pane",
+        );
+        snap.update(
+            CoverageDomain::FileSystem,
+            fs_cov,
+            "shell child filesystem calls outside host FS mediator",
+        );
+        snap.update(
+            CoverageDomain::Network,
+            ExecutionCoverage::Unsupported,
+            "no host OS network isolation on interactive shell",
+        );
+        snap.update(
+            CoverageDomain::ProcessTree,
+            process_tree,
+            "host process supervisor observation",
+        );
+        snap.update(
+            CoverageDomain::CredentialAccess,
+            ExecutionCoverage::Observed,
+            "edda credential broker mediates host profile secrets",
+        );
+        snap
+    }
+}
+
+impl Default for ShellCapabilityMatrix {
+    fn default() -> Self {
+        resolve_shell_capability_matrix(ShellTransport::Unknown, false, None)
+    }
+}
+
+pub fn detect_shell_transport(
+    program: &str,
+    is_ssh: bool,
+    is_tmux_gateway: bool,
+) -> ShellTransport {
+    if is_tmux_gateway {
+        return ShellTransport::Tmux;
+    }
+    if is_ssh {
+        return ShellTransport::Ssh;
+    }
+    let trimmed = program.trim();
+    if crate::wsl::is_wsl_executable(trimmed) {
+        return ShellTransport::Wsl;
+    }
+    let base = Path::new(trimmed)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    let stem = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".cmd"))
+        .unwrap_or(&base);
+    match stem {
+        "zsh" => ShellTransport::Zsh,
+        "bash" => ShellTransport::Bash,
+        "fish" => ShellTransport::Fish,
+        "pwsh" | "powershell" => ShellTransport::Pwsh,
+        "cmd" => ShellTransport::Cmd,
+        "ssh" => ShellTransport::Ssh,
+        "tmux" => ShellTransport::Tmux,
+        _ => ShellTransport::Unknown,
+    }
+}
+
+pub fn resolve_shell_capability_matrix(
+    transport: ShellTransport,
+    shell_integration_enabled: bool,
+    inner_wsl_shell: Option<&str>,
+) -> ShellCapabilityMatrix {
+    match transport {
+        ShellTransport::Zsh if shell_integration_enabled => ShellCapabilityMatrix {
+            transport,
+            shell_integration_enabled,
+            osc133_prompt: TelemetryFidelity::Exact,
+            osc133_preexec: TelemetryFidelity::Exact,
+            command_text: TelemetryFidelity::Partial,
+            osc7_cwd: TelemetryFidelity::Exact,
+            can_prevent_command_exec: false,
+            capability: ShellTelemetryCapability::TelemetryAndHook,
+        },
+        ShellTransport::Bash if shell_integration_enabled => ShellCapabilityMatrix {
+            transport,
+            shell_integration_enabled,
+            osc133_prompt: TelemetryFidelity::Exact,
+            osc133_preexec: TelemetryFidelity::Partial,
+            command_text: TelemetryFidelity::Partial,
+            osc7_cwd: TelemetryFidelity::Exact,
+            can_prevent_command_exec: false,
+            capability: ShellTelemetryCapability::TelemetryLimited,
+        },
+        ShellTransport::Fish if shell_integration_enabled => ShellCapabilityMatrix {
+            transport,
+            shell_integration_enabled,
+            osc133_prompt: TelemetryFidelity::Exact,
+            osc133_preexec: TelemetryFidelity::Exact,
+            command_text: TelemetryFidelity::Exact,
+            osc7_cwd: TelemetryFidelity::Exact,
+            can_prevent_command_exec: false,
+            capability: ShellTelemetryCapability::ObserveCommand,
+        },
+        ShellTransport::Pwsh if shell_integration_enabled => ShellCapabilityMatrix {
+            transport,
+            shell_integration_enabled,
+            osc133_prompt: TelemetryFidelity::Exact,
+            osc133_preexec: TelemetryFidelity::Partial,
+            command_text: TelemetryFidelity::Partial,
+            osc7_cwd: TelemetryFidelity::Exact,
+            can_prevent_command_exec: false,
+            capability: ShellTelemetryCapability::TelemetryLimited,
+        },
+        ShellTransport::Ssh => ShellCapabilityMatrix {
+            transport,
+            shell_integration_enabled: false,
+            osc133_prompt: TelemetryFidelity::Partial,
+            osc133_preexec: TelemetryFidelity::Partial,
+            command_text: TelemetryFidelity::None,
+            osc7_cwd: TelemetryFidelity::Partial,
+            can_prevent_command_exec: false,
+            capability: ShellTelemetryCapability::OpaqueRemote,
+        },
+        ShellTransport::Tmux => ShellCapabilityMatrix {
+            transport,
+            shell_integration_enabled: false,
+            osc133_prompt: TelemetryFidelity::Partial,
+            osc133_preexec: TelemetryFidelity::Partial,
+            command_text: TelemetryFidelity::None,
+            osc7_cwd: TelemetryFidelity::Partial,
+            can_prevent_command_exec: false,
+            capability: ShellTelemetryCapability::GatewayMultiplexed,
+        },
+        ShellTransport::Wsl => {
+            let inner = inner_wsl_shell
+                .map(|s| detect_shell_transport(s, false, false))
+                .filter(|t| {
+                    matches!(
+                        t,
+                        ShellTransport::Zsh
+                            | ShellTransport::Bash
+                            | ShellTransport::Fish
+                            | ShellTransport::Pwsh
+                    )
+                });
+            if let Some(inner_transport) = inner {
+                let mut m = resolve_shell_capability_matrix(
+                    inner_transport,
+                    shell_integration_enabled,
+                    None,
+                );
+                m.transport = ShellTransport::Wsl;
+                m
+            } else {
+                ShellCapabilityMatrix {
+                    transport: ShellTransport::Wsl,
+                    shell_integration_enabled,
+                    osc133_prompt: TelemetryFidelity::None,
+                    osc133_preexec: TelemetryFidelity::None,
+                    command_text: TelemetryFidelity::None,
+                    osc7_cwd: if shell_integration_enabled {
+                        TelemetryFidelity::Partial
+                    } else {
+                        TelemetryFidelity::None
+                    },
+                    can_prevent_command_exec: false,
+                    capability: if shell_integration_enabled {
+                        ShellTelemetryCapability::TelemetryLimited
+                    } else {
+                        ShellTelemetryCapability::None
+                    },
+                }
+            }
+        }
+        ShellTransport::Zsh
+        | ShellTransport::Bash
+        | ShellTransport::Fish
+        | ShellTransport::Pwsh
+        | ShellTransport::Cmd
+        | ShellTransport::Unknown => ShellCapabilityMatrix {
+            transport,
+            shell_integration_enabled,
+            osc133_prompt: TelemetryFidelity::None,
+            osc133_preexec: TelemetryFidelity::None,
+            command_text: TelemetryFidelity::None,
+            osc7_cwd: TelemetryFidelity::None,
+            can_prevent_command_exec: false,
+            capability: ShellTelemetryCapability::None,
+        },
+    }
+}
+
+pub fn shell_capability_matrix_for_program(
+    program: &str,
+    shell_integration_enabled: bool,
+    is_ssh: bool,
+    is_tmux_gateway: bool,
+    inner_wsl_shell: Option<&str>,
+) -> ShellCapabilityMatrix {
+    let transport = detect_shell_transport(program, is_ssh, is_tmux_gateway);
+    resolve_shell_capability_matrix(transport, shell_integration_enabled, inner_wsl_shell)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -914,5 +1232,50 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn shell_capability_matrix_never_claims_preexec_blocking_across_all_transports() {
+        let all_transports = [
+            ShellTransport::Zsh,
+            ShellTransport::Bash,
+            ShellTransport::Fish,
+            ShellTransport::Pwsh,
+            ShellTransport::Cmd,
+            ShellTransport::Ssh,
+            ShellTransport::Wsl,
+            ShellTransport::Tmux,
+            ShellTransport::Unknown,
+        ];
+        for transport in all_transports {
+            for si in [false, true] {
+                let m = resolve_shell_capability_matrix(transport, si, None);
+                assert!(
+                    !m.can_prevent_command_exec,
+                    "transport {:?} (si={si}) must honestly report can_prevent_command_exec=false",
+                    transport
+                );
+            }
+        }
+        assert_eq!(
+            resolve_shell_capability_matrix(ShellTransport::Zsh, true, None).osc133_preexec,
+            TelemetryFidelity::Exact
+        );
+        assert_eq!(
+            resolve_shell_capability_matrix(ShellTransport::Cmd, true, None).osc133_preexec,
+            TelemetryFidelity::None
+        );
+        assert_eq!(
+            resolve_shell_capability_matrix(ShellTransport::Ssh, true, None).capability,
+            ShellTelemetryCapability::OpaqueRemote
+        );
+        assert_eq!(
+            resolve_shell_capability_matrix(ShellTransport::Tmux, true, None).capability,
+            ShellTelemetryCapability::GatewayMultiplexed
+        );
+        assert_eq!(
+            shell_capability_matrix_for_program("/usr/bin/zsh", true, false, false, None).transport,
+            ShellTransport::Zsh
+        );
     }
 }

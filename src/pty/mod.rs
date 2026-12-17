@@ -12,6 +12,8 @@ mod osc7;
 mod query;
 mod radar;
 
+pub(crate) use osc133::PtyTelemetryEvent;
+
 /// Ordered by display priority when panes share a tab or a folded group.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum TitleActivity {
@@ -27,6 +29,9 @@ mod shell_integration;
 #[cfg(not(target_os = "linux"))]
 pub(crate) use shell_integration::is_shell_helper;
 pub(crate) use shell_integration::profile_shell_with;
+pub use shell_integration::{
+    ShellCapabilityMatrix, ShellTransport, TelemetryFidelity, resolve_shell_capability_matrix,
+};
 mod spawn;
 mod writer;
 #[cfg(unix)]
@@ -48,6 +53,7 @@ pub use links::find_url_at_col;
 #[cfg(target_os = "linux")]
 pub use query::linux_foreground_child;
 pub(crate) use query::{DirtyTail, FilterCache};
+pub(crate) use session::PtyIoHandle;
 pub use session::PtySession;
 
 /// Quiet window after a PTY write burst before publishing a snapshot (coalesces split ANSI frames).

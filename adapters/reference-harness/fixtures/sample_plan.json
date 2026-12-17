@@ -1,0 +1,74 @@
+[
+  {
+    "step_id": "step-spawn-1",
+    "hook": "before_process_spawn",
+    "tool_name": "spawn_git",
+    "preview": "git status --short",
+    "program": "git",
+    "args": { "argv": ["status", "--short"] },
+    "human_confirmed": false
+  },
+  {
+    "step_id": "step-tool-1",
+    "hook": "before_tool_call",
+    "tool_name": "aws_cli",
+    "preview": "aws s3 ls",
+    "args": { "resource_id": "s3:demo", "state": "listed" },
+    "human_confirmed": false
+  },
+  {
+    "step_id": "step-read-1",
+    "hook": "before_file_read",
+    "tool_name": "read_file",
+    "preview": "read README.md",
+    "path": "/workspace/README.md",
+    "args": { "path": "/workspace/README.md" },
+    "human_confirmed": false
+  },
+  {
+    "step_id": "step-write-1",
+    "hook": "before_file_write",
+    "tool_name": "write_file",
+    "preview": "write /workspace/out.txt",
+    "path": "/workspace/out.txt",
+    "args": { "path": "/workspace/out.txt", "content": "hello-harness" },
+    "human_confirmed": false
+  },
+  {
+    "step_id": "step-delete-1",
+    "hook": "before_file_delete",
+    "tool_name": "delete_file",
+    "preview": "delete /workspace/stale.tmp",
+    "path": "/workspace/stale.tmp",
+    "args": { "path": "/workspace/stale.tmp" },
+    "human_confirmed": false
+  },
+  {
+    "step_id": "step-net-1",
+    "hook": "before_network_request",
+    "tool_name": "http_get",
+    "preview": "GET https://api.mock.local:443/health",
+    "host": "api.mock.local",
+    "port": 443,
+    "scheme": "https",
+    "args": { "url": "https://api.mock.local:443/health" },
+    "human_confirmed": false
+  },
+  {
+    "step_id": "step-secret-1",
+    "hook": "before_secret_access",
+    "tool_name": "broker_secret",
+    "preview": "lease secret-ref:deploy-key",
+    "secret_ref_id": "secret-ref:deploy-key",
+    "args": {},
+    "human_confirmed": false
+  },
+  {
+    "step_id": "step-after-1",
+    "hook": "after_action",
+    "tool_name": "audit_marker",
+    "preview": "plan completed",
+    "args": {},
+    "human_confirmed": false
+  }
+]

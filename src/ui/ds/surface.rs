@@ -25,7 +25,7 @@ struct DsTooltip {
 
 impl Render for DsTooltip {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+        let box_el = div()
             .px(space::md())
             .py(space::xs())
             .rounded(radius::md())
@@ -35,9 +35,40 @@ impl Render for DsTooltip {
             .shadow(shadow::popover())
             .text_size(text::xs())
             .font_weight(FontWeight::MEDIUM)
-            .text_color(self.t.fg_hsla())
-            .whitespace_nowrap()
-            .child(self.text.clone())
+            .text_color(self.t.fg_hsla());
+
+        if self.text.contains('\n') {
+            let mut col = box_el
+                .w(px(460.0))
+                .py(space::sm())
+                .flex()
+                .flex_col()
+                .gap(space::xs());
+            for (idx, line) in self.text.split('\n').enumerate() {
+                col = col.child(
+                    div()
+                        .flex_shrink_0()
+                        .line_height(px(17.0))
+                        .text_color(if idx == 0 {
+                            self.t.fg_hsla()
+                        } else {
+                            self.t.muted_hsla()
+                        })
+                        .font_weight(if idx == 0 {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .child(SharedString::from(line.to_owned())),
+                );
+            }
+            col
+        } else {
+            box_el
+                .line_height(px(16.0))
+                .whitespace_nowrap()
+                .child(self.text.clone())
+        }
     }
 }
 
