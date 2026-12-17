@@ -63,6 +63,8 @@ const BURST_SETTLE_MS: u64 = 4;
 const MAX_COALESCE_MS: u64 = 16;
 /// Grace window after `SIGWINCH` / `Ctrl+L` so the shell finishes redrawing before we repaint.
 const REDRAW_GRACE_MS: u64 = 35;
+/// Bound the extra wait only for a blank or mostly erased viewport.
+const ERASE_GRACE_MS: u64 = 70;
 /// Output within this window counts as actively streaming/working.
 const WORKING_WINDOW_MS: u64 = 600;
 /// Minimum continuous output duration to treat a burst without a foreground child as "working"

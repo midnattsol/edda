@@ -12,6 +12,7 @@ use gpui::{
     StyledText, div, px,
 };
 
+use crate::keys::{KeyComposition, TextKey};
 use crate::theme::Theme;
 use crate::ui::ds;
 
@@ -39,6 +40,7 @@ pub struct TextInput {
     pub anchor: Option<usize>,
     /// Stable identity token (`Send + Sync`) indexing a main-thread `ScrollHandle`.
     scroll_key: Arc<()>,
+    composition: KeyComposition,
 }
 
 impl Default for TextInput {
@@ -48,6 +50,7 @@ impl Default for TextInput {
             cursor: 0,
             anchor: None,
             scroll_key: Arc::new(()),
+            composition: KeyComposition::default(),
         }
     }
 }
@@ -89,6 +92,7 @@ impl TextInput {
             cursor: len,
             anchor: if select_all && len > 0 { Some(0) } else { None },
             scroll_key: Arc::new(()),
+            composition: KeyComposition::default(),
         }
     }
 
@@ -212,8 +216,20 @@ impl TextInput {
         true
     }
 
+    fn apply_text_key(&mut self, key: TextKey<'_>) -> TextInputOutcome {
+        match key {
+            TextKey::Insert(text) => {
+                self.insert_str(text);
+                TextInputOutcome::TextChanged
+            }
+            TextKey::Consumed => TextInputOutcome::Updated,
+            TextKey::Other => TextInputOutcome::Ignored,
+        }
+    }
+
     /// Handles navigation, selection, deletion, clipboard, and character input.
     pub fn handle_key<T>(&mut self, event: &KeyDownEvent, cx: &mut Context<T>) -> TextInputOutcome {
+        let text_key = self.composition.text_key(event);
         let ks = &event.keystroke;
         let ctrl = ks.modifiers.control;
         let shift = ks.modifiers.shift;
@@ -395,11 +411,7 @@ impl TextInput {
             }
         }
 
-        if let Some(ch) = printable_input_char(event) {
-            self.insert_str(ch);
-            return TextInputOutcome::TextChanged;
-        }
-        TextInputOutcome::Ignored
+        self.apply_text_key(text_key)
     }
 
     /// Renders the input centered with a zero-width 1.5px caret and selection highlight
@@ -548,19 +560,6 @@ pub fn sanitize_single_line(input: &str) -> String {
     out
 }
 
-fn printable_input_char(event: &KeyDownEvent) -> Option<&str> {
-    let ks = &event.keystroke;
-    let ch = ks.key_char.as_deref()?;
-    if ch.is_empty() || ch.chars().any(char::is_control) || ks.modifiers.platform {
-        return None;
-    }
-    if !ks.modifiers.control || ks.modifiers.alt || event.prefer_character_input {
-        Some(ch)
-    } else {
-        None
-    }
-}
-
 #[inline]
 fn is_sep(c: char) -> bool {
     c.is_whitespace() || matches!(c, '/' | '-' | '_' | '.' | ':')
@@ -569,6 +568,47 @@ fn is_sep(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mac_profile_tilde_replaces_selection_without_leaving_confirmation_space() {
+        use gpui::{Keystroke, Modifiers};
+        let event = |key: &str, ch: Option<&str>, modifiers| KeyDownEvent {
+            keystroke: Keystroke {
+                key: key.into(),
+                key_char: ch.map(str::to_owned),
+                modifiers,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        };
+        let plain = Modifiers::default();
+        let option = Modifiers { alt: true, ..plain };
+        let cmd = Modifiers {
+            platform: true,
+            ..plain
+        };
+        let space = event("space", Some(" "), plain);
+        let mut field = TextInput::new("replace", true);
+        field.composition = KeyComposition::for_platform(true);
+        let mut other = TextInput {
+            composition: KeyComposition::for_platform(true),
+            ..Default::default()
+        };
+        let send = |input: &mut TextInput, event: &KeyDownEvent| {
+            let key = input.composition.text_key(event);
+            input.apply_text_key(key)
+        };
+        assert_eq!(
+            send(&mut field, &event("ñ", None, cmd)),
+            TextInputOutcome::TextChanged
+        );
+        assert_eq!(send(&mut other, &space), TextInputOutcome::TextChanged);
+        assert_eq!(other.text, " ");
+        assert_eq!(send(&mut field, &space), TextInputOutcome::Updated);
+        assert_eq!(field.text, "~");
+        send(&mut field, &event("4", Some("¢"), option));
+        assert_eq!(field.text, "~¢");
+    }
 
     #[test]
     fn cursor_home_end_word_and_selection_edits_utf8() {
@@ -618,41 +658,5 @@ mod tests {
             sanitize_single_line("line1\r\nline2\t\x1b[31mred\n"),
             "line1 line2 [31mred "
         );
-    }
-
-    #[test]
-    fn accepts_altgr_and_option_symbols_but_blocks_ctrl_and_cmd_chords() {
-        let mk = |key: &str, key_char: Option<&str>, modifiers: gpui::Modifiers| KeyDownEvent {
-            keystroke: gpui::Keystroke {
-                modifiers,
-                key: key.to_owned(),
-                key_char: key_char.map(str::to_owned),
-            },
-            is_held: false,
-            prefer_character_input: false,
-        };
-        let altgr = gpui::Modifiers {
-            control: true,
-            alt: true,
-            ..Default::default()
-        };
-        let opt = gpui::Modifiers {
-            alt: true,
-            ..Default::default()
-        };
-        let ctrl = gpui::Modifiers {
-            control: true,
-            ..Default::default()
-        };
-        let cmd = gpui::Modifiers {
-            platform: true,
-            ..Default::default()
-        };
-
-        assert_eq!(printable_input_char(&mk("2", Some("@"), altgr)), Some("@"));
-        assert_eq!(printable_input_char(&mk("1", Some("|"), altgr)), Some("|"));
-        assert_eq!(printable_input_char(&mk("2", Some("@"), opt)), Some("@"));
-        assert_eq!(printable_input_char(&mk("c", Some("c"), ctrl)), None);
-        assert_eq!(printable_input_char(&mk("v", Some("v"), cmd)), None);
     }
 }

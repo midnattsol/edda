@@ -38,6 +38,59 @@ pub fn client_from_env() -> Result<AdapterClient, ClientError> {
     AdapterClient::from_env()
 }
 
+pub enum HookMode {
+    Standalone,
+    Bundled,
+}
+
+/// Shared stdin/stdout entry point for the standalone adapter and the bundled Edda CLI.
+pub fn run_hook(args: &[String], mode: HookMode) -> i32 {
+    use std::io::Read;
+    let defer = args.iter().any(|a| a == "--defer")
+        || std::env::var("EDDA_CLAUDE_DEFER").is_ok_and(|v| v == "1" || v == "true");
+    let protected_scope =
+        std::env::var("EDDA_PROTECTED_SCOPE").is_ok_and(|v| v == "1" || v == "true");
+    let mut stdin_raw = String::new();
+    if let Err(err) = std::io::stdin().read_to_string(&mut stdin_raw) {
+        eprintln!("[edda-adapter-claude-code] failed to read hook stdin: {err}");
+        return 2;
+    }
+    let input: ClaudeHookInput = match serde_json::from_str(&stdin_raw) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            eprintln!("[edda-adapter-claude-code] invalid hook JSON on stdin: {err}");
+            return 2;
+        }
+    };
+    let mut client = match client_from_env() {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("[edda-adapter-claude-code] bridge unavailable (failing closed): {err}");
+            return 2;
+        }
+    };
+    let opts = HookOptions {
+        defer_on_confirm: defer,
+        protected_scope,
+        ..Default::default()
+    };
+    let outcome = process_claude_hook(&mut client, &input, &opts);
+    if let Some(msg) = &outcome.stderr_message {
+        eprintln!("{msg}");
+    }
+    // An Edda allow verdict must still pass Claude's own permission checks.
+    if matches!(mode, HookMode::Bundled)
+        && outcome.exit_code == 0
+        && outcome.stdout_json["hookSpecificOutput"]["permissionDecision"] == "allow"
+    {
+        return 0;
+    }
+    if let Ok(json_line) = serde_json::to_string(&outcome.stdout_json) {
+        println!("{json_line}");
+    }
+    outcome.exit_code
+}
+
 /// Resolves the bridge [`ExecutionSessionId`], preferring `EDDA_EXECUTION_SESSION_ID` when set
 /// and non-empty so scoped bridge tokens match the host-minted session.
 pub fn effective_session_id(native_session_id: Option<&str>) -> ExecutionSessionId {

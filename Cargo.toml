@@ -2,6 +2,7 @@
 members = ["crates/edda-adapter-install", "crates/edda-security-core", "crates/edda-plugin-host", "crates/edda-exec-runtime", "crates/edda-headless-host"]
 exclude = [
     "sdk/edda-plugin-sdk",
+    "adapters/claude-code",
     "plugins/aws-shield",
     "plugins/edda-arcade",
     "plugins/hello-edda",
@@ -18,6 +19,7 @@ description = "Fast, native-feeling Rust terminal manager built on rio-vt and GP
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+edda-adapter-claude-code = { path = "adapters/claude-code" }
 edda-security-core = { path = "crates/edda-security-core" }
 edda-plugin-host = { path = "crates/edda-plugin-host" }
 edda-exec-runtime = { path = "crates/edda-exec-runtime" }

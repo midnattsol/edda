@@ -1287,6 +1287,7 @@ version = "0.1.0"
 dependencies = [
  "apple-native-keyring-store",
  "async-channel",
+ "edda-adapter-claude-code",
  "edda-exec-runtime",
  "edda-plugin-host",
  "edda-security-core",
@@ -1309,6 +1310,16 @@ dependencies = [
  "unicode-width",
  "windows-native-keyring-store",
  "zbus-secret-service-keyring-store",
+]
+
+[[package]]
+name = "edda-adapter-claude-code"
+version = "0.1.0"
+dependencies = [
+ "edda-adapter-install",
+ "edda-plugin-sdk",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

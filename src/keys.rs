@@ -1,6 +1,7 @@
 //! Translates GPUI keyboard events into VT/ANSI or Kitty Keyboard Protocol (CSI u) byte sequences.
 
 use gpui::{KeyDownEvent, KeyUpEvent};
+use std::time::{Duration, Instant};
 
 /// Active Kitty Keyboard Protocol progressive-enhancement flags (synced from `rio-vt` `Mode`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -22,6 +23,85 @@ impl KittyKeyboardFlags {
     #[inline]
     pub const fn contains(self, flag: u8) -> bool {
         (self.0 & flag) != 0
+    }
+}
+
+/// One instance per text destination. Keep the physical keystroke intact for
+/// shortcut dispatch and Kitty, and only arm confirmation for emitted text.
+#[derive(Debug, Clone)]
+pub(crate) struct KeyComposition {
+    macos: bool,
+    tilde_at: Option<Instant>,
+}
+
+impl Default for KeyComposition {
+    fn default() -> Self {
+        Self::for_platform(cfg!(target_os = "macos"))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TextKey<'a> {
+    Insert(&'a str),
+    Consumed,
+    Other,
+}
+
+impl KeyComposition {
+    pub(crate) fn for_platform(macos: bool) -> Self {
+        Self {
+            macos,
+            tilde_at: None,
+        }
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        self.tilde_at = None;
+    }
+
+    /// Call before routing, including for keys consumed by shortcuts.
+    pub(crate) fn begin_key(&mut self, event: &KeyDownEvent) {
+        let ks = &event.keystroke;
+        if event.is_held || ks.key != "space" || ks.modifiers != gpui::Modifiers::default() {
+            self.cancel();
+        }
+    }
+
+    /// Confirm only a literal tilde, never a protocol-encoded key (Kitty).
+    pub(crate) fn accept_output(&mut self, event: &KeyDownEvent, bytes: &[u8]) -> bool {
+        self.begin_key(event);
+        if self
+            .tilde_at
+            .take()
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(500))
+        {
+            return false;
+        }
+        if self.macos && bytes == b"~" && mac_tilde_chord(&event.keystroke) {
+            self.tilde_at = Some(Instant::now());
+        }
+        true
+    }
+
+    pub(crate) fn text_key<'a>(&mut self, event: &'a KeyDownEvent) -> TextKey<'a> {
+        let ks = &event.keystroke;
+        let text = command_text(ks, self.macos).or_else(|| {
+            printable_text(event).filter(|ch| {
+                !ch.is_empty()
+                    && !ch.chars().any(char::is_control)
+                    && !ks.modifiers.platform
+                    && (!ks.modifiers.control || ks.modifiers.alt || event.prefer_character_input)
+            })
+        });
+        let Some(text) = text else {
+            self.cancel();
+            return TextKey::Other;
+        };
+        if self.accept_output(event, text.as_bytes()) {
+            TextKey::Insert(text)
+        } else {
+            TextKey::Consumed
+        }
     }
 }
 
@@ -61,9 +141,13 @@ fn command_tilde(ks: &gpui::Keystroke) -> bool {
     m.platform && !m.control && !m.alt && !m.shift && !m.function && ks.key == "ñ"
 }
 
+fn command_text(ks: &gpui::Keystroke, macos: bool) -> Option<&'static str> {
+    (macos && command_tilde(ks)).then_some("~")
+}
+
 // On Spanish Mac keyboards users may finish the dead key with Space.
 // GPUI has already resolved it to '~' by the time we receive the key.
-pub(crate) fn mac_tilde_chord(ks: &gpui::Keystroke) -> bool {
+fn mac_tilde_chord(ks: &gpui::Keystroke) -> bool {
     let m = ks.modifiers;
     command_tilde(ks)
         || (m.alt
@@ -71,8 +155,8 @@ pub(crate) fn mac_tilde_chord(ks: &gpui::Keystroke) -> bool {
             && !m.platform
             && !m.function
             && !m.shift
-            && ks.key == "ñ"
-            && ks.key_char.as_deref() == Some("~"))
+            && matches!(ks.key.as_str(), "ñ" | "4")
+            && normalize_printable_text(ks.key_char.as_deref()) == Some("~"))
 }
 
 /// Converts a GPUI [`KeyDownEvent`] into VT/ANSI or Kitty Keyboard Protocol (`CSI u`) bytes.
@@ -90,8 +174,8 @@ pub fn key_event_to_bytes_for_mode(
     flags: KittyKeyboardFlags,
     app_cursor: bool,
 ) -> Option<Vec<u8>> {
-    if cfg!(target_os = "macos") && command_tilde(&event.keystroke) {
-        return Some(vec![b'~']);
+    if let Some(text) = command_text(&event.keystroke, cfg!(target_os = "macos")) {
+        return Some(text.as_bytes().to_vec());
     }
     if !flags.is_empty()
         && let Some(seq) = encode_kitty_key(event, flags, app_cursor)
@@ -105,7 +189,7 @@ pub fn key_event_to_bytes_for_mode(
 /// when `REPORT_EVENT_TYPES` is active on the terminal and the matching `KeyDown` was Kitty-encoded.
 pub fn key_up_event_to_bytes(event: &KeyUpEvent, flags: KittyKeyboardFlags) -> Option<Vec<u8>> {
     if !flags.contains(KittyKeyboardFlags::REPORT_EVENT_TYPES)
-        || (cfg!(target_os = "macos") && command_tilde(&event.keystroke))
+        || command_text(&event.keystroke, cfg!(target_os = "macos")).is_some()
     {
         return None;
     }
@@ -559,6 +643,76 @@ mod tests {
             is_held: false,
             prefer_character_input: false,
         }
+    }
+
+    #[test]
+    fn text_composition_preserves_shortcuts_and_altgr() {
+        let mut input = KeyComposition::for_platform(false);
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let altgr = Modifiers {
+            control: true,
+            ..alt
+        };
+        let ctrl = Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        let cmd = Modifiers {
+            platform: true,
+            ..Default::default()
+        };
+        for (key, ch, mods) in [
+            ("2", "@", altgr),
+            ("1", "|", altgr),
+            ("2", "@", alt),
+            ("4", "¢", alt),
+            ("ñ", "ñ", Modifiers::default()),
+        ] {
+            assert_eq!(
+                input.text_key(&mk(key, Some(ch), mods)),
+                TextKey::Insert(ch)
+            );
+        }
+        for event in [
+            mk("c", Some("c"), ctrl),
+            mk("v", Some("v"), cmd),
+            mk("ñ", None, cmd),
+        ] {
+            assert_eq!(input.text_key(&event), TextKey::Other);
+        }
+    }
+
+    #[test]
+    fn mac_confirmation_only_follows_a_literal_tilde_once() {
+        let plain = Modifiers::default();
+        let option = Modifiers { alt: true, ..plain };
+        let cmd = Modifiers {
+            platform: true,
+            ..plain
+        };
+        let space = mk("space", Some(" "), plain);
+        let mut input = KeyComposition::for_platform(true);
+        for event in [
+            mk("ñ", None, cmd),
+            mk("ñ", Some("~"), option),
+            mk("4", Some("~\u{a0}"), option),
+            mk("ñ", Some("~ "), option),
+        ] {
+            assert_eq!(input.text_key(&event), TextKey::Insert("~"));
+            assert_eq!(input.text_key(&space), TextKey::Consumed);
+            assert_eq!(input.text_key(&space), TextKey::Insert(" "));
+            input.text_key(&event);
+            input.tilde_at = Some(Instant::now() - Duration::from_secs(1));
+            assert_eq!(input.text_key(&space), TextKey::Insert(" "));
+            input.text_key(&event);
+            input.text_key(&mk("left", None, plain));
+            assert_eq!(input.text_key(&space), TextKey::Insert(" "));
+        }
+        assert!(input.accept_output(&mk("ñ", Some("~"), option), b"\x1b[241;3u"));
+        assert!(input.accept_output(&space, b" "));
     }
 
     #[test]

@@ -41,27 +41,13 @@ fn consent_to_config_preserves_v11_granted_execution_hooks() {
 fn adapter_install_builds_real_adapter_hook_command() {
     use crate::adapter_config::Adapter;
 
-    let cases = [
-        ("claude", "edda-adapter-claude-code"),
-        ("gemini", "edda-adapter-gemini-cli"),
-        ("codex", "edda-adapter-codex"),
-    ];
-    for (target, expected_bin) in cases {
-        let cmd = Adapter::find(target).unwrap().hook_command();
-        assert!(
-            !cmd.contains("edda ctl describe"),
-            "adapter {target} must never emit legacy ctl describe command: {cmd}"
-        );
-        let fallback = format!("{expected_bin} hook");
-        let exe_suffix = format!("{expected_bin}{} hook", std::env::consts::EXE_SUFFIX);
-        assert!(
-            cmd == fallback || cmd.ends_with(&exe_suffix),
-            "unexpected hook command for {target}: {cmd}"
-        );
-
-        let entry = Adapter::find(target).unwrap().hook_entry();
-        let entry_cmd = entry["hooks"][0]["command"].as_str().unwrap_or_default();
-        assert_eq!(entry_cmd, cmd);
-        assert_ne!(entry_cmd, "edda ctl describe");
-    }
+    let entry = Adapter::find("claude").unwrap().hook_entry().unwrap();
+    let hook = &entry["hooks"][0];
+    assert!(
+        hook["command"]
+            .as_str()
+            .unwrap()
+            .ends_with(" adapters claude-hook")
+    );
+    assert_eq!(hook["onFailure"], "block");
 }

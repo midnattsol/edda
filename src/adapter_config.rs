@@ -53,32 +53,90 @@ impl Adapter {
         Some(crate::platform::home_dir()?.join(self.config))
     }
 
-    pub fn hook_command(self) -> String {
-        let bin = self.binary;
-        let resolved = std::env::current_exe()
-            .ok()
-            .and_then(|exe| {
-                exe.parent()
-                    .map(|dir| dir.join(format!("{bin}{}", std::env::consts::EXE_SUFFIX)))
-            })
-            .filter(|path| path.is_file())
-            .map_or_else(
-                || bin.to_owned(),
-                |path| path.to_string_lossy().into_owned(),
-            );
-        format!("{resolved} hook")
+    pub fn hook_entry(self) -> Result<serde_json::Value, plugin_host::InstallError> {
+        let exe =
+            std::env::current_exe().map_err(|e| plugin_host::InstallError::Io(e.to_string()))?;
+        let (path, args) = if self.key == "claude" {
+            (exe, "adapters claude-hook")
+        } else {
+            let name = format!("{}{}", self.binary, std::env::consts::EXE_SUFFIX);
+            let path = find_executable(&name, exe.parent().into_iter().map(PathBuf::from))
+                .ok_or_else(|| {
+                    plugin_host::InstallError::Io(format!("{name} missing or not executable"))
+                })?;
+            (path, "hook")
+        };
+        let path = path
+            .to_str()
+            .ok_or_else(|| plugin_host::InstallError::Io("Non-UTF8 hook path".into()))?;
+        let mut hook =
+            serde_json::json!({"type":"command","command": format!("{} {args}",quote_path(path))});
+        if self.key == "claude" {
+            hook["onFailure"] = "block".into();
+        }
+        Ok(serde_json::json!({"matcher":"*", "hooks":[hook]}))
     }
 
-    pub fn hook_entry(self) -> serde_json::Value {
-        let hook_command = self.hook_command();
-        serde_json::json!({
-            "matcher": "*",
-            "hooks": [{
-                "type": "command",
-                "command": hook_command
-            }]
-        })
+    pub fn hook_status(self, path: &std::path::Path) -> HookStatus {
+        let Some(root) = std::fs::read(path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        else {
+            return HookStatus::Missing;
+        };
+        let mut entries = root["hooks"][self.hook_event]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry["edda_adapter_id"] == self.adapter_id);
+        let Some(entry) = entries.next() else {
+            return HookStatus::Missing;
+        };
+        if entries.next().is_none()
+            && self.hook_entry().is_ok_and(|expected| {
+                entry["matcher"] == expected["matcher"] && entry["hooks"] == expected["hooks"]
+            })
+        {
+            HookStatus::Configured
+        } else {
+            HookStatus::Stale
+        }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HookStatus {
+    Missing,
+    Stale,
+    Configured,
+}
+
+fn quote_path(path: &str) -> String {
+    format!("'{}'", path.replace('\'', "'\\''"))
+}
+
+pub(crate) fn find_executable(
+    name: &str,
+    preferred: impl Iterator<Item = PathBuf>,
+) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    preferred
+        .chain(std::env::split_paths(&path))
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(name))
+        .find(|file| {
+            let Ok(meta) = file.metadata() else {
+                return false;
+            };
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o111 == 0 {
+                    return false;
+                }
+            }
+            meta.is_file()
+        })
 }
 
 pub(crate) fn run_cli(args: &[String]) -> i32 {
@@ -97,6 +155,22 @@ pub(crate) fn run_cli(args: &[String]) -> i32 {
     }
 
     match sub {
+        "claude-hook" => {
+            // Claude settings are global. Only Edda launches participate in the bridge.
+            if std::env::var_os("EDDA_ADAPTER_TOKEN").is_none()
+                && std::env::var_os("EDDA_ADAPTER_BRIDGE").is_none()
+                && std::env::var("TERM_PROGRAM").as_deref() != Ok("edda")
+            {
+                return 0;
+            }
+            if std::env::var_os("EDDA_ADAPTER_TOKEN").is_none() {
+                eprintln!(
+                    "Edda: no Claude Code session. Allow access in Settings → Plugins and start a new profile with the direct command claude."
+                );
+                return 2;
+            }
+            edda_adapter_claude_code::run_hook(rest, edda_adapter_claude_code::HookMode::Bundled)
+        }
         "list" => {
             let json_out = rest.iter().any(|a| a == "--json");
             let mut entries = Vec::new();
@@ -114,6 +188,11 @@ pub(crate) fn run_cli(args: &[String]) -> i32 {
                         "hook_event": hook_event,
                         "config_path": path,
                         "config_exists": path.exists(),
+                        "hook_status": match adapter.hook_status(&path) {
+                            HookStatus::Missing => "missing",
+                            HookStatus::Stale => "stale",
+                            HookStatus::Configured => "configured",
+                        },
                     }));
                 }
             }
@@ -126,11 +205,12 @@ pub(crate) fn run_cli(args: &[String]) -> i32 {
             } else {
                 for item in &entries {
                     println!(
-                        "{:<8} id={:<22} event={:<12} exists={} path={}",
+                        "{:<8} id={:<22} event={:<12} exists={} hook={} path={}",
                         item["agent"].as_str().unwrap_or(""),
                         item["adapter_id"].as_str().unwrap_or(""),
                         item["hook_event"].as_str().unwrap_or(""),
                         item["config_exists"].as_bool().unwrap_or(false),
+                        item["hook_status"].as_str().unwrap_or(""),
                         item["config_path"].as_str().unwrap_or(""),
                     );
                 }
@@ -176,20 +256,18 @@ pub(crate) fn run_cli(args: &[String]) -> i32 {
                     }
                 }
             }
-            let consent = if yes {
-                plugin_host::InstallConsent::allow_update()
-            } else {
-                plugin_host::InstallConsent::denied()
-            };
+            if !yes {
+                eprintln!("edda adapters {sub}: pass --yes to modify the agent configuration");
+                return 2;
+            }
+            let consent = plugin_host::InstallConsent::allow_update();
             let installing = sub == "install";
             let result = if installing {
-                plugin_host::install_json_hook_entry(
-                    &path,
-                    adapter_id,
-                    hook_event,
-                    adapter.hook_entry(),
-                    &consent,
-                )
+                adapter.hook_entry().and_then(|entry| {
+                    plugin_host::install_json_hook_entry(
+                        &path, adapter_id, hook_event, entry, &consent,
+                    )
+                })
             } else {
                 plugin_host::uninstall_json_hook_entry(&path, adapter_id, hook_event, &consent)
             };
@@ -209,11 +287,7 @@ pub(crate) fn run_cli(args: &[String]) -> i32 {
                 }
                 Err(err) => {
                     eprintln!("edda adapters {sub} failed: {err}");
-                    if installing && matches!(err, plugin_host::InstallError::ConsentRequired) {
-                        2
-                    } else {
-                        1
-                    }
+                    1
                 }
             }
         }
@@ -229,6 +303,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn repair_updates_only_managed_claude_hooks() {
+        let adapter = Adapter::find("claude").unwrap();
+        let dir = std::env::temp_dir().join(format!("edda-repair-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let stale = serde_json::json!({"edda_adapter_id":adapter.adapter_id,"hooks":[{"command":"edda-adapter-claude-code hook"}]});
+        let user = serde_json::json!({"hooks":[{"command":"echo edda-adapter-claude"}]});
+        std::fs::write(
+            &path,
+            serde_json::json!({"hooks":{"PreToolUse":[user]}}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(adapter.hook_status(&path), HookStatus::Missing);
+        std::fs::write(
+            &path,
+            serde_json::json!({"hooks":{"PreToolUse":[user,stale,stale]}}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(adapter.hook_status(&path), HookStatus::Stale);
+        let result = plugin_host::install_json_hook_entry(
+            &path,
+            adapter.adapter_id,
+            adapter.hook_event,
+            adapter.hook_entry().unwrap(),
+            &plugin_host::InstallConsent::allow_update(),
+        )
+        .unwrap();
+        assert_eq!(adapter.hook_status(&path), HookStatus::Configured);
+        let root: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(root["hooks"]["PreToolUse"][0], user);
+        std::fs::remove_file(path).unwrap();
+        if let Some(backup) = result.backup_path {
+            std::fs::remove_file(backup).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_receives_a_single_literal_executable_path() {
+        let path = "/Applications/Daniel's Edda $HOME.app/Contents/MacOS/edda";
+        let result = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("printf '%s' {}", quote_path(path))])
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        assert_eq!(result.stdout, path.as_bytes());
+    }
+
+    #[test]
     fn cli_aliases_select_the_same_hooks_as_settings() {
         for (alias, key) in [
             ("claude-code", "claude"),
@@ -238,7 +363,7 @@ mod tests {
             let from_settings = ADAPTERS.iter().find(|a| a.key == key).unwrap();
             let from_cli = Adapter::find(alias).unwrap();
             assert_eq!(from_cli, *from_settings);
-            assert_eq!(from_cli.hook_entry(), from_settings.hook_entry());
+            assert_eq!(from_cli.hook_entry().ok(), from_settings.hook_entry().ok());
         }
         assert!(Adapter::find("unknown").is_none());
     }

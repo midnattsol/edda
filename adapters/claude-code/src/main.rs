@@ -1,9 +1,8 @@
-use std::io::Read;
 use std::path::PathBuf;
 
 use edda_adapter_claude_code::{
-    ClaudeCodePlugin, ClaudeHookInput, HookOptions, InstallConsent, client_from_env,
-    honest_limitations, install_claude_settings, process_claude_hook, uninstall_claude_settings,
+    ClaudeCodePlugin, InstallConsent, honest_limitations, install_claude_settings,
+    uninstall_claude_settings,
 };
 use edda_plugin_sdk::PluginClient;
 
@@ -20,44 +19,10 @@ fn main() {
             }
         }
         "hook" => {
-            let defer = args.iter().any(|a| a == "--defer")
-                || std::env::var("EDDA_CLAUDE_DEFER").is_ok_and(|v| v == "1" || v == "true");
-            let protected_scope =
-                std::env::var("EDDA_PROTECTED_SCOPE").is_ok_and(|v| v == "1" || v == "true");
-            let mut stdin_raw = String::new();
-            if let Err(err) = std::io::stdin().read_to_string(&mut stdin_raw) {
-                eprintln!("[edda-adapter-claude-code] failed to read hook stdin: {err}");
-                std::process::exit(2);
-            }
-            let input: ClaudeHookInput = match serde_json::from_str(&stdin_raw) {
-                Ok(parsed) => parsed,
-                Err(err) => {
-                    eprintln!("[edda-adapter-claude-code] invalid hook JSON on stdin: {err}");
-                    std::process::exit(2);
-                }
-            };
-            let mut client = match client_from_env() {
-                Ok(c) => c,
-                Err(err) => {
-                    eprintln!(
-                        "[edda-adapter-claude-code] bridge unavailable (failing closed): {err}"
-                    );
-                    std::process::exit(2);
-                }
-            };
-            let opts = HookOptions {
-                defer_on_confirm: defer,
-                protected_scope,
-                ..Default::default()
-            };
-            let outcome = process_claude_hook(&mut client, &input, &opts);
-            if let Some(msg) = &outcome.stderr_message {
-                eprintln!("{msg}");
-            }
-            if let Ok(json_line) = serde_json::to_string(&outcome.stdout_json) {
-                println!("{json_line}");
-            }
-            std::process::exit(outcome.exit_code);
+            std::process::exit(edda_adapter_claude_code::run_hook(
+                &args,
+                edda_adapter_claude_code::HookMode::Standalone,
+            ));
         }
         "install" => {
             let Some(config_path) = find_flag_value(&args, "--config") else {

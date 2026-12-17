@@ -1,5 +1,68 @@
 use super::*;
 
+// A startup script must never inherit an adapter token. Only promote a literal
+// invocation to a direct PTY command. Shell expressions stay in the shell.
+fn claude_command(code: &str) -> Option<(&str, Vec<String>)> {
+    if !code
+        .chars()
+        .all(|c| c.is_alphanumeric() || " ./_:-=+@~".contains(c))
+    {
+        return None;
+    }
+    let mut words = code.split_ascii_whitespace();
+    let program = words.next()?;
+    let program = if program == "exec" {
+        words.next()?
+    } else {
+        program
+    };
+    if !matches!(program, "claude" | "claude.exe")
+        && !((Path::new(program).is_absolute() || program.starts_with("~/"))
+            && matches!(
+                Path::new(program).file_name()?.to_str()?,
+                "claude" | "claude.exe"
+            ))
+    {
+        return None;
+    }
+    let args = words.map(str::to_owned).collect::<Vec<_>>();
+    if args.iter().any(|arg| arg.starts_with('~')) {
+        return None;
+    }
+    Some((program, args))
+}
+
+fn resolve_claude(program: &str) -> Result<String, LaunchPtyError> {
+    let path = if let Some(rel) = program.strip_prefix("~/") {
+        crate::platform::home_dir().map(|dir| dir.join(rel))
+    } else if Path::new(program).is_absolute() {
+        Some(PathBuf::from(program))
+    } else {
+        let bin = if cfg!(windows) {
+            "claude.exe"
+        } else {
+            "claude"
+        };
+        crate::adapter_config::find_executable(bin, std::iter::empty()).or_else(|| {
+            let home = crate::platform::home_dir()?;
+            [
+                home.join(".local/bin"),
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/usr/local/bin"),
+            ]
+            .into_iter()
+            .map(|dir| dir.join(bin))
+            .find(|path| path.is_file())
+        })
+    };
+    path.and_then(|p| p.into_os_string().into_string().ok())
+        .ok_or_else(|| {
+            LaunchPtyError::Failed(
+                "Claude Code not found. Use its absolute path in the profile.".into(),
+            )
+        })
+}
+
 impl EddaApp {
     pub(super) fn place_confirmed_pane(
         &mut self,
@@ -185,7 +248,13 @@ impl EddaApp {
                         )));
                     }
                 }
-                if let Some(hook_code) = hook.as_deref() {
+                if args.is_empty()
+                    && crate::plugins::is_adapter_consented(&self.config, "claude")
+                    && let Some((exe, argv)) = hook.as_deref().and_then(claude_command)
+                {
+                    env.remove("EDDA_PROFILE_INIT");
+                    startup = Some((resolve_claude(exe)?, argv));
+                } else if let Some(hook_code) = hook.as_deref() {
                     if !args.is_empty() {
                         return Err(LaunchPtyError::Failed(
                             "Use a shell without arguments for startup hooks".into(),
@@ -394,5 +463,27 @@ impl EddaApp {
             .map(|g| g.name.clone());
         launches.push(PlannedLaunch { req, spawn });
         id
+    }
+}
+
+#[test]
+fn only_literal_claude_startup_is_promoted() {
+    assert_eq!(
+        claude_command("exec ~/.local/bin/claude --resume"),
+        Some(("~/.local/bin/claude", vec!["--resume".into()]))
+    );
+    assert_eq!(claude_command("claude"), Some(("claude", vec![])));
+    for code in [
+        "bash -c claude",
+        "echo claude",
+        "claude; env",
+        "claude && zsh",
+        "claude $(env)",
+        "claude\nenv",
+        "claude | cat",
+        "./claude",
+        "claude --dir ~/dir",
+    ] {
+        assert!(claude_command(code).is_none(), "{code}");
     }
 }

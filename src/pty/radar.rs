@@ -78,6 +78,7 @@ pub(super) struct SyncTiming {
     pub(super) hold_until: Option<Instant>,
     pub(super) bytes_since_publish: usize,
     pub(super) redraw_pending: bool,
+    pub(super) published_rows: usize,
     pub(super) work_started_at: Option<Instant>,
     pub(super) last_activity_at: Option<Instant>,
     pub(super) substantial_work: bool,

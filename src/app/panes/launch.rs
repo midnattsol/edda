@@ -268,17 +268,34 @@ impl EddaApp {
                     }
                 }
             }
-            if let Some(rt) = &self.security_runtime {
-                let scoped_env = crate::plugins::mint_scoped_adapter_env_for_config(
-                    rt,
-                    &self.config,
-                    canonical_adapter,
-                    &session_id,
-                    &req.target,
-                )
-                .map_err(LaunchPtyError::Failed)?;
-                env_pairs.extend(scoped_env);
+            if canonical_adapter == edda_adapter_claude_code::ADAPTER_ID {
+                let claude = crate::adapter_config::Adapter::find("claude").unwrap();
+                if !claude.config_path().is_some_and(|path| {
+                    claude.hook_status(&path) == crate::adapter_config::HookStatus::Configured
+                }) {
+                    return Err(LaunchPtyError::Failed(
+                        "Install or repair the Claude Code hook in Settings → Plugins.".into(),
+                    ));
+                }
             }
+            let rt = self
+                .security_runtime
+                .as_ref()
+                .ok_or_else(|| LaunchPtyError::Failed("Adapter runtime unavailable".into()))?;
+            let scoped_env = crate::plugins::mint_scoped_adapter_env_for_config(
+                rt,
+                &self.config,
+                canonical_adapter,
+                &session_id,
+                &req.target,
+            )
+            .map_err(LaunchPtyError::Failed)?;
+            if scoped_env.is_empty() {
+                return Err(LaunchPtyError::Failed(
+                    "Adapter access has not been granted".into(),
+                ));
+            }
+            env_pairs.extend(scoped_env);
         }
         for (k, v) in env_pairs {
             launch_plan = launch_plan.with_extra_env(k, v);

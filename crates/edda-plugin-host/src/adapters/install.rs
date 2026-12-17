@@ -125,7 +125,10 @@ pub fn install_json_hook_entry(
 
     match existing_idx {
         Some(idx) => {
-            if list[idx] == hook_entry {
+            let duplicate = |item: &serde_json::Value| {
+                item.get(EDDA_MANAGED_MARKER_KEY).and_then(|v| v.as_str()) == Some(adapter_id)
+            };
+            if list[idx] == hook_entry && !list[idx + 1..].iter().any(duplicate) {
                 return Ok(AtomicInstallResult {
                     target_path: target_path.to_path_buf(),
                     backup_path: None,
@@ -138,6 +141,12 @@ pub fn install_json_hook_entry(
                 )));
             }
             list[idx] = hook_entry;
+            // Keep the first position and preserve the order of every unrelated hook.
+            for i in (idx + 1..list.len()).rev() {
+                if duplicate(&list[i]) {
+                    list.remove(i);
+                }
+            }
         }
         None => {
             list.push(hook_entry);

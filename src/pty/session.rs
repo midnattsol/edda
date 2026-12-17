@@ -817,21 +817,28 @@ impl PtySession {
         }
 
         let snap = self.snapshot_locked(&guard);
-        // An erase can precede the replacement by more than the normal quiet
-        // window. Keep the last frame, but bound the delay for a real clear.
+        // A TUI can repaint its status line first, leaving the rest of the
+        // viewport temporarily erased. Keep the previous frame until content
+        // returns or the original burst deadline expires, even under heavy I/O.
+        let occupied = snap
+            .lines
+            .iter()
+            .filter(|line| !line.spans.is_empty())
+            .count();
         if !exited
             && t.redraw_pending
             && t.last_publish_at.is_some()
             && t.first_dirty_at.is_some_and(|first| {
-                now.saturating_duration_since(first) < Duration::from_millis(REDRAW_GRACE_MS)
+                now.saturating_duration_since(first) < Duration::from_millis(super::ERASE_GRACE_MS)
             })
             && snap.display_offset == 0
             && snap.images.is_empty()
-            && snap.lines.iter().all(|line| line.spans.is_empty())
+            && (occupied == 0 || (t.published_rows >= 4 && occupied * 4 <= t.published_rows))
         {
             return None;
         }
 
+        t.published_rows = occupied;
         t.hold_until = None;
         t.first_dirty_at = None;
         t.last_write_at = None;

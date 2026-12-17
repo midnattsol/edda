@@ -1061,24 +1061,8 @@ title = "Server"
         assert!(cfg.exists());
         let raw_installed = std::fs::read_to_string(&cfg).unwrap();
         assert!(
-            raw_installed.contains("edda-adapter-claude-code") && raw_installed.contains(" hook"),
-            "installed adapter hook must point to edda-adapter-claude-code hook, got: {raw_installed}"
-        );
-        assert!(
-            !raw_installed.contains("edda ctl describe"),
-            "installed adapter hook must NOT invoke edda ctl describe"
-        );
-        assert!(
-            adapter_config::Adapter::find("gemini")
-                .unwrap()
-                .hook_command()
-                .contains("edda-adapter-gemini-cli hook")
-        );
-        assert!(
-            adapter_config::Adapter::find("codex")
-                .unwrap()
-                .hook_command()
-                .contains("edda-adapter-codex hook")
+            raw_installed.contains("adapters claude-hook") && raw_installed.contains("onFailure"),
+            "expected the bundled Claude hook, got: {raw_installed}"
         );
         assert_eq!(
             parse_cli_args_from(

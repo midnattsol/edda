@@ -416,6 +416,17 @@ impl EddaApp {
             .group_id
             .and_then(|gid| self.tab_group(gid))
             .map(|g| g.name.clone());
+        // The profile or adapter consent may have changed during confirmation.
+        // Never reuse a previous adapter approval for a newly resolved shell.
+        if req.target != spawn.target
+            && (req.target.allows_adapter_bridge_env() || spawn.target.allows_adapter_bridge_env())
+        {
+            self.show_toast(
+                "Adapter launch changed. Please open the profile again.".to_owned(),
+                cx,
+            );
+            return;
+        }
         req.target = spawn.target.clone();
         req.skip_process_spawn_hook = true;
         if token.action == edda::execution::ExecutionAction::AdapterActivation {

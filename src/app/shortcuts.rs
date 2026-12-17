@@ -1,7 +1,7 @@
 //! Global keyboard shortcut resolution and primary `handle_key_down` router.
 
 use std::ops::Range;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gpui::{
     Bounds, ClipboardItem, Context, EntityInputHandler, KeyDownEvent, KeyUpEvent, Pixels, Point,
@@ -23,13 +23,13 @@ use smallvec::SmallVec;
 #[derive(Default)]
 pub(super) struct TerminalKeys {
     target: Option<(PaneId, BroadcastMode, bool)>,
-    tilde_at: Option<Instant>,
+    composition: crate::keys::KeyComposition,
     down: SmallVec<[SmallVec<[u8; 16]>; 4]>,
 }
 
 impl TerminalKeys {
     pub(super) fn clear(&mut self) {
-        self.tilde_at = None;
+        self.composition.cancel();
         self.down.clear();
         self.target = None;
     }
@@ -39,10 +39,7 @@ impl TerminalKeys {
         if !event.is_held {
             self.remove(&ks.key);
         }
-        // Even a key consumed by an overlay or shortcut ends composition.
-        if event.is_held || ks.key != "space" || ks.modifiers != gpui::Modifiers::default() {
-            self.tilde_at = None;
-        }
+        self.composition.begin_key(event);
     }
 
     pub(super) fn press_event(
@@ -51,31 +48,13 @@ impl TerminalKeys {
         target: (PaneId, BroadcastMode, bool),
         bytes: &[u8],
     ) -> bool {
-        self.press_for_platform(event, target, bytes, cfg!(target_os = "macos"))
-    }
-
-    fn press_for_platform(
-        &mut self,
-        event: &KeyDownEvent,
-        target: (PaneId, BroadcastMode, bool),
-        bytes: &[u8],
-        macos: bool,
-    ) -> bool {
-        // Only a separate, immediate confirmation Space can reach here with
-        // tilde_at set. Skip registration too, so Kitty gets no orphan release.
-        if self
-            .tilde_at
-            .take()
-            .is_some_and(|at| at.elapsed() < Duration::from_millis(500))
-            && self.target == Some(target)
-        {
-            return false;
-        }
         if !self.press(&event.keystroke.key, event.is_held, target) {
             return false;
         }
-        if macos && bytes == b"~" && crate::keys::mac_tilde_chord(&event.keystroke) {
-            self.tilde_at = Some(Instant::now());
+        if !self.composition.accept_output(event, bytes) {
+            // Do not send a Kitty release for a key the terminal never received.
+            self.remove(&event.keystroke.key);
+            return false;
         }
         true
     }
@@ -1117,10 +1096,13 @@ mod key_tests {
         let space = event("space", Some(" "), plain);
         let slash = event("/", Some("/"), plain);
         let target = (PaneId(1), BroadcastMode::Off, false);
-        let mut keys = TerminalKeys::default();
+        let mut keys = TerminalKeys {
+            composition: crate::keys::KeyComposition::for_platform(true),
+            ..Default::default()
+        };
         let send = |keys: &mut TerminalKeys, e: &KeyDownEvent, bytes: &[u8], dest| {
             keys.begin_key(e);
-            keys.press_for_platform(e, dest, bytes, true)
+            keys.press_event(e, dest, bytes)
         };
         for chord in [&cmd, &option] {
             assert!(send(&mut keys, chord, b"~", target));
@@ -1136,17 +1118,14 @@ mod key_tests {
         assert!(send(&mut keys, &event("~", Some("~"), plain), b"~", target));
         assert!(send(&mut keys, &space, b" ", target));
         assert!(send(&mut keys, &cmd, b"~", target));
-        keys.tilde_at = Some(Instant::now() - Duration::from_secs(1));
-        assert!(send(&mut keys, &space, b" ", target));
-        assert!(send(&mut keys, &cmd, b"~", target));
         assert!(send(
             &mut keys,
             &space,
             b" ",
             (PaneId(2), BroadcastMode::Off, false)
         ));
-        keys.begin_key(&option);
-        assert!(keys.press_for_platform(&option, target, b"~", false));
+        keys.composition = crate::keys::KeyComposition::for_platform(false);
+        assert!(send(&mut keys, &option, b"~", target));
         assert!(send(&mut keys, &space, b" ", target));
     }
 

@@ -41,7 +41,7 @@ use crate::ui::text_input::{TextInput, TextInputOutcome};
 pub(crate) struct AdapterConfigStatus {
     adapter: crate::adapter_config::Adapter,
     config_path: PathBuf,
-    installed: bool,
+    status: crate::adapter_config::HookStatus,
 }
 
 fn scan_adapter_statuses() -> Vec<AdapterConfigStatus> {
@@ -49,12 +49,11 @@ fn scan_adapter_statuses() -> Vec<AdapterConfigStatus> {
         .into_iter()
         .filter_map(|adapter| {
             let config_path = adapter.config_path()?;
-            let installed = std::fs::read_to_string(&config_path)
-                .is_ok_and(|raw| raw.contains(adapter.adapter_id));
+            let status = adapter.hook_status(&config_path);
             Some(AdapterConfigStatus {
                 adapter,
                 config_path,
-                installed,
+                status,
             })
         })
         .collect()

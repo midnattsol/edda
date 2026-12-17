@@ -299,7 +299,15 @@ jobs:
           cp -R /Volumes/Edda/Edda.app "$RUNNER_TEMP/"
           hdiutil detach /Volumes/Edda
           codesign --verify --deep "$RUNNER_TEMP/Edda.app"
-          "$RUNNER_TEMP/Edda.app/Contents/MacOS/edda" --version
+          bin="$RUNNER_TEMP/Edda.app/Contents/MacOS/edda"
+          "$bin" --version
+          export HOME="$(mktemp -d)"
+          "$bin" adapters install claude --yes
+          hook=$(python3 -c 'import json, os; print(json.load(open(os.path.expanduser("~/.claude/settings.json")))["hooks"]["PreToolUse"][0]["hooks"][0]["command"])')
+          rc=0
+          env -i TERM_PROGRAM=edda /bin/sh -c "$hook" </dev/null || rc=$?
+          # A missing bridge must block the action, even with no adapter on PATH.
+          test "$rc" = 2
 
   publish:
     name: Publish GitHub Release

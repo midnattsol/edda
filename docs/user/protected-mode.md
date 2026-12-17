@@ -20,6 +20,14 @@ Edda keeps three concepts strictly independent:
 - A single **Tab Group** can contain both protected and unprotected tabs.
 - Toggling Protected Mode **never** restarts your shell, alters environment variables, loads or clears keyring secrets, or interrupts running processes.
 
+### Connect Claude Code
+
+1. In **Settings → Plugins**, install the Claude Code hook or select **Repair hook** after upgrading an older installation. Edda backs up the existing file before editing it.
+2. Under **Claude Code access**, select **Allow access**. This permission is independent of Protected Mode.
+3. Set the profile startup command to `claude` or `claude --resume` and open a new tab. You can also use an absolute executable path or `~/.local/bin/claude`. On macOS, `⌘ + Ñ` types `~`.
+
+Edda launches Claude directly. The tab's process exits when Claude exits. Shell scripts and compound commands receive no adapter token. With the hook installed, starting Claude manually from an Edda shell without a bridge blocks tool calls. Outside Edda the hook abstains. Run `edda adapters list` to check the hook configuration. The `configured` status means the entry matches the installed build. Check the tab shield for session coverage.
+
 ---
 
 ## 2. Visual Indicator & Deprecated `PROD` Badge Migration

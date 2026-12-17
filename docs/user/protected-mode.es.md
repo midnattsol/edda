@@ -20,6 +20,14 @@ Edda mantiene estos tres conceptos completamente independientes:
 - Un **grupo** puede mezclar pestañas protegidas y no protegidas.
 - Activar o desactivar el Modo Protegido **nunca** reinicia la shell, modifica variables de entorno, carga o descarga secretos ni interrumpe procesos en curso.
 
+### Conectar Claude Code
+
+1. En **Ajustes → Plugins**, instala el hook de Claude Code. Si ya tenías una versión anterior, pulsa **Reparar hook**. Edda guarda una copia del archivo antes de modificarlo.
+2. En **Acceso de Claude Code**, pulsa **Permitir acceso**. Este permiso se configura por separado del modo protegido.
+3. En el perfil, escribe `claude` o `claude --resume` como comando de inicio y abre una pestaña nueva. También puedes usar la ruta absoluta al ejecutable o `~/.local/bin/claude`. En macOS, `⌘ + Ñ` escribe `~`.
+
+Edda ejecuta Claude directamente y la pestaña termina cuando Claude se cierra. Los scripts de shell y los comandos compuestos no reciben el token. Con el hook instalado, una sesión de Claude iniciada manualmente desde una shell de Edda sin conexión al adaptador bloqueará las herramientas. Fuera de Edda el hook se abstiene. Puedes consultar la configuración con `edda adapters list`. El estado `configured` indica que la entrada coincide con la versión instalada. El escudo de la pestaña muestra la cobertura de la sesión.
+
 ---
 
 ## 2. Indicador visual y migración de la etiqueta `PROD`

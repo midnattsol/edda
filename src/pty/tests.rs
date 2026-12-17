@@ -489,9 +489,38 @@ fn split_redraw_keeps_previous_frame_past_the_normal_quiet_window() {
     // A real clear must eventually appear even without another write.
     session.feed_output(b"\x1b[2J");
     session.timing.lock().unwrap().first_dirty_at =
-        Some(Instant::now() - Duration::from_millis(REDRAW_GRACE_MS));
+        Some(Instant::now() - Duration::from_millis(ERASE_GRACE_MS));
     let blank = session.take_ready_snapshot().unwrap();
     assert!(blank.lines.iter().all(|line| line.spans.is_empty()));
+}
+
+#[test]
+fn keep_previous_viewport_during_split_tui_redraw() {
+    for prefix in [b"".as_slice(), b"\x1b[?2026h\x1b[?2026h\x1b[?2026l"] {
+        let session = small_terminal();
+        let age = |ms| {
+            let mut t = session.timing.lock().unwrap();
+            let at = Instant::now() - Duration::from_millis(ms);
+            t.first_dirty_at = Some(at);
+            t.last_write_at = Some(at);
+        };
+        session.feed_output(b"one\r\ntwo\r\nthree\r\nfour");
+        age(20);
+        assert!(session.take_ready_snapshot().is_some());
+        session.feed_output(prefix);
+        session.feed_output(b"\x1b[H\x1b[2Jworking");
+        age(22);
+        assert!(session.take_ready_snapshot().is_none());
+        session.feed_output(b"\r\nnew\r\ncontent\r\nhere\x1b[?2026l");
+        age(24);
+        assert!(session.take_ready_snapshot().is_some());
+        session.feed_output(b"\x1b[H\x1b[2J");
+        age(52);
+        assert!(session.take_ready_snapshot().is_none());
+        session.feed_output(b"actual short page");
+        age(ERASE_GRACE_MS);
+        assert!(session.take_ready_snapshot().is_some());
+    }
 }
 
 #[test]

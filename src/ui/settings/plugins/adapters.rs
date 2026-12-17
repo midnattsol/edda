@@ -1,4 +1,5 @@
 use super::*;
+use crate::adapter_config::HookStatus;
 
 pub(super) fn render_adapters_section(
     app: &EddaApp,
@@ -44,7 +45,7 @@ pub(super) fn render_adapters_section(
 
     for (idx, item) in ui.adapter_statuses.iter().enumerate() {
         let adapter = item.adapter;
-        let installed = item.installed;
+        let installed = item.status == HookStatus::Configured;
         let path_clone = item.config_path.clone();
         let adapter_id = adapter.adapter_id;
         let hook_event = adapter.hook_event;
@@ -101,7 +102,11 @@ pub(super) fn render_adapters_section(
                 SharedString::from(format!("adapter-inst-{key_name}-{idx}")),
                 t.accent_hsla(),
             )
-            .child(s.pl_adapter_install)
+            .child(if item.status == HookStatus::Stale {
+                if is_en { "Repair hook" } else { "Reparar hook" }
+            } else {
+                s.pl_adapter_install
+            })
             .on_click(cx.listener(move |_, _, _, cx| {
                 cx.stop_propagation();
                 let path_bg = path_clone.clone();
@@ -110,7 +115,7 @@ pub(super) fn render_adapters_section(
                         .background_executor()
                         .spawn(async move {
                             let consent = edda::plugin_host::InstallConsent::allow_update();
-                            let hook_entry = adapter.hook_entry();
+                            let hook_entry = adapter.hook_entry()?;
                             edda::plugin_host::install_json_hook_entry(
                                 &path_bg, adapter_id, hook_event, hook_entry, &consent,
                             )
@@ -145,7 +150,13 @@ pub(super) fn render_adapters_section(
             }))
         };
 
-        let status = if installed {
+        let status = if item.status == HookStatus::Stale {
+            if is_en {
+                "Hook needs repair"
+            } else {
+                "El hook necesita reparación"
+            }
+        } else if installed {
             s.pl_adapter_installed
         } else {
             s.pl_adapter_not_installed
@@ -157,6 +168,56 @@ pub(super) fn render_adapters_section(
             false,
             t,
         ));
+        if key_name == "claude" {
+            let enabled = crate::plugins::is_adapter_consented(&app.config, key_name);
+            let label = match (is_en, enabled) {
+                (true, true) => "Revoke access",
+                (true, false) => "Allow access",
+                (false, true) => "Revocar acceso",
+                (false, false) => "Permitir acceso",
+            };
+            let btn = quiet_action_tone("claude-bridge-access", t.accent_hsla())
+                .child(label)
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    cx.stop_propagation();
+                    super::super::security::gate_policy_mutation(
+                        app,
+                        "plugins.consented_adapters",
+                        format!("claude-code={}", !enabled),
+                        cx,
+                        move |app, cx| {
+                            let id = crate::plugins::canonical_adapter_id("claude");
+                            let set = &mut app.config.plugins.consented_adapters;
+                            if enabled {
+                                set.retain(|entry| {
+                                    crate::plugins::canonical_adapter_id(entry) != id
+                                });
+                            } else {
+                                set.insert(id.to_owned());
+                            }
+                            if let Some(rt) = &app.security_runtime {
+                                crate::plugins::sync_adapter_runtime_from_config(rt, &app.config);
+                            }
+                            cx.notify();
+                        },
+                    );
+                }));
+            section = section.child(row_shell(
+                if is_en {
+                    "Claude Code access"
+                } else {
+                    "Acceso de Claude Code"
+                },
+                Some(if is_en {
+                    "Launch claude directly in a new tab to use the installed hook."
+                } else {
+                    "Abre una pestaña nueva con el comando directo claude para usar el hook."
+                }),
+                btn.into_any_element(),
+                false,
+                t,
+            ));
+        }
     }
 
     if !registered.is_empty() {
