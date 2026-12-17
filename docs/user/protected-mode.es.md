@@ -26,7 +26,11 @@ Edda mantiene estos tres conceptos completamente independientes:
 2. En **Acceso de Claude Code**, pulsa **Permitir acceso**. Este permiso se configura por separado del modo protegido.
 3. En el perfil, escribe `claude` o `claude --resume` como comando de inicio y abre una pestaña nueva. También puedes usar la ruta absoluta al ejecutable o `~/.local/bin/claude`. En macOS, `⌘ + Ñ` escribe `~`.
 
-Edda ejecuta Claude directamente y la pestaña termina cuando Claude se cierra. Los scripts de shell y los comandos compuestos no reciben el token. Con el hook instalado, una sesión de Claude iniciada manualmente desde una shell de Edda sin conexión al adaptador bloqueará las herramientas. Fuera de Edda el hook se abstiene. Puedes consultar la configuración con `edda adapters list`. El estado `configured` indica que la entrada coincide con la versión instalada. El escudo de la pestaña muestra la cobertura de la sesión.
+Edda ejecuta Claude directamente y la pestaña termina cuando Claude se cierra. Los scripts de shell y los comandos compuestos no reciben el token.
+
+Si escribes `claude` en una shell normal, puedes usarlo con o sin Modo Protegido. El hook global se abstiene y Claude conserva sus propios permisos. **El inicio manual no conecta el adaptador de Edda ni activa su revisión de herramientas.** Si una sesión del adaptador pierde el token o la conexión, el hook sigue bloqueando las llamadas.
+
+Puedes consultar la configuración con `edda adapters list`. El estado `configured` indica que la entrada coincide con la versión instalada. El escudo de la pestaña muestra la cobertura de la sesión.
 
 ---
 

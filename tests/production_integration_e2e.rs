@@ -68,6 +68,50 @@ impl Drop for TempTestDir {
     }
 }
 
+fn bundled_claude_hook(env: &[(String, String)], payload: &[u8]) -> std::process::Output {
+    let isolated = IsolatedEddaEnv::new("bundled-claude");
+    let mut cmd = isolated.cmd();
+    for key in edda::sandbox::ADAPTER_BRIDGE_ENV_SCRUB_KEYS
+        .into_iter()
+        .chain([
+            "EDDA_ADAPTER_ENDPOINT",
+            "EDDA_ADAPTER_SOCKET",
+            "EDDA_PROTECTED_SCOPE",
+            "EDDA_CLAUDE_DEFER",
+        ])
+    {
+        cmd.env_remove(key);
+    }
+    let input = isolated.root.path().join("hook.json");
+    std::fs::write(&input, payload).unwrap();
+    cmd.args(["adapters", "claude-hook"])
+        .env("TERM_PROGRAM", "edda")
+        .env("EDDA_PANE_ID", "1")
+        .envs(env.iter().map(|(key, value)| (key, value)))
+        .stdin(std::fs::File::open(input).unwrap())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn global_claude_hook_abstains_in_shells_but_blocks_incomplete_adapter_sessions() {
+    let echo = br#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"echo hola"}}"#;
+    let manual = bundled_claude_hook(&[], echo);
+    assert!(manual.status.success(), "{manual:?}");
+    assert!(manual.stdout.is_empty() && manual.stderr.is_empty());
+    for key in edda::sandbox::ADAPTER_BRIDGE_ENV_SCRUB_KEYS
+        .into_iter()
+        .chain([
+            "EDDA_ADAPTER_ENDPOINT",
+            "EDDA_ADAPTER_SOCKET",
+            "EDDA_PROTECTED_SCOPE",
+        ])
+    {
+        let partial = bundled_claude_hook(&[(key.into(), "1".into())], echo);
+        assert_eq!(partial.status.code(), Some(2), "{key}: {partial:?}");
+    }
+}
+
 struct IsolatedEddaEnv {
     root: TempTestDir,
     home: PathBuf,
@@ -520,6 +564,29 @@ fn scenario_a_real_adapter_bridge_scoped_tokens_and_compiled_adapters() {
     assert_eq!(
         allow_json["hookSpecificOutput"]["permissionDecision"],
         "allow"
+    );
+
+    // The global hook must still consult the bridge for a direct launch.
+    let bundled_allow = bundled_claude_hook(
+        &claude_env,
+        include_bytes!("../adapters/claude-code/fixtures/pre_tool_use_bash_allow.json"),
+    );
+    assert!(bundled_allow.status.success(), "{bundled_allow:?}");
+    assert!(
+        bundled_allow.stdout.is_empty(),
+        "leave Claude's permissions intact"
+    );
+    let mut protected_env = claude_env.clone();
+    protected_env.push(("EDDA_PROTECTED_SCOPE".into(), "1".into()));
+    let bundled_deny = bundled_claude_hook(
+        &protected_env,
+        include_bytes!("../adapters/claude-code/fixtures/pre_tool_use_bash_deny.json"),
+    );
+    assert_eq!(bundled_deny.status.code(), Some(2), "{bundled_deny:?}");
+    let reason = String::from_utf8_lossy(&bundled_deny.stderr);
+    assert!(
+        reason.contains("terminate-instances") || reason.contains("aws"),
+        "{bundled_deny:?}"
     );
 
     // 3. Destructive commands blocked by real compiled aws-shield across claude-code, codex, and gemini-cli.

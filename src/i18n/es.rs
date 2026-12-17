@@ -285,7 +285,7 @@ pub const ES: UiStrings = UiStrings {
     cov_badge_unsupported: "N/S",
     cov_badge_unknown: "DESC",
     cov_badge_off: "OFF",
-    cov_tip_sandbox: "Sandbox",
+    cov_tip_sandbox: "Aislamiento",
     cov_tip_supervision: "Supervisión",
     cov_tip_adapter: "Adaptador",
     ctx_audit_history: "Historial de auditoría",

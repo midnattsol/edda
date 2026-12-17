@@ -61,7 +61,6 @@ pub(crate) struct Draft {
     menu: Option<usize>,
     confirm_delete: bool,
     focus: Option<usize>,
-    field_scroll: gpui::ScrollHandle,
     deleting: bool,
     pub(super) saving: bool,
     save_gen: u64,
@@ -137,7 +136,6 @@ impl Draft {
             menu: None,
             confirm_delete: false,
             focus,
-            field_scroll: Default::default(),
             deleting: false,
             saving: false,
             save_gen: 0,
@@ -602,44 +600,26 @@ fn field(
     let source = &d.fields[i];
     let mask;
     let input = if d.masked(i) {
-        let mut m = TextInput::new("•".repeat(source.char_len()), false);
-        m.cursor = source.cursor;
-        m.anchor = source.anchor;
-        mask = m;
+        mask = source.masked();
         &mask
     } else {
         source
     };
-    let content = input.render_styled_with_caret(Some(placeholder), false, selected, t);
-    let content = if selected {
-        // TextInput places the caret immediately after the optional leading text.
-        d.field_scroll.scroll_to_item(usize::from(input.cursor > 0));
-        content
-            .id(("profile-text", i))
-            .w_full()
-            .overflow_x_scroll()
-            .track_scroll(&d.field_scroll)
-            .into_any_element()
-    } else {
-        content.into_any_element()
-    };
-    text_field(("profile-field", i), selected, t)
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |app, _, window, cx| {
-                cx.stop_propagation();
-                window.focus(&app.focus, cx);
-                let Some(d) = draft_mut(app) else { return };
-                if d.saving {
-                    return;
-                }
-                d.focus = Some(i);
-                d.fields[i].cursor = d.fields[i].char_len();
-                d.fields[i].anchor = None;
-                cx.notify()
-            }),
-        )
-        .child(content)
+    input.render_field(
+        text_field(("profile-field", i), selected, t),
+        Some(placeholder),
+        selected,
+        t,
+        cx,
+        move |app| {
+            let d = draft_mut(app)?;
+            if d.saving {
+                return None;
+            }
+            d.focus = Some(i);
+            d.fields.get_mut(i)
+        },
+    )
 }
 
 fn actions() -> Div {

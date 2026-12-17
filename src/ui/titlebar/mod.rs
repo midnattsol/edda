@@ -71,18 +71,16 @@ fn supervision_backend_label(
     sup: Option<&std::sync::Arc<edda::process_supervision::ProcessSupervisor>>,
 ) -> &'static str {
     match sup.map(|s| s.backend_kind()) {
-        Some(edda::process_supervision::SupervisionBackendKind::LinuxPidfd) => "linux_pidfd",
+        Some(edda::process_supervision::SupervisionBackendKind::LinuxPidfd) => "Linux (pidfd)",
         Some(edda::process_supervision::SupervisionBackendKind::LinuxWaitFallback) => {
-            "linux_waitpid"
+            "Linux (waitpid)"
         }
-        Some(edda::process_supervision::SupervisionBackendKind::MacosKqueue) => "macos_kqueue",
+        Some(edda::process_supervision::SupervisionBackendKind::MacosKqueue) => "macOS (kqueue)",
         Some(edda::process_supervision::SupervisionBackendKind::WindowsJobObject) => {
-            "windows_job_object"
+            "Windows (Job Object)"
         }
-        Some(edda::process_supervision::SupervisionBackendKind::PortableFallback) => {
-            "portable_fallback"
-        }
-        None => "unavailable",
+        Some(edda::process_supervision::SupervisionBackendKind::PortableFallback) => "Portable",
+        None => "—",
     }
 }
 

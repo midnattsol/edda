@@ -21,8 +21,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use gpui::{
-    Context, Div, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px,
+    Context, Div, FontWeight, IntoElement, KeyDownEvent, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, px,
 };
 
 use super::controls::quiet_action_tone;
@@ -191,15 +191,22 @@ pub(super) fn render_plugins(
     let ui = &state.plugins_ui;
     let mut page = div().flex().flex_col();
 
-    let path_content = ui.path_input.render_styled_with_caret(
+    let path_field = ui.path_input.render_field(
+        text_field("plugins-local-path", ui.path_focused, t).w(px(200.0)),
         Some(if is_en {
             "/path/to/local-plugin"
         } else {
             "/ruta/al/plugin-local"
         }),
-        false,
         ui.path_focused,
         t,
+        cx,
+        |app| {
+            let ui = &mut app.settings_overlay.as_mut()?.plugins_ui;
+            ui.focused_setting = None;
+            ui.path_focused = true;
+            Some(&mut ui.path_input)
+        },
     );
     let install_actions = div()
         .flex()
@@ -237,23 +244,7 @@ pub(super) fn render_plugins(
         .flex_wrap()
         .items_center()
         .gap(ds::space::sm())
-        .child(
-            text_field("plugins-local-path", ui.path_focused, t)
-                .w(px(200.0))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, window, cx| {
-                        cx.stop_propagation();
-                        window.focus(&this.focus, cx);
-                        if let Some(st) = this.settings_overlay.as_mut() {
-                            st.plugins_ui.focused_setting = None;
-                            st.plugins_ui.path_focused = true;
-                            cx.notify();
-                        }
-                    }),
-                )
-                .child(path_content),
-        )
+        .child(path_field)
         .child(install_actions);
     let reload = quiet_action_tone("plugins-reload-btn", t.accent_hsla())
         .child(if is_en { "Reload" } else { "Recargar" })

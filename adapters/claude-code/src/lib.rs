@@ -43,13 +43,17 @@ pub enum HookMode {
     Bundled,
 }
 
+/// Explicit hook scope, independent of the terminal tab's UI state.
+pub fn protected_scope_from_env() -> bool {
+    std::env::var("EDDA_PROTECTED_SCOPE").is_ok_and(|v| v == "1" || v == "true")
+}
+
 /// Shared stdin/stdout entry point for the standalone adapter and the bundled Edda CLI.
 pub fn run_hook(args: &[String], mode: HookMode) -> i32 {
     use std::io::Read;
     let defer = args.iter().any(|a| a == "--defer")
         || std::env::var("EDDA_CLAUDE_DEFER").is_ok_and(|v| v == "1" || v == "true");
-    let protected_scope =
-        std::env::var("EDDA_PROTECTED_SCOPE").is_ok_and(|v| v == "1" || v == "true");
+    let protected_scope = protected_scope_from_env();
     let mut stdin_raw = String::new();
     if let Err(err) = std::io::stdin().read_to_string(&mut stdin_raw) {
         eprintln!("[edda-adapter-claude-code] failed to read hook stdin: {err}");

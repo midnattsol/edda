@@ -156,16 +156,19 @@ pub(crate) fn run_cli(args: &[String]) -> i32 {
 
     match sub {
         "claude-hook" => {
-            // Claude settings are global. Only Edda launches participate in the bridge.
-            if std::env::var_os("EDDA_ADAPTER_TOKEN").is_none()
-                && std::env::var_os("EDDA_ADAPTER_BRIDGE").is_none()
-                && std::env::var("TERM_PROGRAM").as_deref() != Ok("edda")
-            {
+            // Claude installs this hook globally. TERM_PROGRAM identifies the terminal,
+            // not an adapter session. Ordinary shells have all scoped keys scrubbed.
+            // Any remaining key indicates a possibly broken session: fail closed.
+            let scoped = edda::sandbox::ADAPTER_BRIDGE_ENV_SCRUB_KEYS
+                .into_iter()
+                .chain(["EDDA_ADAPTER_ENDPOINT", "EDDA_ADAPTER_SOCKET"])
+                .any(|key| std::env::var_os(key).is_some());
+            if !scoped && !edda_adapter_claude_code::protected_scope_from_env() {
                 return 0;
             }
-            if std::env::var_os("EDDA_ADAPTER_TOKEN").is_none() {
+            if std::env::var_os("EDDA_ADAPTER_TOKEN").is_none_or(|token| token.is_empty()) {
                 eprintln!(
-                    "Edda: no Claude Code session. Allow access in Settings → Plugins and start a new profile with the direct command claude."
+                    "Edda: missing Claude Code adapter token. Reopen the Claude Code profile."
                 );
                 return 2;
             }

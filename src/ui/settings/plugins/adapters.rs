@@ -209,9 +209,9 @@ pub(super) fn render_adapters_section(
                     "Acceso de Claude Code"
                 },
                 Some(if is_en {
-                    "Launch claude directly in a new tab to use the installed hook."
+                    "Start claude from a profile for tool checks. Manual launches skip them."
                 } else {
-                    "Abre una pestaña nueva con el comando directo claude para usar el hook."
+                    "El hook revisa las herramientas si el perfil inicia claude. El inicio manual omite esa revisión."
                 }),
                 btn.into_any_element(),
                 false,

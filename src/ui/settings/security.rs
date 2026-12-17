@@ -1,8 +1,6 @@
 //! Settings Security section: Protected Mode policies, Execution Sandbox, minimum coverage,
 //! Audit Log status, broadcast/external write gates, plugin policy hooks, and migrated legacy profiles.
 
-use std::sync::OnceLock;
-
 use gpui::{
     Context, Div, FontWeight, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
     Styled, div,
@@ -21,11 +19,6 @@ use super::controls::{
     seg_group,
 };
 use super::{SettingsDropdown, SettingsOverlayState};
-
-fn cached_sandbox_caps() -> &'static edda::sandbox::SandboxCapabilities {
-    static CAPS: OnceLock<edda::sandbox::SandboxCapabilities> = OnceLock::new();
-    CAPS.get_or_init(edda::sandbox::ExecutionSandbox::probe_host_capabilities)
-}
 
 pub(super) fn gate_policy_mutation<F>(
     app: &mut EddaApp,
@@ -509,7 +502,7 @@ pub(super) fn render_security(
     let mut page = div()
         .flex()
         .flex_col()
-        .child(render_live_coverage_section(app, lang, t, &sb_eval.notes))
+        .child(render_live_coverage_section(app, lang, t, &sb_eval))
         .child(row_shell(
             if is_en {
                 "Review pastes in protected terminals"
@@ -726,17 +719,63 @@ pub(super) fn render_security(
     page.child(render_details(app, state, lang, t, &sb_eval, cx))
 }
 
-fn format_cap_support(cap: &edda::sandbox::CapabilitySupport) -> &'static str {
-    match cap {
-        edda::sandbox::CapabilitySupport::Supported => "ok",
-        edda::sandbox::CapabilitySupport::Partial(_) => "partial",
-        edda::sandbox::CapabilitySupport::Unavailable(_) => "unavail",
-        edda::sandbox::CapabilitySupport::Unsupported(_) => "unsupp",
-        edda::sandbox::CapabilitySupport::Deprecated(_) => "deprecated",
+// The CLI keeps the raw probe notes. Settings describes the impact on the
+// current platform using the same capabilities as the projected coverage.
+fn sandbox_details(eval: &edda::sandbox::SandboxPlan, lang: Language) -> Vec<String> {
+    use edda::sandbox::CapabilitySupport;
+    let caps = &eval.capabilities;
+    let tr = |en, es| if lang == Language::En { en } else { es };
+    if caps.os == "macos" {
+        let mut lines = Vec::new();
+        if !caps.macos_endpoint_security.is_supported() {
+            lines.push(tr(
+                "This build of Edda for macOS cannot fully isolate file and network access.",
+                "Esta versión de Edda para macOS no puede aislar por completo el acceso a los archivos y a la red.",
+            ).to_owned());
+        }
+        if !eval.can_launch {
+            lines.push(
+                tr(
+                    "The selected isolation requirements prevent new processes from starting.",
+                    "Los requisitos de aislamiento seleccionados impiden iniciar nuevos procesos.",
+                )
+                .to_owned(),
+            );
+        }
+        return lines;
     }
+
+    let mut lines = Vec::new();
+    if caps.os == "linux" {
+        let status = |cap: &CapabilitySupport| match cap {
+            CapabilitySupport::Supported => tr("available", "disponible"),
+            CapabilitySupport::Partial(_) => tr("partial", "parcial"),
+            CapabilitySupport::Unavailable(_) => tr("unavailable", "no disponible"),
+            CapabilitySupport::Unsupported(_) => tr("unsupported", "no compatible"),
+            CapabilitySupport::Deprecated(_) => tr("obsolete", "obsoleto"),
+        };
+        let abi = caps
+            .landlock_abi
+            .map(|v| format!(" (ABI {v})"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "Landlock {}{abi} · userns {} · seccomp {} · pidfd {}",
+            status(&caps.landlock),
+            status(&caps.user_namespaces),
+            status(&caps.seccomp_bpf),
+            status(&caps.process_group_pidfd)
+        ));
+    }
+    lines.extend(eval.notes.iter().cloned());
+    lines
 }
 
-fn render_live_coverage_section(app: &EddaApp, lang: Language, t: Theme, notes: &[String]) -> Div {
+fn render_live_coverage_section(
+    app: &EddaApp,
+    lang: Language,
+    t: Theme,
+    eval: &edda::sandbox::SandboxPlan,
+) -> Div {
     let is_en = lang == Language::En;
     let s = strings(lang);
     let active_pane = app.active_pane_id();
@@ -764,7 +803,7 @@ fn render_live_coverage_section(app: &EddaApp, lang: Language, t: Theme, notes: 
                 .child(s.prot_masking_risk_warn),
         );
     }
-    if !notes.is_empty() {
+    if eval.level != edda::sandbox::SandboxLevel::Off && !eval.notes.is_empty() {
         card = card.child(
             div()
                 .text_size(text::lg())
@@ -813,8 +852,13 @@ fn render_details(
     if !state.security_details {
         return section;
     }
-    let caps = cached_sandbox_caps();
-    let projected = edda::execution::aggregate_coverage_headline(&eval.projected_coverage).headline;
+    let isolation = if eval.level == edda::sandbox::SandboxLevel::Off {
+        s.ctx_access_off
+    } else {
+        let projected =
+            edda::execution::aggregate_coverage_headline(&eval.projected_coverage).headline;
+        ShieldVariant::from_posture(true, projected).label(lang)
+    };
     let adapters = edda::plugin_host::global_plugin_host()
         .adapters()
         .list_adapters()
@@ -866,10 +910,10 @@ fn render_details(
             t,
         ));
     }
-    let abi = caps
-        .landlock_abi
-        .map(|v| format!(" (ABI {v})"))
-        .unwrap_or_default();
+    let mut supervision = format!("{} · {}", s.cov_tip_supervision, cov.supervision_backend);
+    if let Some(adapter) = cov.active_adapter {
+        supervision.push_str(&format!(" · {} · {adapter}", s.cov_tip_adapter));
+    }
     section = section.child(
         div()
             .flex()
@@ -878,28 +922,10 @@ fn render_details(
             .text_size(text::lg())
             .text_color(t.muted_hsla())
             .pt(ds::space::md())
-            .child(format!(
-                "{} · {} · {} · {}",
-                s.cov_tip_supervision,
-                cov.supervision_backend,
-                s.cov_tip_adapter,
-                cov.active_adapter.as_deref().unwrap_or("—")
-            ))
-            .child(format!(
-                "{} · Landlock {}{abi} · userns {} · seccomp {} · pidfd {}",
-                caps.os,
-                format_cap_support(&caps.landlock),
-                format_cap_support(&caps.user_namespaces),
-                format_cap_support(&caps.seccomp_bpf),
-                format_cap_support(&caps.process_group_pidfd)
-            ))
-            .child(format!(
-                "{} · {}",
-                s.cov_tip_sandbox,
-                ShieldVariant::from_posture(true, projected).label(lang)
-            ))
+            .child(supervision)
+            .child(format!("{} · {isolation}", s.cov_tip_sandbox))
             .children(adapters)
-            .children(eval.notes.iter().cloned()),
+            .children(sandbox_details(eval, lang)),
     );
     if let Some(log) = &app.audit_log {
         let stats = log.stats();
@@ -1325,4 +1351,30 @@ fn render_migrated_profiles_section(
         ));
     }
     section
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use edda::sandbox::{SandboxCapabilities, SandboxLevel, SandboxPlan};
+
+    #[test]
+    fn macos_details_explain_limits_without_raw_probe_notes_or_linux_features() {
+        let mut plan = SandboxPlan {
+            level: SandboxLevel::Off,
+            capabilities: SandboxCapabilities::base_for_os("macos"),
+            can_launch: true,
+            missing_requirements: vec![],
+            projected_coverage: Default::default(),
+            notes: vec!["sandbox-exec is deprecated".into()],
+        };
+        let es = sandbox_details(&plan, Language::Es);
+        assert_eq!(es.len(), 1);
+        assert!(es[0].contains("archivos") && es[0].contains("red"));
+        assert!(!es[0].contains("deprecated") && !es[0].contains("Landlock"));
+        plan.level = SandboxLevel::Strict;
+        plan.can_launch = false;
+        let en = sandbox_details(&plan, Language::En);
+        assert!(en.iter().any(|line| line.contains("prevent new processes")));
+    }
 }

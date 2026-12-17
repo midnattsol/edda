@@ -1,17 +1,19 @@
 //! Reusable UTF-8-safe inline text input model with cursor navigation, word jumps,
 //! selection (`Shift+Arrows`, `Shift+Home/End`, `Ctrl+A`), and clipboard editing.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
 use gpui::{
     ClipboardItem, Context, Div, ElementId, HighlightStyle, InteractiveElement, KeyDownEvent,
-    ParentElement, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled,
-    StyledText, div, px,
+    MouseButton, ParentElement, Pixels, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, StyledText, TextLayout, div, px,
 };
 
+use crate::app::EddaApp;
 use crate::keys::{KeyComposition, TextKey};
 use crate::theme::Theme;
 use crate::ui::ds;
@@ -38,7 +40,7 @@ pub struct TextInput {
     pub cursor: usize,
     /// Selection anchor in Unicode scalar values when a selection is active.
     pub anchor: Option<usize>,
-    /// Stable identity token (`Send + Sync`) indexing a main-thread `ScrollHandle`.
+    /// Stable identity token (`Send + Sync`) indexing main-thread input state.
     scroll_key: Arc<()>,
     composition: KeyComposition,
 }
@@ -63,9 +65,16 @@ impl PartialEq for TextInput {
 
 impl Eq for TextInput {}
 
-fn scroll_handle_for(token: &Arc<()>) -> ScrollHandle {
+#[derive(Default)]
+struct InputState {
+    scroll: ScrollHandle,
+    dragging: Cell<bool>,
+}
+
+fn state_for(token: &Arc<()>) -> Rc<InputState> {
+    type InputStates = HashMap<usize, (Weak<()>, Rc<InputState>)>;
     thread_local! {
-        static HANDLES: RefCell<HashMap<usize, (Weak<()>, ScrollHandle)>> = RefCell::new(HashMap::new());
+        static HANDLES: RefCell<InputStates> = RefCell::new(HashMap::new());
     }
     let key = Arc::as_ptr(token) as usize;
     HANDLES.with(|map| {
@@ -76,10 +85,60 @@ fn scroll_handle_for(token: &Arc<()>) -> ScrollHandle {
             return handle.clone();
         }
         map.retain(|_, (weak, _)| weak.strong_count() > 0);
-        let handle = ScrollHandle::default();
+        let handle = Rc::new(InputState::default());
         map.insert(key, (Arc::downgrade(token), handle.clone()));
         handle
     })
+}
+
+/// The caret splits the line into two shaped runs. Their screen coordinates
+/// already account for padding and horizontal scrolling.
+#[derive(Default)]
+struct InputLayout(Vec<(SharedString, TextLayout)>);
+
+impl InputLayout {
+    fn cursor_at(&self, x: Pixels) -> usize {
+        let mut start = 0;
+        for (text, layout) in &self.0 {
+            let local = x - layout.bounds().left();
+            if local <= px(0.) {
+                return start;
+            }
+            if let Some(line) = layout.line_layout_for_index(0) {
+                let line = &line.unwrapped_layout;
+                if local < line.width {
+                    let glyphs = line
+                        .runs
+                        .iter()
+                        .flat_map(|run| &run.glyphs)
+                        .map(|glyph| (glyph.index, glyph.position.x));
+                    return start + nearest_char(text, local, line.width, glyphs);
+                }
+            }
+            start += text.chars().count();
+        }
+        start
+    }
+}
+
+/// GPUI glyph indices are UTF-8 byte offsets. Include the trailing edge so
+/// either half of the last glyph is clickable, even just before the caret.
+fn nearest_char(
+    text: &str,
+    x: Pixels,
+    width: Pixels,
+    glyphs: impl Iterator<Item = (usize, Pixels)>,
+) -> usize {
+    let mut closest = text.len();
+    let mut distance = (width - x).abs();
+    for (byte, left) in glyphs {
+        let delta = (x - left).abs();
+        if delta < distance {
+            closest = byte;
+            distance = delta;
+        }
+    }
+    text[..closest].chars().count()
 }
 
 impl TextInput {
@@ -417,13 +476,96 @@ impl TextInput {
     /// Renders the input centered with a zero-width 1.5px caret and selection highlight
     /// (used for inline tab and tab-group renaming).
     pub fn render(&self, t: Theme) -> Div {
-        self.render_styled(None, true, t)
+        self.render_line(None, true, true, t, None)
     }
 
-    /// Renders the input with optional placeholder text and alignment (`centered: false` for
-    /// left-aligned search / palette / history inputs).
-    pub fn render_styled(&self, placeholder: Option<&str>, centered: bool, t: Theme) -> Div {
-        self.render_styled_with_caret(placeholder, centered, true, t)
+    pub fn masked(&self) -> Self {
+        Self {
+            text: "•".repeat(self.char_len()),
+            cursor: self.cursor,
+            anchor: self.anchor,
+            scroll_key: self.scroll_key.clone(),
+            ..Self::default()
+        }
+    }
+
+    /// Bind the whole field (including padding) to the same selection model as
+    /// the keyboard. The resolver focuses the field and returns its live model.
+    pub fn render_field(
+        &self,
+        field: Stateful<Div>,
+        placeholder: Option<&str>,
+        focused: bool,
+        t: Theme,
+        cx: &mut Context<EddaApp>,
+        resolve: impl Fn(&mut EddaApp) -> Option<&mut TextInput> + 'static,
+    ) -> Stateful<Div> {
+        let state = state_for(&self.scroll_key);
+        if !focused {
+            state.dragging.set(false);
+            state.scroll.set_offset(Default::default());
+        }
+        let mut layout = InputLayout::default();
+        let content = self.scrollable_line(
+            ("field-content", Arc::as_ptr(&self.scroll_key) as usize),
+            placeholder,
+            focused,
+            t,
+            Some(&mut layout),
+        );
+        let layout = Rc::new(layout);
+        let resolve = Rc::new(resolve);
+        let down = {
+            let state = state.clone();
+            let layout = layout.clone();
+            let resolve = resolve.clone();
+            cx.listener(move |app, event: &gpui::MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                window.focus(&app.focus, cx);
+                let Some(input) = resolve(app) else { return };
+                input.move_cursor(layout.cursor_at(event.position.x), event.modifiers.shift);
+                state.dragging.set(true);
+                cx.notify();
+            })
+        };
+        let drag = {
+            let state = state.clone();
+            let layout = layout.clone();
+            let resolve = resolve.clone();
+            cx.listener(move |app, event: &gpui::MouseMoveEvent, _, cx| {
+                if event.pressed_button != Some(MouseButton::Left) {
+                    state.dragging.set(false);
+                }
+                if state.dragging.get()
+                    && let Some(input) = resolve(app)
+                {
+                    let target = layout.cursor_at(event.position.x);
+                    if target != input.cursor {
+                        input.move_cursor(target, true);
+                        cx.notify();
+                    }
+                }
+            })
+        };
+        let release = || {
+            let state = state.clone();
+            let layout = layout.clone();
+            let resolve = resolve.clone();
+            cx.listener(move |app, event: &gpui::MouseUpEvent, _, cx| {
+                if state.dragging.replace(false)
+                    && let Some(input) = resolve(app)
+                {
+                    input.move_cursor(layout.cursor_at(event.position.x), true);
+                    cx.notify();
+                }
+            })
+        };
+        field
+            .child(content)
+            .on_mouse_down(MouseButton::Left, down)
+            .on_mouse_move(drag)
+            .on_mouse_up(MouseButton::Left, release())
+            .on_mouse_up_out(MouseButton::Left, release())
     }
 
     /// Renders a left-aligned single-line input inside an `overflow_x_scroll` container
@@ -435,25 +577,38 @@ impl TextInput {
         show_caret: bool,
         t: Theme,
     ) -> Stateful<Div> {
-        let scroll = scroll_handle_for(&self.scroll_key);
+        self.scrollable_line(id, placeholder, show_caret, t, None)
+    }
+
+    fn scrollable_line(
+        &self,
+        id: impl Into<ElementId>,
+        placeholder: Option<&str>,
+        show_caret: bool,
+        t: Theme,
+        layout: Option<&mut InputLayout>,
+    ) -> Stateful<Div> {
+        let state = state_for(&self.scroll_key);
+        let scroll = &state.scroll;
         if show_caret {
-            // `render_styled_with_caret` places the caret immediately after `before`.
+            // `render_line` places the caret immediately after `before`.
             scroll.scroll_to_item(usize::from(self.cursor > 0 && !self.text.is_empty()));
         }
-        self.render_styled_with_caret(placeholder, false, show_caret, t)
+        self.render_line(placeholder, false, show_caret, t, layout)
             .id(id)
             .w_full()
             .min_w_0()
             .overflow_x_scroll()
-            .track_scroll(&scroll)
+            .track_scroll(scroll)
     }
 
-    pub fn render_styled_with_caret(
+    fn render_line(
         &self,
         placeholder: Option<&str>,
         centered: bool,
         show_caret: bool,
         t: Theme,
+        layout: Option<&mut InputLayout>,
     ) -> Div {
         let cursor_byte = self.char_to_byte(self.cursor);
         let before = &self.text[..cursor_byte];
@@ -482,12 +637,17 @@ impl TextInput {
             (None, None)
         };
 
-        let make_part = |slice: &str, sel: Option<Range<usize>>| {
+        let mut layout = layout;
+        let mut make_part = |slice: &str, sel: Option<Range<usize>>| {
             let text = SharedString::from(slice.to_owned());
+            let part = StyledText::new(text.clone());
+            if let Some(layout) = &mut layout {
+                layout.0.push((text, part.layout().clone()));
+            }
             if let Some(range) = sel {
-                StyledText::new(text).with_highlights(vec![(range, sel_style)])
+                part.with_highlights(vec![(range, sel_style)])
             } else {
-                StyledText::new(text)
+                part
             }
         };
 
@@ -568,6 +728,39 @@ fn is_sep(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pointer_selection_uses_glyph_positions_and_unicode_characters() {
+        let mut input = TextInput::new("iñ界", true);
+        let hit = |x| {
+            nearest_char(
+                "iñ界",
+                px(x),
+                px(27.),
+                [(0, px(0.)), (1, px(3.)), (3, px(13.))].into_iter(),
+            )
+        };
+        assert_eq!(hit(0.), 0);
+        assert_eq!(hit(23.), 3);
+        input.move_cursor(hit(15.), false);
+        assert_eq!(input.cursor, 2);
+        assert_eq!(input.selected_str(), None);
+        input.move_cursor(hit(4.), true);
+        assert_eq!(input.selected_str(), Some("ñ"));
+        input.insert_str("x");
+        assert_eq!(input.text, "ix界");
+    }
+
+    #[test]
+    fn masked_field_keeps_pointer_state_and_character_offsets() {
+        let mut input = TextInput::new("ñ界!", false);
+        input.move_cursor(1, true);
+        let masked = input.masked();
+        assert_eq!(masked.text, "•••");
+        assert_eq!(masked.selected_str(), Some("••"));
+        assert!(Arc::ptr_eq(&input.scroll_key, &masked.scroll_key));
+        assert_eq!(input.selected_str(), Some("界!"));
+    }
 
     #[test]
     fn mac_profile_tilde_replaces_selection_without_leaving_confirmation_space() {

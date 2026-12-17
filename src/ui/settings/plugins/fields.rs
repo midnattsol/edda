@@ -94,42 +94,36 @@ pub(super) fn render_fields(
                     .setting_inputs
                     .get(&pair)
                     .cloned()
-                    .unwrap_or_else(|| TextInput::new(fallback_str.clone(), false));
-                let content = buf_input.render_styled_with_caret(None, false, focused, t);
-                let pair_click = pair.clone();
+                    .unwrap_or_else(|| TextInput::new(fallback_str, false));
                 let pair_apply = pair.clone();
-                let initial_text = fallback_str;
+                let initial = buf_input.clone();
+                let field = buf_input.render_field(
+                    text_field(
+                        SharedString::from(format!("pl-set-txt-{pid}-{key_owned}")),
+                        focused,
+                        t,
+                    )
+                    .w(px(170.0)),
+                    None,
+                    focused,
+                    t,
+                    cx,
+                    move |app| {
+                        let ui = &mut app.settings_overlay.as_mut()?.plugins_ui;
+                        ui.path_focused = false;
+                        ui.focused_setting = Some(pair.clone());
+                        Some(
+                            ui.setting_inputs
+                                .entry(pair.clone())
+                                .or_insert_with(|| initial.clone()),
+                        )
+                    },
+                );
                 div()
                     .flex()
                     .items_center()
                     .gap(ds::space::xs())
-                    .child(
-                        text_field(
-                            SharedString::from(format!("pl-set-txt-{pid}-{key_owned}")),
-                            focused,
-                            t,
-                        )
-                        .w(px(170.0))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                window.focus(&this.focus, cx);
-                                if let Some(st) = this.settings_overlay.as_mut() {
-                                    st.plugins_ui.path_focused = false;
-                                    st.plugins_ui
-                                        .setting_inputs
-                                        .entry(pair_click.clone())
-                                        .or_insert_with(|| {
-                                            TextInput::new(initial_text.clone(), false)
-                                        });
-                                    st.plugins_ui.focused_setting = Some(pair_click.clone());
-                                    cx.notify();
-                                }
-                            }),
-                        )
-                        .child(content),
-                    )
+                    .child(field)
                     .child(
                         quiet_action_tone(
                             SharedString::from(format!("pl-set-save-{pid}-{key_owned}")),

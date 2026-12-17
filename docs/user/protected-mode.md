@@ -26,7 +26,11 @@ Edda keeps three concepts strictly independent:
 2. Under **Claude Code access**, select **Allow access**. This permission is independent of Protected Mode.
 3. Set the profile startup command to `claude` or `claude --resume` and open a new tab. You can also use an absolute executable path or `~/.local/bin/claude`. On macOS, `⌘ + Ñ` types `~`.
 
-Edda launches Claude directly. The tab's process exits when Claude exits. Shell scripts and compound commands receive no adapter token. With the hook installed, starting Claude manually from an Edda shell without a bridge blocks tool calls. Outside Edda the hook abstains. Run `edda adapters list` to check the hook configuration. The `configured` status means the entry matches the installed build. Check the tab shield for session coverage.
+Edda launches Claude directly. The tab's process exits when Claude exits. Shell scripts and compound commands receive no adapter token.
+
+You can type `claude` in a regular shell with Protected Mode on or off. The global hook abstains and Claude keeps its own permission checks. **A manual launch does not connect the Edda adapter or enable its tool checks.** If an adapter session loses its token or connection, the hook still blocks tool calls.
+
+Run `edda adapters list` to check the hook configuration. The `configured` status means the entry matches the installed build. Check the tab shield for session coverage.
 
 ---
 
