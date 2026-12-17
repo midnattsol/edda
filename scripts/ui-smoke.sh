@@ -163,6 +163,8 @@ keys Escape Return
 for _ in {1..20}; do [[ -e checked ]] && break; sleep .1; done
 test -e checked
 
+xdotool type --delay 25 'echo $$ > before-settings'
+keys Return
 keys ctrl+comma Tab Return Down Escape
 grep -q 'theme = "catppuccin-mocha"' "$config"
 keys Return Down Return
@@ -175,7 +177,16 @@ keys Down Down Down Down
 capture settings-security
 keys Down
 capture settings-plugins
-keys Escape ctrl+shift+p End
+xdotool windowsize "$win" 1180 760
+capture settings-plugins-wide
+# The old plus hit area and the keyboard shortcut must leave the original shell active.
+xdotool mousemove --window "$win" 200 22 click 1
+keys ctrl+shift+t Escape
+xdotool type --delay 25 'echo $$ > after-settings'
+keys Return
+cmp before-settings after-settings
+xdotool windowsize "$win" 480 320
+keys ctrl+shift+p End
 capture palette
 keys Escape ctrl+shift+t ctrl+shift+t ctrl+shift+t ctrl+shift+t ctrl+shift+t ctrl+shift+t
 keys ctrl+shift+m ctrl+b
@@ -297,10 +308,10 @@ grep -q '"migrated_profile"' "$out/ctl-list.json"
 ! grep -q 'PROD · ' "$out/protected.log"
 capture protected-migrated
 
-# Hover coverage/shield badge (`edda-pane-shield` top-right inside pane at 768,58) to surface ExecutionCoverage tooltip across EN and ES toggles.
+# Hover the shield on the first tab in both languages.
 xdotool mousemove --window "$win" 700 120
 sleep .2
-xdotool mousemove --window "$win" 768 58
+xdotool mousemove --window "$win" 113 24
 sleep 1.0
 capture shield-tooltip-en
 keys ctrl+shift+p
@@ -311,7 +322,7 @@ sleep .5
 grep -q 'language = "es"' "$config"
 xdotool mousemove --window "$win" 700 120
 sleep .2
-xdotool mousemove --window "$win" 768 58
+xdotool mousemove --window "$win" 113 24
 sleep 1.0
 capture shield-tooltip-es
 keys ctrl+shift+p
@@ -322,7 +333,7 @@ sleep .5
 grep -q 'language = "en"' "$config"
 xdotool mousemove --window "$win" 700 120
 sleep .2
-xdotool mousemove --window "$win" 768 58
+xdotool mousemove --window "$win" 113 24
 sleep 1.0
 capture shield-tooltip
 

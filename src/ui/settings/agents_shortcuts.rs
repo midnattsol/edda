@@ -204,7 +204,7 @@ fn render_agent_audit_section(app: &EddaApp, is_en: bool, t: Theme) -> Div {
         .gap(ds::space::sm())
         .child(
             div()
-                .text_size(ds::text::xs())
+                .text_size(ds::text::lg())
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(t.muted_hsla())
                 .child(if is_en {
@@ -218,7 +218,7 @@ fn render_agent_audit_section(app: &EddaApp, is_en: bool, t: Theme) -> Div {
         return section.child(
             div()
                 .py(ds::space::md())
-                .text_size(text::xs())
+                .text_size(text::lg())
                 .text_color(t.muted_hsla())
                 .child(if is_en {
                     "No agent IPC / MCP activity recorded in this session yet."
@@ -235,7 +235,7 @@ fn render_agent_audit_section(app: &EddaApp, is_en: bool, t: Theme) -> Div {
                 .flex()
                 .items_center()
                 .gap(ds::space::md())
-                .text_size(text::xs())
+                .text_size(text::lg())
                 .child(
                     div()
                         .font_family(app.font_family.clone())
@@ -417,7 +417,7 @@ pub(super) fn render_shortcuts(app: &EddaApp, lang: Language, t: Theme) -> Div {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(text::md())
+                    .text_size(text::xl())
                     .text_color(t.fg_hsla().opacity(0.9))
                     .child(*label),
             )
@@ -425,7 +425,7 @@ pub(super) fn render_shortcuts(app: &EddaApp, lang: Language, t: Theme) -> Div {
                 div()
                     .flex_shrink_0()
                     .font_family(app.font_family.clone())
-                    .text_size(text::xs())
+                    .text_size(text::lg())
                     .text_color(t.fg_hsla().opacity(0.72))
                     .child(SharedString::from(format_shortcut(spec))),
             );

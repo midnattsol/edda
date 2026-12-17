@@ -94,7 +94,9 @@ pub(super) fn apply_dropdown_config_choice(
                 false
             }
         }
-        SettingsDropdown::FontFamily | SettingsDropdown::Shell => false,
+        SettingsDropdown::FontFamily | SettingsDropdown::Shell | SettingsDropdown::Security(_) => {
+            false
+        }
     }
 }
 
@@ -254,6 +256,7 @@ impl EddaApp {
         }
         let terminal = &self.config.terminal;
         match kind {
+            SettingsDropdown::Security(menu) => menu.position(&self.config.security),
             SettingsDropdown::Theme => (
                 crate::theme::Theme::index_by_name(self.theme().id),
                 THEMES.len(),
@@ -309,6 +312,7 @@ impl EddaApp {
         }
         st.open_dropdown = None;
         match kind {
+            SettingsDropdown::Security(menu) => menu.choose(idx, self, cx),
             SettingsDropdown::Theme => self.apply_settings_theme(idx, cx),
             SettingsDropdown::Language => {
                 if let Some(&lang) = [Language::Es, Language::En].get(idx) {

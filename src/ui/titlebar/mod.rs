@@ -64,26 +64,7 @@ pub(crate) struct PaneCoverageSummary {
     pub breakdown: edda::execution::CoveragePostureBreakdown,
     pub snapshot: edda::execution::SessionCoverageSnapshot,
     pub active_adapter: Option<String>,
-    pub sandbox_mode: crate::config::SandboxModeConfig,
-    pub network_mode: crate::config::SandboxNetworkMode,
     pub supervision_backend: &'static str,
-}
-
-fn sandbox_mode_label(mode: crate::config::SandboxModeConfig) -> &'static str {
-    match mode {
-        crate::config::SandboxModeConfig::Off => "off",
-        crate::config::SandboxModeConfig::Observe => "observe",
-        crate::config::SandboxModeConfig::Restricted => "restricted",
-        crate::config::SandboxModeConfig::Strict => "strict",
-    }
-}
-
-fn sandbox_net_label(net: crate::config::SandboxNetworkMode) -> &'static str {
-    match net {
-        crate::config::SandboxNetworkMode::Disabled => "disabled",
-        crate::config::SandboxNetworkMode::LoopbackOnly => "loopback_only",
-        crate::config::SandboxNetworkMode::BrokeredEndpoints => "brokered_endpoints",
-    }
 }
 
 fn supervision_backend_label(
@@ -108,8 +89,6 @@ fn supervision_backend_label(
 pub(crate) fn summarize_coverage_snapshot(
     snapshot: edda::execution::SessionCoverageSnapshot,
     active_adapter: Option<String>,
-    sandbox_mode: crate::config::SandboxModeConfig,
-    network_mode: crate::config::SandboxNetworkMode,
     supervision_backend: &'static str,
 ) -> PaneCoverageSummary {
     let breakdown = edda::execution::aggregate_coverage_headline(&snapshot);
@@ -118,8 +97,6 @@ pub(crate) fn summarize_coverage_snapshot(
         breakdown,
         snapshot,
         active_adapter,
-        sandbox_mode,
-        network_mode,
         supervision_backend,
     }
 }
@@ -149,8 +126,6 @@ pub(crate) fn pane_coverage_summary(app: &EddaApp, pane_id: Option<PaneId>) -> P
     summarize_coverage_snapshot(
         snapshot,
         active_adapter,
-        app.config.security.sandbox.mode,
-        app.config.security.sandbox.network,
         supervision_backend_label(app.process_supervisor.as_ref()),
     )
 }
@@ -171,32 +146,6 @@ pub(crate) fn coverage_tier_label(
     }
 }
 
-fn domain_short_name(domain: edda::execution::CoverageDomain) -> &'static str {
-    match domain {
-        edda::execution::CoverageDomain::CommandExec => "Cmd",
-        edda::execution::CoverageDomain::ToolCall => "Tool",
-        edda::execution::CoverageDomain::FileSystem => "FS",
-        edda::execution::CoverageDomain::Network => "Net",
-        edda::execution::CoverageDomain::ProcessTree => "Proc",
-        edda::execution::CoverageDomain::CredentialAccess => "Cred",
-    }
-}
-
-pub(crate) fn format_domain_breakdown(
-    snapshot: &edda::execution::SessionCoverageSnapshot,
-) -> String {
-    use edda::execution::CoverageDomain;
-    format!(
-        "Cmd={} · Tool={} · FS={} · Net={} · Proc={} · Cred={}",
-        snapshot.get(CoverageDomain::CommandExec),
-        snapshot.get(CoverageDomain::ToolCall),
-        snapshot.get(CoverageDomain::FileSystem),
-        snapshot.get(CoverageDomain::Network),
-        snapshot.get(CoverageDomain::ProcessTree),
-        snapshot.get(CoverageDomain::CredentialAccess),
-    )
-}
-
 pub(crate) fn execution_coverage_tooltip(
     eff: edda::protection::EffectiveProtection,
     group_name: Option<&str>,
@@ -211,75 +160,20 @@ pub(crate) fn execution_coverage_tooltip(
     } else {
         s.cov_off.to_owned()
     };
-    let domain_line = format!(
-        "{}: {} ({})",
-        s.cov_tip_header,
-        coverage_tier_label(cov.headline, lang),
-        format_domain_breakdown(&cov.snapshot),
-    );
-    let posture_line = format!(
-        "{}: {} ({}) · {}: {} · {}: {}",
-        s.cov_tip_sandbox,
-        sandbox_mode_label(cov.sandbox_mode),
-        sandbox_net_label(cov.network_mode),
-        s.cov_tip_supervision,
-        cov.supervision_backend,
-        s.cov_tip_adapter,
-        cov.active_adapter.as_deref().unwrap_or("none"),
-    );
-    let mut weak_parts = Vec::new();
-    if !cov.breakdown.degraded_domains.is_empty() {
-        let list = cov
-            .breakdown
-            .degraded_domains
-            .iter()
-            .map(|d| domain_short_name(*d))
-            .collect::<Vec<_>>()
-            .join(",");
-        weak_parts.push(format!("{}: [{list}]", s.cov_degraded));
-    }
-    if !cov.breakdown.unavailable_domains.is_empty() {
-        let list = cov
-            .breakdown
-            .unavailable_domains
-            .iter()
-            .map(|d| domain_short_name(*d))
-            .collect::<Vec<_>>()
-            .join(",");
-        weak_parts.push(format!("{}: [{list}]", s.cov_unavailable));
-    }
-    if !cov.breakdown.unsupported_domains.is_empty() {
-        let list = cov
-            .breakdown
-            .unsupported_domains
-            .iter()
-            .map(|d| domain_short_name(*d))
-            .collect::<Vec<_>>()
-            .join(",");
-        weak_parts.push(format!("{}: [{list}]", s.cov_unsupported));
-    }
-    let limitation = if cov.breakdown.has_adapter_masking_risk {
-        s.prot_masking_risk_warn
-    } else if cov.headline == ExecutionCoverage::Degraded {
-        s.cov_tip_degraded_remote
-    } else if !cov.headline.can_block_pre_exec() {
-        s.cov_tip_no_preexec
-    } else if cov.sandbox_mode != crate::config::SandboxModeConfig::Strict {
-        s.sec_sandbox_level_hint
+    let hint = if cov.breakdown.has_adapter_masking_risk {
+        s.cov_tip_adapter_limited
     } else {
-        s.cov_tip_no_preexec
+        match cov.headline {
+            ExecutionCoverage::Degraded => s.cov_tip_degraded,
+            ExecutionCoverage::Unavailable | ExecutionCoverage::Unknown => s.cov_tip_unknown,
+            ExecutionCoverage::Unsupported | ExecutionCoverage::Observed => s.cov_tip_no_preexec,
+            ExecutionCoverage::Cooperative => s.cov_tip_cooperative,
+            ExecutionCoverage::Enforced => s.cov_tip_enforced,
+        }
     };
-    if weak_parts.is_empty() {
-        format!(
-            "{header}\n{domain_line}\n{posture_line}\n{}: {limitation}",
-            s.cov_tip_limits
-        )
-    } else {
-        format!(
-            "{header}\n{domain_line}\n{posture_line}\n{} · {}: {limitation}",
-            weak_parts.join(" · "),
-            s.cov_tip_limits
-        )
+    match cov.active_adapter.as_deref().filter(|id| !id.is_empty()) {
+        Some(id) => format!("{header} · {id}\n{hint}"),
+        None => format!("{header}\n{hint}"),
     }
 }
 
@@ -337,6 +231,7 @@ pub(crate) struct TitlebarSnapshot {
     pub theme: Theme,
     pub opacity_bits: u32,
     pub language: Language,
+    settings_open: bool,
     pub new_tab_shortcut: String,
     pub persist_sessions: SessionPersistence,
     pub window_active: bool,
@@ -359,6 +254,7 @@ impl PartialEq for TitlebarSnapshot {
             && self.theme.accent == other.theme.accent
             && self.opacity_bits == other.opacity_bits
             && self.language == other.language
+            && self.settings_open == other.settings_open
             && self.new_tab_shortcut == other.new_tab_shortcut
             && self.persist_sessions == other.persist_sessions
             && self.window_active == other.window_active
@@ -388,6 +284,7 @@ impl TitlebarSnapshot {
             theme: THEMES[0],
             opacity_bits: 1.0f32.to_bits(),
             language: Language::default(),
+            settings_open: false,
             new_tab_shortcut: String::new(),
             persist_sessions: SessionPersistence::Never,
             window_active: true,
@@ -462,16 +359,14 @@ impl TitlebarSnapshot {
                 };
                 let protection = app.tab_protection_for(tab);
                 let cov = pane_coverage_summary(app, Some(tab.focused_pane));
-                let protection_tooltip = (protection.protected
-                    || app.config.security.sandbox.mode != crate::config::SandboxModeConfig::Off)
-                    .then(|| {
-                        SharedString::from(execution_coverage_tooltip(
-                            protection,
-                            group_info.map(|g| g.name.as_str()),
-                            &cov,
-                            lang,
-                        ))
-                    });
+                let protection_tooltip = protection.protected.then(|| {
+                    SharedString::from(execution_coverage_tooltip(
+                        protection,
+                        group_info.map(|g| g.name.as_str()),
+                        &cov,
+                        lang,
+                    ))
+                });
                 TitlebarTabSnapshot {
                     id: tab.id,
                     group_id: tab.group_id,
@@ -509,6 +404,7 @@ impl TitlebarSnapshot {
             theme: t,
             opacity_bits: app.window_opacity().to_bits(),
             language: app.language(),
+            settings_open: app.settings_overlay.is_some(),
             new_tab_shortcut: crate::ui::format_shortcut(&app.config.keybindings.new_tab),
             persist_sessions: app.config.window.persist_sessions,
             window_active: app.is_window_active(),
@@ -588,9 +484,6 @@ impl Render for TitlebarView {
         let width: f32 = window.viewport_size().width.into();
         let t = self.snapshot.theme;
         let op = f32::from_bits(self.snapshot.opacity_bits);
-        let (tabs_row, drag_spacer) = render_tab_strip_and_spacer(self, width, cx);
-        let status_pills = render_status_pills(&self.snapshot, width, self.app.clone(), cx);
-
         let mut bar = div()
             .h(px(TITLEBAR_HEIGHT))
             .w_full()
@@ -604,7 +497,14 @@ impl Render for TitlebarView {
             bar = bar.child(div().w(px(78.0)).h_full().flex_shrink_0());
         }
 
-        bar = bar.child(tabs_row).child(drag_spacer).child(status_pills);
+        if self.snapshot.settings_open {
+            bar = bar.child(tab_strip::drag_space_for_titlebar(self.app.clone(), cx));
+        } else {
+            let (tabs_row, drag_spacer) = render_tab_strip_and_spacer(self, width, cx);
+            let status_pills = render_status_pills(&self.snapshot, width, self.app.clone(), cx);
+
+            bar = bar.child(tabs_row).child(drag_spacer).child(status_pills);
+        }
 
         #[cfg(not(target_os = "macos"))]
         {
@@ -654,13 +554,7 @@ mod tests {
             "env redact",
         );
 
-        let cov = summarize_coverage_snapshot(
-            snap,
-            Some("claude-code".into()),
-            crate::config::SandboxModeConfig::Observe,
-            crate::config::SandboxNetworkMode::Disabled,
-            "linux_waitpid",
-        );
+        let cov = summarize_coverage_snapshot(snap, Some("claude-code".into()), "linux_waitpid");
 
         assert_ne!(cov.headline, ExecutionCoverage::Cooperative);
         assert_ne!(cov.headline, ExecutionCoverage::Enforced);
@@ -687,11 +581,11 @@ mod tests {
         };
         let tip_en = execution_coverage_tooltip(eff, None, &cov, Language::En);
         assert!(tip_en.contains("claude-code"));
-        assert!(tip_en.contains("FS="));
-        assert!(tip_en.contains("Net="));
-        assert!(tip_en.contains(crate::i18n::strings(Language::En).prot_masking_risk_warn));
+        assert_eq!(tip_en.lines().count(), 2);
+        assert!(!tip_en.contains("linux_waitpid"));
+        assert!(tip_en.contains(crate::i18n::strings(Language::En).cov_tip_adapter_limited));
 
         let tip_es = execution_coverage_tooltip(eff, None, &cov, Language::Es);
-        assert!(tip_es.contains(crate::i18n::strings(Language::Es).prot_masking_risk_warn));
+        assert!(tip_es.contains(crate::i18n::strings(Language::Es).cov_tip_adapter_limited));
     }
 }

@@ -248,6 +248,9 @@ impl EddaApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        if self.settings_overlay.is_some() {
+            return;
+        }
         let cwd = self.active_cwd();
         if let Some(id) = self.tab_group(group_id).and_then(|g| g.profile.clone()) {
             if self.config.profiles.contains_key(&id) {

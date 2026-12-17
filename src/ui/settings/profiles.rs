@@ -1,8 +1,8 @@
 //! Profile drafts are kept separate from configuration until explicitly saved.
+use super::controls::{quiet_action, quiet_action_tone};
 use super::{SettingsOverlayState, SettingsTab};
 use crate::ui::{
     ds::{
-        button::{quiet_action, quiet_action_tone},
         controls::{color_swatch, row_shell, text_field},
         space, status_dot, text,
     },
@@ -667,7 +667,7 @@ pub(super) fn header(
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_size(text::xs())
+                .text_size(text::lg())
                 .text_color(t.error_hsla())
                 .child(d.error.clone()),
         );
@@ -752,7 +752,6 @@ pub(super) fn render(
             t,
         ));
         for (i, (id, p)) in app.config.profiles.iter().enumerate() {
-            let open = id.clone();
             let edit = id.clone();
             let color = p
                 .rgb()
@@ -772,34 +771,26 @@ pub(super) fn render(
                         .truncate()
                         .child(app.profile_label(id).to_owned()),
                 );
-            let buttons = actions()
-                .child(
-                    quiet_action(("edit-profile", i), t)
-                        .child(tr("Edit", "Editar"))
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            let Some(p) = app.config.profiles.get(&edit) else {
-                                return;
-                            };
-                            let draft = Draft::new(
-                                Some(edit.clone()),
-                                p.clone(),
-                                app.config.terminal.shell.as_deref(),
-                            );
-                            let Some(s) = app.settings_overlay.as_mut() else {
-                                return;
-                            };
-                            s.draft = Some(draft);
-                            s.page_scroll.set_offset(Default::default());
-                            cx.notify()
-                        })),
-                )
-                .child(
-                    quiet_action(("open-profile", i), t)
-                        .child(tr("Open", "Abrir"))
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            app.open_profile(&open, window, cx)
-                        })),
-                );
+            let buttons = actions().child(
+                quiet_action(("edit-profile", i), t)
+                    .child(tr("Edit", "Editar"))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        let Some(p) = app.config.profiles.get(&edit) else {
+                            return;
+                        };
+                        let draft = Draft::new(
+                            Some(edit.clone()),
+                            p.clone(),
+                            app.config.terminal.shell.as_deref(),
+                        );
+                        let Some(s) = app.settings_overlay.as_mut() else {
+                            return;
+                        };
+                        s.draft = Some(draft);
+                        s.page_scroll.set_offset(Default::default());
+                        cx.notify()
+                    })),
+            );
             body = body.child(row_shell(
                 label,
                 None,
@@ -815,7 +806,7 @@ pub(super) fn render(
         div()
             .min_w_0()
             .truncate()
-            .text_size(text::base())
+            .text_size(text::xl())
             .text_color(t.muted_hsla())
             .child(id.clone())
             .into_any_element()

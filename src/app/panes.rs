@@ -1687,6 +1687,9 @@ impl EddaApp {
     }
 
     pub fn new_tab(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.settings_overlay.is_some() {
+            return;
+        }
         if let Some(active_id) = self.active_pane_id()
             && let Some(&(gw_id, _)) = self.tmux_pane_map.get(&active_id)
         {
@@ -1699,6 +1702,9 @@ impl EddaApp {
     }
 
     pub fn open_wsl_tab(&mut self, distro: &str, window: &Window, cx: &mut Context<Self>) {
+        if self.settings_overlay.is_some() {
+            return;
+        }
         let cwd = self.active_cwd();
         let args = vec!["-d".to_owned(), distro.to_owned()];
         self.spawn_tab_with_command(&cwd, Some(("wsl.exe", &args)), cx);
@@ -2137,6 +2143,9 @@ impl EddaApp {
 
     /// Reopens the most recently closed tab in its previous working directory (`Ctrl+Shift+U`).
     pub fn reopen_closed_tab(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.settings_overlay.is_some() {
+            return;
+        }
         let (rec_opt, skipped) = pop_reopenable_tab(&mut self.closed_tabs, &self.config.profiles);
         let Some(rec) = rec_opt else {
             if let Some(id) = skipped {

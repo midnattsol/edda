@@ -67,7 +67,7 @@ pub(crate) fn seg_btn(
         .cursor_pointer()
         .flex()
         .items_center()
-        .text_size(text::xs())
+        .text_size(text::lg())
         .font_weight(if active {
             FontWeight::SEMIBOLD
         } else {
@@ -164,7 +164,7 @@ pub(crate) fn text_field(
         .overflow_hidden()
         .flex()
         .items_center()
-        .text_size(text::base())
+        .text_size(text::xl())
         .text_color(t.fg_hsla())
         .cursor_text();
     if selected {
@@ -252,14 +252,14 @@ pub(crate) fn row_shell(
 ) -> Div {
     let mut left = div()
         .flex_1()
-        .min_w_0()
+        .min_w(px(144.))
         .flex()
         .flex_col()
         .gap(space::xxs())
         .child(
             div()
                 .min_w_0()
-                .text_size(text::lg())
+                .text_size(text::xl())
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(t.fg_hsla())
                 .child(label),
@@ -267,8 +267,8 @@ pub(crate) fn row_shell(
     if let Some(sub) = hint {
         left = left.child(
             div()
-                .text_size(text::xs())
-                .text_color(t.fg_hsla().opacity(0.65))
+                .text_size(text::lg())
+                .text_color(t.fg_hsla().opacity(0.75))
                 .child(sub),
         );
     }
@@ -307,7 +307,7 @@ pub(crate) fn plain_label(
     fg: gpui::Hsla,
 ) -> AnyElement {
     div()
-        .text_size(text::base())
+        .text_size(text::xl())
         .font_weight(weight)
         .text_color(fg)
         .child(label.into())
@@ -328,7 +328,7 @@ pub(crate) fn disclosure(
         .items_center()
         .gap(space::md())
         .px(space::md())
-        .text_size(text::base())
+        .text_size(text::xl())
         .text_color(t.muted_hsla())
         .child(count.to_string())
         .child(chevron().text_color(t.muted_hsla()).with_spring(

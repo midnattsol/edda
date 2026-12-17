@@ -1047,7 +1047,7 @@ pub(super) fn render_tab_strip_and_spacer(
                 }
                 if protected {
                     let variant = ds::ShieldVariant::from_posture(true, tab.coverage);
-                    let shield = ds::shield_indicator(
+                    let mut shield = ds::shield_indicator(
                         ("edda-tab-shield", id),
                         variant,
                         14.,
@@ -1055,6 +1055,9 @@ pub(super) fn render_tab_strip_and_spacer(
                         view.snapshot.language,
                         t,
                     );
+                    if let Some(tip) = &tab.protection_tooltip {
+                        shield = shield.tooltip(ds::tooltip(tip.clone(), t));
+                    }
                     if view.snapshot.reduced_motion {
                         leading_indicator = leading_indicator.child(shield);
                     } else {
@@ -1103,9 +1106,6 @@ pub(super) fn render_tab_strip_and_spacer(
                         )
                         .child(icon(icons::CLOSE, 12., t.fg_hsla())),
                 );
-                if let Some(tip) = &tab.protection_tooltip {
-                    tab_el = tab_el.tooltip(ds::tooltip(tip.clone(), t));
-                }
                 if let Some(progress) = tab.progress {
                     tab_el = tab_el.child(super::progress::render_tab_progress_bar(progress, t));
                 }
@@ -1307,7 +1307,10 @@ fn strip_target(view: &TitlebarView, x: gpui::Pixels) -> Option<TabDrop> {
     Some(TabDrop::Gap(tabs.len()))
 }
 
-fn drag_space_for_titlebar(app: gpui::WeakEntity<EddaApp>, cx: &mut Context<TitlebarView>) -> Div {
+pub(super) fn drag_space_for_titlebar(
+    app: gpui::WeakEntity<EddaApp>,
+    cx: &mut Context<TitlebarView>,
+) -> Div {
     div()
         .flex_1()
         .min_w(ds::space::xl())

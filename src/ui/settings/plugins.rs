@@ -10,12 +10,13 @@ use gpui::{
     ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 
+use super::controls::quiet_action_tone;
 use crate::app::EddaApp;
 use crate::config::ConsentedPluginRecord;
 use crate::i18n::{Language, strings};
 use crate::theme::Theme;
 use crate::ui::ds;
-use crate::ui::ds::button::{ButtonTone, action_button, compact_button, quiet_action_tone};
+use crate::ui::ds::button::{ButtonTone, action_button, compact_button};
 use crate::ui::ds::controls::{checkbox, row_shell, seg_btn, seg_group, text_field};
 use crate::ui::ds::{ShieldVariant, shield_badge, text};
 
@@ -110,6 +111,7 @@ fn build_adapter_hook_entry(target: &str) -> serde_json::Value {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PluginsUiState {
+    show_details: bool,
     pub(crate) path_input: TextInput,
     pub(crate) path_focused: bool,
     pub(crate) expanded_logs: BTreeSet<String>,
@@ -510,57 +512,8 @@ pub(super) fn render_plugins(
     let is_en = lang == Language::En;
     let s = strings(lang);
     let ui = &state.plugins_ui;
-    let host_app_cfg = edda::plugin_host::global_plugin_host().app_config();
-    let plugins_dir_str = crate::plugins::plugins_dir()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "~/.config/edda/plugins".to_owned());
+    let mut page = div().flex().flex_col();
 
-    let mut page = div().flex().flex_col().gap(ds::space::md());
-
-    page = page.child(
-        div()
-            .id("plugins-host-isolation-card")
-            .p(ds::space::md())
-            .rounded(ds::radius::lg())
-            .bg(t.info_hsla().opacity(0.08))
-            .border_1()
-            .border_color(t.info_hsla().opacity(0.35))
-            .flex()
-            .flex_col()
-            .gap(ds::space::xs())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(ds::space::sm())
-                    .child(
-                        div()
-                            .text_size(text::xs())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.info_hsla())
-                            .child(s.pl_host_isolation_heading),
-                    )
-                    .child(ds::tinted_badge(
-                        format!("host_app_id: {}", host_app_cfg.app_id),
-                        t.info_hsla(),
-                    )),
-            )
-            .child(
-                div()
-                    .font_family(app.font_family.clone())
-                    .text_size(text::xs())
-                    .text_color(t.fg_hsla().opacity(0.85))
-                    .child(SharedString::from(format!(
-                        "capabilities=[{}] · socket_prefix={} · isolated_store={}",
-                        host_app_cfg.host_capabilities.join(", "),
-                        host_app_cfg.socket_prefix,
-                        host_app_cfg.config_dir.display()
-                    ))),
-            ),
-    );
-
-    // Local install / update / reload toolbar
     let path_content = ui.path_input.render_styled_with_caret(
         Some(if is_en {
             "/path/to/local-plugin"
@@ -571,6 +524,37 @@ pub(super) fn render_plugins(
         ui.path_focused,
         t,
     );
+    let install_actions = div()
+        .flex()
+        .gap(ds::space::sm())
+        .child(
+            quiet_action_tone("plugins-install-btn", t.accent_hsla())
+                .child(if is_en { "Install" } else { "Instalar" })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    if !this
+                        .settings_overlay
+                        .as_ref()
+                        .is_some_and(|s| s.plugins_ui.op_in_flight)
+                    {
+                        run_local_plugin_op(this, false, cx);
+                    }
+                })),
+        )
+        .child(
+            quiet_action_tone("plugins-update-btn", t.fg_hsla())
+                .child(if is_en { "Update" } else { "Actualizar" })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    if !this
+                        .settings_overlay
+                        .as_ref()
+                        .is_some_and(|s| s.plugins_ui.op_in_flight)
+                    {
+                        run_local_plugin_op(this, true, cx);
+                    }
+                })),
+        );
     let install_controls = div()
         .flex()
         .flex_wrap()
@@ -578,7 +562,7 @@ pub(super) fn render_plugins(
         .gap(ds::space::sm())
         .child(
             text_field("plugins-local-path", ui.path_focused, t)
-                .w(px(240.0))
+                .w(px(200.0))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, window, cx| {
@@ -593,108 +577,49 @@ pub(super) fn render_plugins(
                 )
                 .child(path_content),
         )
-        .child(
-            compact_button(
-                "plugins-install-btn",
-                if is_en { "Install" } else { "Instalar" },
-                ButtonTone::Accent,
-                t,
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                if !this
-                    .settings_overlay
-                    .as_ref()
-                    .is_some_and(|s| s.plugins_ui.op_in_flight)
-                {
-                    run_local_plugin_op(this, false, cx);
-                }
-            })),
-        )
-        .child(
-            compact_button(
-                "plugins-update-btn",
-                if is_en { "Update" } else { "Actualizar" },
-                ButtonTone::Neutral,
-                t,
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                if !this
-                    .settings_overlay
-                    .as_ref()
-                    .is_some_and(|s| s.plugins_ui.op_in_flight)
-                {
-                    run_local_plugin_op(this, true, cx);
-                }
-            })),
-        )
-        .child(
-            compact_button(
-                "plugins-reload-btn",
-                if is_en { "Reload" } else { "Recargar" },
-                ButtonTone::Neutral,
-                t,
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                refresh_legacy_plugins_async(this, cx);
-                let host_cfg = crate::plugins::build_plugin_host_config(&this.config);
-                cx.spawn(async move |this, cx| {
-                    cx.background_executor()
-                        .spawn(async move {
-                            edda::plugin_host::global_plugin_host().reload(host_cfg);
-                        })
-                        .await;
-                    let _ = this.update(cx, |app, cx| {
-                        let msg = if app.language() == Language::En {
-                            "Plugins reloaded".to_owned()
-                        } else {
-                            "Plugins recargados".to_owned()
-                        };
-                        if let Some(st) = app.settings_overlay.as_mut() {
-                            st.plugins_ui.status_banner = Some((msg.clone(), false));
-                        }
-                        app.show_toast(msg, cx);
-                        cx.notify();
-                    });
-                })
-                .detach();
-            })),
-        );
-
-    page = page.child(
-        div()
-            .p(ds::space::md())
-            .rounded(ds::radius::lg())
-            .bg(t.fg_hsla().opacity(0.03))
-            .border_1()
-            .border_color(t.border_hsla().opacity(0.45))
-            .flex()
-            .flex_col()
-            .gap(ds::space::sm())
-            .child(
-                div()
-                    .text_size(text::md())
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.fg_hsla())
-                    .child(if is_en {
-                        "Local plugin installation"
+        .child(install_actions);
+    let reload = quiet_action_tone("plugins-reload-btn", t.accent_hsla())
+        .child(if is_en { "Reload" } else { "Recargar" })
+        .on_click(cx.listener(|this, _, _, cx| {
+            cx.stop_propagation();
+            refresh_legacy_plugins_async(this, cx);
+            let host_cfg = crate::plugins::build_plugin_host_config(&this.config);
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .spawn(async move {
+                        edda::plugin_host::global_plugin_host().reload(host_cfg);
+                    })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    let msg = if app.language() == Language::En {
+                        "Plugins reloaded".to_owned()
                     } else {
-                        "Instalación local de plugins"
-                    }),
-            )
-            .child(
-                div()
-                    .text_size(text::xs())
-                    .text_color(t.muted_hsla())
-                    .child(SharedString::from(format!(
-                        "{}: {plugins_dir_str}",
-                        if is_en { "Directory" } else { "Directorio" }
-                    ))),
-            )
-            .child(install_controls),
-    );
+                        "Plugins recargados".to_owned()
+                    };
+                    if let Some(st) = app.settings_overlay.as_mut() {
+                        st.plugins_ui.status_banner = Some((msg.clone(), false));
+                    }
+                    app.show_toast(msg, cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }));
+    page = page.child(row_shell(
+        if is_en {
+            "Local plugin"
+        } else {
+            "Plugin local"
+        },
+        Some(if is_en {
+            "Folder containing plugin.toml"
+        } else {
+            "Carpeta con plugin.toml"
+        }),
+        install_controls.into_any_element(),
+        false,
+        t,
+    ));
 
     if let Some((banner_msg, is_err)) = &ui.status_banner {
         let color = if *is_err {
@@ -710,7 +635,7 @@ pub(super) fn render_plugins(
                 .bg(color.opacity(0.12))
                 .border_1()
                 .border_color(color.opacity(0.45))
-                .text_size(text::xs())
+                .text_size(text::lg())
                 .text_color(color)
                 .child(SharedString::from(banner_msg.clone())),
         );
@@ -725,40 +650,25 @@ pub(super) fn render_plugins(
         page = page.child(render_consent_confirmation_card(target, is_en, t, cx));
     }
 
-    // Manifest v1 plugins section
-    page = page.child(
-        div()
-            .pt(ds::space::xs())
-            .text_size(text::xs())
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(t.muted_hsla())
-            .child(if is_en {
-                "EXTERNAL PLUGINS (MANIFEST V1)"
-            } else {
-                "PLUGINS EXTERNOS (MANIFIESTO V1)"
-            }),
-    );
-
-    if manifest_plugins.is_empty() {
-        page = page.child(
-            div()
-                .py(ds::space::md())
-                .text_size(text::xs())
-                .text_color(t.muted_hsla())
-                .child(if is_en {
-                    "No manifest v1 plugins discovered."
-                } else {
-                    "No se encontraron plugins con manifiesto v1."
-                }),
-        );
-    } else {
-        for plugin in &manifest_plugins {
-            page = page.child(render_manifest_plugin_card(app, ui, plugin, is_en, t, cx));
-        }
+    let empty = ui.legacy_loaded && ui.legacy_plugins.is_empty() && manifest_plugins.is_empty();
+    page = page.child(row_shell(
+        if is_en {
+            "Installed plugins"
+        } else {
+            "Plugins instalados"
+        },
+        empty.then_some(if is_en {
+            "No plugins installed yet"
+        } else {
+            "Aún no hay plugins instalados"
+        }),
+        reload.into_any_element(),
+        false,
+        t,
+    ));
+    for plugin in &manifest_plugins {
+        page = page.child(render_manifest_plugin_card(app, ui, plugin, is_en, t, cx));
     }
-
-    // Agent Adapters (Consented config install/uninstall + live AdapterRegistry state)
-    page = page.child(render_adapters_section(app, ui, lang, t, cx));
 
     // Legacy executable plugins section (cached off-thread in PluginsUiState)
     if !ui.legacy_loaded && !ui.legacy_loading && !ui.legacy_scan_scheduled.get() {
@@ -786,106 +696,81 @@ pub(super) fn render_plugins(
         })
         .detach();
     }
-    let legacy = &ui.legacy_plugins;
-    page = page.child(
-        div()
-            .mt(ds::space::lg())
-            .pt(ds::space::lg())
-            .border_t_1()
-            .border_color(t.border_hsla().opacity(0.45))
+    for item in &ui.legacy_plugins {
+        let source = match item.source {
+            crate::plugins::LegacyPluginSource::PluginsDir => {
+                if is_en {
+                    "Plugins folder"
+                } else {
+                    "Carpeta de plugins"
+                }
+            }
+            crate::plugins::LegacyPluginSource::PathEnv => "$PATH",
+        };
+        page = page.child(row_shell(
+            SharedString::from(item.name.clone()),
+            Some(if is_en {
+                "Executable without platform capabilities"
+            } else {
+                "Ejecutable sin permisos de la plataforma"
+            }),
+            div()
+                .text_size(text::xl())
+                .text_color(t.muted_hsla())
+                .child(source)
+                .into_any_element(),
+            false,
+            t,
+        ));
+    }
+    page = page.child(render_adapters_section(app, ui, lang, t, cx));
+    let toggle = quiet_action_tone("plugins-details", t.accent_hsla())
+        .child(match (ui.show_details, is_en) {
+            (true, true) => "Hide",
+            (true, false) => "Ocultar",
+            (false, true) => "Show",
+            (false, false) => "Mostrar",
+        })
+        .on_click(cx.listener(|app, _, _, cx| {
+            if let Some(state) = &mut app.settings_overlay {
+                state.plugins_ui.show_details = !state.plugins_ui.show_details;
+                cx.notify();
+            }
+        }));
+    page = page.child(row_shell(
+        s.pl_host_isolation_heading,
+        None,
+        toggle.into_any_element(),
+        true,
+        t,
+    ));
+    if ui.show_details {
+        let cfg = edda::plugin_host::global_plugin_host().app_config();
+        let mut details = div()
             .flex()
             .flex_col()
             .gap(ds::space::sm())
-            .child(
-                div()
-                    .text_size(text::xs())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.muted_hsla())
-                    .child(if is_en {
-                        "LEGACY EXECUTABLE PLUGINS"
-                    } else {
-                        "PLUGINS EJECUTABLES LEGACY"
-                    }),
-            ),
-    );
-    if !ui.legacy_loaded && legacy.is_empty() {
-        page = page.child(
-            div()
-                .py(ds::space::sm())
-                .text_size(text::xs())
-                .text_color(t.muted_hsla())
-                .child(if is_en {
-                    "Scanning legacy executable plugins…"
-                } else {
-                    "Buscando plugins ejecutables legacy…"
-                }),
-        );
-    } else if legacy.is_empty() {
-        page = page.child(
-            div()
-                .py(ds::space::sm())
-                .text_size(text::xs())
-                .text_color(t.muted_hsla())
-                .child(if is_en {
-                    "No legacy executable plugins found."
-                } else {
-                    "No se encontraron plugins ejecutables legacy."
-                }),
-        );
-    } else {
-        for item in legacy {
-            let source_lbl = match item.source {
-                crate::plugins::LegacyPluginSource::PluginsDir => "plugins dir",
-                crate::plugins::LegacyPluginSource::PathEnv => "$PATH",
-            };
-            page = page.child(
-                div()
-                    .p(ds::space::md())
-                    .rounded(ds::radius::md())
-                    .bg(t.fg_hsla().opacity(0.025))
-                    .border_1()
-                    .border_color(t.border_hsla().opacity(0.35))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(ds::space::md())
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(ds::space::xxs())
-                            .child(
-                                div()
-                                    .text_size(text::base())
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.fg_hsla())
-                                    .child(SharedString::from(format!(
-                                        "{} ({source_lbl})",
-                                        item.name
-                                    ))),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .font_family(app.font_family.clone())
-                                    .text_size(text::xs())
-                                    .text_color(t.muted_hsla())
-                                    .child(SharedString::from(item.path.display().to_string())),
-                            ),
-                    )
-                    .child(ds::tinted_badge(
-                        if is_en {
-                            "Legacy (No Platform Capabilities)"
-                        } else {
-                            "Legacy (Sin capacidades de plataforma)"
-                        },
-                        t.muted_hsla(),
-                    )),
-            );
+            .text_size(text::lg())
+            .text_color(t.muted_hsla())
+            .child(format!("{} · {}", cfg.app_id, cfg.socket_prefix))
+            .child(cfg.host_capabilities.join(", "))
+            .child(cfg.config_dir.display().to_string());
+        if let Some(dir) = crate::plugins::plugins_dir() {
+            details = details.child(dir.display().to_string());
         }
+        for item in &ui.adapter_statuses {
+            details = details.child(format!(
+                "{} · {} · {}",
+                item.label,
+                item.hook_event,
+                item.config_path.display()
+            ));
+        }
+        for item in &ui.legacy_plugins {
+            details = details.child(item.path.display().to_string());
+        }
+        page = page.child(details);
     }
-
     page
 }
 
@@ -975,7 +860,7 @@ fn render_consent_confirmation_card(
                 .gap(ds::space::sm())
                 .child(
                     div()
-                        .text_size(text::md())
+                        .text_size(text::xl())
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(t.fg_hsla())
                         .child(if is_en {
@@ -997,7 +882,7 @@ fn render_consent_confirmation_card(
                 .gap(ds::space::xs())
                 .child(ds::tinted_badge(kind_lbl, kind_col))
                 .child(ds::subtle_badge(proto_lbl, t))
-                .child(div().text_size(text::xs()).text_color(t.fg_hsla()).child(
+                .child(div().text_size(text::lg()).text_color(t.fg_hsla()).child(
                     SharedString::from(format!(
                         "{} ({}) v{} · {} {} · sha256:{sha_preview}…",
                         plugin.name,
@@ -1469,11 +1354,9 @@ fn render_manifest_plugin_card(
     let proto_lbl = negotiated_protocol_label(plugin);
 
     let mut card = div()
-        .p(ds::space::lg())
-        .rounded(ds::radius::lg())
-        .bg(t.fg_hsla().opacity(0.03))
-        .border_1()
-        .border_color(t.border_hsla().opacity(0.45))
+        .py(ds::space::md())
+        .border_b_1()
+        .border_color(t.border_hsla())
         .flex()
         .flex_col()
         .gap(ds::space::sm())
@@ -1493,7 +1376,7 @@ fn render_manifest_plugin_card(
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .text_size(text::lg())
+                                .text_size(text::xl())
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(t.fg_hsla())
                                 .child(SharedString::from(plugin.name.clone())),
@@ -1504,7 +1387,7 @@ fn render_manifest_plugin_card(
                             div()
                                 .min_w_0()
                                 .truncate()
-                                .text_size(text::xs())
+                                .text_size(text::lg())
                                 .text_color(t.muted_hsla())
                                 .child(SharedString::from(format!(
                                     "v{} · {} · {}",
@@ -1516,7 +1399,7 @@ fn render_manifest_plugin_card(
         )
         .child(
             div()
-                .text_size(text::xs())
+                .text_size(text::lg())
                 .text_color(t.fg_hsla().opacity(0.8))
                 .child(SharedString::from(plugin.description.clone())),
         );
@@ -1534,7 +1417,7 @@ fn render_manifest_plugin_card(
                 .py(ds::space::xs())
                 .rounded(ds::radius::sm())
                 .bg(badge_col.opacity(0.10))
-                .text_size(text::xs())
+                .text_size(text::lg())
                 .text_color(badge_col)
                 .child(SharedString::from(detail)),
         );
@@ -1562,7 +1445,7 @@ fn render_manifest_plugin_card(
             .gap(ds::space::xxs())
             .child(
                 div()
-                    .text_size(text::xxs())
+                    .text_size(text::lg())
                     .text_color(t.muted_hsla())
                     .child(SharedString::from(format!(
                         "stderr ({}) · dropped: {} · frame_too_large: {}",
@@ -1575,7 +1458,7 @@ fn render_manifest_plugin_card(
             logs_box = logs_box.child(
                 div()
                     .font_family(app.font_family.clone())
-                    .text_size(text::xs())
+                    .text_size(text::lg())
                     .text_color(t.muted_hsla())
                     .child(if is_en {
                         "(no stderr output)"
@@ -1588,7 +1471,7 @@ fn render_manifest_plugin_card(
                 logs_box = logs_box.child(
                     div()
                         .font_family(app.font_family.clone())
-                        .text_size(text::xs())
+                        .text_size(text::lg())
                         .text_color(t.fg_hsla().opacity(0.85))
                         .child(SharedString::from(line.clone())),
                 );
@@ -1780,42 +1663,28 @@ fn render_adapters_section(
         live_cov.headline,
     );
 
-    let mut section = div()
-        .mt(ds::space::lg())
-        .pt(ds::space::lg())
-        .border_t_1()
-        .border_color(t.border_hsla().opacity(0.45))
-        .flex()
-        .flex_col()
-        .gap(ds::space::sm())
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .flex_wrap()
-                .gap(ds::space::sm())
-                .child(
-                    div()
-                        .text_size(text::xs())
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.muted_hsla())
-                        .child(s.pl_adapters_heading),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(ds::space::xs())
-                        .child(
-                            div()
-                                .text_size(text::xs())
-                                .text_color(t.muted_hsla())
-                                .child(s.pl_live_coverage_label),
-                        )
-                        .child(shield_badge("pl-live-cov-badge", live_variant, lang, t)),
-                ),
-        );
+    let mut section = div().flex().flex_col().child(row_shell(
+        s.pl_adapters_heading,
+        Some(s.pl_live_coverage_label),
+        div()
+            .flex()
+            .items_center()
+            .gap(ds::space::sm())
+            .text_size(text::xl())
+            .text_color(live_variant.color(t))
+            .child(ds::shield_indicator(
+                "pl-live-cov-badge",
+                live_variant,
+                14.,
+                false,
+                lang,
+                t,
+            ))
+            .child(live_variant.label(lang))
+            .into_any_element(),
+        false,
+        t,
+    ));
 
     for (idx, item) in ui.adapter_statuses.iter().enumerate() {
         let installed = item.installed;
@@ -1824,22 +1693,12 @@ fn render_adapters_section(
         let hook_event = item.hook_event;
         let key_name = item.key;
 
-        let live_rec = registered.iter().find(|r| r.adapter_id == adapter_id);
-        let item_cov = match live_rec {
-            Some(_) if live_cov.breakdown.has_adapter_masking_risk => live_cov.headline,
-            Some(rec) => rec.reported_coverage,
-            None if installed => edda::execution::ExecutionCoverage::Observed,
-            None => live_cov.headline,
-        };
-        let coverage_variant = ShieldVariant::from_posture(true, item_cov);
-
         let btn = if installed {
-            compact_button(
+            quiet_action_tone(
                 SharedString::from(format!("adapter-uninst-{key_name}-{idx}")),
-                s.pl_adapter_uninstall,
-                ButtonTone::Danger,
-                t,
+                t.error_hsla(),
             )
+            .child(s.pl_adapter_uninstall)
             .on_click(cx.listener(move |_, _, _, cx| {
                 cx.stop_propagation();
                 let path_bg = path_clone.clone();
@@ -1881,12 +1740,11 @@ fn render_adapters_section(
                 .detach();
             }))
         } else {
-            compact_button(
+            quiet_action_tone(
                 SharedString::from(format!("adapter-inst-{key_name}-{idx}")),
-                s.pl_adapter_install,
-                ButtonTone::Accent,
-                t,
+                t.accent_hsla(),
             )
+            .child(s.pl_adapter_install)
             .on_click(cx.listener(move |_, _, _, cx| {
                 cx.stop_propagation();
                 let path_bg = path_clone.clone();
@@ -1930,70 +1788,18 @@ fn render_adapters_section(
             }))
         };
 
-        section = section.child(
-            div()
-                .p(ds::space::md())
-                .rounded(ds::radius::md())
-                .bg(t.fg_hsla().opacity(0.025))
-                .border_1()
-                .border_color(t.border_hsla().opacity(0.35))
-                .flex()
-                .items_center()
-                .justify_between()
-                .flex_wrap()
-                .gap(ds::space::sm())
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(ds::space::xxs())
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .flex_wrap()
-                                .gap(ds::space::xs())
-                                .child(
-                                    div()
-                                        .text_size(text::base())
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(t.fg_hsla())
-                                        .child(SharedString::from(format!(
-                                            "{} ({})",
-                                            item.label, item.hook_event
-                                        ))),
-                                )
-                                .child(ds::tinted_badge(
-                                    if installed {
-                                        s.pl_adapter_installed
-                                    } else {
-                                        s.pl_adapter_not_installed
-                                    },
-                                    if installed {
-                                        t.success_hsla()
-                                    } else {
-                                        t.muted_hsla()
-                                    },
-                                ))
-                                .child(shield_badge(
-                                    ("adapter-cov-shield", idx),
-                                    coverage_variant,
-                                    lang,
-                                    t,
-                                )),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .font_family(app.font_family.clone())
-                                .text_size(text::xs())
-                                .text_color(t.muted_hsla())
-                                .child(SharedString::from(item.config_path.display().to_string())),
-                        ),
-                )
-                .child(btn),
-        );
+        let status = if installed {
+            s.pl_adapter_installed
+        } else {
+            s.pl_adapter_not_installed
+        };
+        section = section.child(row_shell(
+            item.label,
+            Some(status),
+            btn.into_any_element(),
+            false,
+            t,
+        ));
     }
 
     if !registered.is_empty() {
@@ -2001,11 +1807,9 @@ fn render_adapters_section(
             let (kind_lbl, kind_col) = plugin_kind_badge(rec.kind, is_en, t);
             section = section.child(
                 div()
-                    .p(ds::space::md())
-                    .rounded(ds::radius::md())
-                    .bg(t.fg_hsla().opacity(0.03))
-                    .border_1()
-                    .border_color(t.border_hsla().opacity(0.4))
+                    .py(ds::space::md())
+                    .border_b_1()
+                    .border_color(t.border_hsla())
                     .flex()
                     .items_center()
                     .justify_between()
@@ -2019,7 +1823,7 @@ fn render_adapters_section(
                             .gap(ds::space::xs())
                             .child(
                                 div()
-                                    .text_size(text::base())
+                                    .text_size(text::xl())
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(t.fg_hsla())
                                     .child(SharedString::from(format!(

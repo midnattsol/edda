@@ -170,6 +170,7 @@ pub struct EddaApp {
     pending_close_gen: u64,
     pub window_id: u64,
     pub protection_epoch: u64,
+    pub protection_details_open: bool,
     pub pending_protection_confirm: Option<PendingProtectionConfirm>,
     pub(crate) pending_operations:
         HashMap<edda::security_runtime::PendingOperationId, PendingOperation>,
@@ -408,6 +409,7 @@ impl EddaApp {
             pending_close_gen: 0,
             window_id,
             protection_epoch: 1,
+            protection_details_open: false,
             pending_protection_confirm: None,
             pending_operations: HashMap::new(),
             active_pending_op_id: None,
@@ -1881,6 +1883,33 @@ impl EddaApp {
         Ok((req, verdict))
     }
 
+    fn present_protection_confirm(
+        &mut self,
+        pending: PendingProtectionConfirm,
+        cx: &mut Context<Self>,
+    ) {
+        let opened_at = pending.opened_at;
+        self.protection_details_open = false;
+        self.pending_protection_confirm = Some(pending);
+        cx.notify();
+
+        // Idle terminals may not produce another frame when the button becomes available.
+        cx.spawn(async move |this, cx| {
+            let delay = PendingProtectionConfirm::ARM_DELAY.saturating_sub(opened_at.elapsed());
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |app, cx| {
+                if app
+                    .pending_protection_confirm
+                    .as_ref()
+                    .is_some_and(|p| p.opened_at == opened_at)
+                {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn open_legacy_protection_confirm(
         &mut self,
         pending: PendingProtectionConfirm,
@@ -1901,13 +1930,10 @@ impl EddaApp {
             coverage_breakdown,
         );
         let op_id = op.id;
-        let toast = pending.toast_summary();
         self.dismiss_pending_protection(cx);
         self.pending_operations.insert(op_id, op);
         self.active_pending_op_id = Some(op_id);
-        self.pending_protection_confirm = Some(pending);
-        self.show_toast(toast, cx);
-        cx.notify();
+        self.present_protection_confirm(pending, cx);
     }
 
     pub(crate) fn pending_close_opened_at(&self) -> Option<Instant> {
@@ -3818,12 +3844,22 @@ impl EddaApp {
                 } else {
                     edda::execution::ExecutionAction::Paste
                 };
+                let preview = if scan.truncated_preview {
+                    let note = if is_es {
+                        "Vista previa incompleta"
+                    } else {
+                        "Partial preview"
+                    };
+                    format!("[{note}]\n{}", scan.preview)
+                } else {
+                    scan.preview
+                };
                 let payload_bytes = text.into_bytes();
                 let (exec_req, exec_verdict) = match self.build_host_confirm_eval(
                     (exec_hook, exec_action),
                     &panes,
                     &payload_bytes,
-                    Some(&scan.preview),
+                    Some(&preview),
                     "host:write_confirm",
                     &summary,
                 ) {
@@ -3856,7 +3892,7 @@ impl EddaApp {
                     line_count: scan.line_count,
                     byte_len: scan.total_bytes,
                     has_control_chars: scan.has_dangerous_control,
-                    preview: scan.preview,
+                    preview,
                     target_panes: panes.clone(),
                     protected_targets,
                     target_digest,
@@ -4253,12 +4289,9 @@ impl EddaApp {
             human_token: None,
             daemon_confirm_key: None,
         };
-        let toast = pending.toast_summary();
         self.pending_operations.insert(op_id, op);
         self.active_pending_op_id = Some(op_id);
-        self.pending_protection_confirm = Some(pending);
-        self.show_toast(toast, cx);
-        cx.notify();
+        self.present_protection_confirm(pending, cx);
         op_id
     }
 

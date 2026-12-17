@@ -23,6 +23,7 @@ use crate::ui::ds::{TITLEBAR_HEIGHT, backdrop, button, radius, space, text, tool
 use agents_shortcuts::{render_agents, render_shortcuts};
 use plugins::render_plugins;
 use sections::render_appearance;
+pub use security::SecurityMenu;
 use security::render_security;
 use terminal_section::render_terminal;
 pub(crate) use terminal_section::shell_profile_options;
@@ -118,12 +119,14 @@ pub enum SettingsDropdown {
     NotifyLongCommand,
     AllowRead,
     AllowSend,
+    Security(SecurityMenu),
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct SettingsOverlayState {
     pub(crate) draft: Option<profiles::Draft>,
     pub(crate) plugins_ui: plugins::PluginsUiState,
+    pub(crate) security_details: bool,
     pub highlighted: usize,
     pub option_scroll: gpui::ScrollHandle,
     pub page_scroll: gpui::ScrollHandle,
@@ -170,7 +173,7 @@ pub fn render_settings_overlay(
             })
             .flex()
             .items_center()
-            .text_size(text::lg())
+            .text_size(text::xl())
             .font_weight(if active {
                 FontWeight::SEMIBOLD
             } else {
@@ -240,7 +243,7 @@ pub fn render_settings_overlay(
                 .child({
                     let back_btn = button::sidebar_action("settings-back", t)
                         .gap(space::sm())
-                        .text_size(text::lg());
+                        .text_size(text::xl());
                     let back_btn = if saving {
                         back_btn.opacity(0.45).cursor_default()
                     } else {
@@ -273,7 +276,7 @@ pub fn render_settings_overlay(
                         .child(
                             div()
                                 .px(space::md())
-                                .text_size(text::xs())
+                                .text_size(text::lg())
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(t.muted_hsla())
                                 .child(title),
@@ -295,7 +298,7 @@ pub fn render_settings_overlay(
                         .focus(move |s| s.border_color(t.accent_hsla()))
                         .tooltip(tooltip(config_path_tip, t))
                         .justify_center()
-                        .text_size(text::base())
+                        .text_size(text::xl())
                         .on_click(cx.listener(|this, _, _, cx| this.open_config_file_in_editor(cx)))
                         .child(if narrow { "config.toml" } else { open_toml_lbl }),
                 )
@@ -306,7 +309,7 @@ pub fn render_settings_overlay(
         SettingsTab::Terminal => render_terminal(app, state, lang, t, cx),
         SettingsTab::Profiles => profiles::render(app, state, lang, t, cx),
         SettingsTab::Agents => render_agents(app, state, lang, t, cx),
-        SettingsTab::Security => render_security(app, lang, t, cx),
+        SettingsTab::Security => render_security(app, state, lang, t, cx),
         SettingsTab::Plugins => render_plugins(app, state, lang, t, cx),
         SettingsTab::Shortcuts => render_shortcuts(app, lang, t),
     };
@@ -335,7 +338,7 @@ pub fn render_settings_overlay(
                 .flex_1()
                 .flex()
                 .justify_end()
-                .text_size(text::xs())
+                .text_size(text::lg())
                 .text_color(t.muted_hsla())
                 .child(if lang == Language::En {
                     "Saved automatically"

@@ -29,7 +29,7 @@ fn theme_swatch_label(
         .child(
             div()
                 .pl(ds::space::xs())
-                .text_size(text::base())
+                .text_size(text::xl())
                 .font_weight(weight)
                 .text_color(fg)
                 .child(th.label),
@@ -175,7 +175,7 @@ pub(super) fn render_appearance(
                 .min_w(px(56.0))
                 .text_center()
                 .font_family(app.font_family.clone())
-                .text_size(text::xs())
+                .text_size(text::xl())
                 .text_color(t.fg_hsla())
                 .child(SharedString::from(format!("{:.1} pt", app.font_size))),
         )
@@ -209,7 +209,7 @@ pub(super) fn render_appearance(
                 .min_w(px(56.0))
                 .text_center()
                 .font_family(app.font_family.clone())
-                .text_size(text::xs())
+                .text_size(text::xl())
                 .text_color(t.fg_hsla())
                 .child(SharedString::from(format!(
                     "{:.2}",

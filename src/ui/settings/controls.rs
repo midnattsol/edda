@@ -13,6 +13,17 @@ use crate::ui::ds::space;
 
 use super::SettingsDropdown;
 
+pub(super) fn quiet_action(id: impl Into<gpui::ElementId>, t: Theme) -> gpui::Stateful<gpui::Div> {
+    ds::button::quiet_action(id, t).text_size(ds::text::xl())
+}
+
+pub(super) fn quiet_action_tone(
+    id: impl Into<gpui::ElementId>,
+    tone: gpui::Hsla,
+) -> gpui::Stateful<gpui::Div> {
+    ds::button::quiet_action_tone(id, tone).text_size(ds::text::xl())
+}
+
 pub(super) struct DropdownIds {
     pub(super) row: isize,
     pub(super) trigger_id: &'static str,

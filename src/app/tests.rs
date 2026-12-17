@@ -1636,7 +1636,22 @@ fn gate2_policy_hooks_before_command_fail_closed_protection_change_and_redaction
         human_token: None,
         daemon_confirm_key: None,
     };
-    assert!(pending.toast_summary().contains("[policy-guard]"));
+    let modal = crate::ui::modals::protection_confirm::build_protection_modal_model(
+        &pending,
+        None,
+        None,
+        None,
+        vec![],
+        crate::i18n::Language::Es,
+        now,
+    );
+    assert_eq!(
+        modal.reasons,
+        vec![(
+            Some("policy-guard".into()),
+            "Bloqueado en producción".into()
+        )]
+    );
 }
 
 #[test]

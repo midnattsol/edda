@@ -89,7 +89,7 @@ pub(super) fn section(
         )
         .child(
             div()
-                .text_size(text::xs())
+                .text_size(text::lg())
                 .text_color(t.muted_hsla())
                 .child(hint),
         );
@@ -117,7 +117,7 @@ fn entry(
         .items_center()
         .gap(space::md())
         .pl(space::lg())
-        .text_size(text::base())
+        .text_size(text::xl())
         .text_color(t.fg_hsla());
     if !editing && !d.saving {
         let target_field = i + usize::from(stored);
@@ -235,7 +235,7 @@ fn entry(
             .child(
                 menu_row(1, ("entry-remove", i), true, false, t)
                     .child(if stored {
-                        tr("Remove from profile", "Quitar del perfil")
+                        tr("Remove from profile", "Eliminar del perfil")
                     } else {
                         tr("Remove", "Eliminar")
                     })

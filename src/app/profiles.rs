@@ -1654,6 +1654,9 @@ impl EddaApp {
     }
 
     pub fn open_profile(&mut self, id: &str, window: &Window, cx: &mut Context<Self>) {
+        if self.settings_overlay.is_some() {
+            return;
+        }
         let dir = crate::platform::home_dir().unwrap_or_else(|| self.active_cwd());
         let id = id.to_owned();
         self.prepare_profiles(

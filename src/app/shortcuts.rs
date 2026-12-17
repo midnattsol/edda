@@ -161,7 +161,10 @@ pub(crate) fn evaluate_protection_confirm_key_with_auth(
             }
         }
         "enter" if !is_held => {
-            if can_authorize && confirm_focused && elapsed >= Duration::from_millis(300) {
+            if can_authorize
+                && confirm_focused
+                && elapsed >= super::PendingProtectionConfirm::ARM_DELAY
+            {
                 ProtectionConfirmKeyAction::Confirm
             } else {
                 ProtectionConfirmKeyAction::Ignore

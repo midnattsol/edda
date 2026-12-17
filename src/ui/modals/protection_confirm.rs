@@ -1,6 +1,6 @@
 //! Secure Authorization Modal for Protected Mode paste, broadcast opt-in, stop, and policy hooks.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use edda::execution::{
     ConfirmationDisplayMetadata, CoveragePostureBreakdown, ExecutionAction, ExecutionCoverage,
@@ -390,7 +390,7 @@ pub(crate) fn build_protection_modal_model(
         masking_risk,
         redacted_preview,
         can_authorize,
-        arming_ready: now.duration_since(pending.opened_at) >= Duration::from_millis(300),
+        arming_ready: now.duration_since(pending.opened_at) >= PendingProtectionConfirm::ARM_DELAY,
         policy_epoch,
         digest_short,
     }
@@ -406,12 +406,83 @@ fn severity_badge_label(sev: ModalSeverity, lang: Language) -> &'static str {
     }
 }
 
-fn severity_color(sev: ModalSeverity, t: Theme) -> gpui::Hsla {
-    match sev {
-        ModalSeverity::Critical | ModalSeverity::High => t.danger_hsla(),
-        ModalSeverity::Medium => t.warning_hsla(),
-        ModalSeverity::Low => t.info_hsla(),
+fn paste_explanation(pending: &PendingProtectionConfirm, lang: Language) -> Option<&'static str> {
+    let s = strings(lang);
+    if pending.has_control_chars {
+        Some(s.prot_paste_control)
+    } else if pending.byte_len > edda::policy::PASTE_PRESCAN_MAX_BYTES {
+        Some(s.prot_paste_limit)
+    } else if pending.line_count > 1 {
+        Some(s.prot_paste_multiline)
+    } else {
+        None
     }
+}
+
+fn paste_details(
+    app: &EddaApp,
+    pending: &PendingProtectionConfirm,
+    model: &ProtectionModalModel,
+    t: Theme,
+) -> gpui::Div {
+    let lang = app.language();
+    let s = strings(lang);
+    let row = |label: &'static str, value: String| {
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .flex_wrap()
+            .gap(space::sm())
+            .border_t_1()
+            .border_color(t.border_hsla())
+            .py(space::md())
+            .child(label)
+            .child(
+                div()
+                    .text_size(text::xl())
+                    .text_color(t.fg_hsla())
+                    .child(value),
+            )
+    };
+    let mut details = div()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .child(row(s.prot_paste_source, s.prot_paste_clipboard.to_owned()));
+    let lines = pending.line_count;
+    if lines < edda::policy::PASTE_PRESCAN_MAX_LINES
+        && pending.byte_len <= edda::policy::PASTE_PRESCAN_MAX_BYTES
+    {
+        let count = match (lang, lines) {
+            (Language::Es, 1) => "1 línea".to_owned(),
+            (Language::Es, _) => format!("{lines} líneas"),
+            (Language::En, 1) => "1 line".to_owned(),
+            (Language::En, _) => format!("{lines} lines"),
+        };
+        details = details.child(row(s.prot_paste_content, count));
+    }
+    if model.profile != "—" {
+        let name = app
+            .config
+            .profiles
+            .get(&model.profile)
+            .map_or(&model.profile, |p| &p.name);
+        details = details.child(row(
+            s.prot_meta_profile,
+            edda_security_core::redact::redact_secrets(name).0,
+        ));
+    }
+    let plugins = model
+        .plugins
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !matches!(*id, "host" | "host:write_confirm"))
+        .collect::<Vec<_>>();
+    if !plugins.is_empty() {
+        details = details.child(row(s.prot_meta_plugin, plugins.join(", ")));
+    }
+    details
 }
 
 fn meta_kv_cell(label: &str, value: String, t: Theme) -> gpui::Div {
@@ -422,7 +493,7 @@ fn meta_kv_cell(label: &str, value: String, t: Theme) -> gpui::Div {
         .gap(px(1.0))
         .child(
             div()
-                .text_size(text::xxs())
+                .text_size(text::lg())
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(t.muted_hsla())
                 .child(SharedString::from(label.to_owned())),
@@ -431,7 +502,7 @@ fn meta_kv_cell(label: &str, value: String, t: Theme) -> gpui::Div {
             div()
                 .min_w_0()
                 .truncate()
-                .text_size(text::xs())
+                .text_size(text::xl())
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(t.fg_hsla())
                 .child(SharedString::from(value)),
@@ -525,7 +596,7 @@ fn pane_display_title(app: &EddaApp, pane_id: PaneId) -> String {
 }
 
 pub(crate) fn protection_dialog_max_width(viewport_width: f32) -> f32 {
-    (viewport_width - 24.0).clamp(280.0, 540.0)
+    (viewport_width - 24.0).clamp(280.0, 464.0)
 }
 
 pub(crate) fn protection_dialog_max_height(viewport_height: f32) -> f32 {
@@ -582,243 +653,131 @@ pub fn render_protection_confirm(
     let shield_variant = ShieldVariant::from_posture(true, model.coverage);
     let expires_label = format_expiration_countdown(pending.expires_at, now, lang);
     let sev_label = severity_badge_label(model.severity, lang);
-    let sev_color = severity_color(model.severity, t);
 
     let confirm_label = match pending.kind {
-        PendingProtectionKind::PasteConfirm => s.prot_paste_btn,
+        PendingProtectionKind::PasteConfirm => s.prot_confirm_btn,
         PendingProtectionKind::BroadcastOptIn => s.prot_include_btn,
         PendingProtectionKind::MissionControlStop => s.prot_stop_btn,
         PendingProtectionKind::BroadcastWrite | PendingProtectionKind::PolicyConfirm => {
             s.prot_confirm_btn
         }
     };
-    let kind_badge = match pending.kind {
-        PendingProtectionKind::PasteConfirm => {
-            if en {
-                "PASTE"
-            } else {
-                "PEGADO"
+    let local_paste = model.can_authorize
+        && matches!(
+            pending.action,
+            PendingProtectionAction::WriteBytes {
+                source: edda::policy::WriteSource::Paste,
+                send_cr: false,
+                ..
             }
+        )
+        && display.is_some_and(|d| d.action == ExecutionAction::Paste)
+        && pending.target_panes.len() == 1;
+    let title = if local_paste {
+        if en {
+            "Confirm paste"
+        } else {
+            "Confirmar pegado"
         }
-        PendingProtectionKind::BroadcastOptIn | PendingProtectionKind::BroadcastWrite => {
-            if en {
-                "BROADCAST"
-            } else {
-                "DIFUSIÓN"
-            }
-        }
-        PendingProtectionKind::MissionControlStop => "CTRL+C",
-        PendingProtectionKind::PolicyConfirm => {
-            if en {
-                "POLICY"
-            } else {
-                "POLÍTICA"
-            }
-        }
+    } else {
+        &pending.title
     };
-
     let modal_w = protection_dialog_max_width(viewport.0);
     let modal_max_h = protection_dialog_max_height(viewport.1);
-
     let header = div()
         .flex_shrink_0()
         .flex()
-        .flex_col()
-        .gap(space::sm())
+        .items_center()
+        .gap(space::md())
+        .child(shield_indicator(
+            "edda-prot-title-shield",
+            shield_variant,
+            19.,
+            false,
+            lang,
+            t,
+        ))
         .child(
-            // Anti-spoof host banner clearly separating Edda host UI from PTY/agent output.
             div()
-                .id("edda-prot-host-banner")
-                .px(space::md())
-                .py(space::xs())
-                .rounded(ds::radius::md())
-                .bg(info.opacity(0.14))
-                .border_1()
-                .border_color(info.opacity(0.55))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(space::sm())
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap(space::xs())
-                        .child(shield_indicator(
-                            "edda-prot-banner-shield",
-                            shield_variant,
-                            14.0,
-                            false,
-                            lang,
-                            t,
-                        ))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(text::xxs())
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(info)
-                                .child(s.prot_host_auth_banner),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(text::xxs())
-                        .text_color(t.muted_hsla())
-                        .child(SharedString::from(format!(
-                            "epoch:{} · #{}",
-                            model.policy_epoch, model.digest_short
-                        ))),
-                ),
+                .min_w_0()
+                .flex_1()
+                .text_size(text::heading())
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.fg_hsla())
+                .child(title.to_owned()),
         )
         .child(
             div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(space::md())
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(space::sm())
-                        .min_w_0()
-                        .child(shield_indicator(
-                            "edda-prot-title-shield",
-                            shield_variant,
-                            18.0,
-                            false,
-                            lang,
-                            t,
-                        ))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(text::xl())
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.fg_hsla())
-                                .child(SharedString::from(pending.title.clone())),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap(space::xs())
-                        .child(ds::tinted_badge(sev_label, sev_color))
-                        .child(ds::subtle_badge(kind_badge, t)),
-                ),
-        )
-        .child(
-            div()
-                .text_size(text::md())
+                .text_size(text::lg())
                 .text_color(t.muted_hsla())
-                .child(SharedString::from(pending.summary.clone())),
+                .child(s.prot_host_auth_banner),
         );
 
     let mut body = div()
         .id("edda-protection-body")
-        .flex_1()
-        .min_h(px(0.0))
+        .min_h(px(0.))
         .overflow_y_scroll()
         .flex()
         .flex_col()
-        .gap(space::sm())
-        .pr(space::xs());
-
+        .gap(space::md())
+        .text_size(text::lg())
+        .text_color(t.muted_hsla());
     if !model.can_authorize {
         body = body.child(
             div()
                 .id("edda-prot-deny-banner")
-                .px(space::md())
-                .py(space::sm())
-                .rounded(ds::radius::md())
-                .bg(danger.opacity(0.14))
-                .border_1()
-                .border_color(danger.opacity(0.55))
-                .text_size(text::sm())
-                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(danger)
                 .child(s.prot_deny_banner),
         );
     }
-
-    let plugins_label = if model.plugins.is_empty() {
-        "host".to_owned()
+    if local_paste {
+        if let Some(pid) = first_target {
+            let name = edda_security_core::redact::redact_secrets(&pane_display_title(app, pid)).0;
+            let label = match (en, pending.protected_targets.is_empty()) {
+                (true, false) => "Protected terminal",
+                (true, true) => "Terminal",
+                (false, false) => "Terminal protegida",
+                (false, true) => "Terminal",
+            };
+            body = body.child(div().flex_shrink_0().child(format!("{label} · {name}")));
+        }
     } else {
-        model.plugins.join(", ")
-    };
-
-    let mut meta_box = div()
-        .px(space::md())
-        .py(space::sm())
-        .rounded(ds::radius::md())
-        .bg(t.bg_hsla().opacity(0.65))
-        .border_1()
-        .border_color(t.border_hsla())
-        .flex()
-        .flex_col()
-        .gap(space::sm())
-        .child(
+        body = body
+            .child(
+                div()
+                    .text_color(t.fg_hsla())
+                    .text_size(text::xl())
+                    .child(pending.summary.clone()),
+            )
+            .child(div().child(format!(
+                "{} · {} · {}",
+                s.prot_meta_actor, model.actor, model.app_adapter
+            )));
+    }
+    if pending.has_control_chars {
+        body = body.child(div().text_color(warn).child(s.prot_ctrl_chars_badge));
+    }
+    if let Some(preview) = &model.redacted_preview {
+        body = body.child(
             div()
-                .flex()
-                .flex_wrap()
-                .gap(space::md())
-                .child(meta_kv_cell(s.prot_meta_actor, model.actor.clone(), t))
-                .child(meta_kv_cell(
-                    s.prot_meta_app_adapter,
-                    model.app_adapter.clone(),
-                    t,
-                ))
-                .child(meta_kv_cell(s.prot_meta_profile, model.profile.clone(), t))
-                .child(meta_kv_cell(s.prot_meta_session, model.session.clone(), t))
-                .child(meta_kv_cell(s.prot_meta_action, model.action.clone(), t))
-                .child(meta_kv_cell(s.prot_meta_plugin, plugins_label, t))
-                .child(meta_kv_cell(s.prot_meta_severity, sev_label.to_owned(), t))
-                .child(meta_kv_cell(s.prot_meta_expires, expires_label, t)),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .flex_wrap()
-                .gap(space::sm())
-                .child(
-                    div()
-                        .text_size(text::xxs())
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.muted_hsla())
-                        .child(SharedString::from(format!("{}:", s.prot_meta_coverage))),
-                )
-                .child(shield_badge(
-                    "edda-prot-modal-coverage",
-                    shield_variant,
-                    lang,
-                    t,
-                )),
-        );
-
-    if let Some(bd) = &model.breakdown_line {
-        meta_box = meta_box.child(
-            div()
-                .text_size(text::xxs())
-                .text_color(t.muted_hsla())
-                .child(SharedString::from(format!(
-                    "{}: {bd}",
-                    s.prot_meta_breakdown
-                ))),
+                .id("edda-protection-preview")
+                .flex_shrink_0()
+                .px(space::lg())
+                .py(space::md())
+                .rounded(ds::radius::md())
+                .bg(t.bg_hsla())
+                .font_family(app.font_family.clone())
+                .text_size(text::xl())
+                .text_color(t.fg_hsla())
+                .child(if local_paste && preview.ends_with('\n') {
+                    format!("{}↵", &preview[..preview.len() - 1])
+                } else {
+                    preview.clone()
+                }),
         );
     }
-
-    body = body.child(meta_box);
-
     if should_warn_weak_coverage(model.coverage) || model.masking_risk {
-        let warn_msg = if model.masking_risk {
+        let message = if model.masking_risk {
             s.prot_masking_risk_warn
         } else {
             s.prot_low_coverage_warn
@@ -826,93 +785,30 @@ pub fn render_protection_confirm(
         body = body.child(
             div()
                 .id("edda-prot-weak-coverage-warn")
-                .px(space::md())
-                .py(space::sm())
-                .rounded(ds::radius::md())
-                .bg(warn.opacity(0.12))
-                .border_1()
-                .border_color(warn.opacity(0.45))
-                .flex()
-                .items_center()
-                .gap(space::sm())
-                .child(shield_indicator(
-                    "edda-prot-warn-shield",
-                    shield_variant,
-                    14.0,
-                    false,
-                    lang,
-                    t,
-                ))
-                .child(
-                    div()
-                        .min_w_0()
-                        .text_size(text::xs())
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(warn)
-                        .child(warn_msg),
-                ),
+                .flex_shrink_0()
+                .child(message),
         );
     }
-
-    if pending.has_control_chars {
+    for (source, reason) in &model.reasons {
+        if model.can_authorize
+            && source.as_deref() == Some("host:write_confirm")
+            && reason == &pending.summary
+        {
+            continue;
+        }
+        let label = source.as_deref().unwrap_or(s.prot_reasons_heading);
         body = body.child(
             div()
-                .flex()
-                .items_center()
-                .gap(space::sm())
-                .child(ds::tinted_badge(s.prot_ctrl_chars_badge, warn)),
+                .text_color(t.fg_hsla())
+                .child(format!("{label} · {reason}")),
         );
     }
-
     let is_es = !en;
     let plugins_snapshot = if !pending.policy_reasons.is_empty() || !model.plugins.is_empty() {
         edda::plugin_host::global_plugin_host().list_plugins()
     } else {
         Vec::new()
     };
-
-    if !model.reasons.is_empty() {
-        let mut reasons_box = div()
-            .px(space::md())
-            .py(space::sm())
-            .rounded(ds::radius::md())
-            .bg(danger.opacity(0.09))
-            .border_1()
-            .border_color(danger.opacity(0.32))
-            .flex()
-            .flex_col()
-            .gap(space::xs())
-            .child(
-                div()
-                    .text_size(text::xxs())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(danger)
-                    .child(s.prot_reasons_heading),
-            );
-        for (source_opt, reason_txt) in &model.reasons {
-            let mut row = div().flex().items_center().flex_wrap().gap(space::xs());
-            if let Some(src) = source_opt {
-                let matched_id = plugins_snapshot
-                    .iter()
-                    .find(|p| p.id == *src || p.name == *src)
-                    .map(|p| p.id.as_str());
-                let plugin_tag = match matched_id {
-                    Some(pid) if pid != src => format!("[Plugin: {src} · {pid}]"),
-                    _ => format!("[Plugin: {src}]"),
-                };
-                row = row.child(ds::tinted_badge(plugin_tag, info));
-            }
-            row = row.child(
-                div()
-                    .min_w_0()
-                    .text_size(text::sm())
-                    .text_color(t.fg_hsla())
-                    .child(SharedString::from(format!("• {reason_txt}"))),
-            );
-            reasons_box = reasons_box.child(row);
-        }
-        body = body.child(reasons_box);
-    }
 
     if !plugins_snapshot.is_empty() {
         let hooks = pending_hook_names(pending);
@@ -983,7 +879,7 @@ pub fn render_protection_confirm(
                         )
                         .child(
                             div()
-                                .text_size(text::xs())
+                                .text_size(text::xl())
                                 .text_color(t.muted_hsla())
                                 .child(SharedString::from(detail_txt.clone())),
                         ),
@@ -993,119 +889,113 @@ pub fn render_protection_confirm(
         }
     }
 
-    if !model.targets.is_empty() {
-        let targets_heading = if pending.protected_targets.is_empty() {
+    if !local_paste && !model.targets.is_empty() {
+        let label = if pending.protected_targets.is_empty() {
             s.prot_meta_targets
         } else {
             s.prot_targets_heading
         };
-        let mut targets_box = div()
-            .px(space::md())
-            .py(space::sm())
-            .rounded(ds::radius::md())
-            .bg(t.bg_hsla().opacity(0.65))
-            .border_1()
+        body = body.child(
+            div().flex_shrink_0().child(label).child(
+                div()
+                    .text_color(t.fg_hsla())
+                    .child(model.targets.join("\n")),
+            ),
+        );
+    }
+    if app.protection_details_open && local_paste {
+        if let Some(explanation) = paste_explanation(pending, lang) {
+            body = body.child(
+                div()
+                    .flex_shrink_0()
+                    .text_color(t.fg_hsla())
+                    .child(explanation),
+            );
+        }
+        body = body.child(paste_details(app, pending, &model, t));
+    } else if app.protection_details_open {
+        let plugins_label = if model.plugins.is_empty() {
+            "host".to_owned()
+        } else {
+            model.plugins.join(", ")
+        };
+
+        let mut meta_box = div()
+            .pt(space::md())
+            .border_t_1()
             .border_color(t.border_hsla())
             .flex()
             .flex_col()
-            .gap(space::xxs())
+            .gap(space::sm())
             .child(
                 div()
-                    .text_size(text::xxs())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.muted_hsla())
-                    .child(targets_heading),
-            );
-        for (idx, label) in model.targets.iter().take(6).enumerate() {
-            targets_box = targets_box.child(
+                    .flex()
+                    .flex_wrap()
+                    .gap(space::md())
+                    .child(meta_kv_cell(s.prot_meta_actor, model.actor.clone(), t))
+                    .child(meta_kv_cell(
+                        s.prot_meta_app_adapter,
+                        model.app_adapter.clone(),
+                        t,
+                    ))
+                    .child(meta_kv_cell(s.prot_meta_profile, model.profile.clone(), t))
+                    .child(meta_kv_cell(s.prot_meta_session, model.session.clone(), t))
+                    .child(meta_kv_cell(s.prot_meta_action, model.action.clone(), t))
+                    .child(meta_kv_cell(s.prot_meta_plugin, plugins_label, t))
+                    .child(meta_kv_cell(s.prot_meta_severity, sev_label.to_owned(), t))
+                    .child(meta_kv_cell(s.prot_meta_expires, expires_label, t)),
+            )
+            .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(space::xs())
-                    .text_size(text::xs())
-                    .text_color(t.fg_hsla())
-                    .child(shield_indicator(
-                        ("edda-prot-target-shield", idx),
-                        shield_variant,
-                        12.0,
-                        false,
-                        lang,
-                        t,
-                    ))
+                    .flex_wrap()
+                    .gap(space::sm())
                     .child(
                         div()
-                            .min_w_0()
-                            .truncate()
-                            .child(SharedString::from(label.clone())),
-                    ),
+                            .text_size(text::lg())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.muted_hsla())
+                            .child(SharedString::from(format!("{}:", s.prot_meta_coverage))),
+                    )
+                    .child(shield_badge(
+                        "edda-prot-modal-coverage",
+                        shield_variant,
+                        lang,
+                        t,
+                    )),
             );
-        }
-        if model.targets.len() > 6 {
-            let extra = model.targets.len() - 6;
-            targets_box = targets_box.child(
+
+        if let Some(bd) = &model.breakdown_line {
+            meta_box = meta_box.child(
                 div()
-                    .text_size(text::xs())
+                    .text_size(text::lg())
                     .text_color(t.muted_hsla())
-                    .child(if en {
-                        format!("+{extra} more target(s)")
-                    } else {
-                        format!("+{extra} destino(s) más")
-                    }),
+                    .child(SharedString::from(format!(
+                        "{}: {bd}",
+                        s.prot_meta_breakdown
+                    ))),
             );
         }
-        body = body.child(targets_box);
-    }
 
-    if let Some(preview_txt) = &model.redacted_preview {
-        body = body.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(space::xxs())
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .text_size(text::xxs())
-                        .text_color(t.muted_hsla())
-                        .child(s.prot_meta_redacted_preview)
-                        .child(SharedString::from(format!(
-                            "{} L · {} B",
-                            pending.line_count, pending.byte_len
-                        ))),
-                )
-                .child(
-                    div()
-                        .id("edda-protection-preview")
-                        .max_h(px(160.0))
-                        .overflow_y_scroll()
-                        .p(space::md())
-                        .rounded(ds::radius::md())
-                        .bg(t.bg_hsla())
-                        .border_1()
-                        .border_color(t.border_hsla())
-                        .font_family(app.font_family.clone())
-                        .text_size(text::sm())
-                        .text_color(t.fg_hsla())
-                        .child(SharedString::from(preview_txt.clone())),
-                ),
-        );
+        meta_box = meta_box.child(div().child(format!(
+            "{} · {} L · {} B · epoch {} · #{}",
+            s.prot_meta_redacted_preview,
+            pending.line_count,
+            pending.byte_len,
+            model.policy_epoch,
+            model.digest_short
+        )));
+        body = body.child(meta_box.flex_shrink_0());
     }
-
     let primary_dismiss_label = if model.can_authorize {
         s.btn_cancel
     } else {
         s.prot_close_btn
     };
-    let cancel_btn_label = if cancel_focused {
-        format!("▶ {primary_dismiss_label} [{}]", s.prot_focused_tag)
-    } else {
-        primary_dismiss_label.to_owned()
-    };
     let mut cancel_btn = action_button(
         "edda-prot-cancel",
-        cancel_btn_label,
+        primary_dismiss_label,
         if cancel_focused {
             ButtonTone::Accent
         } else {
@@ -1114,7 +1004,7 @@ pub fn render_protection_confirm(
         t,
     )
     .h(px(32.0))
-    .text_size(text::md());
+    .text_size(text::xl());
     if cancel_focused {
         cancel_btn = cancel_btn
             .border_2()
@@ -1122,115 +1012,99 @@ pub fn render_protection_confirm(
             .shadow(ds::shadow::focus(t.accent_hsla()));
     }
 
-    let mut buttons_row = div().flex().items_center().gap(space::md()).child(
-        cancel_btn
-            .on_hover(cx.listener(|this, &hovered, _, cx| {
-                if hovered {
-                    this.set_protection_confirm_focus(false, cx);
-                }
-            }))
-            .on_mouse_down(
+    let mut buttons_row =
+        div()
+            .flex()
+            .items_center()
+            .gap(space::md())
+            .child(cancel_btn.on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     cx.stop_propagation();
                     this.dismiss_pending_protection(cx);
                     window.focus(&this.focus, cx);
                 }),
-            ),
-    );
+            ));
 
     if model.can_authorize {
-        let confirm_tone = if !pending.protected_targets.is_empty() || pending.has_control_chars {
+        let confirm_tone = if (!local_paste && !pending.protected_targets.is_empty())
+            || pending.has_control_chars
+        {
             ButtonTone::DangerSolid
         } else {
             ButtonTone::Accent
         };
-        let confirm_btn_label = if !cancel_focused {
-            format!("▶ {confirm_label} [{}]", s.prot_focused_tag)
+        let confirm_btn_label = if local_paste {
+            s.prot_paste_btn
         } else {
-            confirm_label.to_owned()
+            confirm_label
         };
         let mut confirm_btn =
             action_button("edda-prot-confirm", confirm_btn_label, confirm_tone, t)
                 .h(px(32.0))
-                .text_size(text::md());
+                .text_size(text::xl());
         if !cancel_focused {
             confirm_btn = confirm_btn
                 .border_2()
                 .border_color(t.accent_hsla())
                 .shadow(ds::shadow::focus(t.accent_hsla()));
-        } else {
-            confirm_btn = confirm_btn.opacity(0.72);
         }
         if !model.arming_ready {
             confirm_btn = confirm_btn.opacity(0.5);
         }
 
-        buttons_row = buttons_row.child(
-            confirm_btn
-                .on_hover(cx.listener(|this, &hovered, _, cx| {
-                    if hovered {
-                        this.set_protection_confirm_focus(true, cx);
-                    }
-                }))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, window, cx| {
-                        cx.stop_propagation();
-                        let arming_ready = this
-                            .pending_protection_confirm
-                            .as_ref()
-                            .is_some_and(|p| p.opened_at.elapsed() >= Duration::from_millis(300));
-                        let still_can_auth = this
-                            .active_pending_op_id
-                            .and_then(|id| this.pending_operations.get(&id))
-                            .is_none_or(|op| {
-                                op.verdict.decision != ExecutionDecision::Deny
-                                    && op.display.can_authorize
-                            });
-                        if arming_ready && still_can_auth {
-                            this.confirm_pending_protection(cx);
-                            window.focus(&this.focus, cx);
-                        }
-                    }),
-                ),
-        );
+        buttons_row = buttons_row.child(confirm_btn.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                let arming_ready = this
+                    .pending_protection_confirm
+                    .as_ref()
+                    .is_some_and(|p| p.opened_at.elapsed() >= PendingProtectionConfirm::ARM_DELAY);
+                let still_can_auth = this
+                    .active_pending_op_id
+                    .and_then(|id| this.pending_operations.get(&id))
+                    .is_none_or(|op| {
+                        op.verdict.decision != ExecutionDecision::Deny && op.display.can_authorize
+                    });
+                if arming_ready && still_can_auth {
+                    this.confirm_pending_protection(cx);
+                    window.focus(&this.focus, cx);
+                }
+            }),
+        ));
     }
 
-    let focus_hint = if !model.can_authorize {
-        s.prot_deny_banner
-    } else if !model.arming_ready {
-        s.prot_arming_wait
-    } else if cancel_focused {
-        s.prot_focus_cancel_hint
-    } else {
-        s.prot_focus_confirm_hint
+    let details_label = match (en, app.protection_details_open) {
+        (true, false) => "Details",
+        (true, true) => "Hide",
+        (false, false) => "Detalles",
+        (false, true) => "Ocultar",
     };
-
     let footer = div()
         .flex_shrink_0()
-        .border_t_1()
-        .border_color(t.border_hsla().opacity(0.45))
-        .pt(space::sm())
         .flex()
         .items_center()
         .justify_between()
         .flex_wrap()
-        .gap(space::md())
+        .gap(space::xs())
         .child(
-            div()
-                .min_w_0()
-                .text_size(text::xs())
+            ds::button::quiet_action("edda-prot-details", t)
+                .px(space::xs())
+                .text_size(text::lg())
                 .text_color(t.muted_hsla())
-                .child(focus_hint),
+                .child(details_label)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.protection_details_open = !this.protection_details_open;
+                    cx.notify();
+                })),
         )
         .child(buttons_row);
-
     let dialog = modal_shell("edda-protection-dialog", px(modal_w), t)
         .max_h(px(modal_max_h))
         .overflow_hidden()
-        .p(space::lg())
-        .gap(space::sm())
+        .p(px(if modal_w < 340. { 10. } else { 18. }))
+        .gap(space::lg())
         .child(header)
         .child(body)
         .child(footer);
@@ -1364,6 +1238,31 @@ mod tests {
             policy_epoch: 9,
             target_digest_hex: "1122334455667788".into(),
         }
+    }
+
+    #[test]
+    fn paste_explanation_matches_the_actual_input() {
+        let mut pending = sample_pending(Instant::now());
+        assert_eq!(paste_explanation(&pending, Language::Es), None);
+        pending.line_count = 2;
+        for lang in [Language::Es, Language::En] {
+            let s = strings(lang);
+            assert_eq!(
+                paste_explanation(&pending, lang),
+                Some(s.prot_paste_multiline)
+            );
+            pending.has_control_chars = true;
+            assert_eq!(
+                paste_explanation(&pending, lang),
+                Some(s.prot_paste_control)
+            );
+            pending.has_control_chars = false;
+        }
+        pending.byte_len = edda::policy::PASTE_PRESCAN_MAX_BYTES + 1;
+        assert_eq!(
+            paste_explanation(&pending, Language::Es),
+            Some(strings(Language::Es).prot_paste_limit)
+        );
     }
 
     #[test]

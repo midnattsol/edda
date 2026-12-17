@@ -39,7 +39,9 @@ impl Render for DsTooltip {
 
         if self.text.contains('\n') {
             let mut col = box_el
-                .w(px(460.0))
+                .w(px(296.0))
+                .px(space::lg())
+                .text_size(text::lg())
                 .py(space::sm())
                 .flex()
                 .flex_col()
@@ -48,7 +50,7 @@ impl Render for DsTooltip {
                 col = col.child(
                     div()
                         .flex_shrink_0()
-                        .line_height(px(17.0))
+                        .line_height(px(18.0))
                         .text_color(if idx == 0 {
                             self.t.fg_hsla()
                         } else {
@@ -196,7 +198,7 @@ pub fn menu_row(
         .cursor_pointer()
         .text_color(if danger { t.danger_hsla() } else { t.fg_hsla() })
         .hover(move |s| s.bg(bg).text_color(fg))
-        .focus(move |s| s.bg(t.accent_hsla()).text_color(t.bar_hsla()))
+        .focus(move |s| s.bg(t.border_hsla()))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -5,9 +5,8 @@ use std::ops::Range;
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler, Entity,
     InputHandler, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ObjectFit, ParentElement, Pixels, Point, ScrollDelta, ScrollEvent, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, TextInputConfiguration, UTF16Selection,
-    Window, canvas, div, img, px,
+    ObjectFit, ParentElement, Pixels, Point, ScrollDelta, ScrollEvent, SharedString, Styled,
+    StyledImage, TextInputConfiguration, UTF16Selection, Window, canvas, div, img, px,
 };
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -712,10 +711,7 @@ pub(super) fn render_terminal_pane(
     let grant_scope = app.pane_grant_scope(pane_id);
     let is_shared = grant_scope != tieline::CapabilityScope::None;
     let has_diff_baseline = diff_baseline.is_some();
-    let pane_prot = app.pane_protection(pane_id);
-    let show_pane_shield = pane_prot.protected
-        || app.config.security.sandbox.mode != crate::config::SandboxModeConfig::Off;
-    if pane_group.is_some() || is_shared || has_diff_baseline || show_pane_shield {
+    if pane_group.is_some() || is_shared || has_diff_baseline {
         let mut badges = div()
             .absolute()
             .top(ds::space::sm())
@@ -723,34 +719,6 @@ pub(super) fn render_terminal_pane(
             .flex()
             .items_center()
             .gap(ds::space::xs());
-        if show_pane_shield {
-            let cov = crate::ui::titlebar::pane_coverage_summary(app, Some(pane_id));
-            let variant = ds::ShieldVariant::from_posture(pane_prot.protected, cov.headline);
-            let group_name = app
-                .tabs
-                .iter()
-                .find(|tb| tb.root.contains(pane_id))
-                .and_then(|tb| tb.group_id)
-                .and_then(|gid| app.tab_group(gid))
-                .map(|g| g.name.as_str());
-            let tip = crate::ui::titlebar::execution_coverage_tooltip(
-                pane_prot,
-                group_name,
-                &cov,
-                app.language(),
-            );
-            badges = badges.child(
-                ds::shield_indicator(
-                    ("edda-pane-shield", pane_id.0),
-                    variant,
-                    13.0,
-                    true,
-                    app.language(),
-                    t,
-                )
-                .tooltip(ds::tooltip(tip, t)),
-            );
-        }
         if has_diff_baseline {
             let diff_color = t.success_hsla();
             badges = badges.child(

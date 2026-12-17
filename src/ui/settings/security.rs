@@ -4,19 +4,23 @@
 use std::sync::OnceLock;
 
 use gpui::{
-    Context, Div, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div,
+    Context, Div, FontWeight, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
+    Styled, div,
 };
 
+use super::controls::quiet_action_tone;
 use crate::app::EddaApp;
 use crate::config::{PolicyHookOverride, SandboxModeConfig, SandboxNetworkMode};
 use crate::i18n::{Language, strings};
 use crate::theme::Theme;
 use crate::ui::ds;
-use crate::ui::ds::button::{ButtonTone, action_button, quiet_action_tone};
-use crate::ui::ds::{ShieldVariant, shield_badge, text};
+use crate::ui::ds::{ShieldVariant, text};
 
-use super::controls::{checkbox, row_shell, seg_btn, seg_group};
+use super::controls::{
+    DropdownIds, checkbox, dropdown_control, dropdown_option, plain_label, row_shell, seg_btn,
+    seg_group,
+};
+use super::{SettingsDropdown, SettingsOverlayState};
 
 fn cached_sandbox_caps() -> &'static edda::sandbox::SandboxCapabilities {
     static CAPS: OnceLock<edda::sandbox::SandboxCapabilities> = OnceLock::new();
@@ -102,164 +106,420 @@ fn hook_label(hook: edda::policy::PolicyHookKind, is_en: bool) -> &'static str {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecurityMenu {
+    External,
+    Motion,
+    Isolation,
+    Network,
+    Coverage,
+}
+
+struct OptionSpec {
+    en: &'static str,
+    es: &'static str,
+    selected: fn(&crate::config::SecurityConfig) -> bool,
+    apply: fn(&mut EddaApp, &mut Context<EddaApp>),
+}
+
+impl SecurityMenu {
+    fn options(self) -> &'static [OptionSpec] {
+        match self {
+            Self::External => &[
+                OptionSpec {
+                    en: "Confirm",
+                    es: "Confirmar",
+                    selected: |sec| {
+                        sec.external_write_policy == edda::policy::ExternalWritePolicy::Confirm
+                    },
+                    apply: |app, cx| {
+                        gate_policy_mutation(
+                            app,
+                            "security.external_write_policy",
+                            "external_write_policy=confirm".to_owned(),
+                            cx,
+                            |app, _| {
+                                app.config.security.external_write_policy =
+                                    edda::policy::ExternalWritePolicy::Confirm
+                            },
+                        )
+                    },
+                },
+                OptionSpec {
+                    en: "Deny",
+                    es: "Denegar",
+                    selected: |sec| {
+                        sec.external_write_policy == edda::policy::ExternalWritePolicy::Deny
+                    },
+                    apply: |app, cx| {
+                        gate_policy_mutation(
+                            app,
+                            "security.external_write_policy",
+                            "external_write_policy=deny".to_owned(),
+                            cx,
+                            |app, _| {
+                                app.config.security.external_write_policy =
+                                    edda::policy::ExternalWritePolicy::Deny
+                            },
+                        )
+                    },
+                },
+                OptionSpec {
+                    en: "Allow",
+                    es: "Permitir",
+                    selected: |sec| {
+                        sec.external_write_policy == edda::policy::ExternalWritePolicy::Allow
+                    },
+                    apply: |app, cx| {
+                        gate_policy_mutation(
+                            app,
+                            "security.external_write_policy",
+                            "external_write_policy=allow".to_owned(),
+                            cx,
+                            |app, _| {
+                                app.config.security.external_write_policy =
+                                    edda::policy::ExternalWritePolicy::Allow
+                            },
+                        )
+                    },
+                },
+            ],
+            Self::Motion => &[
+                OptionSpec {
+                    en: "Auto",
+                    es: "Auto",
+                    selected: |sec| sec.reduced_motion == edda::protection::MotionPreference::Auto,
+                    apply: |app, cx| {
+                        app.config.security.reduced_motion =
+                            edda::protection::MotionPreference::Auto;
+                        app.save_config_debounced(cx);
+                        app.sync_titlebar(cx);
+                    },
+                },
+                OptionSpec {
+                    en: "Reduced",
+                    es: "Reducidas",
+                    selected: |sec| {
+                        sec.reduced_motion == edda::protection::MotionPreference::Reduced
+                    },
+                    apply: |app, cx| {
+                        app.config.security.reduced_motion =
+                            edda::protection::MotionPreference::Reduced;
+                        app.save_config_debounced(cx);
+                        app.sync_titlebar(cx);
+                    },
+                },
+                OptionSpec {
+                    en: "Full",
+                    es: "Completas",
+                    selected: |sec| sec.reduced_motion == edda::protection::MotionPreference::Full,
+                    apply: |app, cx| {
+                        app.config.security.reduced_motion =
+                            edda::protection::MotionPreference::Full;
+                        app.save_config_debounced(cx);
+                        app.sync_titlebar(cx);
+                    },
+                },
+            ],
+            Self::Isolation => &[
+                OptionSpec {
+                    en: "Off",
+                    es: "Desactivado",
+                    selected: |sec| sec.sandbox.mode == SandboxModeConfig::Off,
+                    apply: |app, cx| {
+                        gate_policy_mutation(
+                            app,
+                            "security.sandbox.mode",
+                            "sandbox.mode=off".to_owned(),
+                            cx,
+                            |app, _| app.config.security.sandbox.mode = SandboxModeConfig::Off,
+                        )
+                    },
+                },
+                OptionSpec {
+                    en: "Observe",
+                    es: "Observar",
+                    selected: |sec| sec.sandbox.mode == SandboxModeConfig::Observe,
+                    apply: |app, cx| {
+                        gate_policy_mutation(
+                            app,
+                            "security.sandbox.mode",
+                            "sandbox.mode=observe".to_owned(),
+                            cx,
+                            |app, _| app.config.security.sandbox.mode = SandboxModeConfig::Observe,
+                        )
+                    },
+                },
+                OptionSpec {
+                    en: "Restricted",
+                    es: "Restringido",
+                    selected: |sec| sec.sandbox.mode == SandboxModeConfig::Restricted,
+                    apply: |app, cx| {
+                        gate_policy_mutation(
+                            app,
+                            "security.sandbox.mode",
+                            "sandbox.mode=restricted".to_owned(),
+                            cx,
+                            |app, _| {
+                                app.config.security.sandbox.mode = SandboxModeConfig::Restricted
+                            },
+                        )
+                    },
+                },
+                OptionSpec {
+                    en: "Strict",
+                    es: "Estricto",
+                    selected: |sec| sec.sandbox.mode == SandboxModeConfig::Strict,
+                    apply: |app, cx| {
+                        gate_policy_mutation(
+                            app,
+                            "security.sandbox.mode",
+                            "sandbox.mode=strict".to_owned(),
+                            cx,
+                            |app, _| app.config.security.sandbox.mode = SandboxModeConfig::Strict,
+                        )
+                    },
+                },
+            ],
+            Self::Network => &[
+                OptionSpec {
+                    en: "Disabled",
+                    es: "Sin red",
+                    selected: |sec| sec.sandbox.network == SandboxNetworkMode::Disabled,
+                    apply: |app, cx| {
+                        gate_policy_mutation(
+                            app,
+                            "security.sandbox.network",
+                            "sandbox.network=disabled".to_owned(),
+                            cx,
+                            |app, _| {
+                                app.config.security.sandbox.network = SandboxNetworkMode::Disabled
+                            },
+                        )
+                    },
+                },
+                OptionSpec {
+                    en: "Local only",
+                    es: "Solo local",
+                    selected: |sec| sec.sandbox.network == SandboxNetworkMode::LoopbackOnly,
+                    apply: |app, cx| {
+                        gate_policy_mutation(
+                            app,
+                            "security.sandbox.network",
+                            "sandbox.network=loopback".to_owned(),
+                            cx,
+                            |app, _| {
+                                app.config.security.sandbox.network =
+                                    SandboxNetworkMode::LoopbackOnly
+                            },
+                        )
+                    },
+                },
+                OptionSpec {
+                    en: "Brokered",
+                    es: "Mediada",
+                    selected: |sec| sec.sandbox.network == SandboxNetworkMode::BrokeredEndpoints,
+                    apply: |app, cx| {
+                        gate_policy_mutation(
+                            app,
+                            "security.sandbox.network",
+                            "sandbox.network=brokered".to_owned(),
+                            cx,
+                            |app, _| {
+                                app.config.security.sandbox.network =
+                                    SandboxNetworkMode::BrokeredEndpoints
+                            },
+                        )
+                    },
+                },
+            ],
+            Self::Coverage => &[
+                OptionSpec {
+                    en: "Any",
+                    es: "Cualquiera",
+                    selected: |sec| sec.policy.minimum_coverage.is_none(),
+                    apply: |app, cx| {
+                        gate_policy_mutation(
+                            app,
+                            "security.policy.minimum_coverage",
+                            "minimum_coverage=none".to_owned(),
+                            cx,
+                            |app, _| app.config.security.policy.minimum_coverage = None,
+                        )
+                    },
+                },
+                OptionSpec {
+                    en: "Observed",
+                    es: "Observada",
+                    selected: |sec| {
+                        sec.policy.minimum_coverage
+                            == Some(edda::execution::ExecutionCoverage::Observed)
+                    },
+                    apply: |app, cx| {
+                        gate_policy_mutation(
+                            app,
+                            "security.policy.minimum_coverage",
+                            "minimum_coverage=observed".to_owned(),
+                            cx,
+                            |app, _| {
+                                app.config.security.policy.minimum_coverage =
+                                    Some(edda::execution::ExecutionCoverage::Observed)
+                            },
+                        )
+                    },
+                },
+                OptionSpec {
+                    en: "Cooperative",
+                    es: "Cooperativa",
+                    selected: |sec| {
+                        sec.policy.minimum_coverage
+                            == Some(edda::execution::ExecutionCoverage::Cooperative)
+                    },
+                    apply: |app, cx| {
+                        gate_policy_mutation(
+                            app,
+                            "security.policy.minimum_coverage",
+                            "minimum_coverage=cooperative".to_owned(),
+                            cx,
+                            |app, _| {
+                                app.config.security.policy.minimum_coverage =
+                                    Some(edda::execution::ExecutionCoverage::Cooperative)
+                            },
+                        )
+                    },
+                },
+                OptionSpec {
+                    en: "Enforced",
+                    es: "Obligatoria",
+                    selected: |sec| {
+                        sec.policy.minimum_coverage
+                            == Some(edda::execution::ExecutionCoverage::Enforced)
+                    },
+                    apply: |app, cx| {
+                        gate_policy_mutation(
+                            app,
+                            "security.policy.minimum_coverage",
+                            "minimum_coverage=enforced".to_owned(),
+                            cx,
+                            |app, _| {
+                                app.config.security.policy.minimum_coverage =
+                                    Some(edda::execution::ExecutionCoverage::Enforced)
+                            },
+                        )
+                    },
+                },
+            ],
+        }
+    }
+    pub(crate) fn position(self, sec: &crate::config::SecurityConfig) -> (usize, usize) {
+        let options = self.options();
+        (
+            options.iter().position(|o| (o.selected)(sec)).unwrap_or(0),
+            options.len(),
+        )
+    }
+    pub(crate) fn choose(self, idx: usize, app: &mut EddaApp, cx: &mut Context<EddaApp>) {
+        if let Some(option) = self.options().get(idx) {
+            (option.apply)(app, cx);
+        }
+    }
+    fn render(
+        self,
+        app: &EddaApp,
+        state: &SettingsOverlayState,
+        t: Theme,
+        cx: &mut Context<EddaApp>,
+    ) -> gpui::AnyElement {
+        let ids = match self {
+            Self::External => DropdownIds {
+                row: 5,
+                trigger_id: "sec-external",
+                menu_id: "sec-external-menu",
+            },
+            Self::Motion => DropdownIds {
+                row: 7,
+                trigger_id: "sec-motion",
+                menu_id: "sec-motion-menu",
+            },
+            Self::Isolation => DropdownIds {
+                row: 20,
+                trigger_id: "sec-isolation",
+                menu_id: "sec-isolation-menu",
+            },
+            Self::Network => DropdownIds {
+                row: 21,
+                trigger_id: "sec-network",
+                menu_id: "sec-network-menu",
+            },
+            Self::Coverage => DropdownIds {
+                row: 22,
+                trigger_id: "sec-coverage",
+                menu_id: "sec-coverage-menu",
+            },
+        };
+        let kind = SettingsDropdown::Security(self);
+        let en = app.language() == Language::En;
+        let label = |item: &OptionSpec| if en { item.en } else { item.es };
+        let selected = |item: &OptionSpec| (item.selected)(&app.config.security);
+        let current = self
+            .options()
+            .iter()
+            .find(|item| selected(item))
+            .map(label)
+            .unwrap_or(if en { "Custom" } else { "Personalizado" });
+        let items = if state.open_dropdown == Some(kind) {
+            self.options()
+                .iter()
+                .map(|item| {
+                    dropdown_option(
+                        selected(item),
+                        plain_label(label(item), FontWeight::NORMAL, t.fg_hsla()),
+                        t,
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        dropdown_control(
+            ids,
+            state,
+            kind,
+            plain_label(current, FontWeight::MEDIUM, t.fg_hsla()),
+            items,
+            t,
+            cx,
+        )
+    }
+}
+
 pub(super) fn render_security(
     app: &EddaApp,
+    state: &SettingsOverlayState,
     lang: Language,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> Div {
     let is_en = lang == Language::En;
-    let s = strings(lang);
     let sec = &app.config.security;
 
-    let ext_policy_control = seg_group(t)
-        .child(seg_btn(
-            5,
-            "sec-ext-confirm",
-            if is_en { "Confirm" } else { "Confirmar" },
-            sec.external_write_policy == edda::policy::ExternalWritePolicy::Confirm,
-            t,
-            cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                gate_policy_mutation(
-                    this,
-                    "security.external_write_policy",
-                    "external_write_policy=confirm".to_owned(),
-                    cx,
-                    |app, _| {
-                        app.config.security.external_write_policy =
-                            edda::policy::ExternalWritePolicy::Confirm;
-                    },
-                );
-            }),
-        ))
-        .child(seg_btn(
-            5,
-            "sec-ext-deny",
-            if is_en { "Deny" } else { "Denegar" },
-            sec.external_write_policy == edda::policy::ExternalWritePolicy::Deny,
-            t,
-            cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                gate_policy_mutation(
-                    this,
-                    "security.external_write_policy",
-                    "external_write_policy=deny".to_owned(),
-                    cx,
-                    |app, _| {
-                        app.config.security.external_write_policy =
-                            edda::policy::ExternalWritePolicy::Deny;
-                    },
-                );
-            }),
-        ))
-        .child(seg_btn(
-            5,
-            "sec-ext-allow",
-            if is_en { "Allow" } else { "Permitir" },
-            sec.external_write_policy == edda::policy::ExternalWritePolicy::Allow,
-            t,
-            cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                gate_policy_mutation(
-                    this,
-                    "security.external_write_policy",
-                    "external_write_policy=allow".to_owned(),
-                    cx,
-                    |app, _| {
-                        app.config.security.external_write_policy =
-                            edda::policy::ExternalWritePolicy::Allow;
-                    },
-                );
-            }),
-        ))
-        .into_any_element();
-
-    let motion_control = seg_group(t)
-        .child(seg_btn(
-            7,
-            "sec-motion-auto",
-            "Auto",
-            sec.reduced_motion == edda::protection::MotionPreference::Auto,
-            t,
-            cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                this.config.security.reduced_motion = edda::protection::MotionPreference::Auto;
-                this.save_config_debounced(cx);
-                this.sync_titlebar(cx);
-                cx.notify();
-            }),
-        ))
-        .child(seg_btn(
-            7,
-            "sec-motion-reduced",
-            if is_en { "Reduced" } else { "Reducido" },
-            sec.reduced_motion == edda::protection::MotionPreference::Reduced,
-            t,
-            cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                this.config.security.reduced_motion = edda::protection::MotionPreference::Reduced;
-                this.save_config_debounced(cx);
-                this.sync_titlebar(cx);
-                cx.notify();
-            }),
-        ))
-        .child(seg_btn(
-            7,
-            "sec-motion-full",
-            if is_en { "Full" } else { "Completo" },
-            sec.reduced_motion == edda::protection::MotionPreference::Full,
-            t,
-            cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                this.config.security.reduced_motion = edda::protection::MotionPreference::Full;
-                this.save_config_debounced(cx);
-                this.sync_titlebar(cx);
-                cx.notify();
-            }),
-        ))
-        .into_any_element();
-
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let policy = app.build_sandbox_policy_for(&cwd, None, None, false);
+    let sb_eval = edda::sandbox::ExecutionSandbox::new("edda").evaluate_policy(&policy);
     let mut page = div()
         .flex()
         .flex_col()
-        .child(
-            div()
-                .id("sec-architecture-boundaries")
-                .mb(ds::space::md())
-                .p(ds::space::md())
-                .rounded(ds::radius::lg())
-                .bg(t.info_hsla().opacity(0.08))
-                .border_1()
-                .border_color(t.info_hsla().opacity(0.35))
-                .flex()
-                .flex_col()
-                .gap(ds::space::xs())
-                .child(
-                    div()
-                        .text_size(text::xs())
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.info_hsla())
-                        .child(s.sec_concepts_title),
-                )
-                .child(
-                    div()
-                        .text_size(text::xs())
-                        .text_color(t.fg_hsla().opacity(0.85))
-                        .child(s.sec_concepts_body),
-                ),
-        )
-        .child(render_live_coverage_section(app, lang, t, cx))
+        .child(render_live_coverage_section(app, lang, t, &sb_eval.notes))
         .child(row_shell(
             if is_en {
-                "Confirm multiline / control-char paste in Protected Mode"
+                "Review pastes in protected terminals"
             } else {
-                "Confirmar pegados multilínea o con control en Modo protegido"
+                "Revisar el pegado en terminales protegidas"
             },
             Some(if is_en {
-                "Shows a sanitized bounded preview when pasting newlines or ESC/control bytes"
+                "Ask before pasting multiple lines or control characters"
             } else {
-                "Muestra una vista previa saneada al pegar saltos de línea o bytes ESC/de control"
+                "Pide confirmación si hay varias líneas o caracteres de control"
             }),
             checkbox(
                 0,
@@ -287,7 +547,7 @@ pub(super) fn render_security(
             if is_en {
                 "Confirm multiline paste in all terminals"
             } else {
-                "Confirmar pegados multilínea en todas las terminales"
+                "Confirmar el pegado de varias líneas en todas las terminales"
             },
             None,
             checkbox(
@@ -316,7 +576,7 @@ pub(super) fn render_security(
             if is_en {
                 "Confirm closing protected terminals with active processes"
             } else {
-                "Confirmar cierre de terminales protegidas con procesos activos"
+                "Avisar al cerrar terminales protegidas con procesos activos"
             },
             None,
             checkbox(
@@ -345,12 +605,12 @@ pub(super) fn render_security(
             if is_en {
                 "Exclude protected terminals from broadcast by default"
             } else {
-                "Excluir terminales protegidas de la difusión por defecto"
+                "Excluir las terminales protegidas de la difusión"
             },
             Some(if is_en {
                 "Requires explicit opt-in before broadcast or Mission Control bulk writes reach protected panes"
             } else {
-                "Requiere inclusión explícita antes de enviar difusión a paneles protegidos"
+                "Puedes incluirlas manualmente antes de enviar"
             }),
             checkbox(
                 3,
@@ -378,7 +638,7 @@ pub(super) fn render_security(
             if is_en {
                 "Require target reconfirmation on broadcast opt-in"
             } else {
-                "Exigir reconfirmación de destinos al incluir protegidas"
+                "Volver a confirmar los destinos al incluir terminales protegidas"
             },
             None,
             checkbox(
@@ -405,24 +665,24 @@ pub(super) fn render_security(
         ))
         .child(row_shell(
             if is_en {
-                "External / agent writes on protected terminals"
+                "Write access to protected terminals"
             } else {
-                "Escrituras externas / agentes en terminales protegidas"
+                "Acceso de escritura a terminales protegidas"
             },
             Some(if is_en {
-                "Applies to Control API, MCP, Grants, and plugin writes (reads remain separated with Secret Shield redaction)"
+                "For agents, plugins, MCP and the control API"
             } else {
-                "Aplica a Control API, MCP, Grants y plugins (las lecturas siguen separadas con redacción Secret Shield)"
+                "Para agentes, plugins, MCP y la API de control"
             }),
-            ext_policy_control,
+            SecurityMenu::External.render(app, state, t, cx),
             false,
             t,
         ))
         .child(row_shell(
             if is_en {
-                "Gate SpawnTab / SpawnSplit commands on protected targets"
+                "Check startup commands for new protected tabs and panes"
             } else {
-                "Validar comandos de inicio SpawnTab / SpawnSplit en protegidos"
+                "Validar comandos al abrir pestañas y paneles protegidos"
             },
             None,
             checkbox(
@@ -449,25 +709,21 @@ pub(super) fn render_security(
         ))
         .child(row_shell(
             if is_en {
-                "Protected Mode visual motion"
+                "Protected mode animations"
             } else {
-                "Movimiento visual de Modo protegido"
+                "Animaciones del modo protegido"
             },
-            Some(if is_en {
-                "Auto follows EDDA_REDUCED_MOTION at startup"
-            } else {
-                "Auto respeta EDDA_REDUCED_MOTION al iniciar"
-            }),
-            motion_control,
-            true,
+            None,
+            SecurityMenu::Motion.render(app, state, t, cx),
+            false,
             t,
         ));
 
-    page = page.child(render_sandbox_and_coverage_section(app, lang, t, cx));
+    page = page.child(render_sandbox_and_coverage_section(app, state, lang, t, cx));
     page = page.child(render_audit_status_section(app, lang, t, cx));
     page = page.child(render_installed_policies_section(app, is_en, t, cx));
     page = page.child(render_migrated_profiles_section(app, is_en, t, cx));
-    page
+    page.child(render_details(app, state, lang, t, &sb_eval, cx))
 }
 
 fn format_cap_support(cap: &edda::sandbox::CapabilitySupport) -> &'static str {
@@ -480,359 +736,221 @@ fn format_cap_support(cap: &edda::sandbox::CapabilitySupport) -> &'static str {
     }
 }
 
-fn render_live_coverage_section(
-    app: &EddaApp,
-    lang: Language,
-    t: Theme,
-    cx: &mut Context<EddaApp>,
-) -> Div {
+fn render_live_coverage_section(app: &EddaApp, lang: Language, t: Theme, notes: &[String]) -> Div {
     let is_en = lang == Language::En;
     let s = strings(lang);
     let active_pane = app.active_pane_id();
     let cov = crate::ui::titlebar::pane_coverage_summary(app, active_pane);
     let is_protected = active_pane.is_some_and(|pid| app.pane_protection(pid).protected);
     let variant = ShieldVariant::from_posture(is_protected, cov.headline);
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let policy = app.build_sandbox_policy_for(&cwd, None, None, false);
-    let sb_eval = edda::sandbox::ExecutionSandbox::new("edda").evaluate_policy(&policy);
-    let sb_headline =
-        edda::execution::aggregate_coverage_headline(&sb_eval.projected_coverage).headline;
-    let adapters = edda::plugin_host::global_plugin_host()
-        .adapters()
-        .list_adapters();
-    let adapter_line = if adapters.is_empty() {
-        cov.active_adapter.as_deref().unwrap_or("none").to_owned()
-    } else {
-        adapters
-            .iter()
-            .map(|a| format!("{} ({:?})", a.adapter_id, a.reported_coverage))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let domain_line = crate::ui::titlebar::format_domain_breakdown(&cov.snapshot);
 
-    let mut card = div()
-        .mb(ds::space::lg())
-        .p(ds::space::md())
-        .rounded(ds::radius::lg())
-        .bg(t.fg_hsla().opacity(0.03))
-        .border_1()
-        .border_color(t.border_hsla().opacity(0.45))
-        .flex()
-        .flex_col()
-        .gap(ds::space::xs())
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .flex_wrap()
-                .gap(ds::space::sm())
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(ds::space::sm())
-                        .child(
-                            div()
-                                .text_size(text::xs())
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.muted_hsla())
-                                .child(s.sec_live_coverage_heading),
-                        )
-                        .child(shield_badge("sec-live-cov-badge", variant, lang, t)),
-                )
-                .child(
-                    action_button(
-                        "sec-reload-cfg-btn",
-                        s.sec_reload_cfg_btn,
-                        ButtonTone::Neutral,
-                        t,
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.reload_config(window, cx);
-                        }),
-                    ),
-                ),
-        )
-        .child(
-            div()
-                .font_family(app.font_family.clone())
-                .text_size(text::xs())
-                .text_color(t.fg_hsla().opacity(0.88))
-                .child(SharedString::from(domain_line)),
-        )
-        .child(
-            div()
-                .font_family(app.font_family.clone())
-                .text_size(text::xs())
-                .text_color(t.muted_hsla())
-                .child(SharedString::from(format!(
-                    "{}: {:?} · {}: {} · {}: {}",
-                    s.cov_tip_sandbox,
-                    sb_headline,
-                    s.cov_tip_supervision,
-                    cov.supervision_backend,
-                    s.cov_tip_adapter,
-                    adapter_line,
-                ))),
-        );
-
+    let status = ds::shield_indicator("sec-live-cov", variant, 14., false, lang, t)
+        .text_size(text::xl())
+        .text_color(variant.color(t))
+        .gap(ds::space::sm())
+        .child(variant.label(lang));
+    let mut card = div().flex().flex_col().child(row_shell(
+        s.sec_live_coverage_heading,
+        None,
+        status.into_any_element(),
+        false,
+        t,
+    ));
     if cov.breakdown.has_adapter_masking_risk {
         card = card.child(
             div()
-                .text_size(text::xs())
+                .text_size(text::lg())
                 .text_color(t.warning_hsla())
                 .child(s.prot_masking_risk_warn),
         );
-    } else if !sb_eval.notes.is_empty() && is_en {
+    }
+    if !notes.is_empty() {
         card = card.child(
             div()
-                .text_size(text::xs())
+                .text_size(text::lg())
                 .text_color(t.warning_hsla())
-                .child(SharedString::from(sb_eval.notes.join(" · "))),
+                .child(if is_en {
+                    "Review isolation limits in Technical details".to_owned()
+                } else {
+                    "Revisa las limitaciones de aislamiento en Detalles técnicos".to_owned()
+                }),
         );
     }
 
     card
 }
 
+fn render_details(
+    app: &EddaApp,
+    state: &SettingsOverlayState,
+    lang: Language,
+    t: Theme,
+    eval: &edda::sandbox::SandboxPlan,
+    cx: &mut Context<EddaApp>,
+) -> Div {
+    let s = strings(lang);
+    let is_en = lang == Language::En;
+    let toggle = quiet_action_tone("sec-details", t.accent_hsla())
+        .child(match (state.security_details, is_en) {
+            (true, true) => "Hide",
+            (true, false) => "Ocultar",
+            (false, true) => "Show",
+            (false, false) => "Mostrar",
+        })
+        .on_click(cx.listener(|app, _, _, cx| {
+            if let Some(state) = &mut app.settings_overlay {
+                state.security_details = !state.security_details;
+                cx.notify();
+            }
+        }));
+    let mut section = div().flex().flex_col().child(row_shell(
+        s.pl_host_isolation_heading,
+        None,
+        toggle.into_any_element(),
+        true,
+        t,
+    ));
+    if !state.security_details {
+        return section;
+    }
+    let caps = cached_sandbox_caps();
+    let projected = edda::execution::aggregate_coverage_headline(&eval.projected_coverage).headline;
+    let adapters = edda::plugin_host::global_plugin_host()
+        .adapters()
+        .list_adapters()
+        .into_iter()
+        .map(|rec| {
+            format!(
+                "{} · {}",
+                rec.adapter_id,
+                ShieldVariant::from_posture(true, rec.reported_coverage).label(lang)
+            )
+        })
+        .collect::<Vec<_>>();
+
+    let cov = crate::ui::titlebar::pane_coverage_summary(app, app.active_pane_id());
+    use edda::execution::CoverageDomain;
+    let domains = [
+        (CoverageDomain::CommandExec, "Commands", "Comandos"),
+        (CoverageDomain::ToolCall, "Tools", "Herramientas"),
+        (CoverageDomain::FileSystem, "Files", "Archivos"),
+        (CoverageDomain::Network, "Network", "Red"),
+        (CoverageDomain::ProcessTree, "Processes", "Procesos"),
+        (
+            CoverageDomain::CredentialAccess,
+            "Credentials",
+            "Credenciales",
+        ),
+    ];
+    for (idx, variant) in ShieldVariant::ALL.into_iter().enumerate() {
+        let names = domains
+            .iter()
+            .filter(|(domain, _, _)| {
+                ShieldVariant::from_posture(true, cov.snapshot.get(*domain)) == variant
+            })
+            .map(|(_, en, es)| if is_en { *en } else { *es })
+            .collect::<Vec<_>>();
+        if names.is_empty() {
+            continue;
+        }
+        let status = ds::shield_indicator(("sec-domain", idx), variant, 14., false, lang, t)
+            .gap(ds::space::sm())
+            .text_size(text::lg())
+            .text_color(variant.color(t))
+            .child(variant.label(lang));
+        section = section.child(row_shell(
+            SharedString::from(names.join(", ")),
+            None,
+            status.into_any_element(),
+            false,
+            t,
+        ));
+    }
+    let abi = caps
+        .landlock_abi
+        .map(|v| format!(" (ABI {v})"))
+        .unwrap_or_default();
+    section = section.child(
+        div()
+            .flex()
+            .flex_col()
+            .gap(ds::space::md())
+            .text_size(text::lg())
+            .text_color(t.muted_hsla())
+            .pt(ds::space::md())
+            .child(format!(
+                "{} · {} · {} · {}",
+                s.cov_tip_supervision,
+                cov.supervision_backend,
+                s.cov_tip_adapter,
+                cov.active_adapter.as_deref().unwrap_or("—")
+            ))
+            .child(format!(
+                "{} · Landlock {}{abi} · userns {} · seccomp {} · pidfd {}",
+                caps.os,
+                format_cap_support(&caps.landlock),
+                format_cap_support(&caps.user_namespaces),
+                format_cap_support(&caps.seccomp_bpf),
+                format_cap_support(&caps.process_group_pidfd)
+            ))
+            .child(format!(
+                "{} · {}",
+                s.cov_tip_sandbox,
+                ShieldVariant::from_posture(true, projected).label(lang)
+            ))
+            .children(adapters)
+            .children(eval.notes.iter().cloned()),
+    );
+    if let Some(log) = &app.audit_log {
+        let stats = log.stats();
+        let days = app.config.security.audit.retention_days;
+        let (written, bytes, rotated) = (
+            stats.total_records_written,
+            stats.active_file_bytes,
+            stats.rotated_files_count,
+        );
+        let summary = if is_en {
+            format!(
+                "{written} records · {bytes} bytes · {rotated} rotated files · {days} days retention"
+            )
+        } else {
+            format!(
+                "{written} registros · {bytes} bytes · {rotated} archivos rotados · {days} días de retención"
+            )
+        };
+        section = section.child(
+            div()
+                .pt(ds::space::md())
+                .text_size(text::lg())
+                .text_color(t.muted_hsla())
+                .child(summary),
+        );
+    }
+    section.child(row_shell(
+        if is_en {
+            "Configuration"
+        } else {
+            "Configuración"
+        },
+        None,
+        quiet_action_tone("sec-reload-cfg-btn", t.accent_hsla())
+            .child(s.sec_reload_cfg_btn)
+            .on_click(cx.listener(|app, _, window, cx| app.reload_config(window, cx)))
+            .into_any_element(),
+        true,
+        t,
+    ))
+}
+
 fn render_sandbox_and_coverage_section(
     app: &EddaApp,
+    state: &SettingsOverlayState,
     lang: Language,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> Div {
-    let is_en = lang == Language::En;
     let s = strings(lang);
     let sb = &app.config.security.sandbox;
-    let min_cov = app.config.security.policy.minimum_coverage;
-    let caps = cached_sandbox_caps();
-
-    let level_control = seg_group(t)
-        .child(seg_btn(
-            20,
-            "sec-sb-off",
-            "Off",
-            sb.mode == SandboxModeConfig::Off,
-            t,
-            cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                gate_policy_mutation(
-                    this,
-                    "security.sandbox.mode",
-                    "sandbox.mode=off".to_owned(),
-                    cx,
-                    |app, _| {
-                        app.config.security.sandbox.mode = SandboxModeConfig::Off;
-                    },
-                );
-            }),
-        ))
-        .child(seg_btn(
-            20,
-            "sec-sb-observe",
-            if is_en { "Observe" } else { "Observar" },
-            sb.mode == SandboxModeConfig::Observe,
-            t,
-            cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                gate_policy_mutation(
-                    this,
-                    "security.sandbox.mode",
-                    "sandbox.mode=observe".to_owned(),
-                    cx,
-                    |app, _| {
-                        app.config.security.sandbox.mode = SandboxModeConfig::Observe;
-                    },
-                );
-            }),
-        ))
-        .child(seg_btn(
-            20,
-            "sec-sb-restricted",
-            if is_en { "Restricted" } else { "Restringido" },
-            sb.mode == SandboxModeConfig::Restricted,
-            t,
-            cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                gate_policy_mutation(
-                    this,
-                    "security.sandbox.mode",
-                    "sandbox.mode=restricted".to_owned(),
-                    cx,
-                    |app, _| {
-                        app.config.security.sandbox.mode = SandboxModeConfig::Restricted;
-                    },
-                );
-            }),
-        ))
-        .child(seg_btn(
-            20,
-            "sec-sb-strict",
-            if is_en { "Strict" } else { "Estricto" },
-            sb.mode == SandboxModeConfig::Strict,
-            t,
-            cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                gate_policy_mutation(
-                    this,
-                    "security.sandbox.mode",
-                    "sandbox.mode=strict".to_owned(),
-                    cx,
-                    |app, _| {
-                        app.config.security.sandbox.mode = SandboxModeConfig::Strict;
-                    },
-                );
-            }),
-        ))
-        .into_any_element();
-
-    let net_control = seg_group(t)
-        .child(seg_btn(
-            21,
-            "sec-sb-net-disabled",
-            if is_en { "Disabled" } else { "Sin red" },
-            sb.network == SandboxNetworkMode::Disabled,
-            t,
-            cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                gate_policy_mutation(
-                    this,
-                    "security.sandbox.network",
-                    "sandbox.network=disabled".to_owned(),
-                    cx,
-                    |app, _| {
-                        app.config.security.sandbox.network = SandboxNetworkMode::Disabled;
-                    },
-                );
-            }),
-        ))
-        .child(seg_btn(
-            21,
-            "sec-sb-net-loopback",
-            "Loopback",
-            sb.network == SandboxNetworkMode::LoopbackOnly,
-            t,
-            cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                gate_policy_mutation(
-                    this,
-                    "security.sandbox.network",
-                    "sandbox.network=loopback".to_owned(),
-                    cx,
-                    |app, _| {
-                        app.config.security.sandbox.network = SandboxNetworkMode::LoopbackOnly;
-                    },
-                );
-            }),
-        ))
-        .child(seg_btn(
-            21,
-            "sec-sb-net-brokered",
-            if is_en { "Brokered" } else { "Mediada" },
-            sb.network == SandboxNetworkMode::BrokeredEndpoints,
-            t,
-            cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                gate_policy_mutation(
-                    this,
-                    "security.sandbox.network",
-                    "sandbox.network=brokered".to_owned(),
-                    cx,
-                    |app, _| {
-                        app.config.security.sandbox.network = SandboxNetworkMode::BrokeredEndpoints;
-                    },
-                );
-            }),
-        ))
-        .into_any_element();
-
-    let min_cov_control = seg_group(t)
-        .child(seg_btn(
-            22,
-            "sec-min-cov-none",
-            if is_en { "Any" } else { "Cualquiera" },
-            min_cov.is_none(),
-            t,
-            cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                gate_policy_mutation(
-                    this,
-                    "security.policy.minimum_coverage",
-                    "minimum_coverage=none".to_owned(),
-                    cx,
-                    |app, _| {
-                        app.config.security.policy.minimum_coverage = None;
-                    },
-                );
-            }),
-        ))
-        .child(seg_btn(
-            22,
-            "sec-min-cov-observed",
-            s.cov_observed,
-            min_cov == Some(edda::execution::ExecutionCoverage::Observed),
-            t,
-            cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                gate_policy_mutation(
-                    this,
-                    "security.policy.minimum_coverage",
-                    "minimum_coverage=observed".to_owned(),
-                    cx,
-                    |app, _| {
-                        app.config.security.policy.minimum_coverage =
-                            Some(edda::execution::ExecutionCoverage::Observed);
-                    },
-                );
-            }),
-        ))
-        .child(seg_btn(
-            22,
-            "sec-min-cov-coop",
-            s.cov_cooperative,
-            min_cov == Some(edda::execution::ExecutionCoverage::Cooperative),
-            t,
-            cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                gate_policy_mutation(
-                    this,
-                    "security.policy.minimum_coverage",
-                    "minimum_coverage=cooperative".to_owned(),
-                    cx,
-                    |app, _| {
-                        app.config.security.policy.minimum_coverage =
-                            Some(edda::execution::ExecutionCoverage::Cooperative);
-                    },
-                );
-            }),
-        ))
-        .child(seg_btn(
-            22,
-            "sec-min-cov-enforced",
-            s.cov_enforced,
-            min_cov == Some(edda::execution::ExecutionCoverage::Enforced),
-            t,
-            cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                gate_policy_mutation(
-                    this,
-                    "security.policy.minimum_coverage",
-                    "minimum_coverage=enforced".to_owned(),
-                    cx,
-                    |app, _| {
-                        app.config.security.policy.minimum_coverage =
-                            Some(edda::execution::ExecutionCoverage::Enforced);
-                    },
-                );
-            }),
-        ))
-        .into_any_element();
-
     let ws_writes_toggle = checkbox(
         23,
         "sec-sb-ws-writes",
@@ -853,55 +971,27 @@ fn render_sandbox_and_coverage_section(
         }),
     );
 
-    let caps_summary = format!(
-        "OS={} · landlock={} (abi={:?}) · userns={} · seccomp={} · pidfd={} · retroactive={}",
-        caps.os,
-        format_cap_support(&caps.landlock),
-        caps.landlock_abi,
-        format_cap_support(&caps.user_namespaces),
-        format_cap_support(&caps.seccomp_bpf),
-        format_cap_support(&caps.process_group_pidfd),
-        caps.retroactive_isolation_possible
-    );
-
-    let mut legend = div().flex().flex_wrap().gap(ds::space::xs());
-    for (idx, variant) in ShieldVariant::ALL.into_iter().enumerate() {
-        legend = legend.child(shield_badge(("sec-shield-legend", idx), variant, lang, t));
-    }
-
     div()
-        .mt(ds::space::xxl())
-        .pt(ds::space::lg())
-        .border_t_1()
-        .border_color(t.border_hsla().opacity(0.45))
         .flex()
         .flex_col()
-        .gap(ds::space::xs())
-        .child(
-            div()
-                .text_size(ds::text::xs())
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(t.muted_hsla())
-                .child(s.sec_sandbox_heading),
-        )
         .child(row_shell(
             s.sec_sandbox_level,
             Some(s.sec_sandbox_level_hint),
-            level_control,
+            SecurityMenu::Isolation.render(app, state, t, cx),
             false,
             t,
         ))
         .child(row_shell(
             s.sec_sandbox_net,
             Some(s.sec_sandbox_net_hint),
-            net_control,
+            SecurityMenu::Network.render(app, state, t, cx),
             false,
             t,
         ))
         .child(row_shell(
             s.sec_min_coverage,
             Some(s.sec_min_coverage_hint),
-            min_cov_control,
+            SecurityMenu::Coverage.render(app, state, t, cx),
             false,
             t,
         ))
@@ -912,21 +1002,6 @@ fn render_sandbox_and_coverage_section(
             false,
             t,
         ))
-        .child(
-            div()
-                .py(ds::space::sm())
-                .flex()
-                .flex_col()
-                .gap(ds::space::xs())
-                .child(
-                    div()
-                        .font_family(app.font_family.clone())
-                        .text_size(text::xs())
-                        .text_color(t.muted_hsla())
-                        .child(SharedString::from(caps_summary)),
-                )
-                .child(legend),
-        )
 }
 
 fn render_audit_status_section(
@@ -937,99 +1012,38 @@ fn render_audit_status_section(
 ) -> Div {
     let is_en = lang == Language::En;
     let s = strings(lang);
-    let stats = app.audit_log.as_ref().map(|l| l.stats());
-    let (written, bytes, rotated, dropped) = stats.map_or((0, 0, 0, 0), |st| {
-        (
-            st.total_records_written,
-            st.active_file_bytes,
-            st.rotated_files_count,
-            st.dropped_events_count,
-        )
-    });
-    let summary = if is_en {
-        format!(
-            "records={written} · active_bytes={bytes} · rotated={rotated} · retention={}d · dropped={dropped}",
-            app.config.security.audit.retention_days
-        )
+    let dropped = app
+        .audit_log
+        .as_ref()
+        .map_or(0, |log| log.stats().dropped_events_count);
+    let hint = if app.audit_log.is_none() {
+        Some(if is_en { "Disabled" } else { "Desactivado" })
     } else {
-        format!(
-            "registros={written} · bytes_activos={bytes} · rotados={rotated} · retención={}d · descartados={dropped}",
-            app.config.security.audit.retention_days
-        )
+        None
     };
-    let dropped_badge_color = if dropped > 0 {
-        t.warning_hsla()
-    } else {
-        t.success_hsla()
-    };
-
-    div()
-        .mt(ds::space::xxl())
-        .pt(ds::space::lg())
-        .border_t_1()
-        .border_color(t.border_hsla().opacity(0.45))
+    let label = div()
         .flex()
         .flex_col()
-        .gap(ds::space::sm())
-        .child(
+        .gap(ds::space::xxs())
+        .child(s.sec_audit_heading);
+    let label = if dropped > 0 {
+        label.child(
             div()
-                .text_size(ds::text::xs())
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(t.muted_hsla())
-                .child(s.sec_audit_heading),
+                .text_size(text::lg())
+                .text_color(t.warning_hsla())
+                .child(if is_en {
+                    format!("Dropped events · {dropped}")
+                } else {
+                    format!("Eventos descartados · {dropped}")
+                }),
         )
-        .child(
-            div()
-                .p(ds::space::md())
-                .rounded(ds::radius::lg())
-                .bg(t.fg_hsla().opacity(0.03))
-                .border_1()
-                .border_color(t.border_hsla().opacity(0.45))
-                .flex()
-                .items_center()
-                .justify_between()
-                .flex_wrap()
-                .gap(ds::space::sm())
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(ds::space::xs())
-                        .child(div().flex().items_center().gap(ds::space::xs()).child(
-                            ds::tinted_badge(
-                                if is_en {
-                                    format!("dropped: {dropped}")
-                                } else {
-                                    format!("descartados: {dropped}")
-                                },
-                                dropped_badge_color,
-                            ),
-                        ))
-                        .child(
-                            div()
-                                .font_family(app.font_family.clone())
-                                .text_size(text::xs())
-                                .text_color(t.muted_hsla())
-                                .child(SharedString::from(summary)),
-                        ),
-                )
-                .child(
-                    action_button(
-                        "sec-open-audit-btn",
-                        s.sec_open_audit_btn,
-                        ButtonTone::Accent,
-                        t,
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.open_audit_history(cx);
-                        }),
-                    ),
-                ),
-        )
+    } else {
+        label
+    };
+    let open = quiet_action_tone("sec-open-audit-btn", t.accent_hsla())
+        .child(s.sec_open_audit_btn)
+        .on_click(cx.listener(|app, _, _, cx| app.open_audit_history(cx)));
+    row_shell(label, hint, open.into_any_element(), false, t)
 }
 
 fn render_installed_policies_section(
@@ -1045,39 +1059,25 @@ fn render_installed_policies_section(
         .collect();
 
     let mut section = div()
-        .mt(ds::space::xxl())
         .pt(ds::space::lg())
-        .border_t_1()
-        .border_color(t.border_hsla().opacity(0.45))
         .flex()
         .flex_col()
         .gap(ds::space::sm())
         .child(
             div()
-                .text_size(ds::text::xs())
+                .text_size(ds::text::lg())
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(t.muted_hsla())
                 .child(if is_en {
-                    "INSTALLED ADDITIONAL POLICIES"
+                    "Plugin policies"
                 } else {
-                    "POLÍTICAS ADICIONALES INSTALADAS"
+                    "Políticas de plugins"
                 }),
         );
 
     if policy_plugins.is_empty() {
-        return section.child(
-            div()
-                .py(ds::space::md())
-                .text_size(text::xs())
-                .text_color(t.muted_hsla())
-                .child(if is_en {
-                    "No policy plugins are currently installed. Policy hooks from external plugins appear here."
-                } else {
-                    "No hay plugins de políticas instalados. Los hooks de política de plugins externos aparecerán aquí."
-                }),
-        );
+        return div();
     }
-
     let mut idx_counter = 0usize;
     for plugin in &policy_plugins {
         let total_hooks = plugin.policies.len();
@@ -1273,45 +1273,31 @@ fn render_migrated_profiles_section(
         .collect();
 
     let mut section = div()
-        .mt(ds::space::xxl())
         .pt(ds::space::lg())
-        .border_t_1()
-        .border_color(t.border_hsla().opacity(0.45))
         .flex()
         .flex_col()
         .gap(ds::space::sm())
         .child(
             div()
-                .text_size(ds::text::xs())
+                .text_size(ds::text::lg())
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(t.muted_hsla())
                 .child(if is_en {
-                    "AUTO-PROTECTED LEGACY PROFILES"
+                    "Automatically protected profiles"
                 } else {
-                    "PERFILES LEGACY AUTO-PROTEGIDOS"
+                    "Perfiles con protección automática"
                 }),
         );
 
     if ids.is_empty() {
-        return section.child(
-            div()
-                .py(ds::space::md())
-                .text_size(text::xs())
-                .text_color(t.muted_hsla())
-                .child(if is_en {
-                    "No legacy profiles are configured for automatic Protected Mode on spawn."
-                } else {
-                    "Ningún perfil legacy está configurado para activar Modo protegido automáticamente al abrir."
-                }),
-        );
+        return div();
     }
-
     let total = ids.len();
     for (idx, id) in ids.into_iter().enumerate() {
         let remove_id = id.clone();
         let label = app.profile_label(&id);
         let btn = quiet_action_tone(("sec-rm-prof", idx), t.error_hsla())
-            .child(if is_en { "Remove" } else { "Quitar" })
+            .child(if is_en { "Remove" } else { "Eliminar" })
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 let rid = remove_id.clone();

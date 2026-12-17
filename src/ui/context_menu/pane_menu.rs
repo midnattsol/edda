@@ -44,6 +44,65 @@ macro_rules! item {
     };
 }
 
+const GROUP_IDS: [&str; 4] = ["ctx-grp-1", "ctx-grp-2", "ctx-grp-3", "ctx-grp-4"];
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum BroadcastAction {
+    Toggle,
+    Join(u8),
+    Create(u8),
+    Leave,
+}
+
+pub(super) fn broadcast_actions(app: &EddaApp) -> Vec<BroadcastAction> {
+    let current = app
+        .active_pane_id()
+        .and_then(|id| app.pane_groups.get(&id).copied());
+    let split = app
+        .tabs
+        .get(app.active_tab)
+        .is_some_and(|tab| matches!(tab.root, PaneNode::Split { .. }));
+    let groups = app
+        .panes
+        .keys()
+        .filter_map(|id| app.pane_groups.get(id).copied());
+    available_actions(groups, current, split, app.broadcast != BroadcastMode::Off)
+}
+
+fn available_actions(
+    groups: impl Iterator<Item = u8>,
+    current: Option<u8>,
+    split: bool,
+    broadcasting: bool,
+) -> Vec<BroadcastAction> {
+    let mut counts = [0usize; GROUP_IDS.len() + 1];
+    for group in groups {
+        if let Some(count) = counts.get_mut(usize::from(group)) {
+            *count += 1;
+        }
+    }
+    let mut actions = Vec::new();
+    if broadcasting
+        || current.map_or(split, |g| {
+            counts.get(usize::from(g)).is_some_and(|n| *n > 1)
+        })
+    {
+        actions.push(BroadcastAction::Toggle);
+    }
+    for (index, count) in counts.iter().enumerate().skip(1) {
+        if *count > 0 {
+            actions.push(BroadcastAction::Join(index as u8));
+        }
+    }
+    if let Some(free) = counts[1..].iter().position(|count| *count == 0) {
+        actions.push(BroadcastAction::Create(free as u8 + 1));
+    }
+    if current.is_some() {
+        actions.push(BroadcastAction::Leave);
+    }
+    actions
+}
+
 pub(super) fn populate_submenu(
     mut popup: Stateful<Div>,
     app: &EddaApp,
@@ -90,18 +149,101 @@ pub(super) fn populate_submenu(
                 )));
             }
         }
-        Page::Group => {
-            for (id, label, group) in [
-                ("ctx-grp-none", s.ctx_no_group, None),
-                ("ctx-grp-1", "G1", Some(1)),
-                ("ctx-grp-2", "G2", Some(2)),
-                ("ctx-grp-3", "G3", Some(3)),
-                ("ctx-grp-4", "G4", Some(4)),
-            ] {
-                let mark = if group == current_group { "✓" } else { "" };
+        Page::Security => {
+            let pane_protected = app.pane_protection(pane_id).protected;
+            popup = popup
+                .child(attach_focus(item!(rows, cx, mono_font, t;
+                    "ctx-pane-protect-toggle",
+                    if pane_protected {
+                        s.ctx_tab_protect_disable
+                    } else {
+                        s.ctx_tab_protect_enable
+                    },
+                    String::new(),
+                    true,
+                    false,
+                    false,
+                    Box::new(move |this, _, cx| {
+                        if let Some(idx) = this.tabs.iter().position(|tb| tb.root.contains(pane_id)) {
+                            this.toggle_tab_protection(idx, cx);
+                        }
+                    }),
+                )))
+                .child(attach_focus(item!(rows, cx, mono_font, t;
+                    "ctx-audit-history",
+                    s.ctx_audit_history,
+                    "Ctrl+Shift+A".to_owned(),
+                    true,
+                    false,
+                    false,
+                    Box::new(|this, _, cx| {
+                        this.open_audit_history(cx);
+                    }),
+                )))
+                .child(attach_focus(item!(rows, cx, mono_font, t;
+                    "ctx-security-settings",
+                    s.ctx_security_settings,
+                    String::new(),
+                    true,
+                    false,
+                    false,
+                    Box::new(|this, _, cx| {
+                        if this.settings_overlay.is_none() {
+                            this.toggle_settings(cx);
+                        }
+                        if let Some(st) = this.settings_overlay.as_mut() {
+                            st.active_tab = crate::ui::settings::SettingsTab::Security;
+                            st.open_dropdown = None;
+                            cx.notify();
+                        }
+                    }),
+                )));
+        }
+        Page::Broadcast => {
+            for action in broadcast_actions(app) {
+                let (id, label, shortcut, callback): (_, String, String, super::MenuAction) =
+                    match action {
+                        BroadcastAction::Toggle => {
+                            let label = if app.broadcast != BroadcastMode::Off {
+                                s.ctx_broadcast_disable
+                            } else if current_group.is_some() {
+                                s.ctx_broadcast_group
+                            } else {
+                                s.ctx_broadcast_splits
+                            };
+                            (
+                                "ctx-broadcast",
+                                label.into(),
+                                format_shortcut(&kb.toggle_broadcast),
+                                Box::new(|this, _, cx| this.toggle_broadcast(cx)),
+                            )
+                        }
+                        BroadcastAction::Join(group) => (
+                            GROUP_IDS[usize::from(group - 1)],
+                            format!("{} {group}", s.ctx_group_name),
+                            if Some(group) == current_group {
+                                "✓"
+                            } else {
+                                ""
+                            }
+                            .into(),
+                            Box::new(move |this, _, _| this.set_pane_group(pane_id, Some(group))),
+                        ),
+                        BroadcastAction::Create(group) => (
+                            "ctx-create-group",
+                            s.ctx_create_send_group.into(),
+                            String::new(),
+                            Box::new(move |this, _, _| this.set_pane_group(pane_id, Some(group))),
+                        ),
+                        BroadcastAction::Leave => (
+                            "ctx-leave-group",
+                            s.ctx_leave_send_group.into(),
+                            String::new(),
+                            Box::new(move |this, _, _| this.set_pane_group(pane_id, None)),
+                        ),
+                    };
                 popup = popup.child(attach_focus(item!(rows, cx, mono_font, t;
-                    id, label, mark.to_owned(), true, false, true,
-                    Box::new(move |this, _, _| this.set_pane_group(pane_id, group)),
+                    id, label, shortcut, true, false, true, callback,
                 )));
             }
         }
@@ -353,33 +495,15 @@ pub(super) fn populate_pane_menu(
     }
 
     if show_broadcast {
-        popup = popup
-            .child(parent_item!(rows, parent_tab_stop, cx, mono_font, t;
-                "ctx-broadcast",
-                if is_broadcast {
-                    s.ctx_broadcast_disable
-                } else if current_group.is_some() {
-                    s.ctx_broadcast_group
-                } else {
-                    s.ctx_broadcast_splits
-                },
-                format_shortcut(&kb.toggle_broadcast),
-                true,
-                false,
-                false,
-                Box::new(|this, _, cx| {
-                    this.toggle_broadcast(cx);
-                }),
-            ))
-            .child(navigation_row(
-                rows.next(),
-                s.ctx_broadcast_label,
-                current_group.map_or_else(|| s.ctx_no_group.to_owned(), |g| format!("G{g}")),
-                Page::Group,
-                menu,
-                t,
-                cx,
-            ));
+        popup = popup.child(navigation_row(
+            rows.next(),
+            s.ctx_broadcast_label,
+            current_group.map_or_else(String::new, |g| format!("{} {g}", s.ctx_group_name)),
+            Page::Broadcast,
+            menu,
+            t,
+            cx,
+        ));
     }
 
     if app.config.control.enabled {
@@ -396,55 +520,15 @@ pub(super) fn populate_pane_menu(
 
     // 4. Security, Plugin contributions & destructive action at bottom
     let pane_protected = app.pane_protection(pane_id).protected;
-    let tab_idx_for_pane = app.tabs.iter().position(|tb| tb.root.contains(pane_id));
-    popup = popup
-        .child(rows.separator(t))
-        .child(parent_item!(rows, parent_tab_stop, cx, mono_font, t;
-            "ctx-pane-protect-toggle",
-            if pane_protected {
-                s.ctx_tab_protect_disable
-            } else {
-                s.ctx_tab_protect_enable
-            },
-            String::new(),
-            tab_idx_for_pane.is_some(),
-            false,
-            false,
-            Box::new(move |this, _, cx| {
-                if let Some(idx) = this.tabs.iter().position(|tb| tb.root.contains(pane_id)) {
-                    this.toggle_tab_protection(idx, cx);
-                }
-            }),
-        ))
-        .child(parent_item!(rows, parent_tab_stop, cx, mono_font, t;
-            "ctx-audit-history",
-            s.ctx_audit_history,
-            "Ctrl+Shift+A".to_owned(),
-            true,
-            false,
-            false,
-            Box::new(|this, _, cx| {
-                this.open_audit_history(cx);
-            }),
-        ))
-        .child(parent_item!(rows, parent_tab_stop, cx, mono_font, t;
-            "ctx-security-settings",
-            s.ctx_security_settings,
-            String::new(),
-            true,
-            false,
-            false,
-            Box::new(|this, _, cx| {
-                if this.settings_overlay.is_none() {
-                    this.toggle_settings(cx);
-                }
-                if let Some(st) = this.settings_overlay.as_mut() {
-                    st.active_tab = crate::ui::settings::SettingsTab::Security;
-                    st.open_dropdown = None;
-                    cx.notify();
-                }
-            }),
-        ));
+    popup = popup.child(navigation_row(
+        rows.next(),
+        s.ctx_security,
+        String::new(),
+        Page::Security,
+        menu,
+        t,
+        cx,
+    ));
 
     let plugin_items = super::collect_plugin_menu_items(
         edda::plugin_host::ContextMenuTarget::Pane,
@@ -477,4 +561,33 @@ pub(super) fn populate_pane_menu(
                 this.close_pane(pane_id, window, cx);
             }),
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BroadcastAction::*, available_actions};
+
+    #[test]
+    fn broadcast_menu_only_lists_populated_groups_and_one_creation_action() {
+        assert_eq!(
+            available_actions([].into_iter(), None, true, false),
+            [Toggle, Create(1)]
+        );
+        assert_eq!(
+            available_actions([3].into_iter(), None, false, false),
+            [Join(3), Create(1)]
+        );
+        assert_eq!(
+            available_actions([3].into_iter(), Some(3), true, false),
+            [Join(3), Create(1), Leave]
+        );
+        assert_eq!(
+            available_actions([3, 3].into_iter(), Some(3), false, false),
+            [Toggle, Join(3), Create(1), Leave]
+        );
+        assert_eq!(
+            available_actions([1, 2, 3, 4].into_iter(), None, false, true),
+            [Toggle, Join(1), Join(2), Join(3), Join(4)]
+        );
+    }
 }

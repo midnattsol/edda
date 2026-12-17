@@ -25,7 +25,8 @@ use crate::ui::ds::surface::MenuTrigger;
 pub(super) enum Page {
     Send,
     Split,
-    Group,
+    Broadcast,
+    Security,
     Access,
     TabGroups,
     Profiles,
@@ -49,6 +50,10 @@ fn trigger_row(
     }
     menu.hover_task = None;
     if menu.submenu == target {
+        if event == MenuTrigger::Activate && target.is_some() {
+            menu.submenu_needs_focus.set(true);
+            cx.notify();
+        }
         return;
     }
     // Allow diagonal travel to a lower child without switching to a passing row.
@@ -58,20 +63,25 @@ fn trigger_row(
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(150))
                 .await;
-            let _ = this.update(cx, |app, cx| apply_target(app, target, cx));
+            let _ = this.update(cx, |app, cx| apply_target(app, target, event, cx));
         });
         menu.hover_task = Some((id, task));
     } else {
-        apply_target(app, target, cx);
+        apply_target(app, target, event, cx);
     }
 }
 
-fn apply_target(app: &mut EddaApp, target: Option<(Page, usize)>, cx: &mut Context<EddaApp>) {
+fn apply_target(
+    app: &mut EddaApp,
+    target: Option<(Page, usize)>,
+    event: MenuTrigger,
+    cx: &mut Context<EddaApp>,
+) {
     let Some(menu) = app.context_menu.as_mut() else {
         return;
     };
     if let Some((page, index)) = target {
-        menu.show_page(page, index);
+        menu.show_page(page, index, event);
         if page == Page::Send {
             app.load_send_targets(cx);
         }
@@ -93,7 +103,8 @@ fn navigation_row(
     let id = match page {
         Page::Send => "ctx-send-to-trigger",
         Page::Split => "ctx-split",
-        Page::Group => "ctx-group",
+        Page::Broadcast => "ctx-group",
+        Page::Security => "ctx-security",
         Page::TabGroups => "ctx-tab-groups",
         Page::Profiles => "ctx-grp-profile",
         Page::Access => "ctx-access",
@@ -152,11 +163,11 @@ impl ContextMenuState {
         self.submenu.map(|(page, _)| page)
     }
 
-    fn show_page(&mut self, page: Page, index: usize) {
+    fn show_page(&mut self, page: Page, index: usize, event: MenuTrigger) {
         self.submenu = Some((page, index));
         self.hovered_send_target = None;
         self.submenu_scroll = gpui::ScrollHandle::new();
-        self.submenu_needs_focus.set(true);
+        self.submenu_needs_focus.set(event == MenuTrigger::Activate);
     }
 
     pub fn go_back(&mut self) -> bool {
@@ -390,7 +401,7 @@ pub fn render(
                 || app.pane_groups.contains_key(&pane_id)
                 || app.panes.len() > 1;
             let show_diff = app.pane_diff_baselines.contains_key(&pane_id);
-            let mut rows = 12usize; // 4 clipboard + 3 inspect + 1 split row + 3 security/audit + 1 close
+            let mut rows = 10usize; // 4 clipboard + 3 inspect + split + security + close
             if let Some(link) = &menu.link {
                 rows += 1 + usize::from(matches!(link, crate::pty::DetectedLink::Url { .. }));
             }
@@ -401,7 +412,7 @@ pub fn render(
                 rows += 2; // zoom + move pane
             }
             if show_broadcast {
-                rows += 2; // broadcast toggle + group menu
+                rows += 1; // Broadcast submenu
             }
             if app.panes.len() > 1 {
                 rows += 1; // Send to ▸
@@ -529,7 +540,8 @@ pub fn render(
         let height = match page {
             Page::Send => (menu.send_targets.len() as f32 * 40. + 48.).min(360.),
             Page::Split => 71.,
-            Page::Group => 158.,
+            Page::Broadcast => 13. + 29. * pane_menu::broadcast_actions(app).len() as f32,
+            Page::Security => 100.,
             Page::Access => 100.,
             Page::TabGroups => (app.tab_groups.len() as f32 * 29. + 52.).min(360.),
             Page::Profiles => (app.config.profiles.len() as f32 * 29. + 81.).min(360.),
@@ -645,11 +657,12 @@ mod tests {
     #[test]
     fn submenu_clears_send_preview_and_escape_returns_to_main_menu_once() {
         let mut menu = ContextMenuState::new(ContextMenuTarget::Pane(PaneId(1)), Point::default());
-        menu.show_page(Page::Send, 4);
+        menu.show_page(Page::Send, 4, MenuTrigger::Activate);
         assert!(menu.has_submenu());
         assert!(menu.submenu_needs_focus.get());
         menu.hovered_send_target = Some(PaneId(2));
-        menu.show_page(Page::Split, 9);
+        menu.show_page(Page::Split, 9, MenuTrigger::Enter);
+        assert!(!menu.submenu_needs_focus.get());
         assert_eq!(menu.page(), Some(Page::Split));
         assert!(menu.hovered_send_target.is_none());
         assert!(menu.go_back());

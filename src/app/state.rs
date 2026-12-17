@@ -307,43 +307,10 @@ pub struct PendingProtectionConfirm {
 }
 
 impl PendingProtectionConfirm {
+    pub const ARM_DELAY: Duration = Duration::from_millis(300);
+
     pub fn default_ttl() -> Duration {
         Duration::from_secs(120)
-    }
-    pub fn toast_summary(&self) -> String {
-        let kind_tag = match self.kind {
-            PendingProtectionKind::PasteConfirm => "paste",
-            PendingProtectionKind::BroadcastOptIn => "broadcast-opt-in",
-            PendingProtectionKind::BroadcastWrite => "broadcast",
-            PendingProtectionKind::MissionControlStop => "mc-stop",
-            PendingProtectionKind::PolicyConfirm => "policy",
-        };
-        let reason_str = self
-            .policy_reasons
-            .first()
-            .map(|r| format!("[{}] {}", r.source_label, r.reason))
-            .or_else(|| self.reasons.first().cloned())
-            .unwrap_or_else(|| "confirmation required".to_owned());
-        let ctrl_tag = if self.has_control_chars {
-            " [ctrl]"
-        } else {
-            ""
-        };
-        format!(
-            "{} [{kind_tag} · {} · {}]: {} ({}L/{}B{ctrl_tag}, {} protected) · {} — Tab/Right+Enter to confirm, Esc to cancel",
-            self.title,
-            self.actor_display,
-            self.coverage,
-            self.summary,
-            self.line_count,
-            self.byte_len,
-            self.protected_targets.len(),
-            if self.preview.is_empty() {
-                &reason_str
-            } else {
-                &self.preview
-            }
-        )
     }
 }
 
