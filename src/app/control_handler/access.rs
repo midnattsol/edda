@@ -1,6 +1,16 @@
 use super::*;
 
 impl EddaApp {
+    pub(crate) fn sync_event_access(&self, changed: Option<PaneId>) {
+        if let Some(server) = &self.control_server {
+            server.sync_event_access(
+                self.config.control.allow_read,
+                &self.pane_grants,
+                changed.map(|id| id.0),
+            );
+        }
+    }
+
     pub(in crate::app) fn start_control_server(&mut self, cx: &mut Context<Self>) {
         if self.control_server.is_some() {
             return;
@@ -9,6 +19,7 @@ impl EddaApp {
         match ControlServer::start(ctrl_tx) {
             Ok(server) => {
                 self.control_server = Some(server);
+                self.sync_event_access(None);
                 cx.spawn(async move |this, cx| {
                     while let Ok(pending) = ctrl_rx.recv().await {
                         let fallback_reply = pending.reply.clone();

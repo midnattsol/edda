@@ -6,13 +6,22 @@ use serde_json::Value;
 
 use super::default_socket_path;
 use super::protocol::{ControlRequest, ControlResponse};
+#[cfg(test)]
 use super::server::send_request;
 
 pub fn run_ctl_cli(args: &[String]) -> i32 {
     let mut socket = default_socket_path();
+    let mut key = None;
     let mut idx = 0usize;
     while idx < args.len() {
-        if args[idx] == "--socket" {
+        if args[idx] == "--idempotency-key" {
+            let Some(value) = args.get(idx + 1) else {
+                eprintln!("edda ctl: --idempotency-key requires a value");
+                return 2;
+            };
+            key = Some(value.clone());
+            idx += 2;
+        } else if args[idx] == "--socket" {
             let Some(path) = args.get(idx + 1) else {
                 eprintln!("edda ctl: --socket requires a path");
                 return 2;
@@ -40,11 +49,11 @@ pub fn run_ctl_cli(args: &[String]) -> i32 {
         }
     };
 
-    let resp = send_request(&socket, &req);
+    let resp = super::server::send_keyed_request(&socket, &req, key);
     match resp {
         Ok(ControlResponse::Ok { data, .. }) => {
             if let Some(text) = data.get("text").and_then(Value::as_str)
-                && matches!(req, ControlRequest::Read { .. })
+                && matches!(req, ControlRequest::Read { forward: false, .. })
             {
                 println!("{text}");
             } else {
@@ -115,6 +124,7 @@ pub(super) fn parse_ctl_request(sub: &str, args: &[String]) -> Result<ControlReq
             let mut pane_id = env_pane_id();
             let mut lines = 120usize;
             let mut redact = true;
+            let mut forward = false;
             let mut cursor = None;
             let mut max_bytes = None;
             let mut i = 0;
@@ -135,6 +145,10 @@ pub(super) fn parse_ctl_request(sub: &str, args: &[String]) -> Result<ControlReq
                         max_bytes = Some(val.parse().map_err(|_| "invalid --max-bytes number")?);
                         i += 2;
                     }
+                    "--forward" => {
+                        forward = true;
+                        i += 1;
+                    }
                     "--raw" => {
                         redact = false;
                         i += 1;
@@ -154,6 +168,7 @@ pub(super) fn parse_ctl_request(sub: &str, args: &[String]) -> Result<ControlReq
                 redact,
                 cursor,
                 max_bytes,
+                forward,
             })
         }
         "wait" => {
@@ -347,12 +362,12 @@ fn print_ctl_help() {
          Usage:\n\
          \x20 edda ctl [--socket <path>] describe\n\
          \x20 edda ctl [--socket <path>] list\n\
-         \x20 edda ctl [--socket <path>] read [pane_id] [--lines N] [--cursor C] [--max-bytes B] [--raw]\n\
+         \x20 edda ctl [--socket <path>] read [pane_id] [--lines N] [--cursor C] [--max-bytes B] [--forward] [--raw]\n\
          \x20 edda ctl [--socket <path>] wait [pane_id] [--until idle|needs_input|match:<pat>] [--timeout S]\n\
-         \x20 edda ctl [--socket <path>] send <pane_id> <text>\n\
-         \x20 edda ctl [--socket <path>] propose <pane_id> <text> [--reason <reason>]\n\
-         \x20 edda ctl [--socket <path>] tab [--group <name>] [--color 0..5] [--cwd <dir>] [--cmd <cmd>] [--private]\n\
-         \x20 edda ctl [--socket <path>] split [right|down] [--pane <id>] [--cwd <dir>] [--cmd <cmd>] [--private]\n\
+         \x20 edda ctl [--socket <path>] [--idempotency-key KEY] send <pane_id> <text>\n\
+         \x20 edda ctl [--socket <path>] [--idempotency-key KEY] propose <pane_id> <text> [--reason <reason>]\n\
+         \x20 edda ctl [--socket <path>] [--idempotency-key KEY] tab [--group <name>] [--color 0..5] [--cwd <dir>] [--cmd <cmd>] [--private]\n\
+         \x20 edda ctl [--socket <path>] [--idempotency-key KEY] split [right|down] [--pane <id>] [--cwd <dir>] [--cmd <cmd>] [--private]\n\
          \x20 edda ctl [--socket <path>] notify [--pane <id>] <message>"
     );
 }

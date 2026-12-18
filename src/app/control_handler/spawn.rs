@@ -40,6 +40,7 @@ impl EddaApp {
                 self.pane_owners.insert(pane_id, (pid, name));
             }
             self.pane_grants.set(pane_id.0.to_string(), grant);
+            self.sync_event_access(Some(pane_id));
             self.has_pane_grants = true;
         }
         let group_id = group_name.map(|name| {
@@ -177,6 +178,7 @@ impl EddaApp {
                 self.pane_owners.insert(new_pane, (pid, name));
             }
             self.pane_grants.set(new_pane.0.to_string(), grant);
+            self.sync_event_access(Some(new_pane));
             self.has_pane_grants = true;
         }
         let split_ok = self.tabs.get_mut(tab_idx).is_some_and(|tab| {

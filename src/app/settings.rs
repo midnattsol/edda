@@ -640,6 +640,7 @@ impl EddaApp {
 
     pub fn apply_settings_allow_read(&mut self, scope: ControlScope, cx: &mut Context<Self>) {
         self.config.control.allow_read = scope;
+        self.sync_event_access(None);
         self.save_config_debounced(cx);
         cx.notify();
     }

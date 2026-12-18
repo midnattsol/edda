@@ -20,6 +20,46 @@ impl EddaApp {
             outcome.reason.clone(),
         );
 
+        // Every attempt passes live access and policy checks. Cache the whole
+        // commit, including creation of a pending human confirmation.
+        if outcome.decision != edda::execution::ExecutionDecision::Deny
+            && let Some(key) = &exec_ctx.meta.retry_key
+        {
+            let (Some(pid), Some(start), Some(server)) = (
+                exec_ctx.peer_pid,
+                exec_ctx.identity.process_start_time,
+                self.control_server.as_ref(),
+            ) else {
+                return ControlResponse::err("retry requires a verified process identity");
+            };
+            let (window, cache) = server.retry_cache();
+            let meta = exec_ctx.meta;
+            let mut params = json!({
+                "window":window, "request": req, "adapter": meta.adapter_id, "profile": meta.target_profile,
+                "tab": meta.target_tab, "groups": meta.target_groups, "panes": meta.target_panes,
+            });
+            if matches!(req, ControlRequest::SpawnSplit { pane_id: None, .. }) {
+                params["resolved_pane"] = json!(exec_ctx.targets.panes.first().map(|p| p.0));
+            }
+            // Do not retain terminal input or commands in the cache.
+            let digest =
+                edda::policy::PolicyEvaluationRequest::hash_payload(params.to_string().as_bytes());
+            let request =
+                tieline::Request::new(req.op_name(), digest.into()).with_idempotency_key(key);
+            return commit_once(&cache, &format!("{pid}:{start}"), &request, || {
+                self.commit_control(req, exec_ctx, outcome, cx)
+            });
+        }
+        self.commit_control(req, exec_ctx, outcome, cx)
+    }
+
+    fn commit_control(
+        &mut self,
+        req: ControlRequest,
+        exec_ctx: &ControlExecCtx<'_>,
+        outcome: ControlEvalOutcome,
+        cx: &mut Context<Self>,
+    ) -> ControlResponse {
         match outcome.decision {
             edda::execution::ExecutionDecision::Deny => {
                 let default_msg = match outcome.hook {
@@ -286,4 +326,64 @@ impl EddaApp {
             "protection_origin": eff.origin,
         }))
     }
+}
+
+// Keep Edda's structured confirmation/error payload intact on cache hits.
+fn commit_once(
+    cache: &tieline::IdempotencyCache,
+    scope: &str,
+    request: &tieline::Request,
+    commit: impl FnOnce() -> ControlResponse,
+) -> ControlResponse {
+    use crate::control::ControlErrorCode;
+    let response = cache.execute(scope, request, || tieline::Response::ok(json!(commit())));
+    if let Some(err) = response.error {
+        return match err.code {
+            tieline::ErrorCode::Busy => {
+                ControlResponse::err_with_code(ControlErrorCode::Busy, err.message)
+            }
+            tieline::ErrorCode::InvalidRequest => {
+                ControlResponse::err_with_code(ControlErrorCode::InvalidRequest, err.message)
+            }
+            _ => ControlResponse::err(err.message),
+        };
+    }
+    serde_json::from_value(response.data.unwrap_or_default())
+        .unwrap_or_else(|_| ControlResponse::err("invalid cached response"))
+}
+
+#[test]
+fn keyed_commits_serialize_duplicates_and_keep_pending_ids() {
+    use crate::control::ControlErrorCode;
+    let cache = tieline::IdempotencyCache::new(4, std::time::Duration::from_secs(60));
+    let req =
+        tieline::Request::new("propose_send", json!({"pane_id":1})).with_idempotency_key("abc");
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|s| {
+        let first = s.spawn(|| {
+            commit_once(&cache, "1:123", &req, || {
+                barrier.wait();
+                barrier.wait();
+                ControlResponse::requires_confirmation_with_pending("approve", "p1")
+            })
+        });
+        barrier.wait();
+        let duplicate = commit_once(&cache, "1:123", &req, || unreachable!());
+        barrier.wait();
+        assert_eq!(duplicate.error_code(), Some(ControlErrorCode::Busy));
+        let original = first.join().unwrap();
+        let replay = commit_once(&cache, "1:123", &req.clone().with_id(42), || unreachable!());
+        assert_eq!(json!(replay), json!(original));
+        assert_eq!(json!(replay)["pending_id"], "p1");
+        let mut changed = req.clone();
+        changed.params["pane_id"] = 2.into();
+        assert_eq!(
+            commit_once(&cache, "1:123", &changed, || unreachable!()).error_code(),
+            Some(ControlErrorCode::InvalidRequest)
+        );
+        assert!(matches!(
+            commit_once(&cache, "1:456", &req, || ControlResponse::ok(json!({}))),
+            ControlResponse::Ok { .. }
+        ));
+    });
 }

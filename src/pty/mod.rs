@@ -209,6 +209,18 @@ pub enum PaneLiveStatus {
     Idle,
 }
 
+impl PaneLiveStatus {
+    pub(crate) fn as_str(&self) -> &'static str {
+        match self {
+            Self::Working { .. } => "working",
+            Self::NeedsInput { .. } => "needs_input",
+            Self::Failed { .. } => "failed",
+            Self::Done => "done",
+            Self::Idle => "idle",
+        }
+    }
+}
+
 pub(crate) struct TerminalSize {
     pub(crate) cols: u16,
     pub(crate) rows: u16,

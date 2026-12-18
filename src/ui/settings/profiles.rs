@@ -365,6 +365,7 @@ fn apply_save_result(
             app.discard_pending_config_save();
             app.reconcile_group_profiles_against(&config.profiles);
             app.config = config;
+            app.sync_event_access(None);
             if let Some(st) = app.settings_overlay.as_mut()
                 && st.draft.as_ref().is_some_and(|d| d.save_gen == save_gen)
             {

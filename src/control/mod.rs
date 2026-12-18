@@ -11,11 +11,12 @@ use std::time::Duration;
 pub use cli::run_ctl_cli;
 pub use mcp::run_mcp_stdio;
 pub use protocol::{
-    ControlRequest, ControlResponse, PendingControlRequest, edda_manifest, resolve_peer_name,
+    ControlErrorCode, ControlRequest, ControlResponse, PendingControlRequest, edda_manifest,
+    resolve_peer_name,
 };
 pub use server::ControlServer;
 
-pub(super) const MAX_REQUEST_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_REQUEST_BYTES: usize = 64 * 1024;
 pub(super) const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const WAIT_PROGRESS_INTERVAL: Duration = Duration::from_secs(2);
 

@@ -100,6 +100,7 @@ fn evaluate_control_write_policy(
 /// Sanitized, bounded metadata context extracted from `PendingControlRequest.metadata`.
 #[derive(Debug, Clone)]
 pub(super) struct ControlMetaContext {
+    retry_key: Option<String>,
     pub(super) origin_label: String,
     pub(super) tool_name: Option<String>,
     pub(super) provider: Option<String>,
@@ -128,6 +129,7 @@ impl ControlMetaContext {
             "control_api"
         };
         Self {
+            retry_key: m.retry_key.clone(),
             origin_label: m
                 .origin
                 .clone()

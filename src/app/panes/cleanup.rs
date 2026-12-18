@@ -41,10 +41,10 @@ impl EddaApp {
         {
             srv.publish_event("pane.closed", serde_json::json!({ "pane_id": pane_id.0 }));
         }
-        self.last_published_status.remove(&pane_id);
         self.pane_owners.remove(&pane_id);
         self.pending_proposals.remove(&pane_id);
         self.pane_grants.revoke(&pane_id.0.to_string());
+        self.sync_event_access(Some(pane_id));
         self.protected_write_grants.remove(&pane_id);
         self.pane_diff_baselines.remove(&pane_id);
         self.pane_ssh.remove(&pane_id);

@@ -15,7 +15,10 @@ impl EddaApp {
         match req {
             ControlRequest::Describe => {
                 let ws = self.active_cwd().to_string_lossy().into_owned();
-                let manifest = crate::control::edda_manifest(Some(ws));
+                let manifest = match &self.control_server {
+                    Some(server) => server.manifest(Some(ws)),
+                    None => crate::control::edda_manifest(Some(ws)),
+                };
                 let protected_tabs = (0..self.tabs.len())
                     .filter(|&i| self.tab_protection(i).protected)
                     .count();
@@ -89,6 +92,7 @@ impl EddaApp {
                 redact,
                 cursor,
                 max_bytes,
+                forward,
             } => {
                 let Some(target) = pane_id
                     .map(PaneId)
@@ -111,6 +115,34 @@ impl EddaApp {
                     return resp;
                 }
                 let (raw, base_cursor) = session.recent_text_with_cursor(lines);
+                if forward {
+                    let (text, count) = if redact {
+                        redact_secrets(&raw)
+                    } else {
+                        (raw, 0)
+                    };
+                    let page =
+                        match forward_page(&text, base_cursor, cursor, max_bytes.unwrap_or(0)) {
+                            Ok(page) => page,
+                            Err(err) => {
+                                return ControlResponse::err_with_code(
+                                    crate::control::ControlErrorCode::InvalidRequest,
+                                    err,
+                                );
+                            }
+                        };
+                    let eff = self.pane_protection(target);
+                    self.record_agent_audit(
+                        peer_pid,
+                        "read",
+                        format!("pane #{} ({lines}L forward)", target.0),
+                    );
+                    return ControlResponse::ok(json!({
+                        "pane_id": target.0, "direction": "forward", "text": page.data,
+                        "cursor": page.next_cursor, "truncated": page.truncated, "gap": page.gap,
+                        "redacted_secrets": count, "protected": eff.protected, "protection_origin": eff.origin,
+                    }));
+                }
                 let raw_lines: Vec<String> = raw.lines().map(str::to_owned).collect();
                 let delta = tieline::slice_delta_lines(
                     &raw_lines,
@@ -155,13 +187,7 @@ impl EddaApp {
                 }
                 let snap = self.snapshots.get(&target).map(|s| s.as_ref());
                 let live = session.live_status(snap, false);
-                let status_str = match live {
-                    crate::pty::PaneLiveStatus::Working { .. } => "working",
-                    crate::pty::PaneLiveStatus::NeedsInput { .. } => "needs_input",
-                    crate::pty::PaneLiveStatus::Failed { .. } => "failed",
-                    crate::pty::PaneLiveStatus::Done => "done",
-                    crate::pty::PaneLiveStatus::Idle => "idle",
-                };
+                let status_str = live.as_str();
                 let eff = self.pane_protection(target);
                 let shell_cap = self.shell_capability_for_pane(target);
                 let (tail, _) = redact_secrets(&session.recent_plain_text(12));
@@ -323,4 +349,68 @@ impl EddaApp {
             }
         }
     }
+}
+
+// A PTY is a sliding, editable grid, not an append-only byte stream.
+// Anchor byte offsets to the absolute first row and validate the consumed
+// prefix before continuing. On a rewrite/eviction restart with an explicit gap.
+fn forward_page(
+    text: &str,
+    base: u64,
+    cursor: Option<u64>,
+    budget: usize,
+) -> Result<tieline::ForwardPage<&str>, &'static str> {
+    use std::hash::{Hash, Hasher};
+    // Keep opaque cursors exactly representable by JSON/JavaScript clients.
+    const OFFSET_BITS: u32 = 24;
+    const LIMIT: usize = 1 << OFFSET_BITS;
+    if text.len() >= LIMIT {
+        return Err("forward window too large, reduce lines");
+    }
+    let checkpoint = |prefix: &str| {
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        (base, prefix).hash(&mut hash);
+        ((hash.finish() >> (64 - (53 - OFFSET_BITS))) << OFFSET_BITS) | prefix.len() as u64
+    };
+    let cursor = cursor.unwrap_or_default();
+    let offset = cursor as usize % LIMIT;
+    let gap = cursor != 0
+        && text
+            .get(..offset)
+            .is_none_or(|prefix| checkpoint(prefix) != cursor);
+    let start = if gap { 0 } else { offset };
+    // JSON escaping can expand each byte to six bytes. Leave room for metadata.
+    let cap = (crate::control::MAX_REQUEST_BYTES - 1024) / 6;
+    let budget = if budget == 0 { cap } else { budget.min(cap) };
+    let mut page = tieline::slice_delta_forward(text, 0, Some(start as u64), budget)?;
+    page.next_cursor = checkpoint(&text[..page.next_cursor as usize]);
+    page.gap = gap;
+    Ok(page)
+}
+
+#[test]
+fn forward_pages_round_trip_utf8_and_detect_grid_changes() {
+    let text = "αβ\n🦀 end\n";
+    let mut cursor = None;
+    let mut joined = String::new();
+    loop {
+        let page = forward_page(text, 88, cursor, 4).unwrap();
+        assert!(!page.gap);
+        assert!(page.data.len() <= 4);
+        joined.push_str(page.data);
+        cursor = Some(page.next_cursor);
+        if !page.truncated {
+            break;
+        }
+    }
+    assert_eq!(joined, text);
+    assert_eq!(
+        forward_page(&format!("{text}next"), 88, cursor, 0)
+            .unwrap()
+            .data,
+        "next"
+    );
+    assert!(forward_page("changed", 88, cursor, 4).unwrap().gap);
+    assert!(forward_page(text, 89, cursor, 4).unwrap().gap);
+    assert!(forward_page(text, 88, None, 1).is_err());
 }

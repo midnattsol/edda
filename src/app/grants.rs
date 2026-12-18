@@ -1098,6 +1098,7 @@ impl EddaApp {
         match scope {
             tieline::CapabilityScope::None => {
                 self.pane_grants.revoke(&key);
+                self.sync_event_access(Some(pane_id));
                 self.protected_write_grants.remove(&pane_id);
                 self.show_toast(s.grant_pane_private.to_owned(), cx);
             }
@@ -1107,6 +1108,7 @@ impl EddaApp {
                     None => tieline::Grant::permanent(scope),
                 };
                 self.pane_grants.set(key, grant);
+                self.sync_event_access(Some(pane_id));
                 self.protected_write_grants.remove(&pane_id);
                 self.has_pane_grants = true;
                 let msg = match ttl_secs {
@@ -1245,6 +1247,7 @@ impl EddaApp {
             self.protected_write_grants.remove(&pane_id);
         }
         self.pane_grants.set(key, grant);
+        self.sync_event_access(Some(pane_id));
         self.has_pane_grants = true;
         self.emit_after_action(
             edda::execution::ExecutionAction::PrivilegeChange,

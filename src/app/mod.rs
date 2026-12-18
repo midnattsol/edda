@@ -119,7 +119,6 @@ pub struct EddaApp {
     pub pending_proposals: HashMap<PaneId, PaneProposal>,
     pub agent_audit_log: VecDeque<AgentAuditEntry>,
     pub pane_diff_baselines: HashMap<PaneId, Vec<String>>,
-    last_published_status: HashMap<PaneId, &'static str>,
     control_server: Option<ControlServer>,
     pub broadcast: BroadcastMode,
     broadcast_guard: grants::BroadcastGuard,

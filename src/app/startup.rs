@@ -111,7 +111,6 @@ impl EddaApp {
             pending_proposals: HashMap::new(),
             agent_audit_log: VecDeque::new(),
             pane_diff_baselines: HashMap::new(),
-            last_published_status: HashMap::new(),
             control_server: None,
             broadcast: BroadcastMode::Off,
             broadcast_guard: Default::default(),

@@ -138,6 +138,7 @@ impl EddaApp {
         }
         self.reconcile_group_profiles_against(&cfg.profiles);
         self.config = cfg;
+        self.sync_event_access(None);
         update_shared_security_config(&self.config);
         let host_cfg = edda::plugin_host::HostAppConfig::edda_default();
         if let Some(rt) = &self.security_runtime {
