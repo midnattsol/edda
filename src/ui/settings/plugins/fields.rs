@@ -110,7 +110,6 @@ pub(super) fn render_fields(
                     cx,
                     move |app| {
                         let ui = &mut app.settings_overlay.as_mut()?.plugins_ui;
-                        ui.path_focused = false;
                         ui.focused_setting = Some(pair.clone());
                         Some(
                             ui.setting_inputs

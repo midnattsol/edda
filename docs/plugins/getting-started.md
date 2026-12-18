@@ -232,7 +232,7 @@ edda plugins list
 1. Place your plugin folder (containing `plugin.toml` and its relative executable) in the host's isolated plugin directory:
    - **Edda (Linux / macOS)**: `~/.config/edda/plugins/<plugin-dir>/` (or `$XDG_CONFIG_HOME/edda/plugins/`)
    - **Edda (Windows)**: `%APPDATA%\edda\plugins\<plugin-dir>\`
-2. Or install via **Settings → Plugins → Install local**, pointing to the plugin directory.
+2. Or install via **Settings → Plugins → + Install plugin**. Browse to the folder containing `plugin.toml` or type its path. Review the name, version and ID, then choose **Install**. For an existing local plugin with the same ID, the button changes to **Update**.
 
 ### Lifecycle States
 

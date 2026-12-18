@@ -402,6 +402,7 @@ pub fn render_settings_overlay(
         .on_scroll(|_, _, cx| cx.stop_propagation())
         .child(sidebar)
         .child(content_pane)
+        .children(plugins::installer::render(state, lang, t, cx))
 }
 
 #[cfg(test)]

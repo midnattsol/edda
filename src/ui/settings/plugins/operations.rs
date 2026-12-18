@@ -78,47 +78,37 @@ pub(super) fn apply_plugin_text_setting(
     }
 }
 
-pub(super) fn run_local_plugin_op(app: &mut EddaApp, is_update: bool, cx: &mut Context<EddaApp>) {
-    let raw_path = app
-        .settings_overlay
-        .as_ref()
-        .map(|s| s.plugins_ui.path_input.text.trim().to_owned())
-        .unwrap_or_default();
+pub(super) fn run_local_plugin_op(
+    app: &mut EddaApp,
+    plan: installer::Plan,
+    cx: &mut Context<EddaApp>,
+) {
+    let is_update = plan.update;
     let en = app.language() == Language::En;
-    if raw_path.is_empty() {
-        let msg = if en {
-            "Enter a local plugin directory path first".to_owned()
-        } else {
-            "Introduce primero la ruta de un directorio de plugin local".to_owned()
-        };
-        if let Some(st) = app.settings_overlay.as_mut() {
-            st.plugins_ui.status_banner = Some((msg, true));
-        }
-        cx.notify();
-        return;
-    }
-    let Some(target_dir) = crate::plugins::plugins_dir() else {
-        return;
-    };
-    if let Some(st) = app.settings_overlay.as_mut() {
-        st.plugins_ui.op_in_flight = true;
-        st.plugins_ui.status_banner = None;
-    }
-    let source = PathBuf::from(raw_path);
     let host_cfg = crate::plugins::build_plugin_host_config(&app.config);
     cx.spawn(async move |this, cx| {
         let outcome = cx
             .background_executor()
             .spawn(async move {
+                let source = &plan.source;
+                let target_dir = &plan.target;
+                if installer::inspect(source, target_dir, en)? != plan {
+                    return Err(if en {
+                        "Plugin changed. Select the folder again."
+                    } else {
+                        "El plugin ha cambiado. Vuelve a elegir la carpeta."
+                    }
+                    .to_owned());
+                }
                 let res = if is_update {
-                    edda::plugin_host::update_local_plugin(&source, &target_dir)
+                    edda::plugin_host::update_local_plugin(source, target_dir)
                 } else {
-                    edda::plugin_host::install_local_plugin(&source, &target_dir)
+                    edda::plugin_host::install_local_plugin(source, target_dir)
                 };
                 if res.is_ok() {
                     edda::plugin_host::global_plugin_host().reload(host_cfg);
                 }
-                res
+                res.map_err(|e| e.to_string())
             })
             .await;
         let _ = this.update(cx, |app, cx| {
@@ -144,17 +134,9 @@ pub(super) fn run_local_plugin_op(app: &mut EddaApp, is_update: bool, cx: &mut C
                     },
                     false,
                 ),
-                Err(err) => (err.to_string(), true),
+                Err(err) => (err, true),
             };
-            if let Some(st) = app.settings_overlay.as_mut() {
-                st.plugins_ui.op_in_flight = false;
-                st.plugins_ui.status_banner = Some((msg.clone(), is_err));
-                if !is_err {
-                    st.plugins_ui.path_input.clear();
-                }
-            }
-            app.show_toast(msg, cx);
-            cx.notify();
+            installer::finish(app, msg, is_err, cx);
         });
     })
     .detach();

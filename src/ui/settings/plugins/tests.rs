@@ -51,3 +51,35 @@ fn adapter_install_builds_real_adapter_hook_command() {
     );
     assert_eq!(hook["onFailure"], "block");
 }
+
+#[test]
+fn installer_distinguishes_new_matching_and_conflicting_destinations() {
+    use super::installer::inspect;
+    use std::fs;
+
+    let root = std::env::temp_dir().join(format!("edda-install-preview-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let source = root.join("package");
+    let target = root.join("plugins");
+    let bin = source.join("target/debug");
+    fs::create_dir_all(&bin).unwrap();
+    assert!(inspect(&source, &target, false).is_err());
+    let exe = bin.join(format!("hello-edda{}", std::env::consts::EXE_SUFFIX));
+    fs::write(&exe, b"test").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::write(
+        source.join("plugin.toml"),
+        include_str!("../../../../plugins/hello-edda/plugin.toml"),
+    )
+    .unwrap();
+    assert!(!inspect(&source, &target, true).unwrap().update);
+    let installed = edda::plugin_host::install_local_plugin(&source, &target).unwrap();
+    assert!(inspect(&source, &target, false).unwrap().update);
+    fs::write(installed.manifest_path, "id = 'another.plugin'").unwrap();
+    assert!(inspect(&source, &target, true).is_err());
+    fs::remove_dir_all(root).unwrap();
+}

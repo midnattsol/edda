@@ -61,7 +61,7 @@ pub(super) fn render_manifest_plugin_card(
         ));
     }
 
-    let mut actions = div().flex().flex_wrap().items_center().gap(ds::space::xs());
+    let mut actions = div().flex().items_center().flex_wrap().gap(ds::space::xs());
     if needs_consent {
         let pid_approve = pid.clone();
         actions = actions.child(
@@ -84,251 +84,96 @@ pub(super) fn render_manifest_plugin_card(
             })),
         );
     }
-    if !matches!(
-        plugin.state,
-        edda::plugin_host::PluginState::Incompatible { .. }
-    ) {
-        let pid_toggle = pid.clone();
-        let currently_enabled = plugin.enabled;
-        actions = actions.child(
-            compact_button(
-                SharedString::from(format!("pl-toggle-{pid}")),
-                if currently_enabled {
-                    if is_en { "Disable" } else { "Deshabilitar" }
-                } else if is_en {
-                    "Enable"
-                } else {
-                    "Habilitar"
-                },
-                ButtonTone::Neutral,
-                t,
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                let pid_cfg = pid_toggle.clone();
-                let pid_bg = pid_toggle.clone();
-                let disable = currently_enabled;
-                crate::ui::settings::security::gate_policy_mutation(
-                    this,
-                    &format!("plugins.enabled.{pid_cfg}"),
-                    format!(
-                        "plugin_toggle={pid_cfg}:{}",
-                        if disable { "disable" } else { "enable" }
-                    ),
-                    cx,
-                    move |app, cx| {
-                        if disable {
-                            app.config.plugins.enabled_plugins.remove(&pid_cfg);
-                        } else {
-                            app.config.plugins.enabled_plugins.insert(pid_cfg);
-                        }
-                        let host_cfg = crate::plugins::build_plugin_host_config(&app.config);
-                        cx.spawn(async move |this, cx| {
-                            cx.background_executor()
-                                .spawn(async move {
-                                    let host = edda::plugin_host::global_plugin_host();
-                                    if disable {
-                                        host.disable_plugin(&pid_bg);
-                                    } else {
-                                        let _ = host.enable_plugin(&pid_bg);
-                                    }
-                                    host.reload(host_cfg);
-                                })
-                                .await;
-                            let _ = this.update(cx, |_, cx| cx.notify());
-                        })
-                        .detach();
+    let key = format!("manifest-{pid}");
+    let mut items = div().flex().flex_col();
+    if ui.menu.as_ref() == Some(&key) {
+        if !matches!(
+            plugin.state,
+            edda::plugin_host::PluginState::Incompatible { .. }
+        ) {
+            let pid_toggle = pid.clone();
+            let currently_enabled = plugin.enabled;
+            items = items.child(
+                menu::item(
+                    SharedString::from(format!("pl-toggle-{pid}")),
+                    if currently_enabled {
+                        if is_en { "Disable" } else { "Deshabilitar" }
+                    } else if is_en {
+                        "Enable"
+                    } else {
+                        "Habilitar"
                     },
-                );
-            })),
-        );
-    }
-    if plugin.enabled && is_consented && !needs_consent {
-        let pid_restart = pid.clone();
-        actions = actions.child(
-            compact_button(
-                SharedString::from(format!("pl-restart-{pid}")),
-                if is_en { "Restart" } else { "Reiniciar" },
-                ButtonTone::Neutral,
-                t,
-            )
-            .on_click(cx.listener(move |_, _, _, cx| {
-                cx.stop_propagation();
-                let pid_bg = pid_restart.clone();
-                cx.spawn(async move |this, cx| {
-                    let res = cx
-                        .background_executor()
-                        .spawn(async move {
-                            edda::plugin_host::global_plugin_host().restart_plugin(&pid_bg)
-                        })
-                        .await;
-                    let _ = this.update(cx, |app, cx| {
-                        let (msg, is_err) = match res {
-                            Ok(()) => (
-                                if app.language() == Language::En {
-                                    "Plugin restarted".to_owned()
-                                } else {
-                                    "Plugin reiniciado".to_owned()
-                                },
-                                false,
-                            ),
-                            Err(err) => (err.to_string(), true),
-                        };
-                        if let Some(st) = app.settings_overlay.as_mut() {
-                            st.plugins_ui.status_banner = Some((msg.clone(), is_err));
-                        }
-                        app.show_toast(msg, cx);
-                        cx.notify();
-                    });
-                })
-                .detach();
-            })),
-        );
-    }
-    if is_consented {
-        let pid_revoke = pid.clone();
-        actions = actions.child(
-            compact_button(
-                SharedString::from(format!("pl-revoke-{pid}")),
-                if is_en {
-                    "Revoke permissions"
-                } else {
-                    "Revocar permisos"
-                },
-                ButtonTone::Warning,
-                t,
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                let pid_cfg = pid_revoke.clone();
-                crate::ui::settings::security::gate_policy_mutation(
-                    this,
-                    &format!("plugins.revoke.{pid_cfg}"),
-                    format!("revoke_consent={pid_cfg}"),
-                    cx,
-                    move |app, cx| {
-                        app.config.plugins.consented_plugins.remove(&pid_cfg);
-                        app.config.plugins.enabled_plugins.remove(&pid_cfg);
-                        let host_cfg = crate::plugins::build_plugin_host_config(&app.config);
-                        let pid_bg = pid_cfg.clone();
-                        let pid_msg = pid_cfg;
-                        cx.spawn(async move |this, cx| {
-                            cx.background_executor()
-                                .spawn(async move {
-                                    let host = edda::plugin_host::global_plugin_host();
-                                    host.revoke_consent(&pid_bg);
-                                    host.reload(host_cfg);
-                                })
-                                .await;
-                            let _ = this.update(cx, |app, cx| {
-                                let msg = if app.language() == Language::En {
-                                    format!("Revoked permissions for {pid_msg}")
-                                } else {
-                                    format!("Permisos revocados para {pid_msg}")
-                                };
-                                app.show_toast(msg, cx);
-                                cx.notify();
-                            });
-                        })
-                        .detach();
-                    },
-                );
-            })),
-        );
-    }
-    let pid_logs = pid.clone();
-    actions = actions.child(
-        compact_button(
-            SharedString::from(format!("pl-logs-{pid}")),
-            format!(
-                "{} ({})",
-                if is_en { "Logs" } else { "Registros" },
-                plugin.stderr_lines.len()
-            ),
-            ButtonTone::Neutral,
-            t,
-        )
-        .on_click(cx.listener(move |this, _, _, cx| {
-            cx.stop_propagation();
-            if let Some(st) = this.settings_overlay.as_mut() {
-                if !st.plugins_ui.expanded_logs.remove(&pid_logs) {
-                    st.plugins_ui.expanded_logs.insert(pid_logs.clone());
-                }
-                cx.notify();
-            }
-        })),
-    );
-    if !declared_settings.is_empty() {
-        let pid_set = pid.clone();
-        actions = actions.child(
-            compact_button(
-                SharedString::from(format!("pl-settings-{pid}")),
-                format!(
-                    "{} ({})",
-                    if is_en { "Settings" } else { "Ajustes" },
-                    declared_settings.len()
-                ),
-                ButtonTone::Neutral,
-                t,
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                if let Some(st) = this.settings_overlay.as_mut() {
-                    if !st.plugins_ui.expanded_settings.remove(&pid_set) {
-                        st.plugins_ui.expanded_settings.insert(pid_set.clone());
-                    }
-                    cx.notify();
-                }
-            })),
-        );
-    }
-    let pid_uninst = pid.clone();
-    actions = actions.child(
-        compact_button(
-            SharedString::from(format!("pl-uninst-{pid}")),
-            if is_en { "Uninstall" } else { "Desinstalar" },
-            ButtonTone::Danger,
-            t,
-        )
-        .on_click(cx.listener(move |this, _, _, cx| {
-            cx.stop_propagation();
-            let Some(plugins_dir) = crate::plugins::plugins_dir() else {
-                return;
-            };
-            let pid_cfg = pid_uninst.clone();
-            crate::ui::settings::security::gate_policy_mutation(
-                this,
-                &format!("plugins.uninstall.{pid_cfg}"),
-                format!("uninstall_plugin={pid_cfg}"),
-                cx,
-                move |app, cx| {
-                    let pid_bg = pid_cfg.clone();
-                    let pid_msg = pid_cfg.clone();
-                    app.config.plugins.consented_plugins.remove(&pid_cfg);
-                    app.config.plugins.enabled_plugins.remove(&pid_cfg);
-                    app.config.plugins.plugin_settings.remove(&pid_cfg);
-                    let host_cfg = crate::plugins::build_plugin_host_config(&app.config);
+                    ButtonTone::Neutral,
+                    t,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    menu::close(this, cx);
+                    let pid_cfg = pid_toggle.clone();
+                    let pid_bg = pid_toggle.clone();
+                    let disable = currently_enabled;
+                    crate::ui::settings::security::gate_policy_mutation(
+                        this,
+                        &format!("plugins.enabled.{pid_cfg}"),
+                        format!(
+                            "plugin_toggle={pid_cfg}:{}",
+                            if disable { "disable" } else { "enable" }
+                        ),
+                        cx,
+                        move |app, cx| {
+                            if disable {
+                                app.config.plugins.enabled_plugins.remove(&pid_cfg);
+                            } else {
+                                app.config.plugins.enabled_plugins.insert(pid_cfg);
+                            }
+                            let host_cfg = crate::plugins::build_plugin_host_config(&app.config);
+                            cx.spawn(async move |this, cx| {
+                                cx.background_executor()
+                                    .spawn(async move {
+                                        let host = edda::plugin_host::global_plugin_host();
+                                        if disable {
+                                            host.disable_plugin(&pid_bg);
+                                        } else {
+                                            let _ = host.enable_plugin(&pid_bg);
+                                        }
+                                        host.reload(host_cfg);
+                                    })
+                                    .await;
+                                let _ = this.update(cx, |_, cx| cx.notify());
+                            })
+                            .detach();
+                        },
+                    );
+                })),
+            );
+        }
+        if plugin.enabled && is_consented && !needs_consent {
+            let pid_restart = pid.clone();
+            items = items.child(
+                menu::item(
+                    SharedString::from(format!("pl-restart-{pid}")),
+                    if is_en { "Restart" } else { "Reiniciar" },
+                    ButtonTone::Neutral,
+                    t,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    menu::close(this, cx);
+                    let pid_bg = pid_restart.clone();
                     cx.spawn(async move |this, cx| {
                         let res = cx
                             .background_executor()
                             .spawn(async move {
-                                let host = edda::plugin_host::global_plugin_host();
-                                host.revoke_consent(&pid_bg);
-                                let res = edda::plugin_host::uninstall_local_plugin(
-                                    &pid_bg,
-                                    &plugins_dir,
-                                );
-                                host.reload(host_cfg);
-                                res
+                                edda::plugin_host::global_plugin_host().restart_plugin(&pid_bg)
                             })
                             .await;
                         let _ = this.update(cx, |app, cx| {
                             let (msg, is_err) = match res {
                                 Ok(()) => (
                                     if app.language() == Language::En {
-                                        format!("Uninstalled {pid_msg}")
+                                        "Plugin restarted".to_owned()
                                     } else {
-                                        format!("Desinstalado {pid_msg}")
+                                        "Plugin reiniciado".to_owned()
                                     },
                                     false,
                                 ),
@@ -342,15 +187,181 @@ pub(super) fn render_manifest_plugin_card(
                         });
                     })
                     .detach();
-                },
+                })),
             );
-        })),
-    );
-
+        }
+        if is_consented {
+            let pid_revoke = pid.clone();
+            items = items.child(
+                menu::item(
+                    SharedString::from(format!("pl-revoke-{pid}")),
+                    if is_en {
+                        "Revoke permissions"
+                    } else {
+                        "Revocar permisos"
+                    },
+                    ButtonTone::Warning,
+                    t,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    menu::close(this, cx);
+                    let pid_cfg = pid_revoke.clone();
+                    crate::ui::settings::security::gate_policy_mutation(
+                        this,
+                        &format!("plugins.revoke.{pid_cfg}"),
+                        format!("revoke_consent={pid_cfg}"),
+                        cx,
+                        move |app, cx| {
+                            app.config.plugins.consented_plugins.remove(&pid_cfg);
+                            app.config.plugins.enabled_plugins.remove(&pid_cfg);
+                            let host_cfg = crate::plugins::build_plugin_host_config(&app.config);
+                            let pid_bg = pid_cfg.clone();
+                            let pid_msg = pid_cfg;
+                            cx.spawn(async move |this, cx| {
+                                cx.background_executor()
+                                    .spawn(async move {
+                                        let host = edda::plugin_host::global_plugin_host();
+                                        host.revoke_consent(&pid_bg);
+                                        host.reload(host_cfg);
+                                    })
+                                    .await;
+                                let _ = this.update(cx, |app, cx| {
+                                    let msg = if app.language() == Language::En {
+                                        format!("Revoked permissions for {pid_msg}")
+                                    } else {
+                                        format!("Permisos revocados para {pid_msg}")
+                                    };
+                                    app.show_toast(msg, cx);
+                                    cx.notify();
+                                });
+                            })
+                            .detach();
+                        },
+                    );
+                })),
+            );
+        }
+        let pid_logs = pid.clone();
+        items = items.child(
+            menu::item(
+                SharedString::from(format!("pl-logs-{pid}")),
+                format!(
+                    "{} ({})",
+                    if is_en { "Logs" } else { "Registros" },
+                    plugin.stderr_lines.len()
+                ),
+                ButtonTone::Neutral,
+                t,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                menu::close(this, cx);
+                if let Some(st) = this.settings_overlay.as_mut() {
+                    if !st.plugins_ui.expanded_logs.remove(&pid_logs) {
+                        st.plugins_ui.expanded_logs.insert(pid_logs.clone());
+                    }
+                    cx.notify();
+                }
+            })),
+        );
+        if !declared_settings.is_empty() {
+            let pid_set = pid.clone();
+            items = items.child(
+                menu::item(
+                    SharedString::from(format!("pl-settings-{pid}")),
+                    format!(
+                        "{} ({})",
+                        if is_en { "Settings" } else { "Ajustes" },
+                        declared_settings.len()
+                    ),
+                    ButtonTone::Neutral,
+                    t,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    menu::close(this, cx);
+                    if let Some(st) = this.settings_overlay.as_mut() {
+                        if !st.plugins_ui.expanded_settings.remove(&pid_set) {
+                            st.plugins_ui.expanded_settings.insert(pid_set.clone());
+                        }
+                        cx.notify();
+                    }
+                })),
+            );
+        }
+        let pid_uninst = pid.clone();
+        items = items.child(
+            menu::item(
+                SharedString::from(format!("pl-uninst-{pid}")),
+                if is_en { "Uninstall" } else { "Desinstalar" },
+                ButtonTone::Danger,
+                t,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                menu::close(this, cx);
+                let Some(plugins_dir) = crate::plugins::plugins_dir() else {
+                    return;
+                };
+                let pid_cfg = pid_uninst.clone();
+                crate::ui::settings::security::gate_policy_mutation(
+                    this,
+                    &format!("plugins.uninstall.{pid_cfg}"),
+                    format!("uninstall_plugin={pid_cfg}"),
+                    cx,
+                    move |app, cx| {
+                        let pid_bg = pid_cfg.clone();
+                        let pid_msg = pid_cfg.clone();
+                        app.config.plugins.consented_plugins.remove(&pid_cfg);
+                        app.config.plugins.enabled_plugins.remove(&pid_cfg);
+                        app.config.plugins.plugin_settings.remove(&pid_cfg);
+                        let host_cfg = crate::plugins::build_plugin_host_config(&app.config);
+                        cx.spawn(async move |this, cx| {
+                            let res = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    let host = edda::plugin_host::global_plugin_host();
+                                    host.revoke_consent(&pid_bg);
+                                    let res = edda::plugin_host::uninstall_local_plugin(
+                                        &pid_bg,
+                                        &plugins_dir,
+                                    );
+                                    host.reload(host_cfg);
+                                    res
+                                })
+                                .await;
+                            let _ = this.update(cx, |app, cx| {
+                                let (msg, is_err) = match res {
+                                    Ok(()) => (
+                                        if app.language() == Language::En {
+                                            format!("Uninstalled {pid_msg}")
+                                        } else {
+                                            format!("Desinstalado {pid_msg}")
+                                        },
+                                        false,
+                                    ),
+                                    Err(err) => (err.to_string(), true),
+                                };
+                                if let Some(st) = app.settings_overlay.as_mut() {
+                                    st.plugins_ui.status_banner = Some((msg.clone(), is_err));
+                                }
+                                app.show_toast(msg, cx);
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    },
+                );
+            })),
+        );
+    }
+    actions = actions.child(menu::trigger(key, items, ui, t, cx));
     let (kind_lbl, kind_col) = plugin_kind_badge(plugin.kind, is_en, t);
     let proto_lbl = negotiated_protocol_label(plugin);
 
     let mut card = div()
+        .flex_shrink_0()
         .py(ds::space::md())
         .border_b_1()
         .border_color(t.border_hsla())
@@ -362,10 +373,12 @@ pub(super) fn render_manifest_plugin_card(
                 .flex()
                 .items_center()
                 .justify_between()
+                .flex_wrap()
                 .gap(ds::space::md())
                 .child(
                     div()
-                        .min_w_0()
+                        .min_w(px(210.))
+                        .flex_1()
                         .flex()
                         .items_center()
                         .flex_wrap()
@@ -392,7 +405,15 @@ pub(super) fn render_manifest_plugin_card(
                                 ))),
                         ),
                 )
-                .child(ds::tinted_badge(badge_lbl, badge_col)),
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(ds::space::xs())
+                        .child(ds::tinted_badge(badge_lbl, badge_col))
+                        .child(actions),
+                ),
         )
         .child(
             div()
@@ -427,8 +448,6 @@ pub(super) fn render_manifest_plugin_card(
     {
         card = card.child(caps_row);
     }
-
-    card = card.child(actions);
 
     if logs_open {
         let mut logs_box = div()

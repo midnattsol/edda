@@ -6,7 +6,9 @@ mod adapters;
 mod badges;
 mod consent;
 mod fields;
+pub(super) mod installer;
 mod manifest;
+mod menu;
 mod operations;
 
 use adapters::render_adapters_section;
@@ -62,15 +64,15 @@ fn scan_adapter_statuses() -> Vec<AdapterConfigStatus> {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PluginsUiState {
     show_details: bool,
-    pub(crate) path_input: TextInput,
-    pub(crate) path_focused: bool,
+    pub(super) installer: Option<installer::Installer>,
+    menu: Option<String>,
     pub(crate) expanded_logs: BTreeSet<String>,
     pub(crate) expanded_settings: BTreeSet<String>,
     pub(crate) pending_consent_plugin: Option<String>,
     pub(crate) setting_inputs: HashMap<(String, String), TextInput>,
     pub(crate) focused_setting: Option<(String, String)>,
     pub(crate) status_banner: Option<(String, bool)>,
-    pub(crate) op_in_flight: bool,
+
     pub(crate) legacy_plugins: Vec<crate::plugins::LegacyPluginInfo>,
     pub(crate) adapter_statuses: Vec<AdapterConfigStatus>,
     pub(crate) legacy_loaded: bool,
@@ -133,20 +135,15 @@ pub(crate) fn handle_key(
         return false;
     };
     let key = event.keystroke.key.as_str();
-    if st.plugins_ui.path_focused {
-        match key {
-            "escape" | "enter" => {
-                st.plugins_ui.path_focused = false;
-                cx.notify();
-                return true;
-            }
-            _ => {
-                if st.plugins_ui.path_input.handle_key(event, cx) != TextInputOutcome::Ignored {
-                    cx.notify();
-                }
-                return true;
-            }
-        }
+    if st.plugins_ui.installer.is_some() {
+        installer::handle_key(app, event, cx);
+        return true;
+    }
+    if st.plugins_ui.menu.is_some()
+        && matches!(key, "escape" | "up" | "down" | "pageup" | "pagedown")
+    {
+        menu::close(app, cx);
+        return key == "escape";
     }
     if let Some(setting_key) = st.plugins_ui.focused_setting.clone() {
         match key {
@@ -191,62 +188,24 @@ pub(super) fn render_plugins(
     let ui = &state.plugins_ui;
     let mut page = div().flex().flex_col();
 
-    let path_field = ui.path_input.render_field(
-        text_field("plugins-local-path", ui.path_focused, t).w(px(200.0)),
-        Some(if is_en {
-            "/path/to/local-plugin"
+    let install = quiet_action_tone("plugins-install-btn", t.accent_hsla())
+        .child(if is_en {
+            "+ Install plugin"
         } else {
-            "/ruta/al/plugin-local"
-        }),
-        ui.path_focused,
-        t,
-        cx,
-        |app| {
-            let ui = &mut app.settings_overlay.as_mut()?.plugins_ui;
-            ui.focused_setting = None;
-            ui.path_focused = true;
-            Some(&mut ui.path_input)
-        },
-    );
-    let install_actions = div()
-        .flex()
-        .gap(ds::space::sm())
-        .child(
-            quiet_action_tone("plugins-install-btn", t.accent_hsla())
-                .child(if is_en { "Install" } else { "Instalar" })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    cx.stop_propagation();
-                    if !this
-                        .settings_overlay
-                        .as_ref()
-                        .is_some_and(|s| s.plugins_ui.op_in_flight)
-                    {
-                        run_local_plugin_op(this, false, cx);
-                    }
-                })),
-        )
-        .child(
-            quiet_action_tone("plugins-update-btn", t.fg_hsla())
-                .child(if is_en { "Update" } else { "Actualizar" })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    cx.stop_propagation();
-                    if !this
-                        .settings_overlay
-                        .as_ref()
-                        .is_some_and(|s| s.plugins_ui.op_in_flight)
-                    {
-                        run_local_plugin_op(this, true, cx);
-                    }
-                })),
-        );
-    let install_controls = div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(ds::space::sm())
-        .child(path_field)
-        .child(install_actions);
-    let reload = quiet_action_tone("plugins-reload-btn", t.accent_hsla())
+            "+ Instalar plugin"
+        })
+        .on_click(cx.listener(|app, _, window, cx| {
+            window.focus(&app.focus, cx);
+            if let Some(st) = app.settings_overlay.as_mut() {
+                let ui = &mut st.plugins_ui;
+                ui.focused_setting = None;
+                ui.menu = None;
+                ui.status_banner = None;
+                ui.installer = Some(Default::default());
+                cx.notify();
+            }
+        }));
+    let reload = quiet_action_tone("plugins-reload-btn", t.muted_hsla())
         .child(if is_en { "Reload" } else { "Recargar" })
         .on_click(cx.listener(|this, _, _, cx| {
             cx.stop_propagation();
@@ -273,22 +232,6 @@ pub(super) fn render_plugins(
             })
             .detach();
         }));
-    page = page.child(row_shell(
-        if is_en {
-            "Local plugin"
-        } else {
-            "Plugin local"
-        },
-        Some(if is_en {
-            "Folder containing plugin.toml"
-        } else {
-            "Carpeta con plugin.toml"
-        }),
-        install_controls.into_any_element(),
-        false,
-        t,
-    ));
-
     if let Some((banner_msg, is_err)) = &ui.status_banner {
         let color = if *is_err {
             t.error_hsla()
@@ -330,7 +273,13 @@ pub(super) fn render_plugins(
         } else {
             "Aún no hay plugins instalados"
         }),
-        reload.into_any_element(),
+        div()
+            .flex()
+            .items_center()
+            .gap(ds::space::xs())
+            .child(reload)
+            .child(install)
+            .into_any_element(),
         false,
         t,
     ));
@@ -364,7 +313,7 @@ pub(super) fn render_plugins(
         })
         .detach();
     }
-    for item in &ui.legacy_plugins {
+    for (index, item) in ui.legacy_plugins.iter().enumerate() {
         let source = match item.source {
             crate::plugins::LegacyPluginSource::PluginsDir => {
                 if is_en {
@@ -385,7 +334,11 @@ pub(super) fn render_plugins(
             div()
                 .text_size(text::xl())
                 .text_color(t.muted_hsla())
+                .flex()
+                .items_center()
+                .gap(ds::space::xs())
                 .child(source)
+                .child(menu::legacy(index, &item.path, ui, is_en, t, cx))
                 .into_any_element(),
             false,
             t,
