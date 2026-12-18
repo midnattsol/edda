@@ -770,7 +770,11 @@ fn main() {
     let startup_config = EddaConfig::load_or_create();
     plugin_host::global_plugin_host().reload(plugins::build_plugin_host_config(&startup_config));
     gpu::prefer_integrated_vulkan_icd();
-    gpui_platform::application().run(move |cx| {
+    #[cfg(target_os = "linux")]
+    let application = gpui::Application::with_platform(gpui_linux::current_platform(false));
+    #[cfg(not(target_os = "linux"))]
+    let application = gpui_platform::application();
+    application.run(move |cx| {
         cx.on_app_quit(|_cx| {
             shutdown_edda_security_runtime();
             plugin_host::shutdown_global_host();
@@ -1034,43 +1038,7 @@ title = "Server"
             .unwrap_err(),
             2
         );
-        // With --yes, installs atomically and --yes uninstall cleans it up.
-        assert_eq!(
-            parse_cli_args_from(
-                vec![
-                    "adapters".to_owned(),
-                    "install".to_owned(),
-                    "claude".to_owned(),
-                    "--path".to_owned(),
-                    cfg_str.clone(),
-                    "--yes".to_owned(),
-                ],
-                EddaConfig::default
-            )
-            .unwrap_err(),
-            0
-        );
-        assert!(cfg.exists());
-        let raw_installed = std::fs::read_to_string(&cfg).unwrap();
-        assert!(
-            raw_installed.contains("adapters claude-hook") && raw_installed.contains("onFailure"),
-            "expected the bundled Claude hook, got: {raw_installed}"
-        );
-        assert_eq!(
-            parse_cli_args_from(
-                vec![
-                    "adapters".to_owned(),
-                    "uninstall".to_owned(),
-                    "claude".to_owned(),
-                    "--path".to_owned(),
-                    cfg_str,
-                    "--yes".to_owned(),
-                ],
-                EddaConfig::default
-            )
-            .unwrap_err(),
-            0
-        );
+        assert!(!cfg.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

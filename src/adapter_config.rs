@@ -10,6 +10,8 @@ pub(crate) struct Adapter {
     pub hook_event: &'static str,
     config: &'static str,
     binary: &'static str,
+    // A globally installed guard must abstain outside managed sessions.
+    managed_guard: bool,
 }
 
 pub(crate) const ADAPTERS: [Adapter; 3] = [
@@ -20,6 +22,7 @@ pub(crate) const ADAPTERS: [Adapter; 3] = [
         hook_event: "PreToolUse",
         config: ".claude/settings.json",
         binary: "edda-adapter-claude-code",
+        managed_guard: true,
     },
     Adapter {
         key: "gemini",
@@ -28,6 +31,7 @@ pub(crate) const ADAPTERS: [Adapter; 3] = [
         hook_event: "BeforeTool",
         config: ".gemini/settings.json",
         binary: "edda-adapter-gemini-cli",
+        managed_guard: false,
     },
     Adapter {
         key: "codex",
@@ -36,6 +40,7 @@ pub(crate) const ADAPTERS: [Adapter; 3] = [
         hook_event: "PreToolUse",
         config: ".codex/hooks.json",
         binary: "edda-adapter-codex",
+        managed_guard: false,
     },
 ];
 
@@ -53,25 +58,43 @@ impl Adapter {
         Some(crate::platform::home_dir()?.join(self.config))
     }
 
+    pub fn required_guard(id: &str) -> Option<Self> {
+        ADAPTERS
+            .into_iter()
+            .find(|a| a.managed_guard && crate::plugins::canonical_adapter_id(a.key) == id)
+    }
+
+    fn executable(self) -> Option<PathBuf> {
+        let exe = std::env::current_exe().ok()?;
+        let name = format!("{}{}", self.binary, std::env::consts::EXE_SUFFIX);
+        find_executable(&name, exe.parent().into_iter().map(PathBuf::from))
+    }
+
     pub fn hook_entry(self) -> Result<serde_json::Value, plugin_host::InstallError> {
-        let exe =
-            std::env::current_exe().map_err(|e| plugin_host::InstallError::Io(e.to_string()))?;
-        let (path, args) = if self.key == "claude" {
-            (exe, "adapters claude-hook")
+        let path = self.executable().ok_or_else(|| {
+            plugin_host::InstallError::Io(format!(
+                "Install {} first and make it executable on PATH",
+                self.binary
+            ))
+        })?;
+        self.hook_entry_for(&path)
+    }
+
+    pub(crate) fn hook_entry_for(
+        self,
+        path: &std::path::Path,
+    ) -> Result<serde_json::Value, plugin_host::InstallError> {
+        let args = if self.managed_guard {
+            "managed-hook"
         } else {
-            let name = format!("{}{}", self.binary, std::env::consts::EXE_SUFFIX);
-            let path = find_executable(&name, exe.parent().into_iter().map(PathBuf::from))
-                .ok_or_else(|| {
-                    plugin_host::InstallError::Io(format!("{name} missing or not executable"))
-                })?;
-            (path, "hook")
+            "hook"
         };
         let path = path
             .to_str()
             .ok_or_else(|| plugin_host::InstallError::Io("Non-UTF8 hook path".into()))?;
         let mut hook =
             serde_json::json!({"type":"command","command": format!("{} {args}",quote_path(path))});
-        if self.key == "claude" {
+        if self.managed_guard {
             hook["onFailure"] = "block".into();
         }
         Ok(serde_json::json!({"matcher":"*", "hooks":[hook]}))
@@ -155,24 +178,38 @@ pub(crate) fn run_cli(args: &[String]) -> i32 {
     }
 
     match sub {
+        // Compatibility with hooks installed before the adapter became optional.
+        // Never resolve an executable from a project-controlled PATH here.
         "claude-hook" => {
-            // Claude installs this hook globally. TERM_PROGRAM identifies the terminal,
-            // not an adapter session. Ordinary shells have all scoped keys scrubbed.
-            // Any remaining key indicates a possibly broken session: fail closed.
             let scoped = edda::sandbox::ADAPTER_BRIDGE_ENV_SCRUB_KEYS
                 .into_iter()
                 .chain(["EDDA_ADAPTER_ENDPOINT", "EDDA_ADAPTER_SOCKET"])
                 .any(|key| std::env::var_os(key).is_some());
-            if !scoped && !edda_adapter_claude_code::protected_scope_from_env() {
+            if !scoped
+                && !std::env::var("EDDA_PROTECTED_SCOPE").is_ok_and(|v| v == "1" || v == "true")
+            {
                 return 0;
             }
-            if std::env::var_os("EDDA_ADAPTER_TOKEN").is_none_or(|token| token.is_empty()) {
-                eprintln!(
-                    "Edda: missing Claude Code adapter token. Reopen the Claude Code profile."
-                );
+            let Ok(exe) = std::env::current_exe() else {
                 return 2;
+            };
+            let adapter = exe.with_file_name(format!(
+                "edda-adapter-claude-code{}",
+                std::env::consts::EXE_SUFFIX
+            ));
+            match std::process::Command::new(adapter)
+                .arg("managed-hook")
+                .args(rest)
+                .status()
+            {
+                Ok(status) => status.code().unwrap_or(2),
+                Err(err) => {
+                    eprintln!(
+                        "Edda: install edda-adapter-claude-code and repair the hook in Settings → Plugins ({err})"
+                    );
+                    2
+                }
             }
-            edda_adapter_claude_code::run_hook(rest, edda_adapter_claude_code::HookMode::Bundled)
         }
         "list" => {
             let json_out = rest.iter().any(|a| a == "--json");
@@ -187,6 +224,7 @@ pub(crate) fn run_cli(args: &[String]) -> i32 {
                     } = adapter;
                     entries.push(serde_json::json!({
                         "agent": name,
+                        "executable": adapter.executable(),
                         "adapter_id": adapter_id,
                         "hook_event": hook_event,
                         "config_path": path,
@@ -307,7 +345,11 @@ mod tests {
 
     #[test]
     fn repair_updates_only_managed_claude_hooks() {
-        let adapter = Adapter::find("claude").unwrap();
+        let mut adapter = Adapter::find("claude").unwrap();
+        // Exercise the real path resolver without requiring a system adapter.
+        let exe = std::env::current_exe().unwrap();
+        static BIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        adapter.binary = BIN.get_or_init(|| exe.file_stem().unwrap().to_str().unwrap().to_owned());
         let dir = std::env::temp_dir().join(format!("edda-repair-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("settings.json");

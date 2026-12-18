@@ -22,6 +22,8 @@ Edda keeps three concepts strictly independent:
 
 ### Connect Claude Code
 
+Install the optional executable first. From the Edda checkout, run `cargo install --locked --path adapters/claude-code`. Make sure Edda can find it next to its own executable or on PATH.
+
 1. In **Settings → Plugins**, install the Claude Code hook or select **Repair hook** after upgrading an older installation. Edda backs up the existing file before editing it.
 2. Under **Claude Code access**, select **Allow access**. This permission is independent of Protected Mode.
 3. Set the profile startup command to `claude` or `claude --resume` and open a new tab. You can also use an absolute executable path or `~/.local/bin/claude`. On macOS, `⌘ + Ñ` types `~`.

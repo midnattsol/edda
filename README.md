@@ -46,6 +46,19 @@ See [docs/platforms.md](docs/platforms.md) for Linux system dependencies and uni
 
 ---
 
+## Cargo and optional adapters
+
+The Cargo package is `edda-terminal`. The command remains `edda`. Install from this checkout with `cargo install --locked --path .`. After the [registry release](docs/publishing.md), use `cargo install --locked edda-terminal`.
+
+Claude Code, Codex and Gemini CLI integrations are separate executables. Install only the ones you use. For example, from this checkout run
+
+```sh
+cargo install --locked --path adapters/claude-code
+edda adapters install claude --yes
+```
+
+The second command updates the hook configuration with a backup. [Grant bridge access separately](docs/user/protected-mode.md) in Settings → Plugins. Existing Claude users should repair the hook after installing the adapter.
+
 ## Quick Start
 
 ```sh

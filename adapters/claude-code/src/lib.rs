@@ -40,7 +40,7 @@ pub fn client_from_env() -> Result<AdapterClient, ClientError> {
 
 pub enum HookMode {
     Standalone,
-    Bundled,
+    Managed,
 }
 
 /// Explicit hook scope, independent of the terminal tab's UI state.
@@ -48,7 +48,7 @@ pub fn protected_scope_from_env() -> bool {
     std::env::var("EDDA_PROTECTED_SCOPE").is_ok_and(|v| v == "1" || v == "true")
 }
 
-/// Shared stdin/stdout entry point for the standalone adapter and the bundled Edda CLI.
+/// Shared stdin/stdout entry point for the standalone adapter and the Edda-managed global hook.
 pub fn run_hook(args: &[String], mode: HookMode) -> i32 {
     use std::io::Read;
     let defer = args.iter().any(|a| a == "--defer")
@@ -83,7 +83,7 @@ pub fn run_hook(args: &[String], mode: HookMode) -> i32 {
         eprintln!("{msg}");
     }
     // An Edda allow verdict must still pass Claude's own permission checks.
-    if matches!(mode, HookMode::Bundled)
+    if matches!(mode, HookMode::Managed)
         && outcome.exit_code == 0
         && outcome.stdout_json["hookSpecificOutput"]["permissionDecision"] == "allow"
     {

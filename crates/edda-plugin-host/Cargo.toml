@@ -1,4 +1,5 @@
 [package]
+repository = "https://github.com/midnattsol/edda"
 name = "edda-plugin-host"
 version = "0.1.0"
 edition = "2024"
@@ -6,8 +7,8 @@ description = "Reusable, host-agnostic plugin host (edda-plugin-rpc/1 v1.0/v1.1)
 license = "MIT OR Apache-2.0"
 
 [dependencies]
-edda-adapter-install = { path = "../edda-adapter-install" }
-edda-security-core = { path = "../edda-security-core" }
+edda-adapter-install = { version = "0.1.0", path = "../edda-adapter-install" }
+edda-security-core = { version = "0.1.0", path = "../edda-security-core" }
 getrandom = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

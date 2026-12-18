@@ -18,6 +18,31 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        "managed-hook" => {
+            // Global hook installed by Edda. Manual shells keep Claude's own
+            // permission checks. Any partial bridge session must fail closed.
+            let scoped = [
+                "EDDA_ADAPTER_BRIDGE",
+                "EDDA_ADAPTER_TOKEN",
+                "EDDA_EXECUTION_SESSION_ID",
+                "EDDA_HOST_APP_ID",
+                "EDDA_ADAPTER_ENDPOINT",
+                "EDDA_ADAPTER_SOCKET",
+            ]
+            .iter()
+            .any(|key| std::env::var_os(key).is_some());
+            if !scoped && !edda_adapter_claude_code::protected_scope_from_env() {
+                return;
+            }
+            if std::env::var_os("EDDA_ADAPTER_TOKEN").is_none_or(|token| token.is_empty()) {
+                eprintln!("Missing Claude Code adapter token. Reopen the Claude Code profile.");
+                std::process::exit(2);
+            }
+            std::process::exit(edda_adapter_claude_code::run_hook(
+                &args,
+                edda_adapter_claude_code::HookMode::Managed,
+            ));
+        }
         "hook" => {
             std::process::exit(edda_adapter_claude_code::run_hook(
                 &args,
@@ -88,7 +113,7 @@ fn main() {
         }
         other => {
             eprintln!(
-                "Unknown mode '{other}'. Expected --plugin-rpc, hook, install, uninstall, or limitations."
+                "Unknown mode '{other}'. Expected --plugin-rpc, hook, managed-hook, install, uninstall, or limitations."
             );
             std::process::exit(2);
         }

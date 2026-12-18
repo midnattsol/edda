@@ -1,4 +1,6 @@
 [package]
+publish = false
+repository = "https://github.com/midnattsol/edda"
 name = "edda-headless-host"
 version = "0.1.0"
 edition = "2024"
@@ -6,8 +8,8 @@ description = "Minimal headless Workspace/Space host demonstrating reusable edda
 license = "MIT OR Apache-2.0"
 
 [dependencies]
-edda-exec-runtime = { path = "../edda-exec-runtime" }
-edda-plugin-host = { path = "../edda-plugin-host" }
-edda-security-core = { path = "../edda-security-core" }
+edda-exec-runtime = { version = "0.1.0", path = "../edda-exec-runtime" }
+edda-plugin-host = { version = "0.1.0", path = "../edda-plugin-host" }
+edda-security-core = { version = "0.1.0", path = "../edda-security-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

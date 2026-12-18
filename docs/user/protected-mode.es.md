@@ -22,6 +22,8 @@ Edda mantiene estos tres conceptos completamente independientes:
 
 ### Conectar Claude Code
 
+Instala primero el adaptador opcional con `cargo install --locked --path adapters/claude-code` desde el repositorio de Edda. El ejecutable debe quedar junto a Edda o en su PATH.
+
 1. En **Ajustes → Plugins**, instala el hook de Claude Code. Si ya tenías una versión anterior, pulsa **Reparar hook**. Edda guarda una copia del archivo antes de modificarlo.
 2. En **Acceso de Claude Code**, pulsa **Permitir acceso**. Este permiso se configura por separado del modo protegido.
 3. En el perfil, escribe `claude` o `claude --resume` como comando de inicio y abre una pestaña nueva. También puedes usar la ruta absoluta al ejecutable o `~/.local/bin/claude`. En macOS, `⌘ + Ñ` escribe `~`.

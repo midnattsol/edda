@@ -5,6 +5,13 @@ on:
     branches: [main]
     paths: &checked
       - 'src/**'
+      - 'tests/**'
+      - 'crates/**'
+      - 'patches/**'
+      - 'sdk/**'
+      - 'adapters/**'
+      - 'scripts/check-crates.sh'
+      - 'release-plz.toml'
       - 'assets/**'
       - 'packaging/**'
       - 'install.sh'
@@ -74,11 +81,18 @@ jobs:
               grep -F 'gpui-pre-macos feature "font-kit"'
           done
 
-      - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+      - name: Clippy (Edda workspace, excluding vendored GPUI)
+        run: cargo clippy --locked --workspace --exclude edda-gpui-linux --no-deps --all-targets -- -D warnings
 
       - name: Unit tests
         run: cargo test --locked
 
       - name: CLI smoke check
         run: cargo run --locked -- --version
+
+      - name: Test optional adapters
+        if: runner.os == 'Linux'
+        run: |
+          for adapter in claude-code codex gemini-cli; do
+            cargo test --locked --manifest-path "adapters/$adapter/Cargo.toml"
+          done

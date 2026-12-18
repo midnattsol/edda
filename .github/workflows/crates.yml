@@ -1,0 +1,70 @@
+name: Crates
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        type: choice
+        description: Check all packages locally or select one registry package
+        options:
+          - check-all
+          - edda-adapter-install
+          - edda-security-core
+          - edda-gpui-linux
+          - edda-exec-runtime
+          - edda-plugin-host
+          - edda-terminal
+          - edda-plugin-sdk
+          - edda-adapter-claude-code
+          - edda-adapter-codex
+          - edda-adapter-gemini-cli
+        required: true
+      publish:
+        type: boolean
+        description: Publish the selected package after a successful dry run
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: crates-io
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libvulkan-dev libfontconfig1-dev libfreetype6-dev libxcb1-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev pkg-config
+      - name: Test archives without publishing
+        if: inputs.package == 'check-all'
+        run: scripts/check-crates.sh
+      - name: Select manifest
+        if: inputs.package != 'check-all'
+        env:
+          PACKAGE: ${{ inputs.package }}
+        run: |
+          case "$PACKAGE" in
+            edda-terminal) dir=. ;;
+            edda-gpui-linux) dir=patches/gpui-pre-linux ;;
+            edda-plugin-sdk) dir=sdk/edda-plugin-sdk ;;
+            edda-adapter-install|edda-security-core|edda-exec-runtime|edda-plugin-host) dir=crates/$PACKAGE ;;
+            edda-adapter-claude-code|edda-adapter-codex|edda-adapter-gemini-cli) dir=adapters/${PACKAGE#edda-adapter-} ;;
+            *) exit 1 ;;
+          esac
+          echo "MANIFEST=$dir/Cargo.toml" >> "$GITHUB_ENV"
+      - name: Verify registry package
+        if: inputs.package != 'check-all'
+        run: cargo publish --locked --dry-run --manifest-path "$MANIFEST"
+      - name: Publish selected crate
+        if: inputs.publish && inputs.package != 'check-all'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --locked --manifest-path "$MANIFEST"

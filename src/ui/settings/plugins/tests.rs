@@ -41,13 +41,16 @@ fn consent_to_config_preserves_v11_granted_execution_hooks() {
 fn adapter_install_builds_real_adapter_hook_command() {
     use crate::adapter_config::Adapter;
 
-    let entry = Adapter::find("claude").unwrap().hook_entry().unwrap();
+    let entry = Adapter::find("claude")
+        .unwrap()
+        .hook_entry_for(std::path::Path::new("/opt/edda/edda-adapter-claude-code"))
+        .unwrap();
     let hook = &entry["hooks"][0];
     assert!(
         hook["command"]
             .as_str()
             .unwrap()
-            .ends_with(" adapters claude-hook")
+            .ends_with("edda-adapter-claude-code' managed-hook")
     );
     assert_eq!(hook["onFailure"], "block");
 }

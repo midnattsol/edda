@@ -2,6 +2,12 @@
 
 Edda exposes a local **`tieline/1`** IPC server (`$XDG_RUNTIME_DIR/edda.sock`, `0600` permissions) for scripting and AI agent integration.
 
+## Optional agent hooks
+
+The terminal and MCP server work without agent adapters. The optional executables are `edda-adapter-claude-code`, `edda-adapter-codex` and `edda-adapter-gemini-cli`. Install the selected binary next to Edda or in an absolute directory on its PATH. Use `edda adapters list --json` to check the resolved executable and hook status. Installing hooks and granting bridge access are separate operations.
+
+For Claude Code, [install the adapter](../adapters/claude-code/README.md) and repair any old global hook. The legacy `edda adapters claude-hook` command delegates managed sessions only to a sibling executable. Missing adapters block managed sessions. Ordinary shells without bridge credentials or a protected scope remain unaffected.
+
 ## Enabling & Permissions
 
 Enable it in **Settings → AI & Agents** (`Ctrl+,`) or in `config.toml`:

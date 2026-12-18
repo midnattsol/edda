@@ -4,6 +4,12 @@ Bridges [Claude Code's official hooks contract](https://code.claude.com/docs/en/
 
 Zero TUI scraping, zero ANSI parsing, zero `Enter` interception, and zero open HTTP listeners.
 
+## Use with Edda
+
+From the repository root, run `cargo install --locked --path adapters/claude-code` and then `edda adapters install claude --yes`. The second command also upgrades the old global hook. Grant access separately in Settings → Plugins. To remove the integration, run `edda adapters uninstall claude --yes` before `cargo uninstall edda-adapter-claude-code`.
+
+Edda registers `managed-hook` for PreToolUse. It stays silent outside managed sessions, blocks incomplete sessions and leaves Claude’s own permission prompts intact on approval. The standalone installer below uses a different configuration marker and mode.
+
 ## Supported Modes
 
 - **`--plugin-rpc` (default)**: Runs as an `edda-plugin-rpc/1` `"1.1"` plugin over `stdin`/`stdout` NDJSON.

@@ -268,15 +268,15 @@ impl EddaApp {
                     }
                 }
             }
-            if canonical_adapter == edda_adapter_claude_code::ADAPTER_ID {
-                let claude = crate::adapter_config::Adapter::find("claude").unwrap();
-                if !claude.config_path().is_some_and(|path| {
-                    claude.hook_status(&path) == crate::adapter_config::HookStatus::Configured
-                }) {
-                    return Err(LaunchPtyError::Failed(
-                        "Install or repair the Claude Code hook in Settings → Plugins.".into(),
-                    ));
-                }
+            if let Some(adapter) = crate::adapter_config::Adapter::required_guard(canonical_adapter)
+                && !adapter.config_path().is_some_and(|path| {
+                    adapter.hook_status(&path) == crate::adapter_config::HookStatus::Configured
+                })
+            {
+                return Err(LaunchPtyError::Failed(format!(
+                    "Install the {} adapter and repair its hook in Settings → Plugins.",
+                    adapter.label
+                )));
             }
             let rt = self
                 .security_runtime

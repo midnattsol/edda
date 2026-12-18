@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/edda-adapter-install", "crates/edda-security-core", "crates/edda-plugin-host", "crates/edda-exec-runtime", "crates/edda-headless-host"]
+members = ["patches/gpui-pre-linux", "crates/edda-adapter-install", "crates/edda-security-core", "crates/edda-plugin-host", "crates/edda-exec-runtime", "crates/edda-headless-host"]
 exclude = [
     "sdk/edda-plugin-sdk",
     "adapters/claude-code",
@@ -8,21 +8,33 @@ exclude = [
     "plugins/hello-edda",
     "plugins/protected-context-inspector",
     "examples/offline-suite",
-    "patches/gpui-pre-linux",
 ]
 
 [package]
-name = "edda"
+repository = "https://github.com/midnattsol/edda"
+name = "edda-terminal"
 version = "0.1.0"
 edition = "2024"
 description = "Fast, native-feeling Rust terminal manager built on rio-vt and GPUI"
 license = "MIT OR Apache-2.0"
 
+include = ["src/**", "assets/edda.png", "build.rs", "README.md", "Cargo.toml", "Cargo.lock"]
+readme = "README.md"
+keywords = ["terminal", "gpu", "pty", "wayland", "mcp"]
+categories = ["command-line-utilities"]
+
+[lib]
+name = "edda"
+path = "src/lib.rs"
+
+[[bin]]
+name = "edda"
+path = "src/main.rs"
+
 [dependencies]
-edda-adapter-claude-code = { path = "adapters/claude-code" }
-edda-security-core = { path = "crates/edda-security-core" }
-edda-plugin-host = { path = "crates/edda-plugin-host" }
-edda-exec-runtime = { path = "crates/edda-exec-runtime" }
+edda-security-core = { version = "0.1.0", path = "crates/edda-security-core" }
+edda-plugin-host = { version = "0.1.0", path = "crates/edda-plugin-host" }
+edda-exec-runtime = { version = "0.1.0", path = "crates/edda-exec-runtime" }
 async-channel = "2"
 gpui = { package = "gpui-pre", version = "0.3.15" }
 image = { version = "0.25.10", default-features = false }
@@ -44,8 +56,7 @@ unicode-width = "0.2"
 libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-gpui-linux = { package = "gpui-pre-linux", version = "0.3.15", default-features = false, features = ["wayland"] }
-gpui-platform = { package = "gpui-pre-platform", version = "0.3.15", features = ["wayland"] }
+gpui-linux = { package = "edda-gpui-linux", path = "patches/gpui-pre-linux", version = "=0.3.15", default-features = false, features = ["wayland"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Without font-kit GPUI uses a no-op text system on macOS.
@@ -71,6 +82,3 @@ debug-assertions = false
 # Use GPUI’s runtime HLSL compiler in development, including cross-checks.
 [profile.dev.package.gpui-pre-windows]
 debug-assertions = true
-
-[patch.crates-io]
-gpui-pre-linux = { path = "patches/gpui-pre-linux" }

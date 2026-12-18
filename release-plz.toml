@@ -2,13 +2,16 @@
 # See .github/workflows/release.yml.
 
 [workspace]
+release = false
+publish = false
 git_only = true
 release_always = false
 features_always_increment_minor = true
 pr_name = "chore(release): v{{ version }}"
 
 [[package]]
-name = "edda"
+name = "edda-terminal"
+release = true
 git_tag_enable = true
 git_tag_name = "v{{ version }}"
 git_release_enable = true

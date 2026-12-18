@@ -106,8 +106,8 @@ jobs:
             echo "tag=${tag}" >> "$GITHUB_OUTPUT"
             echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
           elif [ "${{ steps.current.outputs.current }}" = "true" ]; then
-            tag=$(jq -r '.[]? | select(.package_name == "edda") | .tag' <<< "${RELEASES:-[]}")
-            ver=$(jq -r '.[]? | select(.package_name == "edda") | .version' <<< "${RELEASES:-[]}")
+            tag=$(jq -r '.[]? | select(.package_name == "edda-terminal") | .tag' <<< "${RELEASES:-[]}")
+            ver=$(jq -r '.[]? | select(.package_name == "edda-terminal") | .version' <<< "${RELEASES:-[]}")
             if [ -n "$tag" ]; then
               echo "should_build=true" >> "$GITHUB_OUTPUT"
               echo "should_publish=true" >> "$GITHUB_OUTPUT"
@@ -302,11 +302,12 @@ jobs:
           bin="$RUNNER_TEMP/Edda.app/Contents/MacOS/edda"
           "$bin" --version
           export HOME="$(mktemp -d)"
-          "$bin" adapters install claude --yes
-          hook=$(python3 -c 'import json, os; print(json.load(open(os.path.expanduser("~/.claude/settings.json")))["hooks"]["PreToolUse"][0]["hooks"][0]["command"])')
+          # The base installer must never register an absent optional adapter.
+          if PATH=/usr/bin:/bin "$bin" adapters install claude --yes; then exit 1; fi
+          test ! -f "$HOME/.claude/settings.json"
+          "$bin" adapters claude-hook </dev/null
           rc=0
-          env -i TERM_PROGRAM=edda /bin/sh -c "$hook" </dev/null || rc=$?
-          # A missing bridge must block the action, even with no adapter on PATH.
+          EDDA_PROTECTED_SCOPE=1 "$bin" adapters claude-hook </dev/null || rc=$?
           test "$rc" = 2
 
   publish:
