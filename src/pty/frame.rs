@@ -46,8 +46,10 @@ pub(crate) fn trace_frame(message: impl FnOnce() -> String) {
     }
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default)]
 struct Content {
+    viewport_top: i64,
+    row_glyphs: smallvec::SmallVec<[u16; 64]>,
     rows: usize,
     glyphs: usize,
     painted: usize,
@@ -55,22 +57,45 @@ struct Content {
 
 impl Content {
     fn measure(snap: &TermSnapshot) -> Self {
-        let mut content = Self::default();
+        let mut content = Self {
+            viewport_top: snap.viewport_top_abs,
+            ..Self::default()
+        };
         for line in &snap.lines {
-            if line.spans.is_empty() {
-                continue;
-            }
-            content.painted += 1;
+            content.painted += usize::from(!line.spans.is_empty());
             let before = content.glyphs;
             for span in &line.spans {
                 content.glyphs += span.text.chars().filter(|c| !c.is_whitespace()).count();
             }
-            content.rows += usize::from(content.glyphs != before);
+            let count = content.glyphs - before;
+            content.row_glyphs.push(count.min(u16::MAX as usize) as u16);
+            content.rows += usize::from(count != 0);
         }
         content
     }
 
-    fn erase_grace(self, next: Self) -> Option<Duration> {
+    // A small prompt or menu can vanish without affecting the viewport totals
+    // much. Compare adjacent rows only while their positions are stable.
+    fn local_erase(&self, next: &Self, holding: bool) -> bool {
+        if self.viewport_top != next.viewport_top
+            || self.row_glyphs.len() != next.row_glyphs.len()
+            || self.glyphs <= next.glyphs
+        {
+            return false;
+        }
+        let mut previous_erased = false;
+        for (&old, &new) in self.row_glyphs.iter().zip(&next.row_glyphs) {
+            let erased = old > 0 && new <= old / 4;
+            // Once a redraw is underway, keep the last missing line covered too.
+            if erased && (holding || previous_erased) {
+                return true;
+            }
+            previous_erased = erased;
+        }
+        false
+    }
+
+    fn erase_grace(&self, next: &Self, holding: bool) -> Option<Duration> {
         // CSI 2J can push the whole viewport into history. A history change
         // alone cannot distinguish that erase from ordinary scrolling.
         // A colored erase leaves styled spaces on every row. Use background
@@ -87,7 +112,7 @@ impl Content {
         let region = lost >= 3 && (lost * 3 >= old || lost >= 8);
         // A TUI may leave a gutter or border on every otherwise erased line.
         let sparse = self.rows >= 4 && next.glyphs * 2 <= self.glyphs;
-        if !blank && !region && !sparse {
+        if !blank && !region && !sparse && !self.local_erase(next, holding) {
             return None;
         }
         Some(Duration::from_millis(if blank && old >= 4 {
@@ -160,8 +185,8 @@ impl FrameGate {
             (snap.display_offset == 0 && snap.images.is_empty()).then(|| Content::measure(snap));
         if !force
             && let (Some(previous), Some(next), Some(write)) =
-                (self.published, content, self.last_write_at)
-            && let Some(grace) = previous.erase_grace(next)
+                (&self.published, &content, self.last_write_at)
+            && let Some(grace) = previous.erase_grace(next, self.erase_until.is_some())
         {
             // The first destructive candidate owns the deadline. Earlier unrelated
             // writes cannot consume it and later status updates cannot renew it.

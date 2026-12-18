@@ -501,6 +501,32 @@ fn partial_erase_and_background_only_redraws_keep_the_last_frame() {
 }
 
 #[test]
+fn split_tui_footer_redraw_never_publishes_the_erased_rows() {
+    for border in ["", "│"] {
+        let session = filled_terminal();
+        for row in 21..=23 {
+            session.feed_output(format!("\x1b[{row};1H\x1b[K{border}").as_bytes());
+        }
+        assert!(after_write(&session, 20).is_none());
+        session.feed_output(b"\x1b[21;1Hreplacement text");
+        assert!(after_write(&session, 30).is_none());
+        session.feed_output(b"\x1b[22;1Hreplacement text");
+        assert!(after_write(&session, 40).is_none());
+        session.feed_output(b"\x1b[23;1Hreplacement text");
+        assert!(after_write(&session, BURST_SETTLE_MS).is_some());
+    }
+}
+
+#[test]
+fn split_tui_footer_removal_still_reaches_the_screen() {
+    let session = filled_terminal();
+    session.feed_output(b"\x1b[23;1H\x1b[J");
+    assert!(after_write(&session, 20).is_none());
+    let snap = after_write(&session, ERASE_GRACE_MS).unwrap();
+    assert!(snap.lines[22..].iter().all(|line| line.spans.is_empty()));
+}
+
+#[test]
 fn split_csi_and_old_sync_start_cannot_bypass_an_erase() {
     for split in [true, false] {
         let session = filled_terminal();
