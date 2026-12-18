@@ -969,6 +969,70 @@ fn title_uses_confirmed_exit_until_acknowledged() {
 }
 
 #[test]
+fn agent_composer_stops_sweep_only_when_ready_for_input() {
+    let session = small_terminal();
+    let stale = session.snapshot();
+    let status = || session.title_activity(false, session.activity_state(), None, Some(&stale));
+    session.feed_output(b"\x1b]133;C\x07");
+    for (header, expected) in [
+        ("Working (esc to interrupt)", TitleActivity::Working),
+        ("Finished.", TitleActivity::Waiting),
+        ("Working (esc to interrupt)", TitleActivity::Working),
+    ] {
+        session.feed_output(
+            format!("\x1b[2J\x1b[H{header}\r\n› Explain this code\r\n  gpt-5 · 84% context left")
+                .as_bytes(),
+        );
+        session.timing.lock().unwrap().last_activity_at =
+            Some(Instant::now() - Duration::from_secs(2));
+        assert_eq!(status(), expected);
+        assert_eq!(
+            matches!(
+                session.live_status(Some(&stale), false),
+                PaneLiveStatus::NeedsInput { .. }
+            ),
+            expected == TitleActivity::Waiting
+        );
+    }
+}
+
+#[test]
+fn agent_shortcuts_and_approval_menu_override_lingering_progress() {
+    let session = small_terminal();
+    session.feed_output(b"\x1b]133;C\x07");
+    for (screen, expected) in [
+        (
+            "Thinking... (esc to cancel)\r\n? for shortcuts",
+            TitleActivity::Working,
+        ),
+        ("? for shortcuts", TitleActivity::Waiting),
+        (
+            "Yes, allow once\r\nEnter to select / Esc to cancel",
+            TitleActivity::Waiting,
+        ),
+        ("building", TitleActivity::Working),
+    ] {
+        session.feed_output(format!("\x1b[2J\x1b[H{screen}").as_bytes());
+        session.timing.lock().unwrap().last_activity_at =
+            Some(Instant::now() - Duration::from_secs(2));
+        let snap = session.snapshot();
+        assert_eq!(
+            detect_needs_input(&snap.lines).is_some(),
+            expected == TitleActivity::Waiting
+        );
+        assert_eq!(
+            session.title_activity(
+                false,
+                session.activity_state(),
+                Some(ProgressStatus::Indeterminate),
+                Some(&snap)
+            ),
+            expected
+        );
+    }
+}
+
+#[test]
 fn quiet_prompt_stops_sweep_until_output_resumes() {
     let session = small_terminal();
     let status = || session.title_activity(false, PaneActivity::Idle, None, None);

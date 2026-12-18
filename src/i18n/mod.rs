@@ -54,6 +54,7 @@ pub fn translate_input_hint(hint: &str, lang: Language) -> &str {
     let s = strings(lang);
     match hint {
         "Esperando contraseña" => s.radar_waiting_password,
+        "Esperando entrada" => s.radar_waiting_input,
         "Esperando confirmación" => s.radar_waiting_confirm,
         _ => hint,
     }
@@ -78,6 +79,7 @@ macro_rules! define_ui_strings {
 define_ui_strings!(
     // Radar & App toasts
     radar_waiting_password,
+    radar_waiting_input,
     radar_waiting_confirm,
     toast_nothing_to_copy,
     toast_copied_llm,

@@ -15,30 +15,43 @@ use smallvec::smallvec;
 use super::{SUBSTANTIAL_WORK_MS, TermLine, WORKING_WINDOW_MS};
 
 pub fn detect_needs_input(lines: &[TermLine]) -> Option<&'static str> {
-    let mut checked = 0usize;
-    let mut scratch = String::new();
-    for line in lines.iter().rev() {
-        if !line.spans.iter().any(|s| !s.text.trim().is_empty()) {
-            continue;
+    detect_prompt(lines.iter().rev().map(TermLine::plain_text))
+}
+
+// Both the hidden terminal and the published snapshot are scanned bottom first.
+// Agents keep the composer on screen during generation, alongside an interrupt hint.
+fn detect_prompt(lines: impl Iterator<Item = String>) -> Option<&'static str> {
+    let mut prompt = None;
+    let mut composer = false;
+    let mut busy = false;
+    let mut cancel = false;
+    for (index, mut line) in lines
+        .take(16)
+        .filter(|line| !line.trim().is_empty())
+        .enumerate()
+    {
+        line.make_ascii_lowercase();
+        let lower = line.trim();
+        if index < 4 {
+            prompt = prompt.or_else(|| prompt_hint(lower));
+            composer |= lower == "›"
+                || lower.starts_with("› ")
+                || lower.contains("? for shortcuts")
+                || lower.contains("shift+tab to cycle")
+                || lower.starts_with("type your message")
+                || lower.starts_with("ask anything");
         }
-        scratch.clear();
-        for span in &line.spans {
-            scratch.push_str(&span.text);
-        }
-        scratch.make_ascii_lowercase();
-        let lower = scratch.trim();
-        if lower.is_empty() {
-            continue;
-        }
-        checked += 1;
-        if let Some(hint) = prompt_hint(lower) {
-            return Some(hint);
-        }
-        if checked >= 4 {
-            break;
-        }
+        cancel |= lower.contains("esc to cancel");
+        busy |= lower.contains("esc to interrupt")
+            || lower.contains("esc to stop")
+            || lower.contains("press esc again to interrupt");
     }
-    None
+    if busy {
+        None
+    } else {
+        // Approval menus also advertise Esc to cancel.
+        prompt.or_else(|| (composer && !cancel).then_some("Esperando entrada"))
+    }
 }
 
 fn prompt_hint(lower: &str) -> Option<&'static str> {
@@ -55,6 +68,10 @@ fn prompt_hint(lower: &str) -> Option<&'static str> {
         || lower.contains("[yes/no]")
         || lower.contains("(yes/no)")
         || lower.contains("y/n?")
+        || lower.contains("enter to select")
+        || lower.contains("enter to confirm")
+        || lower.contains("enter to submit")
+        || lower.contains("yes, proceed")
         || lower.contains("allow once")
         || lower.contains("allow always")
         || lower.contains("approve")
@@ -419,16 +436,7 @@ impl super::session::PtySession {
                 || self.has_running_child_cached()
                 || self.alt_screen_active()
                 || self.is_virtual())
-            && let Some(hint) = match self.dirty_screen_tail(16) {
-                super::DirtyTail::Dirty(lines) => lines
-                    .iter()
-                    .filter(|s| !s.trim().is_empty())
-                    .take(4)
-                    .find_map(|line| prompt_hint(&line.to_ascii_lowercase())),
-                super::DirtyTail::Clean | super::DirtyTail::Contended => {
-                    detect_needs_input(&snap.lines)
-                }
-            }
+            && let (Some(hint), _) = self.screen_prompt(Some(snap))
         {
             return super::PaneLiveStatus::NeedsInput { hint };
         }
@@ -460,6 +468,17 @@ impl super::session::PtySession {
             .and_then(|s| (!s.command_running).then_some(s.last_exit_code).flatten())
     }
 
+    // A snapshot read during parser contention is only a provisional answer.
+    fn screen_prompt(&self, snap: Option<&super::TermSnapshot>) -> (Option<&'static str>, bool) {
+        match self.dirty_screen_tail(16) {
+            super::DirtyTail::Dirty(lines) => (detect_prompt(lines.into_iter()), true),
+            state => (
+                snap.and_then(|s| detect_needs_input(&s.lines)),
+                state == super::DirtyTail::Clean && snap.is_some(),
+            ),
+        }
+    }
+
     /// Sample on radar updates only. Never inspect a PTY on an animation frame.
     pub(crate) fn title_activity(
         &self,
@@ -482,10 +501,9 @@ impl super::session::PtySession {
         match progress {
             Some(ProgressStatus::Error(_)) => return Failed,
             Some(ProgressStatus::Pause(_)) => return Waiting,
-            Some(_) => return Working,
-            None => {}
+            _ => {}
         }
-        if !running && integrated {
+        if !running && integrated && progress.is_none() {
             return match exit {
                 Some(0) => Done,
                 Some(_) => Failed,
@@ -495,7 +513,7 @@ impl super::session::PtySession {
         if activity == PaneActivity::Working {
             return Working;
         }
-        if !active && running {
+        if !active && (running || progress.is_some()) {
             // Inspect the tail once per quiet period. New bytes invalidate the result.
             let (cached, last) = self
                 .timing
@@ -505,24 +523,8 @@ impl super::session::PtySession {
             if last
                 .is_some_and(|at| at.elapsed() >= Duration::from_millis(super::WORKING_WINDOW_MS))
                 && cached.unwrap_or_else(|| {
-                    let (waiting, cacheable) = match self.dirty_screen_tail(16) {
-                        super::DirtyTail::Dirty(lines) => (
-                            lines
-                                .iter()
-                                .filter(|s| !s.trim().is_empty())
-                                .take(4)
-                                .any(|line| prompt_hint(&line.to_ascii_lowercase()).is_some()),
-                            true,
-                        ),
-                        super::DirtyTail::Clean => (
-                            snap.is_some_and(|s| detect_needs_input(&s.lines).is_some()),
-                            true,
-                        ),
-                        super::DirtyTail::Contended => (
-                            snap.is_some_and(|s| detect_needs_input(&s.lines).is_some()),
-                            false,
-                        ),
-                    };
+                    let (hint, cacheable) = self.screen_prompt(snap);
+                    let waiting = hint.is_some();
                     if cacheable
                         && let Ok(mut t) = self.timing.lock()
                         && t.last_activity_at == last
@@ -535,7 +537,11 @@ impl super::session::PtySession {
                 return Waiting;
             }
         }
-        if running { Working } else { Idle }
+        if running || progress.is_some() {
+            Working
+        } else {
+            Idle
+        }
     }
 
     /// Resets the "needs attention" latch once the user focuses this pane/tab.

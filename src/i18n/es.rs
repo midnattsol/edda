@@ -4,6 +4,7 @@ use super::UiStrings;
 
 pub const ES: UiStrings = UiStrings {
     radar_waiting_password: "Esperando contraseña",
+    radar_waiting_input: "Esperando entrada",
     radar_waiting_confirm: "Esperando confirmación",
     toast_nothing_to_copy: "Nada que copiar en este panel",
     toast_copied_llm: "Copiado para LLM",
