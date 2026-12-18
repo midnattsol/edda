@@ -262,17 +262,36 @@ pub(super) fn render_appearance(
         cx,
     );
 
-    let blur_toggle = checkbox(
-        7,
-        "settings-blur",
-        app.config.window.blur,
-        t,
-        cx.listener(|this, _, window, cx| {
-            cx.stop_propagation();
-            let next = !this.config.window.blur;
-            this.apply_settings_blur(next, window, cx);
-        }),
-    );
+    let blur_hint = if !crate::config::WindowConfig::blur_supported() {
+        Some(if is_en {
+            "Your desktop does not offer background blur. Window opacity still works."
+        } else {
+            "Tu escritorio no ofrece desenfoque. Puedes ajustar la opacidad de la ventana."
+        })
+    } else if app.window_opacity() >= 1.0 {
+        Some(if is_en {
+            "Lower window opacity below 100% to use blur."
+        } else {
+            "Elige una opacidad inferior al 100 % para activar el desenfoque."
+        })
+    } else {
+        None
+    };
+    let blur_toggle = if blur_hint.is_some() {
+        ds::controls::disabled_checkbox(app.config.window.blur, t)
+    } else {
+        checkbox(
+            7,
+            "settings-blur",
+            app.config.window.blur,
+            t,
+            cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                let next = !this.config.window.blur;
+                this.apply_settings_blur(next, window, cx);
+            }),
+        )
+    };
 
     div()
         .flex()
@@ -344,11 +363,7 @@ pub(super) fn render_appearance(
             } else {
                 "Desenfoque de fondo"
             },
-            Some(if is_en {
-                "Mica / Vibrancy when opacity < 100%"
-            } else {
-                "Mica / Vibrancy cuando la opacidad es < 100%"
-            }),
+            blur_hint,
             blur_toggle,
             true,
             t,

@@ -330,7 +330,7 @@ fn apply_save_outcome(
                 && st.draft.as_ref().is_some_and(|d| d.save_gen == save_gen)
             {
                 st.draft = None;
-                st.page_scroll.set_offset(Default::default());
+                st.page_scroll.handle.set_offset(Default::default());
             }
             SaveOutcome::ConfigApplied
         }
@@ -369,7 +369,7 @@ fn apply_save_result(
                 && st.draft.as_ref().is_some_and(|d| d.save_gen == save_gen)
             {
                 st.draft = None;
-                st.page_scroll.set_offset(Default::default());
+                st.page_scroll.handle.set_offset(Default::default());
             }
             app.sync_titlebar(cx);
             cx.notify();
@@ -556,7 +556,7 @@ pub(crate) fn handle_key(
             return true;
         }
         st.draft = None;
-        st.page_scroll.set_offset(Default::default());
+        st.page_scroll.handle.set_offset(Default::default());
         cx.notify();
         return true;
     }
@@ -570,7 +570,7 @@ pub(crate) fn handle_key(
         "tab" | "enter" => {
             if let Some(scroll_row) = advance_field_focus(d, key, event.keystroke.modifiers.shift) {
                 if let Some(row) = scroll_row {
-                    st.page_scroll.scroll_to_item(row);
+                    st.page_scroll.handle.scroll_to_item(row);
                 }
             } else {
                 cx.notify();
@@ -668,7 +668,7 @@ pub(super) fn header(
                 return;
             }
             st.draft = None;
-            st.page_scroll.set_offset(Default::default());
+            st.page_scroll.handle.set_offset(Default::default());
             cx.notify()
         }))
     };
@@ -724,7 +724,7 @@ pub(super) fn render(
                         Profile::default(),
                         app.config.terminal.shell.as_deref(),
                     ));
-                    s.page_scroll.set_offset(Default::default());
+                    s.page_scroll.handle.set_offset(Default::default());
                     cx.notify()
                 }))
                 .into_any_element(),
@@ -767,7 +767,7 @@ pub(super) fn render(
                             return;
                         };
                         s.draft = Some(draft);
-                        s.page_scroll.set_offset(Default::default());
+                        s.page_scroll.handle.set_offset(Default::default());
                         cx.notify()
                     })),
             );

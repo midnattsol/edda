@@ -1292,6 +1292,7 @@ dependencies = [
  "edda-plugin-host",
  "edda-security-core",
  "gpui-pre",
+ "gpui-pre-linux",
  "gpui-pre-platform",
  "image",
  "keyring-core",

@@ -768,14 +768,9 @@ pub(super) fn render_terminal_pane(
         );
         let active_drag = app.scrollbar_drag.filter(|sb| sb.pane_id == pane_id);
         let thumb_top = active_drag.map_or(metrics_top, |sb| sb.current_top_px);
-        let thumb_bg = if active_drag.is_some() {
-            t.accent_hsla().opacity(0.75)
-        } else if snap.display_offset > 0 {
-            t.fg_hsla().opacity(0.36)
-        } else {
-            t.fg_hsla().opacity(0.14)
-        };
-        let is_dragging = active_drag.is_some();
+        let dragging = active_drag.is_some();
+        let scrolled = snap.display_offset > 0;
+        let color = move |hovered| ds::scrollbar::thumb_color(t, dragging, hovered, scrolled);
         pane = pane.child(
             div()
                 .id(("edda-pane-sb", pane_id.0))
@@ -795,19 +790,13 @@ pub(super) fn render_terminal_pane(
                 .child(
                     div()
                         .absolute()
-                        .left(px(1.5))
-                        .right(px(1.5))
+                        .left(px(ds::scrollbar::INSET))
+                        .right(px(ds::scrollbar::INSET))
                         .top(px(thumb_top))
                         .h(px(thumb_h))
                         .rounded(ds::radius::xs())
-                        .bg(thumb_bg)
-                        .hover(move |s| {
-                            if is_dragging {
-                                s
-                            } else {
-                                s.bg(t.fg_hsla().opacity(0.50))
-                            }
-                        }),
+                        .bg(color(false))
+                        .hover(move |s| s.bg(color(true))),
                 ),
         );
     }

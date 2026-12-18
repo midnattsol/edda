@@ -34,8 +34,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use gpui::{
-    App, AppContext, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
-    WindowDecorations, WindowOptions, px, size,
+    App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions, px,
+    size,
 };
 
 use crate::app::{EddaApp, LaunchArgs};
@@ -653,15 +653,7 @@ fn open_workspace_window(
 ) {
     let (win_w, win_h) = config.load_window_size();
     let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
-    let window_background = if config.window.opacity < 1.0 {
-        if config.window.blur {
-            WindowBackgroundAppearance::Blurred
-        } else {
-            WindowBackgroundAppearance::Transparent
-        }
-    } else {
-        WindowBackgroundAppearance::Opaque
-    };
+    let window_background = config.window.background_appearance();
 
     cx.open_window(
         WindowOptions {

@@ -18,7 +18,7 @@ use crate::app::EddaApp;
 use crate::config::{ControlScope, CursorBlinkConfig, EddaConfig};
 use crate::i18n::Language;
 use crate::theme::Theme;
-use crate::ui::ds::{TITLEBAR_HEIGHT, backdrop, button, radius, space, text, tooltip};
+use crate::ui::ds::{self, TITLEBAR_HEIGHT, backdrop, button, radius, space, text, tooltip};
 
 use agents_shortcuts::{render_agents, render_shortcuts};
 use plugins::render_plugins;
@@ -129,7 +129,8 @@ pub struct SettingsOverlayState {
     pub(crate) security_details: bool,
     pub highlighted: usize,
     pub option_scroll: gpui::ScrollHandle,
-    pub page_scroll: gpui::ScrollHandle,
+    pub(crate) page_scroll: ds::scrollbar::ScrollArea,
+    pub(crate) nav_scroll: ds::scrollbar::ScrollArea,
     pub active_tab: SettingsTab,
     pub open_dropdown: Option<SettingsDropdown>,
 }
@@ -164,6 +165,7 @@ pub fn render_settings_overlay(
         let tab_item = div()
             .id(("settings-tab", tab as usize))
             .h(px(32.0))
+            .flex_shrink_0()
             .px(space::md())
             .rounded(radius::md())
             .bg(if active {
@@ -209,7 +211,7 @@ pub fn render_settings_overlay(
                             if st.is_saving() {
                                 return;
                             }
-                            st.page_scroll.set_offset(Default::default());
+                            st.page_scroll.handle.set_offset(Default::default());
                             st.active_tab = tab;
                             st.open_dropdown = None;
                         }
@@ -239,6 +241,8 @@ pub fn render_settings_overlay(
             div()
                 .flex()
                 .flex_col()
+                .flex_1()
+                .min_h_0()
                 .gap(if narrow { space::xs() } else { space::xl() })
                 .child({
                     let back_btn = button::sidebar_action("settings-back", t)
@@ -271,6 +275,8 @@ pub fn render_settings_overlay(
                     div()
                         .flex()
                         .flex_col()
+                        .flex_1()
+                        .min_h_0()
                         .gap(space::sm())
                         .pt(space::xs())
                         .child(
@@ -281,7 +287,7 @@ pub fn render_settings_overlay(
                                 .text_color(t.muted_hsla())
                                 .child(title),
                         )
-                        .child(nav_list),
+                        .child(state.nav_scroll.render("settings-nav-scroll", nav_list, t)),
                 ),
         )
         .child({
@@ -289,6 +295,7 @@ pub fn render_settings_overlay(
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "~/.config/edda/config.toml".to_owned());
             div()
+                .flex_shrink_0()
                 .pt(space::md())
                 .border_t_1()
                 .border_color(t.border_hsla().opacity(0.45))
@@ -361,14 +368,14 @@ pub fn render_settings_overlay(
         .gap(space::md())
         .child(content_header.flex_shrink_0())
         .child(
-            section_body
-                .id(("settings-body", state.active_tab as usize))
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .max_w(px(680.0))
-                .overflow_y_scroll()
-                .track_scroll(&state.page_scroll),
+            state
+                .page_scroll
+                .render(
+                    ("settings-body", state.active_tab as usize),
+                    section_body,
+                    t,
+                )
+                .max_w(px(680.0)),
         );
 
     div()

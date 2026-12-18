@@ -16,6 +16,48 @@ use crate::ui::settings::{
 
 use super::EddaApp;
 
+impl crate::config::WindowConfig {
+    pub(crate) fn blur_supported() -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            gpui_linux::background_blur_available()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            cfg!(any(target_os = "macos", target_os = "windows"))
+        }
+    }
+
+    pub(crate) fn background_appearance(&self) -> WindowBackgroundAppearance {
+        self.appearance_for(Self::blur_supported())
+    }
+
+    fn appearance_for(&self, supported: bool) -> WindowBackgroundAppearance {
+        if clamp_window_opacity(self.opacity) >= 1.0 {
+            WindowBackgroundAppearance::Opaque
+        } else if supported && self.blur {
+            WindowBackgroundAppearance::Blurred
+        } else {
+            WindowBackgroundAppearance::Transparent
+        }
+    }
+}
+
+#[test]
+fn blur_requires_a_translucent_window_and_compositor_support() {
+    use WindowBackgroundAppearance::*;
+    let mut config = crate::config::WindowConfig {
+        blur: true,
+        ..Default::default()
+    };
+    assert_eq!(config.appearance_for(true), Opaque);
+    config.opacity = 0.85;
+    assert_eq!(config.appearance_for(false), Transparent);
+    assert_eq!(config.appearance_for(true), Blurred);
+    config.blur = false;
+    assert_eq!(config.appearance_for(true), Transparent);
+}
+
 pub(super) fn apply_dropdown_config_choice(
     config: &mut EddaConfig,
     kind: SettingsDropdown,
@@ -425,13 +467,13 @@ impl EddaApp {
                 } else {
                     window.focus_next(cx);
                 }
-                crate::ui::ds::surface::follow_focus(&st.page_scroll, window, cx);
+                crate::ui::ds::surface::follow_focus(&st.page_scroll.handle, window, cx);
             }
             "pageup" | "pagedown" => {
-                let mut offset = st.page_scroll.offset();
-                let delta = st.page_scroll.bounds().size.height * 0.8;
+                let mut offset = st.page_scroll.handle.offset();
+                let delta = st.page_scroll.handle.bounds().size.height * 0.8;
                 offset.y += if key == "pageup" { delta } else { -delta };
-                st.page_scroll.set_offset(offset);
+                st.page_scroll.handle.set_offset(offset);
                 cx.notify();
             }
             "up" | "down" => {
@@ -443,7 +485,8 @@ impl EddaApp {
                 } else {
                     st.active_tab.next()
                 };
-                st.page_scroll.set_offset(Default::default());
+                st.nav_scroll.handle.scroll_to_item(st.active_tab as usize);
+                st.page_scroll.handle.set_offset(Default::default());
                 window.focus(&self.focus, cx);
                 cx.notify();
             }
@@ -517,18 +560,6 @@ impl EddaApp {
         cx.notify();
     }
 
-    pub(crate) fn window_background_appearance(&self) -> WindowBackgroundAppearance {
-        if self.window_opacity() < 1.0 {
-            if self.config.window.blur {
-                WindowBackgroundAppearance::Blurred
-            } else {
-                WindowBackgroundAppearance::Transparent
-            }
-        } else {
-            WindowBackgroundAppearance::Opaque
-        }
-    }
-
     pub fn apply_settings_opacity(
         &mut self,
         opacity: f32,
@@ -536,7 +567,7 @@ impl EddaApp {
         cx: &mut Context<Self>,
     ) {
         self.config.window.opacity = clamp_window_opacity(opacity);
-        window.set_background_appearance(self.window_background_appearance());
+        window.set_background_appearance(self.config.window.background_appearance());
         self.save_config_debounced(cx);
         self.sync_titlebar(cx);
         cx.notify();
@@ -544,7 +575,7 @@ impl EddaApp {
 
     pub fn apply_settings_blur(&mut self, enabled: bool, window: &Window, cx: &mut Context<Self>) {
         self.config.window.blur = enabled;
-        window.set_background_appearance(self.window_background_appearance());
+        window.set_background_appearance(self.config.window.background_appearance());
         self.save_config_debounced(cx);
         cx.notify();
     }

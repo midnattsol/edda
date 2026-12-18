@@ -94,6 +94,29 @@ pub(crate) fn seg_btn(
         .child(label.into())
 }
 
+pub(crate) fn disabled_checkbox(checked: bool, t: Theme) -> AnyElement {
+    let mut mark = div()
+        .size(px(16.))
+        .rounded(px(5.))
+        .border_1()
+        .border_color(t.fg_hsla().opacity(0.55))
+        .flex()
+        .items_center()
+        .justify_center();
+    if checked {
+        mark = mark.child(check_mark(t.fg_hsla()));
+    }
+    div()
+        .size(px(32.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .opacity(0.45)
+        .child(mark)
+        .into_any_element()
+}
+
 pub(crate) fn checkbox(
     row: isize,
     id: impl Into<gpui::ElementId>,

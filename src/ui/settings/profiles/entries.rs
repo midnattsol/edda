@@ -82,7 +82,7 @@ pub(super) fn section(
                         .into_iter()
                         .find(|&(key, _)| key == index)
                     {
-                        st.page_scroll.scroll_to_item(row + 1);
+                        st.page_scroll.handle.scroll_to_item(row + 1);
                     }
                     cx.notify()
                 })),

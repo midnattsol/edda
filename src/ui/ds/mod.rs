@@ -11,6 +11,7 @@ pub mod badge;
 pub mod button;
 pub mod controls;
 pub mod picker;
+pub mod scrollbar;
 pub mod surface;
 pub mod tokens;
 pub mod toolbar;

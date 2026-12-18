@@ -89,7 +89,7 @@ height = 760.0
 padding_x = 12.0
 padding_y = 8.0
 opacity = 1.0        # 0.2..=1.0 (< 1.0 enables transparent window background)
-blur = false         # enable background blur when opacity < 1.0
+blur = false         # requires opacity < 1.0 and desktop blur support
 confirm_close_running = true
 close_on_exit = true
 restore_session = false         # auto-restore layout at startup only. New windows always start fresh.

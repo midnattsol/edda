@@ -107,7 +107,7 @@ impl EddaApp {
             }
         }
         self.apply_reloaded_config(cx);
-        window.set_background_appearance(self.window_background_appearance());
+        window.set_background_appearance(self.config.window.background_appearance());
         self.commit_layout_change(window, cx);
     }
 

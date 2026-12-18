@@ -282,12 +282,12 @@ pub fn visible_rows(height: f32, chrome: f32, stride: f32, limit: usize) -> usiz
     (((height - chrome) / stride) as usize).clamp(1, limit)
 }
 
-pub fn floating_bar(
-    id: &'static str,
-    width: f32,
-    border_color: gpui::Hsla,
-    t: Theme,
-) -> Stateful<Div> {
+pub fn floating_bar(id: &'static str, width: f32, has_error: bool, t: Theme) -> Stateful<Div> {
+    let border_color = if has_error {
+        t.danger_hsla()
+    } else {
+        t.accent_hsla()
+    };
     div()
         .id(id)
         .absolute()

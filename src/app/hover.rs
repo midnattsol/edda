@@ -363,12 +363,7 @@ impl EddaApp {
     ) -> (f32, f32, f32) {
         let vis = visible_rows.max(1) as f32;
         let hist = history_size.max(1) as f32;
-        let total = vis + hist;
-        let thumb_h = ((vis / total) * track_h).clamp(24.0_f32.min(track_h), track_h);
-        let travel = (track_h - thumb_h).max(0.0);
-        let scroll_frac = 1.0 - (display_offset as f32 / hist).clamp(0.0, 1.0);
-        let thumb_top = scroll_frac * travel;
-        (thumb_top, thumb_h, travel)
+        crate::ui::ds::scrollbar::metrics(vis, hist, hist - display_offset as f32, track_h)
     }
 
     pub fn begin_scrollbar_drag(&mut self, pane_id: PaneId, y: f32, cx: &mut Context<Self>) {

@@ -222,7 +222,6 @@ define_ui_strings!(
     search_placeholder,
     search_type_to_search,
     filter_title,
-    filter_badge,
     filter_regex_invalid,
     filter_regex_placeholder,
     filter_placeholder,

@@ -195,11 +195,6 @@ pub fn render(
     } else {
         format!("{}/{}", state.current + 1, state.matches.len())
     };
-    let border = if state.regex_error {
-        t.danger_hsla()
-    } else {
-        t.accent_hsla()
-    };
     let toggle_pill = |id: &'static str,
                        glyph: &'static str,
                        active: bool,
@@ -216,7 +211,7 @@ pub fn render(
             .child(glyph)
     };
 
-    floating_bar("edda-search-bar", 410.0, border, t)
+    floating_bar("edda-search-bar", 410.0, state.regex_error, t)
         .child(bar_input_box(
             "search-input",
             &state.input,
@@ -297,11 +292,9 @@ pub fn render_live_filter(
     } else {
         format!("{}/{}", state.matched_lines.len(), state.total_lines)
     };
-    let accent = t.success_hsla();
     let regex_on = state.use_regex;
 
-    floating_bar("edda-live-filter-bar", 400.0, accent, t)
-        .child(ds::tinted_badge(s.filter_badge, accent))
+    floating_bar("edda-live-filter-bar", 400.0, state.regex_error, t)
         .child(bar_input_box(
             "filter-input",
             &state.input,
@@ -313,7 +306,7 @@ pub fn render_live_filter(
             t,
         ))
         .child(
-            ds::toolbar::toggle("filter-regex-toggle", regex_on, accent, t)
+            ds::toolbar::toggle("filter-regex-toggle", regex_on, t.accent_hsla(), t)
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {

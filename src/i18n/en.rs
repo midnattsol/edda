@@ -143,7 +143,6 @@ pub const EN: UiStrings = UiStrings {
     search_placeholder: "Search scrollback...",
     search_type_to_search: "Type to search",
     filter_title: "Live Filter",
-    filter_badge: "FILTER",
     filter_regex_invalid: "invalid regex",
     filter_regex_placeholder: "Live regex (Alt+R)...",
     filter_placeholder: "Filter lines live...",
