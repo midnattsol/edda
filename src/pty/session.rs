@@ -22,10 +22,7 @@ use super::query::{
 };
 use super::radar::{EddaEventListener, SyncTiming, TextureMap};
 use super::shell_integration::ShellCapabilityMatrix;
-use super::{
-    BURST_SETTLE_MS, MAX_COALESCE_MS, Osc7Location, ProgressStatus, REDRAW_GRACE_MS, TermLine,
-    TermSnapshot,
-};
+use super::{Osc7Location, ProgressStatus, TermLine};
 
 #[cfg(unix)]
 pub(super) struct DaemonHandle {
@@ -583,21 +580,14 @@ impl PtySession {
                 }
                 osc_fed = true;
             }
-            let new_burst = {
-                let mut guard = self.lock_term();
-                let prev_history = guard.history_size();
-                parser.advance(&mut *guard, bytes);
-                if prev_history > 0 && guard.history_size() == 0 {
-                    self.history_epoch.fetch_add(1, Ordering::AcqRel);
-                    super::input::compact_cleared_scrollback(&mut guard, prev_history);
-                }
-                self.cached_mode
-                    .store(guard.mode().bits(), Ordering::Release);
-                guard.send_graphics_updates();
-                self.timing
-                    .lock()
-                    .is_ok_and(|mut t| t.record_frame_chunk(bytes))
-            };
+            let new_burst = super::reader::advance_terminal(
+                &self.term,
+                parser,
+                bytes,
+                &self.history_epoch,
+                &self.cached_mode,
+                &self.timing,
+            );
             self.listener.flush_deferred();
             new_burst
         } else {
@@ -617,9 +607,7 @@ impl PtySession {
     pub(super) fn arm_redraw_grace(&self) {
         let now = Instant::now();
         if let Ok(mut t) = self.timing.lock() {
-            t.first_dirty_at.get_or_insert(now);
-            t.last_write_at = None;
-            t.hold_until = Some(now + Duration::from_millis(REDRAW_GRACE_MS));
+            t.frame.arm_redraw(now);
         }
         self.dirty.store(true, Ordering::Release);
         let _ = self.wake_tx.try_send(());
@@ -755,100 +743,6 @@ impl PtySession {
         }
         self.arm_redraw_grace();
         true
-    }
-
-    /// Centralized frame gate: honors DEC Mode 2026 (`synchronized_output`) and burst/redraw coalescing.
-    /// Uses a single non-blocking `try_lock()` on `self.term` so UI frames never block on active
-    /// VT parsing and never bypass DEC 2026 under lock contention.
-    pub fn take_ready_snapshot(&self) -> Option<TermSnapshot> {
-        if !self.dirty.load(Ordering::Acquire) {
-            return None;
-        }
-
-        let exited = self.exited.load(Ordering::Acquire);
-        // Readers update timing under the terminal lock. Inspect and consume the
-        // same batch atomically so a later write cannot lose its settle window.
-        let mut guard = if exited {
-            self.lock_term()
-        } else {
-            self.term.try_lock().ok()?
-        };
-        let now = Instant::now();
-        if !exited && guard.synchronized_output() {
-            if !guard.sync_update_expired(now) {
-                return None;
-            }
-            guard.end_sync_update();
-            self.cached_mode
-                .store(guard.mode().bits(), Ordering::Release);
-        }
-        let mut t = self
-            .timing
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !exited {
-            if let Some(until) = t.hold_until {
-                let settled = t.last_write_at.is_some_and(|w| {
-                    now.saturating_duration_since(w) >= Duration::from_millis(BURST_SETTLE_MS)
-                });
-                let capped = t.first_dirty_at.is_some_and(|first| {
-                    now.saturating_duration_since(first)
-                        >= Duration::from_millis(REDRAW_GRACE_MS * 2)
-                });
-                if now < until && !settled && !capped {
-                    return None;
-                }
-            } else {
-                let recently_published = t.last_publish_at.is_some_and(|p| {
-                    now.saturating_duration_since(p) < Duration::from_millis(MAX_COALESCE_MS)
-                });
-                if (t.redraw_pending || t.bytes_since_publish >= 512 || recently_published)
-                    && let (Some(first), Some(last)) = (t.first_dirty_at, t.last_write_at)
-                {
-                    let quiet = now.saturating_duration_since(last)
-                        >= Duration::from_millis(BURST_SETTLE_MS);
-                    let capped = now.saturating_duration_since(first)
-                        >= Duration::from_millis(MAX_COALESCE_MS);
-                    if !quiet && !capped {
-                        return None;
-                    }
-                }
-            }
-        }
-
-        let snap = self.snapshot_locked(&guard);
-        // A TUI can repaint its status line first, leaving the rest of the
-        // viewport temporarily erased. Keep the previous frame until content
-        // returns or the original burst deadline expires, even under heavy I/O.
-        let occupied = snap
-            .lines
-            .iter()
-            .filter(|line| !line.spans.is_empty())
-            .count();
-        if !exited
-            && t.redraw_pending
-            && t.last_publish_at.is_some()
-            && t.first_dirty_at.is_some_and(|first| {
-                now.saturating_duration_since(first) < Duration::from_millis(super::ERASE_GRACE_MS)
-            })
-            && snap.display_offset == 0
-            && snap.images.is_empty()
-            && (occupied == 0 || (t.published_rows >= 4 && occupied * 4 <= t.published_rows))
-        {
-            return None;
-        }
-
-        t.published_rows = occupied;
-        t.hold_until = None;
-        t.first_dirty_at = None;
-        t.last_write_at = None;
-        t.bytes_since_publish = 0;
-        t.redraw_pending = false;
-        t.last_publish_at = Some(now);
-        drop(t);
-        self.dirty.store(false, Ordering::Release);
-        drop(guard);
-        Some(self.finish_snapshot(snap))
     }
 
     pub fn is_exited(&self) -> bool {

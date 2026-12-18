@@ -542,6 +542,35 @@ pub(super) struct FilterContent {
     pub(super) compiled_regex: Option<regex::Regex>,
 }
 
+fn paint_rows(
+    bounds: Bounds<Pixels>,
+    prepared: &[PreparedRow],
+    cell_w: f32,
+    line_h: f32,
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+) -> usize {
+    let line_h_px = px(line_h);
+    let max_x = f32::from(bounds.right());
+    let mut errors = 0;
+    for (row_idx, (shaped_opt, decors)) in prepared.iter().enumerate() {
+        let origin = point(
+            bounds.origin.x,
+            bounds.origin.y + px(row_idx as f32 * line_h),
+        );
+        if let Some(shaped) = shaped_opt {
+            let background =
+                shaped.paint_background(origin, line_h_px, TextAlign::Left, None, window, cx);
+            let text = shaped.paint(origin, line_h_px, TextAlign::Left, None, window, cx);
+            errors += usize::from(background.is_err() || text.is_err());
+        }
+        if !decors.is_empty() {
+            decor::paint_line_decors(origin, max_x, cell_w, line_h, decors, window);
+        }
+    }
+    errors
+}
+
 /// High-performance GPU canvas renderer for Live Filter mode, reusing `PaneLineCache`'s
 /// content-addressed `row_pool` so Live Filter avoids per-row `Div`/`StyledText` Taffy trees.
 pub(super) fn render_live_filter_canvas(
@@ -651,27 +680,11 @@ pub(super) fn render_live_filter_canvas(
             (prepared_rc, cell_w)
         },
         move |bounds: Bounds<Pixels>, (prepared, cell_w), window, cx| {
-            let line_h_px = px(line_h);
-            let max_x = f32::from(bounds.right());
-            for (row_idx, (shaped_opt, decors)) in prepared.iter().enumerate() {
-                let origin = point(
-                    bounds.origin.x,
-                    bounds.origin.y + px(row_idx as f32 * line_h),
-                );
-                if let Some(shaped) = shaped_opt {
-                    let _ = shaped.paint_background(
-                        origin,
-                        line_h_px,
-                        TextAlign::Left,
-                        None,
-                        window,
-                        cx,
-                    );
-                    let _ = shaped.paint(origin, line_h_px, TextAlign::Left, None, window, cx);
-                }
-                if !decors.is_empty() {
-                    decor::paint_line_decors(origin, max_x, cell_w, line_h, decors, window);
-                }
+            let errors = paint_rows(bounds, &prepared, cell_w, line_h, window, cx);
+            if errors > 0 {
+                crate::pty::trace_frame(|| {
+                    format!("filter pane={} failed_rows={errors}", pane_id.0)
+                });
             }
         },
     )
@@ -711,6 +724,7 @@ pub(super) fn render_terminal_canvas(
     painted_layouts: Rc<RefCell<HashMap<PaneId, PanePaintedLayout>>>,
     render_caches: TerminalRenderCaches,
 ) -> AnyElement {
+    let generation = snap.generation;
     let viewport_top_abs = snap.viewport_top_abs;
     let viewport_end_abs = viewport_top_abs + snap.lines.len() as i64;
     let visible_matches: Vec<SearchMatch> = if search_matches.is_empty() {
@@ -882,28 +896,14 @@ pub(super) fn render_terminal_canvas(
         },
         move |bounds: Bounds<Pixels>, (prepared, cell_w, cursor_paint_info), window, cx| {
             let line_h_px = px(line_h);
-            let max_x = f32::from(bounds.right());
             let row_count = prepared.len();
-            for (row_idx, (shaped_opt, decors)) in prepared.iter().enumerate() {
-                let origin = point(
-                    bounds.origin.x,
-                    bounds.origin.y + px(row_idx as f32 * line_h),
-                );
-                if let Some(shaped) = shaped_opt {
-                    let _ = shaped.paint_background(
-                        origin,
-                        line_h_px,
-                        TextAlign::Left,
-                        None,
-                        window,
-                        cx,
-                    );
-                    let _ = shaped.paint(origin, line_h_px, TextAlign::Left, None, window, cx);
-                }
-                if !decors.is_empty() {
-                    decor::paint_line_decors(origin, max_x, cell_w, line_h, decors, window);
-                }
-            }
+            let errors = paint_rows(bounds, &prepared, cell_w, line_h, window, cx);
+            crate::pty::trace_frame(|| {
+                format!(
+                    "paint pane={} gen={generation} rows={row_count} failed_rows={errors}",
+                    pane_id.0
+                )
+            });
             if let Some((hover_row, start_col, end_col)) = hover_link
                 && hover_row < row_count
             {

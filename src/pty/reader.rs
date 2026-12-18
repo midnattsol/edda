@@ -1,11 +1,41 @@
 //! Stream processing shared by local PTYs and daemon attachments.
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
+use rio_vt::crosswords::Crosswords;
+use rio_vt::performer::handler::Processor;
+
 use super::osc133::{Osc133State, OscCommitCtx, OscStreamScanner};
+use super::radar::{EddaEventListener, SyncTiming};
 use super::{Osc7Location, ProgressStatus};
 use crate::tmux::{TmuxControlParser, TmuxEvent};
+
+/// Parse, update metadata and record the batch under one lock for every transport.
+pub(super) fn advance_terminal(
+    term: &Mutex<Crosswords<EddaEventListener>>,
+    parser: &mut Processor,
+    bytes: &[u8],
+    history_epoch: &AtomicU64,
+    cached_mode: &AtomicU32,
+    timing: &Mutex<SyncTiming>,
+) -> bool {
+    let mut guard = term
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let prev_history = guard.history_size();
+    parser.advance(&mut *guard, bytes);
+    if prev_history > 0 && guard.history_size() == 0 {
+        history_epoch.fetch_add(1, Ordering::AcqRel);
+        super::input::compact_cleared_scrollback(&mut guard, prev_history);
+    }
+    cached_mode.store(guard.mode().bits(), Ordering::Release);
+    guard.send_graphics_updates();
+    timing
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .record_frame_chunk(bytes)
+}
 
 #[derive(Default)]
 pub(super) struct TmuxFilter {

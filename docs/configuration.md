@@ -222,3 +222,11 @@ run = false
 
   Legacy daemons that lack safe termination cannot close sessions from Mission Control. If attachment counts are missing, Edda reports the status as unknown and excludes those sessions from background actions. These daemons normally exit after 60 seconds with no live sessions or connections. Checking status also opens a connection. **`edda daemon stop` terminates all hosted sessions, including attached terminals.**
 - **External Plugins:** Place any executable (or symlink) in `~/.config/edda/plugins/` (e.g. `edda-arcade`, `edda-tetris`). Edda automatically exposes it as `edda <name>` from CLI and as **`Plugin: <name>`** in the Command Palette (`Ctrl+Shift+P`). See [plugins/edda-arcade/README.md](../plugins/edda-arcade/README.md).
+
+## Diagnosing terminal redraws
+
+Start a new Edda process with `EDDA_TRACE_FRAMES=1 edda 2>frames.log` to trace redraws on Linux or macOS. Leave the variable unset for normal use. Reproduce the issue in that window, then close it.
+
+Each `edda-frame` line includes a monotonic timestamp and a snapshot generation (`gen`). A `hold` means Edda kept the previous frame during a suspected erase. A `publish` records a snapshot available to the UI. A `paint` records GPUI drawing calls for a pane, including the number of rows that reported errors. Several snapshots can arrive between paints. A successful paint does not guarantee that the display presented the frame.
+
+The trace records counts and identifiers without terminal text or keystrokes. The diagnostic queue drops samples if the reader falls behind. Other messages on standard error may contain sensitive information, so review the file before sharing it.

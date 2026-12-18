@@ -9,6 +9,9 @@ use rio_vt::event::{EventListener, RioEvent, WindowId};
 use rio_vt::performer::handler::Processor;
 
 use super::extract::{extract_line, make_crosswords_size, normalize_size};
+use super::frame::{
+    BURST_SETTLE_MS, ERASE_GRACE_MS, FULL_ERASE_MS, MAX_COALESCE_MS, REDRAW_GRACE_MS,
+};
 use super::osc133::{Osc133State, OscStreamScanner};
 use super::query::{
     extract_last_command_block_from_lines, extract_plain_line, filter_lines,
@@ -44,16 +47,16 @@ fn extracts_url_at_column() {
 fn agent_radar_rearms_substantial_work_after_acknowledge_mid_stream() {
     let mut t = SyncTiming::default();
     let t0 = Instant::now();
-    t.record_output(t0, 64);
-    t.record_output(t0 + Duration::from_millis(400), 64);
+    t.record_output(t0);
+    t.record_output(t0 + Duration::from_millis(400));
     // User focuses tab mid-stream: acknowledge resets work_started_at.
     t.acknowledge();
     assert!(!t.substantial_work);
     // Output continues within WORKING_WINDOW_MS; burst must re-arm and reach substantial_work.
-    t.record_output(t0 + Duration::from_millis(500), 64);
-    t.record_output(t0 + Duration::from_millis(1_000), 64);
-    t.record_output(t0 + Duration::from_millis(1_500), 64);
-    t.record_output(t0 + Duration::from_millis(1_800), 64);
+    t.record_output(t0 + Duration::from_millis(500));
+    t.record_output(t0 + Duration::from_millis(1_000));
+    t.record_output(t0 + Duration::from_millis(1_500));
+    t.record_output(t0 + Duration::from_millis(1_800));
     assert!(
         t.substantial_work,
         "continuous stream after acknowledge must re-arm substantial_work"
@@ -111,9 +114,9 @@ fn last_work_duration_resets_cleanly_after_acknowledge() {
     let mut t = SyncTiming::default();
     assert_eq!(t.last_work_duration_secs(), 0);
     let t0 = Instant::now();
-    t.record_output(t0, 64);
+    t.record_output(t0);
     for step in 1..=6 {
-        t.record_output(t0 + Duration::from_millis(step * 400), 64);
+        t.record_output(t0 + Duration::from_millis(step * 400));
     }
     assert_eq!(t.last_work_duration_secs(), 2);
     t.acknowledge();
@@ -445,12 +448,142 @@ fn small_terminal() -> PtySession {
     .unwrap()
 }
 
+fn after_write(session: &PtySession, ms: u64) -> Option<TermSnapshot> {
+    let written = session.timing.lock().unwrap().frame.last_write_at.unwrap();
+    session.take_ready_snapshot_at(written + Duration::from_millis(ms))
+}
+
+fn filled_terminal() -> PtySession {
+    let (wake, _) = async_channel::bounded(1);
+    let session = PtySession::spawn_virtual(
+        "frame".into(),
+        TerminalSize {
+            cols: 40,
+            rows: 24,
+            cell_w: 8,
+            cell_h: 16,
+        },
+        64,
+        Box::new(std::io::sink()),
+        wake,
+    )
+    .unwrap();
+    repaint(&session);
+    assert!(after_write(&session, MAX_COALESCE_MS).is_some());
+    session
+}
+
+fn repaint(session: &PtySession) {
+    for row in 1..=24 {
+        session.feed_output(format!("\x1b[{row};1Habcdefghijklmnop").as_bytes());
+    }
+}
+
+#[test]
+fn partial_erase_and_background_only_redraws_keep_the_last_frame() {
+    for erase in [
+        "\x1b[8;1H\x1b[J".to_string(),
+        "\x1b[13;1H\x1b[J".to_string(),
+        (10..=24)
+            .map(|row| format!("\x1b[{row};1H\x1b[K"))
+            .collect(),
+        (1..=24)
+            .map(|row| format!("\x1b[{row};1H\x1b[K·"))
+            .collect(),
+        "\x1b[44m\x1b[H\x1b[2J\x1b[0m".to_string(),
+    ] {
+        let session = filled_terminal();
+        session.feed_output(erase.as_bytes());
+        assert!(after_write(&session, 36).is_none(), "{erase:?}");
+        repaint(&session);
+        assert!(after_write(&session, BURST_SETTLE_MS).is_some());
+    }
+}
+
+#[test]
+fn split_csi_and_old_sync_start_cannot_bypass_an_erase() {
+    for split in [true, false] {
+        let session = filled_terminal();
+        if split {
+            session.feed_output(b"\x1b[");
+            assert!(after_write(&session, 35).is_some());
+            session.feed_output(b"2J");
+        } else {
+            session.feed_output(b"\x1b[?2026h");
+            session.timing.lock().unwrap().frame.first_dirty_at =
+                Some(Instant::now() - Duration::from_millis(200));
+            session.feed_output(b"\x1b[2J\x1b[?2026l");
+        }
+        assert!(after_write(&session, 36).is_none());
+        assert!(after_write(&session, 105).is_none());
+        repaint(&session);
+        assert!(after_write(&session, BURST_SETTLE_MS).is_some());
+    }
+}
+
+#[test]
+fn status_updates_do_not_renew_a_real_clear_deadline() {
+    let session = filled_terminal();
+    session.feed_output(b"\x1b[H\x1b[2J");
+    let start = session.timing.lock().unwrap().frame.last_write_at.unwrap();
+    assert!(after_write(&session, 10).is_none());
+    session.feed_output(b"status");
+    let end = start + Duration::from_millis(FULL_ERASE_MS);
+    assert!(
+        session
+            .take_ready_snapshot_at(end - Duration::from_millis(1))
+            .is_none()
+    );
+    let snap = session.take_ready_snapshot_at(end).unwrap();
+    assert_eq!(snap.lines[0].plain_text(), "status");
+    assert!(!session.is_dirty());
+}
+
+#[test]
+fn scroll_exit_and_sync_watchdog_do_not_wait_for_erase_grace() {
+    let session = filled_terminal();
+    session.feed_output(b"\x1b[2J");
+    assert!(after_write(&session, 20).is_none());
+    assert!(session.scroll_lines(2).unwrap().display_offset > 0);
+
+    let session = filled_terminal();
+    session.feed_output(b"\x1b[?2026h\x1b[2J");
+    let end = session.lock_term().sync_update_deadline().unwrap();
+    assert!(
+        session
+            .take_ready_snapshot_at(end + Duration::from_millis(1))
+            .is_some()
+    );
+    assert!(!session.lock_term().synchronized_output());
+
+    let session = filled_terminal();
+    session.feed_output(b"\x1b[?2026h\x1b[2J");
+    session
+        .exited
+        .store(true, std::sync::atomic::Ordering::Release);
+    assert!(session.take_ready_snapshot().unwrap().exited);
+}
+
+#[test]
+fn ordinary_scrolling_and_line_edits_do_not_arm_erase_grace() {
+    let session = filled_terminal();
+    for bytes in [
+        b"\x1b[24;1H\x1b[K".as_slice(),
+        b"\r\nnext",
+        b"\r\nnext",
+        b"\x1b[1;1Hupdated",
+    ] {
+        session.feed_output(bytes);
+        assert!(after_write(&session, BURST_SETTLE_MS).is_some());
+    }
+}
+
 #[test]
 fn redraw_after_idle_does_not_publish_a_standalone_clear() {
     let session = small_terminal();
     session.feed_output(b"old");
     assert!(session.take_ready_snapshot().is_some());
-    session.timing.lock().unwrap().last_publish_at = None;
+    session.timing.lock().unwrap().frame.last_publish_at = None;
     session.feed_output(b"\x1b[H\x1b[2J");
     assert!(
         session.take_ready_snapshot().is_none(),
@@ -468,29 +601,20 @@ fn split_redraw_keeps_previous_frame_past_the_normal_quiet_window() {
     session.feed_output(b"previous");
     assert!(session.take_ready_snapshot().is_some());
     session.feed_output(b"\x1b[H\x1b[J");
-    let clear_at = Instant::now() - Duration::from_millis(BURST_SETTLE_MS + 2);
-    {
-        let mut timing = session.timing.lock().unwrap();
-        timing.first_dirty_at = Some(clear_at);
-        timing.last_write_at = Some(clear_at);
-    }
     assert!(
-        session.take_ready_snapshot().is_none(),
+        after_write(&session, BURST_SETTLE_MS + 2).is_none(),
         "blank frame between writes"
     );
     assert!(session.is_dirty());
     session.feed_output(b"replacement");
-    session.timing.lock().unwrap().last_write_at = Some(clear_at);
     assert_eq!(
-        session.take_ready_snapshot().unwrap().lines[0].plain_text(),
+        after_write(&session, BURST_SETTLE_MS).unwrap().lines[0].plain_text(),
         "replacement"
     );
 
     // A real clear must eventually appear even without another write.
     session.feed_output(b"\x1b[2J");
-    session.timing.lock().unwrap().first_dirty_at =
-        Some(Instant::now() - Duration::from_millis(ERASE_GRACE_MS));
-    let blank = session.take_ready_snapshot().unwrap();
+    let blank = after_write(&session, ERASE_GRACE_MS).unwrap();
     assert!(blank.lines.iter().all(|line| line.spans.is_empty()));
 }
 
@@ -498,28 +622,17 @@ fn split_redraw_keeps_previous_frame_past_the_normal_quiet_window() {
 fn keep_previous_viewport_during_split_tui_redraw() {
     for prefix in [b"".as_slice(), b"\x1b[?2026h\x1b[?2026h\x1b[?2026l"] {
         let session = small_terminal();
-        let age = |ms| {
-            let mut t = session.timing.lock().unwrap();
-            let at = Instant::now() - Duration::from_millis(ms);
-            t.first_dirty_at = Some(at);
-            t.last_write_at = Some(at);
-        };
         session.feed_output(b"one\r\ntwo\r\nthree\r\nfour");
-        age(20);
-        assert!(session.take_ready_snapshot().is_some());
+        assert!(after_write(&session, 20).is_some());
         session.feed_output(prefix);
         session.feed_output(b"\x1b[H\x1b[2Jworking");
-        age(22);
-        assert!(session.take_ready_snapshot().is_none());
+        assert!(after_write(&session, 22).is_none());
         session.feed_output(b"\r\nnew\r\ncontent\r\nhere\x1b[?2026l");
-        age(24);
-        assert!(session.take_ready_snapshot().is_some());
+        assert!(after_write(&session, 24).is_some());
         session.feed_output(b"\x1b[H\x1b[2J");
-        age(52);
-        assert!(session.take_ready_snapshot().is_none());
+        assert!(after_write(&session, 52).is_none());
         session.feed_output(b"actual short page");
-        age(ERASE_GRACE_MS);
-        assert!(session.take_ready_snapshot().is_some());
+        assert!(after_write(&session, FULL_ERASE_MS).is_some());
     }
 }
 
@@ -560,7 +673,7 @@ fn resizing_preserves_sync_deadline_and_completed_frame() {
 fn continuous_redraw_has_a_frame_deadline() {
     let session = small_terminal();
     session.feed_output(b"\x1b[Hframe");
-    session.timing.lock().unwrap().first_dirty_at =
+    session.timing.lock().unwrap().frame.first_dirty_at =
         Some(Instant::now() - Duration::from_millis(MAX_COALESCE_MS));
     session.feed_output(b"\x1b[Hnext!");
     let snap = session.take_ready_snapshot().unwrap();
@@ -826,8 +939,8 @@ fn mission_control_distinguishes_shell_echo_from_running_commands() {
     let now = Instant::now();
     {
         let mut timing = session.timing.lock().unwrap();
-        timing.record_output(now - Duration::from_millis(MIN_WORKING_BURST_MS), 1);
-        timing.record_output(now, 1);
+        timing.record_output(now - Duration::from_millis(MIN_WORKING_BURST_MS));
+        timing.record_output(now);
     }
     let status = |edit| session.live_status_after_edit(None, false, edit);
     assert!(matches!(status(Some(now)), PaneLiveStatus::Idle));

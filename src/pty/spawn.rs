@@ -788,26 +788,14 @@ impl PtySession {
                                         &osc7_bg,
                                         local_host_bg.as_deref(),
                                     );
-                                    let new_burst = {
-                                        let mut guard = term_bg
-                                            .lock()
-                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                        let prev_history = guard.history_size();
-                                        parser.advance(&mut *guard, bytes_slice);
-                                        if prev_history > 0 && guard.history_size() == 0 {
-                                            history_epoch_bg.fetch_add(1, Ordering::AcqRel);
-                                            super::input::compact_cleared_scrollback(
-                                                &mut guard,
-                                                prev_history,
-                                            );
-                                        }
-                                        cached_mode_bg
-                                            .store(guard.mode().bits(), Ordering::Release);
-                                        guard.send_graphics_updates();
-                                        timing_bg
-                                            .lock()
-                                            .is_ok_and(|mut t| t.record_frame_chunk(bytes_slice))
-                                    };
+                                    let new_burst = super::reader::advance_terminal(
+                                        &term_bg,
+                                        &mut parser,
+                                        bytes_slice,
+                                        &history_epoch_bg,
+                                        &cached_mode_bg,
+                                        &timing_bg,
+                                    );
                                     listener_bg.flush_deferred();
                                     if !dirty_bg.swap(true, Ordering::AcqRel)
                                         || new_burst
