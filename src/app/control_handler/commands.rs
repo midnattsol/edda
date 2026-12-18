@@ -56,6 +56,12 @@ impl EddaApp {
                             .get(&pane_id)
                             .and_then(PtySession::current_cwd)
                             .map(|p| p.to_string_lossy().into_owned());
+                        let snap = self.snapshots.get(&pane_id).map(|s| s.as_ref());
+                        let observation = self.can_read_pane_for(pane_id, peer_pid).then(|| {
+                            self.panes
+                                .get(&pane_id)
+                                .map_or(("idle", None), |s| s.control_status(snap))
+                        });
                         let activity =
                             self.panes
                                 .get(&pane_id)
@@ -78,6 +84,8 @@ impl EddaApp {
                             "protected": eff.protected,
                             "protection_origin": eff.origin,
                             "activity": activity,
+                            "status": observation.map(|o| o.0),
+                            "agent_state": observation.and_then(|o| o.1),
                         }));
                     }
                 }
@@ -186,8 +194,7 @@ impl EddaApp {
                     return resp;
                 }
                 let snap = self.snapshots.get(&target).map(|s| s.as_ref());
-                let live = session.live_status(snap, false);
-                let status_str = live.as_str();
+                let (status_str, agent_state) = session.control_status(snap);
                 let eff = self.pane_protection(target);
                 let shell_cap = self.shell_capability_for_pane(target);
                 let (tail, _) = redact_secrets(&session.recent_plain_text(12));
@@ -210,6 +217,7 @@ impl EddaApp {
                 ControlResponse::ok(json!({
                     "pane_id": target.0,
                     "status": status_str,
+                    "agent_state": agent_state,
                     "tail": tail,
                     "protected": eff.protected,
                     "protection_origin": eff.origin,

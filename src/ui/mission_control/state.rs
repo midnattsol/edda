@@ -717,7 +717,7 @@ pub fn collect_mission_cards_with_counts(
                     .last_edit
                     .filter(|(id, _)| *id == pane_id)
                     .map(|(_, at)| at);
-                s.live_status_after_edit(snap, tab.needs_attention, edit)
+                s.live_status_after_edit(snap, edit)
             });
             let progress = resolve_card_progress(session, snap);
             let is_tmux = session.is_some_and(|s| s.is_virtual());

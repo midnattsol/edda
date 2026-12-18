@@ -120,6 +120,14 @@ pub(super) fn parse_ctl_request(sub: &str, args: &[String]) -> Result<ControlReq
             }
             Ok(ControlRequest::List)
         }
+        "status" => {
+            let pane_id = match args {
+                [] => env_pane_id(),
+                [id] => Some(id.parse().map_err(|_| "invalid pane_id")?),
+                _ => return Err("status accepts at most one pane_id".into()),
+            };
+            Ok(ControlRequest::Status { pane_id })
+        }
         "read" => {
             let mut pane_id = env_pane_id();
             let mut lines = 120usize;
@@ -362,8 +370,9 @@ fn print_ctl_help() {
          Usage:\n\
          \x20 edda ctl [--socket <path>] describe\n\
          \x20 edda ctl [--socket <path>] list\n\
+         \x20 edda ctl [--socket <path>] status [pane_id]\n\
          \x20 edda ctl [--socket <path>] read [pane_id] [--lines N] [--cursor C] [--max-bytes B] [--forward] [--raw]\n\
-         \x20 edda ctl [--socket <path>] wait [pane_id] [--until idle|needs_input|match:<pat>] [--timeout S]\n\
+         \x20 edda ctl [--socket <path>] wait [pane_id] [--until idle|needs_input|agent:<state>|match:<pat>] [--timeout S]\n\
          \x20 edda ctl [--socket <path>] [--idempotency-key KEY] send <pane_id> <text>\n\
          \x20 edda ctl [--socket <path>] [--idempotency-key KEY] propose <pane_id> <text> [--reason <reason>]\n\
          \x20 edda ctl [--socket <path>] [--idempotency-key KEY] tab [--group <name>] [--color 0..5] [--cwd <dir>] [--cmd <cmd>] [--private]\n\
@@ -375,6 +384,17 @@ fn print_ctl_help() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_accepts_one_optional_pane() {
+        assert!(matches!(
+            parse_ctl_request("status", &["7".into()]),
+            Ok(ControlRequest::Status { pane_id: Some(7) })
+        ));
+        assert!(parse_ctl_request("status", &[]).is_ok());
+        assert!(parse_ctl_request("status", &["x".into()]).is_err());
+        assert!(parse_ctl_request("status", &["7".into(), "8".into()]).is_err());
+    }
 
     #[test]
     fn oversized_request_over_64kib_fails_with_clear_limit_error() {

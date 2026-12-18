@@ -755,7 +755,7 @@ fn hidden_pane_detects_new_prompt_without_publishing_a_frame() {
     let stale = session.snapshot();
     session.feed_output(b"Proceed? [y/n]");
     assert!(matches!(
-        session.live_status(Some(&stale), false),
+        session.live_status(Some(&stale)),
         PaneLiveStatus::NeedsInput { .. }
     ));
     assert!(session.is_dirty());
@@ -968,7 +968,7 @@ fn mission_control_distinguishes_shell_echo_from_running_commands() {
         timing.record_output(now - Duration::from_millis(MIN_WORKING_BURST_MS));
         timing.record_output(now);
     }
-    let status = |edit| session.live_status_after_edit(None, false, edit);
+    let status = |edit| session.live_status_after_edit(None, edit);
     assert!(matches!(status(Some(now)), PaneLiveStatus::Idle));
     assert!(matches!(status(None), PaneLiveStatus::Working { .. }));
     session.feed_output(b"\x1b]133;C\x07");
@@ -1014,7 +1014,7 @@ fn agent_composer_stops_sweep_only_when_ready_for_input() {
         assert_eq!(status(), expected);
         assert_eq!(
             matches!(
-                session.live_status(Some(&stale), false),
+                session.live_status(Some(&stale)),
                 PaneLiveStatus::NeedsInput { .. }
             ),
             expected == TitleActivity::Waiting
@@ -1330,7 +1330,7 @@ fn shell_integration_write_if_changed_and_zsh_zdotdir_guards() {
 }
 
 #[test]
-fn dirty_tail_contended_does_not_latch_stale_prompt_pending() {
+fn dirty_tail_contended_does_not_latch_stale_screen_signal() {
     let session = small_terminal();
     let _ = session.take_ready_snapshot();
     assert_eq!(session.dirty_screen_tail(16), DirtyTail::Clean);
@@ -1345,8 +1345,8 @@ fn dirty_tail_contended_does_not_latch_stale_prompt_pending() {
         TitleActivity::Working
     );
     assert!(
-        session.timing.lock().unwrap().prompt_pending.is_none(),
-        "contended try_lock must not latch prompt_pending"
+        session.timing.lock().unwrap().screen_signal.is_none(),
+        "contended try_lock must not latch screen_signal"
     );
     drop(held);
 
@@ -1355,7 +1355,12 @@ fn dirty_tail_contended_does_not_latch_stale_prompt_pending() {
         session.title_activity(false, PaneActivity::Idle, None, None),
         TitleActivity::Waiting
     );
-    assert_eq!(session.timing.lock().unwrap().prompt_pending, Some(true));
+    assert_eq!(
+        session.timing.lock().unwrap().screen_signal,
+        Some(super::radar::ScreenSignal::QuietPrompt(
+            "Esperando contraseña"
+        ))
+    );
 }
 
 #[test]
@@ -1812,6 +1817,7 @@ fn make_test_daemon_session(
     );
     let cached_mode = Arc::new(AtomicU32::new(cw.mode().bits()));
     PtySession {
+        turn_monitor: None,
         profile: None,
         title: "test".to_owned(),
         term: Arc::new(Mutex::new(cw)),
@@ -2072,4 +2078,81 @@ fn spawn_with_sandbox_brokered_net_and_strict_refusal() {
 
     drop(session);
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn interactive_footer_survives_redraws_but_not_generation() {
+    let session = small_terminal();
+    let stale = session.snapshot();
+    session.feed_output(b"\x1b]133;C\x07");
+    for (screen, expected) in [
+        ("Thinking (esc to cancel)\r\n? for shortcuts", "working"),
+        ("? for shortcuts", "needs_input"),
+        ("? for shortcuts", "needs_input"),
+        ("↑/↓ Navigate · enter Confirm", "needs_input"),
+        ("writing (esc to interrupt)\r\n? for shortcuts", "working"),
+        ("log: do you want to continue?", "working"),
+        ("building", "working"),
+    ] {
+        session.feed_output(format!("\x1b[2J\x1b[H{screen}").as_bytes());
+        session.timing.lock().unwrap().work_started_at =
+            Some(Instant::now() - Duration::from_secs(2));
+        let activity = session.activity_state();
+        assert_eq!(activity, PaneActivity::Working);
+        assert_eq!(
+            session.live_status(Some(&stale)).as_str(),
+            expected,
+            "{screen}"
+        );
+        for active in [true, false] {
+            assert_eq!(
+                session.title_activity(active, activity, None, Some(&stale))
+                    == TitleActivity::Waiting,
+                expected == "needs_input",
+                "{screen}"
+            );
+        }
+    }
+}
+
+#[test]
+fn progress_pause_and_resume_work_without_prompt_text() {
+    let session = small_terminal();
+    session.feed_output(b"\x1b]133;C\x07");
+    for (sequence, expected, title) in [
+        ("3", "working", TitleActivity::Working),
+        ("4;50", "needs_input", TitleActivity::Waiting),
+        ("1;60", "working", TitleActivity::Working),
+    ] {
+        session.feed_output(format!("\x1b]9;4;{sequence}\x07").as_bytes());
+        assert_eq!(session.live_status(None).as_str(), expected);
+        assert_eq!(
+            session.title_activity(false, session.activity_state(), session.progress(), None),
+            title
+        );
+    }
+    session.feed_output(b"\x1b]9;4;4\x07\x1b]133;D;0\x07");
+    assert_eq!(session.live_status(None), PaneLiveStatus::Done);
+    session.acknowledge_attention();
+    assert_eq!(session.live_status(None), PaneLiveStatus::Idle);
+}
+
+#[test]
+fn explicit_resume_overrides_stale_footer_until_progress_clears() {
+    let pane = small_terminal();
+    pane.feed_output(b"\x1b]133;C\x07? for shortcuts");
+    for (state, expected, title) in [
+        ("4", "needs_input", TitleActivity::Waiting),
+        ("3", "working", TitleActivity::Working),
+        ("1;70", "working", TitleActivity::Working),
+        ("0", "needs_input", TitleActivity::Waiting),
+    ] {
+        pane.feed_output(format!("\x1b]9;4;{state}\x07").as_bytes());
+        let snap = pane.snapshot();
+        assert_eq!(pane.control_status(Some(&snap)), (expected, None));
+        assert_eq!(
+            pane.title_activity(false, pane.activity_state(), pane.progress(), Some(&snap)),
+            title
+        );
+    }
 }

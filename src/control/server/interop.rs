@@ -31,7 +31,7 @@ fn fixture(run: impl FnOnce(&ControlServer, &Client)) {
                     {"pane_id":7,"title":"build","cwd":"/repo","activity":"working","protected":false}
                 ]})),
                 ControlRequest::Status { pane_id: Some(7) } => ControlResponse::ok(json!({
-                    "pane_id":7, "status":"working","tail":"[REDACTED]".repeat(200), "peer":p.peer_pid
+                    "pane_id":7, "status":"working","agent_state":"working","tail":"[REDACTED]".repeat(200), "peer":p.peer_pid
                 })),
                 ControlRequest::Read {
                     pane_id: Some(7),
@@ -82,6 +82,7 @@ fn offline_transitions_are_lazy_ordered_and_isolated() {
             let e = session.read_event().unwrap().unwrap();
             assert_eq!(e.seq, Some(i as u64 + 1));
             assert_eq!(e.event, format!("pane.{status}"));
+            assert!(e.data["published_at_ms"].as_u64().unwrap() > 0);
             assert_eq!(e.data["title"], "[REDACTED_API_KEY]");
         }
         assert_eq!(
@@ -151,6 +152,22 @@ fn racing_observers_build_once_per_transition() {
                 status
             );
         }
+    });
+}
+
+#[test]
+fn wait_can_match_explicit_agent_state_while_terminal_is_busy() {
+    fixture(|_, client| {
+        let mut session = client.connect_session().unwrap();
+        let mut request = Request::new(
+            "wait",
+            json!({"pane_id":7,"until":"agent:working","timeout_secs":1}),
+        );
+        let result = session.call(&request).unwrap().data.unwrap();
+        assert_eq!(result["matched"], true);
+        assert_eq!(result["agent_state"], "working");
+        request.params["until"] = json!("agent:no_such_state");
+        assert!(!session.call(&request).unwrap().ok);
     });
 }
 
@@ -393,5 +410,220 @@ fn event_transition_cost() {
                 100. * (new / old - 1.)
             );
         }
+    });
+}
+
+#[test]
+fn pane_redraws_replay_only_real_status_transitions() {
+    fixture(|server, client| {
+        let (wake, _) = async_channel::bounded(1);
+        let pane = crate::pty::PtySession::spawn_virtual(
+            "agent".into(),
+            crate::pty::TerminalSize {
+                cols: 80,
+                rows: 8,
+                cell_w: 8,
+                cell_h: 16,
+            },
+            8,
+            Box::new(std::io::sink()),
+            wake,
+        )
+        .unwrap();
+        pane.feed_output(b"\x1b]133;C\x07");
+        for screen in [
+            "thinking (esc to cancel)\r\n? for shortcuts",
+            "? for shortcuts",
+            "? for shortcuts",
+            "thinking (esc to cancel)\r\n? for shortcuts",
+        ] {
+            pane.feed_output(format!("\x1b[2J\x1b[H{screen}").as_bytes());
+            let status = pane.live_status(Some(&pane.snapshot())).as_str();
+            server.publish_status(7, status, || "agent".into());
+        }
+        let mut session = client.connect_session().unwrap();
+        let ack = session.subscribe_from(&["pane.*"], 0, None, None).unwrap();
+        assert_eq!(ack.replayed, 3);
+        for expected in ["working", "needs_input", "working"] {
+            let event = session.read_event().unwrap().unwrap();
+            assert_eq!(event.event, format!("pane.{expected}"));
+            assert_eq!(event.data["status"], expected);
+        }
+    });
+}
+
+#[test]
+fn scoped_turns_reach_pane_and_tieline_without_terminal_output() {
+    check_adapter_turns(
+        "claude-code",
+        &[
+            ("SessionStart", "ready", "needs_input"),
+            ("UserPromptSubmit", "working", "working"),
+            ("PermissionRequest", "blocked", "needs_input"),
+            ("Notification", "waiting", "needs_input"),
+            ("PostToolUse", "working", "working"),
+            ("Stop", "completed", "done"),
+            ("UserPromptSubmit", "working", "working"),
+            ("SessionEnd", "closed", "idle"),
+        ],
+    );
+    for (name, start, finish) in [
+        ("antigravity", "PreInvocation", "Stop"),
+        ("gemini-cli", "BeforeAgent", "AfterAgent"),
+        ("codex", "UserPromptSubmit", "Stop"),
+    ] {
+        check_adapter_turns(
+            name,
+            &[
+                ("SessionStart", "ready", "needs_input"),
+                (start, "working", "working"),
+                (finish, "completed", "done"),
+            ],
+        );
+    }
+}
+
+fn check_adapter_turns(name: &str, steps: &[(&str, &str, &str)]) {
+    use edda::plugin_host::{
+        self as host,
+        adapter_bridge::{TurnMonitor, mint_monitored_adapter_env},
+    };
+    use edda::sandbox::LaunchTarget;
+    use edda_security_core::scopes::HostApplicationId;
+    fixture(|server, client| {
+        let root = server.socket_path().parent().unwrap().join("turn");
+        let cfg = host::HostAppConfig::isolated_in(
+            &root,
+            HostApplicationId::new("turn-test"),
+            "Turn Test",
+            vec!["agent".into()],
+        );
+        let plugins = Arc::new(host::PluginHost::with_app_config(cfg.clone()));
+        let audit = edda::audit::AuditConfig::new(cfg.audit_dir(), cfg.app_id.clone());
+        let rt = edda::security_runtime::ProductionSecurityRuntime::new_isolated(
+            plugins.execution_coordinator(),
+            cfg,
+            audit,
+            edda::fs_mediation::FsPolicyConfig {
+                allowed_roots: vec![root],
+                ..Default::default()
+            },
+            Arc::new(edda::credential_broker::InMemorySecretStore::new()),
+        )
+        .unwrap();
+        host::bind_bridge_context_for_runtime(
+            &rt,
+            Arc::new(host::EddaBridgeContext::for_runtime_with_plugin_host(
+                &rt, plugins,
+            )),
+        );
+        let (wake, _) = async_channel::bounded(1);
+        let mut pane = crate::pty::PtySession::spawn_virtual(
+            "agent".into(),
+            crate::pty::TerminalSize {
+                cols: 80,
+                rows: 8,
+                cell_w: 8,
+                cell_h: 16,
+            },
+            8,
+            Box::new(std::io::sink()),
+            wake,
+        )
+        .unwrap();
+        pane.feed_output(b"\x1b]133;C\x07? for shortcuts");
+        let adapter = format!("com.edda.adapter.{name}");
+        let id = adapter.as_str();
+        host::register_consented_adapter_for_runtime(&rt, id);
+        let sid = edda::execution::ExecutionSessionId::new("edda:win:1:pane:7");
+        let (tx, rx) = async_channel::bounded(1);
+        let monitor = Arc::new(TurnMonitor::new(move || {
+            let _ = tx.try_send(());
+        }));
+        let env = mint_monitored_adapter_env(
+            &rt,
+            id,
+            &sid,
+            &LaunchTarget::AgentAdapter {
+                adapter_id: id.into(),
+            },
+            Some(&monitor),
+        )
+        .unwrap();
+        pane.turn_monitor = Some(monitor);
+        let endpoint = &rt.adapter_bridge_state().unwrap().endpoint;
+        let token = &env
+            .iter()
+            .find(|(k, _)| k == "EDDA_ADAPTER_TOKEN")
+            .unwrap()
+            .1;
+        let send = |session: &str, state: &str| {
+            host::AdapterBridgeClient::call(
+                endpoint,
+                token,
+                "agent/turn",
+                json!({"adapter_id":id,"session_id":session,"state":state}),
+                Duration::from_secs(2),
+            )
+        };
+        assert!(send("edda:win:1:pane:8", "completed").is_err());
+        assert!(send(sid.as_str(), "unexpected").is_err());
+        assert!(rx.is_empty());
+        let mut subscriber = client.connect_session().unwrap();
+        subscriber
+            .subscribe_from(&["pane.*"], 0, None, None)
+            .unwrap();
+        for &(hook, state, status) in steps {
+            if let Some(dir) = std::env::var_os("EDDA_TEST_ADAPTER_DIR") {
+                use std::io::Write;
+                use std::process::{Command, Stdio};
+                let run_hook = |payload: serde_json::Value| {
+                    let mut child = Command::new(std::path::PathBuf::from(&dir).join(format!(
+                        "edda-adapter-{name}{}",
+                        std::env::consts::EXE_SUFFIX
+                    )))
+                    .arg("turn-hook")
+                    .envs(env.iter().cloned())
+                    .stdin(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                    writeln!(child.stdin.take().unwrap(), "{}", payload).unwrap();
+                    assert!(child.wait().unwrap().success());
+                };
+                if name == "antigravity" {
+                    run_hook(
+                        json!({"hookEventName":"Stop","conversationId":"child","rootConversationId":"parent"}),
+                    );
+                    assert!(rx.is_empty());
+                    run_hook(
+                        json!({"hookEventName":hook,"conversationId":"parent","rootConversationId":"parent"}),
+                    );
+                } else {
+                    run_hook(json!({"hook_event_name":hook,"notification_type":"idle_prompt"}));
+                }
+            } else {
+                assert_eq!(send(sid.as_str(), state).unwrap()["recorded"], true);
+            }
+            rx.try_recv().expect("turn should wake the UI");
+            let (live, turn) = pane.control_status(Some(&pane.snapshot()));
+            assert_eq!(live, status);
+            assert_eq!(serde_json::to_value(turn).unwrap(), state);
+            assert!(
+                server
+                    .publish_pane_state(7, live, turn, || "agent".into())
+                    .is_some()
+            );
+            assert!(
+                server
+                    .publish_pane_state(7, live, turn, || unreachable!())
+                    .is_none()
+            );
+            let event = subscriber.read_event().unwrap().unwrap();
+            assert_eq!(event.event, format!("pane.{status}"));
+            assert_eq!(event.data["agent_state"], state);
+        }
+        drop(pane);
+        assert_eq!(send(sid.as_str(), "working").unwrap()["recorded"], false);
+        host::stop_adapter_bridge_for_runtime(&rt);
     });
 }

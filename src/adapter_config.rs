@@ -14,7 +14,16 @@ pub(crate) struct Adapter {
     managed_guard: bool,
 }
 
-pub(crate) const ADAPTERS: [Adapter; 3] = [
+pub(crate) const ADAPTERS: [Adapter; 4] = [
+    Adapter {
+        key: "antigravity",
+        label: "Antigravity CLI",
+        adapter_id: "com.edda.adapter.antigravity",
+        hook_event: "PreInvocation",
+        config: ".gemini/config/hooks.json",
+        binary: "edda-adapter-antigravity",
+        managed_guard: false,
+    },
     Adapter {
         key: "claude",
         label: "Claude Code",
@@ -47,6 +56,7 @@ pub(crate) const ADAPTERS: [Adapter; 3] = [
 impl Adapter {
     pub fn find(name: &str) -> Option<Self> {
         let key = match name {
+            "agy" => "antigravity",
             "claude-code" => "claude",
             "gemini-cli" => "gemini",
             other => other,
@@ -100,13 +110,105 @@ impl Adapter {
         Ok(serde_json::json!({"matcher":"*", "hooks":[hook]}))
     }
 
+    fn antigravity_group(self) -> Result<serde_json::Value, plugin_host::InstallError> {
+        let commands = self.turn_entry()?["hooks"].clone();
+        Ok(serde_json::json!({"SessionStart":commands, "PreInvocation":commands, "Stop":commands}))
+    }
+
+    fn turn_events(self) -> &'static [&'static str] {
+        match self.key {
+            "claude" => &[
+                "SessionStart",
+                "UserPromptSubmit",
+                "PermissionRequest",
+                "Notification",
+                "PostToolUse",
+                "Stop",
+                "SessionEnd",
+            ],
+            "gemini" => &[
+                "SessionStart",
+                "BeforeAgent",
+                "Notification",
+                "AfterTool",
+                "AfterAgent",
+                "SessionEnd",
+            ],
+            "codex" => &["SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"],
+            _ => &[],
+        }
+    }
+
+    fn turn_entry(self) -> Result<serde_json::Value, plugin_host::InstallError> {
+        let path = self
+            .executable()
+            .ok_or_else(|| plugin_host::InstallError::Io(format!("Missing {}", self.binary)))?;
+        let path = path
+            .to_str()
+            .ok_or_else(|| plugin_host::InstallError::Io("Non-UTF8 hook path".into()))?;
+        Ok(
+            serde_json::json!({"hooks":[{"type":"command","command":format!("{} turn-hook",quote_path(path))}]}),
+        )
+    }
+
+    pub fn update_hooks(
+        self,
+        path: &std::path::Path,
+        install: bool,
+        consent: &plugin_host::InstallConsent,
+    ) -> Result<plugin_host::adapters::AtomicInstallResult, plugin_host::InstallError> {
+        use plugin_host::adapters::install::{install_json_hooks, uninstall_json_hooks};
+        if self.key == "antigravity" {
+            return plugin_host::adapters::install::update_named_hook_group(
+                path,
+                self.adapter_id,
+                install.then(|| self.antigravity_group()).transpose()?,
+                consent,
+            );
+        }
+        if install {
+            let turn = self.turn_entry()?;
+            let entries = std::iter::once((self.hook_event, self.hook_entry()?)).chain(
+                self.turn_events()
+                    .iter()
+                    .map(|event| (*event, turn.clone())),
+            );
+            install_json_hooks(path, self.adapter_id, entries, consent)
+        } else {
+            let events = std::iter::once(self.hook_event).chain(self.turn_events().iter().copied());
+            uninstall_json_hooks(path, self.adapter_id, events, consent)
+        }
+    }
+
     pub fn hook_status(self, path: &std::path::Path) -> HookStatus {
+        self.check_hooks(path, true)
+    }
+
+    // Existing managed guards remain valid before the user upgrades passive hooks.
+    pub fn guard_status(self, path: &std::path::Path) -> HookStatus {
+        self.check_hooks(path, false)
+    }
+
+    fn check_hooks(self, path: &std::path::Path, include_turn: bool) -> HookStatus {
         let Some(root) = std::fs::read(path)
             .ok()
             .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
         else {
             return HookStatus::Missing;
         };
+        if self.key == "antigravity" {
+            return match root.get(self.adapter_id) {
+                None => HookStatus::Missing,
+                Some(group)
+                    if self
+                        .antigravity_group()
+                        .is_ok_and(|wanted| wanted == *group) =>
+                {
+                    HookStatus::Configured
+                }
+                _ => HookStatus::Stale,
+            };
+        }
         let mut entries = root["hooks"][self.hook_event]
             .as_array()
             .into_iter()
@@ -120,6 +222,22 @@ impl Adapter {
                 entry["matcher"] == expected["matcher"] && entry["hooks"] == expected["hooks"]
             })
         {
+            if include_turn
+                && !self.turn_entry().is_ok_and(|turn| {
+                    self.turn_events().iter().all(|event| {
+                        let mut entries = root["hooks"][*event]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|entry| entry["edda_adapter_id"] == self.adapter_id);
+                        entries.next().is_some_and(|entry| {
+                            entry["hooks"] == turn["hooks"] && entry.get("matcher").is_none()
+                        }) && entries.next().is_none()
+                    })
+                })
+            {
+                return HookStatus::Stale;
+            }
             HookStatus::Configured
         } else {
             HookStatus::Stale
@@ -171,8 +289,8 @@ pub(crate) fn run_cli(args: &[String]) -> i32 {
              \n\
              Usage:\n\
              \x20 edda adapters list [--json]\n\
-             \x20 edda adapters install <claude|gemini|codex> [--path <file>] --yes\n\
-             \x20 edda adapters uninstall <claude|gemini|codex> [--path <file>] --yes"
+             \x20 edda adapters install <claude|gemini|codex|agy> [--path <file>] --yes\n\
+             \x20 edda adapters uninstall <claude|gemini|codex|agy> [--path <file>] --yes"
         );
         return 0;
     }
@@ -260,7 +378,7 @@ pub(crate) fn run_cli(args: &[String]) -> i32 {
         }
         "install" | "uninstall" => {
             let Some(target) = rest.first().map(String::as_str) else {
-                eprintln!("edda adapters {sub}: specify <claude|gemini|codex>");
+                eprintln!("edda adapters {sub}: specify <claude|gemini|codex|agy>");
                 return 2;
             };
             let Some((adapter, default_path)) =
@@ -303,15 +421,7 @@ pub(crate) fn run_cli(args: &[String]) -> i32 {
             }
             let consent = plugin_host::InstallConsent::allow_update();
             let installing = sub == "install";
-            let result = if installing {
-                adapter.hook_entry().and_then(|entry| {
-                    plugin_host::install_json_hook_entry(
-                        &path, adapter_id, hook_event, entry, &consent,
-                    )
-                })
-            } else {
-                plugin_host::uninstall_json_hook_entry(&path, adapter_id, hook_event, &consent)
-            };
+            let result = adapter.update_hooks(&path, installing, &consent);
             match result {
                 Ok(res) => {
                     let action = if installing {
@@ -344,6 +454,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_antigravity_hooks_preserve_other_groups() {
+        let mut adapter = Adapter::find("agy").unwrap();
+        let exe = std::env::current_exe().unwrap();
+        static BIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        adapter.binary = BIN.get_or_init(|| exe.file_stem().unwrap().to_str().unwrap().to_owned());
+        let dir = std::env::temp_dir().join(format!("edda-agy-hooks-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("hooks.json");
+        let user = serde_json::json!({"lint":{"enabled":false}});
+        std::fs::write(&path, user.to_string()).unwrap();
+        let consent = plugin_host::InstallConsent::allow_update();
+        adapter.update_hooks(&path, true, &consent).unwrap();
+        assert_eq!(adapter.hook_status(&path), HookStatus::Configured);
+        let read =
+            || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(
+            read()[adapter.adapter_id]["Stop"][0]["command"]
+                .as_str()
+                .unwrap()
+                .ends_with(" turn-hook")
+        );
+        assert!(
+            !adapter
+                .update_hooks(&path, true, &consent)
+                .unwrap()
+                .modified
+        );
+        adapter.update_hooks(&path, false, &consent).unwrap();
+        assert_eq!(read(), user);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn repair_updates_only_managed_claude_hooks() {
         let mut adapter = Adapter::find("claude").unwrap();
         // Exercise the real path resolver without requiring a system adapter.
@@ -367,18 +510,32 @@ mod tests {
         )
         .unwrap();
         assert_eq!(adapter.hook_status(&path), HookStatus::Stale);
-        let result = plugin_host::install_json_hook_entry(
-            &path,
-            adapter.adapter_id,
-            adapter.hook_event,
-            adapter.hook_entry().unwrap(),
-            &plugin_host::InstallConsent::allow_update(),
-        )
-        .unwrap();
+        let consent = plugin_host::InstallConsent::allow_update();
+        let result = adapter.update_hooks(&path, true, &consent).unwrap();
+        assert!(
+            !adapter
+                .update_hooks(&path, true, &consent)
+                .unwrap()
+                .modified
+        );
         assert_eq!(adapter.hook_status(&path), HookStatus::Configured);
         let root: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(root["hooks"]["PreToolUse"][0], user);
+        assert!(
+            root["hooks"]["Stop"][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .ends_with(" turn-hook")
+        );
+        let removed = adapter.update_hooks(&path, false, &consent).unwrap();
+        let root: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(root["hooks"]["PreToolUse"], serde_json::json!([user]));
+        assert_eq!(root["hooks"]["Stop"], serde_json::json!([]));
+        if let Some(backup) = removed.backup_path {
+            std::fs::remove_file(backup).unwrap();
+        }
         std::fs::remove_file(path).unwrap();
         if let Some(backup) = result.backup_path {
             std::fs::remove_file(backup).unwrap();
@@ -401,6 +558,7 @@ mod tests {
     #[test]
     fn cli_aliases_select_the_same_hooks_as_settings() {
         for (alias, key) in [
+            ("agy", "antigravity"),
             ("claude-code", "claude"),
             ("gemini-cli", "gemini"),
             ("codex", "codex"),

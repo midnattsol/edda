@@ -11,6 +11,7 @@ fn main() {
     let mode = args.first().map(String::as_str).unwrap_or("--plugin-rpc");
 
     match mode {
+        "turn-hook" => edda_plugin_sdk::turn::run_turn_hook(edda_adapter_claude_code::ADAPTER_ID),
         "--plugin-rpc" | "--stdio" => {
             let mut plugin = ClaudeCodePlugin::new();
             if let Err(err) = PluginClient::run_stdio(&mut plugin) {

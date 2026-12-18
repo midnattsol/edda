@@ -74,6 +74,7 @@ pub fn canonical_adapter_id(raw: &str) -> &str {
         "claude" | "claude-code" | "edda-adapter-claude-code" | "com.edda.adapter.claude-code" => {
             "com.edda.adapter.claude-code"
         }
+        "agy" | "antigravity" | "edda-adapter-antigravity" => "com.edda.adapter.antigravity",
         "codex" | "edda-adapter-codex" | "com.edda.adapter.codex" => "com.edda.adapter.codex",
         "gemini" | "gemini-cli" | "edda-adapter-gemini-cli" | "com.edda.adapter.gemini-cli" => {
             "com.edda.adapter.gemini-cli"
@@ -93,6 +94,12 @@ fn adapter_aliases_for_canonical(canonical: &str) -> &'static [&'static str] {
             "claude-code",
             "claude",
             "edda-adapter-claude-code",
+        ],
+        "com.edda.adapter.antigravity" => &[
+            "com.edda.adapter.antigravity",
+            "agy",
+            "antigravity",
+            "edda-adapter-antigravity",
         ],
         "com.edda.adapter.codex" => &["com.edda.adapter.codex", "codex", "edda-adapter-codex"],
         "com.edda.adapter.gemini-cli" => &[
@@ -154,9 +161,16 @@ pub fn mint_scoped_adapter_env_for_config(
     adapter_id: &str,
     session_id: &edda::execution::ExecutionSessionId,
     target: &edda::sandbox::LaunchTarget,
+    monitor: &std::sync::Arc<edda::plugin_host::adapter_bridge::TurnMonitor>,
 ) -> Result<Vec<(String, String)>, String> {
     sync_adapter_runtime_from_config(runtime, config);
-    crate::plugin_host::mint_scoped_adapter_env(runtime, adapter_id, session_id, target)
+    crate::plugin_host::adapter_bridge::mint_monitored_adapter_env(
+        runtime,
+        adapter_id,
+        session_id,
+        target,
+        Some(monitor),
+    )
 }
 
 /// Converts persisted `EddaConfig` plugin & security fields into a [`PluginHostConfig`].

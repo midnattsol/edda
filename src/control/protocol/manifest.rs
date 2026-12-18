@@ -73,7 +73,7 @@ pub fn edda_manifest(workspace: Option<String>) -> tieline::Manifest {
             },
             tieline::OpSpec {
                 op: "wait".to_owned(),
-                usage: "wait [pane_id] [--until idle|needs_input|match:<pat>|confirmed:<id>] [--timeout S]"
+                usage: "wait [pane_id] [--until idle|needs_input|agent:<state>|match:<pat>|confirmed:<id>] [--timeout S]"
                     .to_owned(),
                 summary: "Block with live progress events until pane becomes idle, needs input, matches, or confirmation resolves"
                     .to_owned(),

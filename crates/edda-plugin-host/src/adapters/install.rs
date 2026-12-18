@@ -73,7 +73,22 @@ pub fn install_json_hook_entry(
     target_path: &Path,
     adapter_id: &str,
     hook_event_name: &str,
-    mut hook_entry: serde_json::Value,
+    hook_entry: serde_json::Value,
+    consent: &InstallConsent,
+) -> Result<AtomicInstallResult, InstallError> {
+    install_json_hooks(
+        target_path,
+        adapter_id,
+        [(hook_event_name, hook_entry)],
+        consent,
+    )
+}
+
+/// Validate and commit an entire set of hooks in one atomic replacement.
+pub fn install_json_hooks<'a>(
+    target_path: &Path,
+    adapter_id: &str,
+    entries: impl IntoIterator<Item = (&'a str, serde_json::Value)>,
     consent: &InstallConsent,
 ) -> Result<AtomicInstallResult, InstallError> {
     if !consent.approved {
@@ -97,62 +112,69 @@ pub fn install_json_hook_entry(
         .as_object_mut()
         .ok_or_else(|| InstallError::ParseError("root JSON value must be an object".to_owned()))?;
 
-    let entry_obj = hook_entry
-        .as_object_mut()
-        .ok_or_else(|| InstallError::ParseError("hook_entry must be a JSON object".to_owned()))?;
-    entry_obj.insert(
-        EDDA_MANAGED_MARKER_KEY.to_owned(),
-        serde_json::Value::String(adapter_id.to_owned()),
-    );
+    let mut modified = false;
+    for (hook_event_name, mut hook_entry) in entries {
+        let entry_obj = hook_entry.as_object_mut().ok_or_else(|| {
+            InstallError::ParseError("hook_entry must be a JSON object".to_owned())
+        })?;
+        entry_obj.insert(
+            EDDA_MANAGED_MARKER_KEY.to_owned(),
+            serde_json::Value::String(adapter_id.to_owned()),
+        );
 
-    let hooks_val = root_obj
-        .entry("hooks")
-        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-    let hooks_obj = hooks_val.as_object_mut().ok_or_else(|| {
-        InstallError::ParseError("'hooks' field must be a JSON object".to_owned())
-    })?;
+        let hooks_val = root_obj
+            .entry("hooks")
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        let hooks_obj = hooks_val.as_object_mut().ok_or_else(|| {
+            InstallError::ParseError("'hooks' field must be a JSON object".to_owned())
+        })?;
 
-    let list_val = hooks_obj
-        .entry(hook_event_name.to_owned())
-        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
-    let list = list_val.as_array_mut().ok_or_else(|| {
-        InstallError::ParseError(format!("'hooks.{hook_event_name}' must be an array"))
-    })?;
+        let list_val = hooks_obj
+            .entry(hook_event_name.to_owned())
+            .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+        let list = list_val.as_array_mut().ok_or_else(|| {
+            InstallError::ParseError(format!("'hooks.{hook_event_name}' must be an array"))
+        })?;
 
-    let existing_idx = list.iter().position(|item| {
-        item.get(EDDA_MANAGED_MARKER_KEY).and_then(|v| v.as_str()) == Some(adapter_id)
-    });
+        let existing_idx = list.iter().position(|item| {
+            item.get(EDDA_MANAGED_MARKER_KEY).and_then(|v| v.as_str()) == Some(adapter_id)
+        });
 
-    match existing_idx {
-        Some(idx) => {
-            let duplicate = |item: &serde_json::Value| {
-                item.get(EDDA_MANAGED_MARKER_KEY).and_then(|v| v.as_str()) == Some(adapter_id)
-            };
-            if list[idx] == hook_entry && !list[idx + 1..].iter().any(duplicate) {
-                return Ok(AtomicInstallResult {
-                    target_path: target_path.to_path_buf(),
-                    backup_path: None,
-                    modified: false,
-                });
-            }
-            if !consent.allow_overwrite {
-                return Err(InstallError::OverwriteRequiresConsent(format!(
-                    "{adapter_id} under hooks.{hook_event_name}"
-                )));
-            }
-            list[idx] = hook_entry;
-            // Keep the first position and preserve the order of every unrelated hook.
-            for i in (idx + 1..list.len()).rev() {
-                if duplicate(&list[i]) {
-                    list.remove(i);
+        match existing_idx {
+            Some(idx) => {
+                let duplicate = |item: &serde_json::Value| {
+                    item.get(EDDA_MANAGED_MARKER_KEY).and_then(|v| v.as_str()) == Some(adapter_id)
+                };
+                if list[idx] == hook_entry && !list[idx + 1..].iter().any(duplicate) {
+                    continue;
+                }
+                if !consent.allow_overwrite {
+                    return Err(InstallError::OverwriteRequiresConsent(format!(
+                        "{adapter_id} under hooks.{hook_event_name}"
+                    )));
+                }
+                list[idx] = hook_entry;
+                // Keep the first position and preserve the order of every unrelated hook.
+                for i in (idx + 1..list.len()).rev() {
+                    if duplicate(&list[i]) {
+                        list.remove(i);
+                    }
                 }
             }
+            None => {
+                list.push(hook_entry);
+            }
         }
-        None => {
-            list.push(hook_entry);
-        }
-    }
 
+        modified = true;
+    }
+    if !modified {
+        return Ok(AtomicInstallResult {
+            target_path: target_path.to_path_buf(),
+            backup_path: None,
+            modified,
+        });
+    }
     let mut encoded =
         serde_json::to_vec_pretty(&root).map_err(|e| InstallError::ParseError(e.to_string()))?;
     encoded.push(b'\n');
@@ -171,6 +193,15 @@ pub fn uninstall_json_hook_entry(
     target_path: &Path,
     adapter_id: &str,
     hook_event_name: &str,
+    consent: &InstallConsent,
+) -> Result<AtomicInstallResult, InstallError> {
+    uninstall_json_hooks(target_path, adapter_id, [hook_event_name], consent)
+}
+
+pub fn uninstall_json_hooks<'a>(
+    target_path: &Path,
+    adapter_id: &str,
+    events: impl IntoIterator<Item = &'a str>,
     consent: &InstallConsent,
 ) -> Result<AtomicInstallResult, InstallError> {
     if !consent.approved {
@@ -196,16 +227,18 @@ pub fn uninstall_json_hook_entry(
     };
 
     let mut removed = false;
-    if let Some(hooks_obj) = root_obj.get_mut("hooks").and_then(|v| v.as_object_mut())
-        && let Some(list) = hooks_obj
-            .get_mut(hook_event_name)
-            .and_then(|v| v.as_array_mut())
-    {
-        let before = list.len();
-        list.retain(|item| {
-            item.get(EDDA_MANAGED_MARKER_KEY).and_then(|v| v.as_str()) != Some(adapter_id)
-        });
-        removed = list.len() != before;
+    for hook_event_name in events {
+        if let Some(hooks_obj) = root_obj.get_mut("hooks").and_then(|v| v.as_object_mut())
+            && let Some(list) = hooks_obj
+                .get_mut(hook_event_name)
+                .and_then(|v| v.as_array_mut())
+        {
+            let before = list.len();
+            list.retain(|item| {
+                item.get(EDDA_MANAGED_MARKER_KEY).and_then(|v| v.as_str()) != Some(adapter_id)
+            });
+            removed |= list.len() != before;
+        }
     }
 
     if !removed {
@@ -450,4 +483,52 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+}
+
+/// Native Antigravity hook files store named groups at the root, without a hooks array.
+pub fn update_named_hook_group(
+    target_path: &Path,
+    name: &str,
+    group: Option<serde_json::Value>,
+    consent: &InstallConsent,
+) -> Result<AtomicInstallResult, InstallError> {
+    if !consent.approved {
+        return Err(InstallError::ConsentRequired);
+    }
+    validate_target_not_symlink(target_path)?;
+    let mut root: serde_json::Value = match std::fs::read_to_string(target_path) {
+        Ok(raw) if !raw.trim().is_empty() => {
+            serde_json::from_str(&raw).map_err(|e| InstallError::ParseError(e.to_string()))?
+        }
+        Ok(_) => serde_json::json!({}),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(e) => return Err(InstallError::Io(e.to_string())),
+    };
+    let obj = root
+        .as_object_mut()
+        .ok_or_else(|| InstallError::ParseError("expected hook groups".into()))?;
+    if obj.get(name) == group.as_ref() {
+        return Ok(AtomicInstallResult {
+            target_path: target_path.to_owned(),
+            backup_path: None,
+            modified: false,
+        });
+    }
+    if obj.contains_key(name) && !consent.allow_overwrite {
+        return Err(InstallError::OverwriteRequiresConsent(name.to_owned()));
+    }
+    if let Some(value) = group {
+        obj.insert(name.to_owned(), value);
+    } else {
+        obj.remove(name);
+    }
+    let mut bytes =
+        serde_json::to_vec_pretty(&root).map_err(|e| InstallError::ParseError(e.to_string()))?;
+    bytes.push(b'\n');
+    let backup_path = atomic_replace_with_backup(target_path, &bytes, "config")?;
+    Ok(AtomicInstallResult {
+        target_path: target_path.to_owned(),
+        backup_path,
+        modified: true,
+    })
 }

@@ -57,6 +57,7 @@ pub(super) struct PtySandboxMetadata {
 }
 
 pub struct PtySession {
+    pub(crate) turn_monitor: Option<Arc<edda::plugin_host::adapter_bridge::TurnMonitor>>,
     pub(crate) profile: Option<String>,
     pub(super) title: String,
     pub(super) term: Arc<Mutex<Crosswords<EddaEventListener>>>,

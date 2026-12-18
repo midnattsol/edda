@@ -12,6 +12,7 @@ fn main() {
     let mode = args.first().map(String::as_str).unwrap_or("--plugin-rpc");
 
     match mode {
+        "turn-hook" => edda_plugin_sdk::turn::run_turn_hook(edda_adapter_gemini_cli::ADAPTER_ID),
         "--plugin-rpc" | "--stdio" => {
             let mut plugin = GeminiCliPlugin::new();
             if let Err(err) = PluginClient::run_stdio(&mut plugin) {
@@ -46,6 +47,11 @@ fn main() {
                     .is_ok_and(|v| v == "1" || v == "true"),
                 ..Default::default()
             };
+            edda_plugin_sdk::turn::report_hook(
+                edda_adapter_gemini_cli::ADAPTER_ID,
+                &input.hook_event_name,
+                None,
+            );
             let outcome = process_gemini_hook(&mut client, &input, &opts);
             if let Some(msg) = &outcome.stderr_message {
                 eprintln!("{msg}");

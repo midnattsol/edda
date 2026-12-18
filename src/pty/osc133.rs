@@ -30,6 +30,7 @@ pub(super) fn push_telemetry_bounded(queue: &mut Vec<PtyTelemetryEvent>, ev: Pty
 #[derive(Default)]
 pub(super) struct Osc133State {
     pub(super) command_running: bool,
+    pub(super) resumed_progress: bool,
     pub(super) pending_exit: Option<i32>,
     pub(super) command_started_at: Option<Instant>,
     pub(super) last_exit_code: Option<i32>,
@@ -195,7 +196,11 @@ impl OscStreamScanner {
             let want_cmd_events = ctx
                 .bus
                 .is_none_or(|b| b.has_subscribers(PluginEventKind::TerminalCommandLifecycle));
-            match parts.next() {
+            let phase = parts.next();
+            if matches!(phase, Some("A" | "B" | "C" | "D")) {
+                ctx.osc133.resumed_progress = false;
+            }
+            match phase {
                 Some("A") => {
                     ctx.osc133.command_running = false;
                     if want_cmd_events && let Some(out) = ctx.telemetry_out.as_deref_mut() {
@@ -288,6 +293,13 @@ impl OscStreamScanner {
                 .filter(|p| !p.is_empty())
                 .and_then(|p| p.parse::<u16>().ok())
                 .map(|v| v.min(100) as u8);
+            match state {
+                Some("1" | "3") if matches!(ctx.progress, Some(ProgressStatus::Pause(_))) => {
+                    ctx.osc133.resumed_progress = true;
+                }
+                Some("0" | "2" | "4") => ctx.osc133.resumed_progress = false,
+                _ => {}
+            }
             match state {
                 Some("0") => *ctx.progress = None,
                 Some("1") => *ctx.progress = Some(ProgressStatus::Set(pct.unwrap_or(0))),

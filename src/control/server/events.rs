@@ -87,18 +87,31 @@ impl ControlServer {
         }
     }
 
+    #[cfg(test)]
     pub fn publish_status(
         &self,
         pane: u64,
         status: &'static str,
         title: impl FnOnce() -> String,
     ) -> Option<usize> {
-        self.statuses.publish_if_changed(pane, status, || {
+        self.publish_pane_state(pane, status, None, title)
+    }
+
+    pub fn publish_pane_state(
+        &self,
+        pane: u64,
+        status: &'static str,
+        agent_state: Option<edda::plugin_host::AgentTurnState>,
+        title: impl FnOnce() -> String,
+    ) -> Option<usize> {
+        self.statuses.publish_if_changed(pane, (status, agent_state), || {
             self.pane_event(
                 format!("pane.{status}"),
                 pane,
                 json!({
-                    "pane_id": pane, "status": status, "title": title(),
+                    "pane_id": pane, "status": status, "agent_state": agent_state, "title": title(),
+                    "published_at_ms": std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
                 }),
             )
         })

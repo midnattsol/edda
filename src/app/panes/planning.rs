@@ -2,7 +2,7 @@ use super::*;
 
 // A startup script must never inherit an adapter token. Only promote a literal
 // invocation to a direct PTY command. Shell expressions stay in the shell.
-fn claude_command(code: &str) -> Option<(&str, Vec<String>)> {
+fn agent_command(code: &str) -> Option<(&str, Vec<String>)> {
     if !code
         .chars()
         .all(|c| c.is_alphanumeric() || " ./_:-=+@~".contains(c))
@@ -16,12 +16,13 @@ fn claude_command(code: &str) -> Option<(&str, Vec<String>)> {
     } else {
         program
     };
-    if !matches!(program, "claude" | "claude.exe")
-        && !((Path::new(program).is_absolute() || program.starts_with("~/"))
-            && matches!(
-                Path::new(program).file_name()?.to_str()?,
-                "claude" | "claude.exe"
-            ))
+    let path = Path::new(program);
+    let name = path.file_name()?.to_str()?;
+    if !(program == name || path.is_absolute() || program.starts_with("~/"))
+        || !matches!(
+            name.strip_suffix(".exe").unwrap_or(name),
+            "claude" | "codex" | "gemini" | "agy"
+        )
     {
         return None;
     }
@@ -32,17 +33,18 @@ fn claude_command(code: &str) -> Option<(&str, Vec<String>)> {
     Some((program, args))
 }
 
-fn resolve_claude(program: &str) -> Result<String, LaunchPtyError> {
+fn resolve_agent(program: &str) -> Result<String, LaunchPtyError> {
     let path = if let Some(rel) = program.strip_prefix("~/") {
         crate::platform::home_dir().map(|dir| dir.join(rel))
     } else if Path::new(program).is_absolute() {
         Some(PathBuf::from(program))
     } else {
-        let bin = if cfg!(windows) {
-            "claude.exe"
-        } else {
-            "claude"
-        };
+        let executable = format!(
+            "{}{}",
+            program.strip_suffix(".exe").unwrap_or(program),
+            std::env::consts::EXE_SUFFIX
+        );
+        let bin = executable.as_str();
         crate::adapter_config::find_executable(bin, std::iter::empty()).or_else(|| {
             let home = crate::platform::home_dir()?;
             [
@@ -57,9 +59,9 @@ fn resolve_claude(program: &str) -> Result<String, LaunchPtyError> {
     };
     path.and_then(|p| p.into_os_string().into_string().ok())
         .ok_or_else(|| {
-            LaunchPtyError::Failed(
-                "Claude Code not found. Use its absolute path in the profile.".into(),
-            )
+            LaunchPtyError::Failed(format!(
+                "{program} not found. Use its absolute path in the profile."
+            ))
         })
 }
 
@@ -249,11 +251,14 @@ impl EddaApp {
                     }
                 }
                 if args.is_empty()
-                    && crate::plugins::is_adapter_consented(&self.config, "claude")
-                    && let Some((exe, argv)) = hook.as_deref().and_then(claude_command)
+                    && let Some((exe, argv)) = hook.as_deref().and_then(agent_command)
+                    && matches!(
+                        self.resolve_launch_target_for(Some(id), Some(exe)),
+                        edda::sandbox::LaunchTarget::AgentAdapter { .. }
+                    )
                 {
                     env.remove("EDDA_PROFILE_INIT");
-                    startup = Some((resolve_claude(exe)?, argv));
+                    startup = Some((resolve_agent(exe)?, argv));
                 } else if let Some(hook_code) = hook.as_deref() {
                     if !args.is_empty() {
                         return Err(LaunchPtyError::Failed(
@@ -467,13 +472,24 @@ impl EddaApp {
 }
 
 #[test]
-fn only_literal_claude_startup_is_promoted() {
+fn only_literal_agent_startup_is_promoted() {
     assert_eq!(
-        claude_command("exec ~/.local/bin/claude --resume"),
+        agent_command("exec ~/.local/bin/claude --resume"),
         Some(("~/.local/bin/claude", vec!["--resume".into()]))
     );
-    assert_eq!(claude_command("claude"), Some(("claude", vec![])));
+    assert_eq!(agent_command("claude"), Some(("claude", vec![])));
+    for program in ["agy", "gemini", "codex"] {
+        assert_eq!(agent_command(program), Some((program, vec![])));
+    }
+    assert_eq!(
+        agent_command("exec ~/.local/bin/agy --no-server"),
+        Some(("~/.local/bin/agy", vec!["--no-server".into()]))
+    );
     for code in [
+        "agy; env",
+        "./agy",
+        "cd repo && gemini",
+        "echo codex",
         "bash -c claude",
         "echo claude",
         "claude; env",
@@ -484,6 +500,6 @@ fn only_literal_claude_startup_is_promoted() {
         "./claude",
         "claude --dir ~/dir",
     ] {
-        assert!(claude_command(code).is_none(), "{code}");
+        assert!(agent_command(code).is_none(), "{code}");
     }
 }

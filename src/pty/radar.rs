@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use edda::plugin_host::AgentTurnState;
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 use rio_graphics::{ColorType, GraphicData, atlas_image_key, kitty_image_key};
@@ -14,13 +15,34 @@ use smallvec::smallvec;
 
 use super::{SUBSTANTIAL_WORK_MS, TermLine, WORKING_WINDOW_MS};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ScreenSignal {
+    Busy,
+    Ready(&'static str),
+    QuietPrompt(&'static str),
+    Unknown,
+}
+
+impl ScreenSignal {
+    fn hint(self, streaming: bool) -> Option<&'static str> {
+        match self {
+            Self::Ready(hint) => Some(hint),
+            Self::QuietPrompt(hint) if !streaming => Some(hint),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
 pub fn detect_needs_input(lines: &[TermLine]) -> Option<&'static str> {
-    detect_prompt(lines.iter().rev().map(TermLine::plain_text))
+    detect_prompt(lines.iter().rev().map(TermLine::plain_text)).hint(false)
 }
 
 // Both the hidden terminal and the published snapshot are scanned bottom first.
 // Agents keep the composer on screen during generation, alongside an interrupt hint.
-fn detect_prompt(lines: impl Iterator<Item = String>) -> Option<&'static str> {
+fn detect_prompt(lines: impl Iterator<Item = String>) -> ScreenSignal {
+    let mut shortcuts = false;
+    let mut menu = false;
     let mut prompt = None;
     let mut composer = false;
     let mut busy = false;
@@ -33,11 +55,16 @@ fn detect_prompt(lines: impl Iterator<Item = String>) -> Option<&'static str> {
         line.make_ascii_lowercase();
         let lower = line.trim();
         if index < 4 {
-            prompt = prompt.or_else(|| prompt_hint(lower));
+            // Password text above newer output is no longer the active prompt.
+            prompt = prompt.or_else(|| prompt_hint(lower, index == 0));
+            // A persistent footer can redraw even when the agent is waiting.
+            shortcuts |=
+                lower.starts_with("? for shortcuts") || lower.contains("shift+tab to cycle");
+            menu |= lower.contains("navigate") && lower.contains("enter confirm")
+                || lower.contains("enter to select") && lower.contains("esc to cancel");
             composer |= lower == "›"
                 || lower.starts_with("› ")
                 || lower.contains("? for shortcuts")
-                || lower.contains("shift+tab to cycle")
                 || lower.starts_with("type your message")
                 || lower.starts_with("ask anything");
         }
@@ -47,19 +74,27 @@ fn detect_prompt(lines: impl Iterator<Item = String>) -> Option<&'static str> {
             || lower.contains("press esc again to interrupt");
     }
     if busy {
-        None
+        ScreenSignal::Busy
+    } else if menu {
+        ScreenSignal::Ready("Esperando confirmación")
+    } else if cancel && prompt.is_none() {
+        ScreenSignal::Busy
+    } else if shortcuts && !cancel {
+        ScreenSignal::Ready(prompt.unwrap_or("Esperando entrada"))
+    } else if let Some(hint) = prompt.or_else(|| composer.then_some("Esperando entrada")) {
+        ScreenSignal::QuietPrompt(hint)
     } else {
-        // Approval menus also advertise Esc to cancel.
-        prompt.or_else(|| (composer && !cancel).then_some("Esperando entrada"))
+        ScreenSignal::Unknown
     }
 }
 
-fn prompt_hint(lower: &str) -> Option<&'static str> {
-    if lower.contains("password:")
-        || lower.contains("passphrase")
-        || lower.contains("enter pin")
-        || lower.contains("otp:")
-        || lower.contains("[sudo]")
+fn prompt_hint(lower: &str, last: bool) -> Option<&'static str> {
+    if last
+        && (lower.contains("password:")
+            || lower.contains("passphrase")
+            || lower.contains("enter pin")
+            || lower.contains("otp:")
+            || lower.contains("[sudo]"))
     {
         return Some("Esperando contraseña");
     }
@@ -93,7 +128,7 @@ pub(super) struct SyncTiming {
     pub(super) work_started_at: Option<Instant>,
     pub(super) last_activity_at: Option<Instant>,
     pub(super) substantial_work: bool,
-    pub(super) prompt_pending: Option<bool>,
+    pub(super) screen_signal: Option<ScreenSignal>,
     pub(super) cached_has_child: Option<(Instant, bool)>,
     pub(super) cached_cwd: Option<(Instant, Option<std::path::PathBuf>)>,
 }
@@ -122,7 +157,7 @@ impl SyncTiming {
             self.substantial_work = true;
         }
         self.last_activity_at = Some(now);
-        self.prompt_pending = None;
+        self.screen_signal = None;
         restart_burst
     }
 
@@ -388,26 +423,74 @@ impl super::session::PtySession {
     }
 
     /// Returns the rich live status for Mission Control (working, waiting for input, failed, done, idle).
-    pub fn live_status(
-        &self,
-        snap: Option<&super::TermSnapshot>,
-        needs_attention: bool,
-    ) -> super::PaneLiveStatus {
-        self.live_status_after_edit(snap, needs_attention, None)
+    #[cfg(test)]
+    pub fn live_status(&self, snap: Option<&super::TermSnapshot>) -> super::PaneLiveStatus {
+        self.live_status_after_edit(snap, None)
     }
 
     pub(crate) fn live_status_after_edit(
         &self,
         snap: Option<&super::TermSnapshot>,
-        needs_attention: bool,
         last_edit: Option<Instant>,
     ) -> super::PaneLiveStatus {
+        self.status_for_turn(snap, last_edit, self.agent_turn())
+    }
+
+    fn agent_turn(&self) -> Option<AgentTurnState> {
+        if self.is_exited() {
+            return None;
+        }
+        self.turn_monitor.as_ref()?.current()
+    }
+
+    pub(crate) fn control_status(
+        &self,
+        snap: Option<&super::TermSnapshot>,
+    ) -> (&'static str, Option<AgentTurnState>) {
+        let turn = self.agent_turn();
+        (self.status_for_turn(snap, None, turn).as_str(), turn)
+    }
+
+    fn status_for_turn(
+        &self,
+        snap: Option<&super::TermSnapshot>,
+        last_edit: Option<Instant>,
+        turn: Option<AgentTurnState>,
+    ) -> super::PaneLiveStatus {
+        if let Some(state) = turn {
+            return match state {
+                AgentTurnState::Working => super::PaneLiveStatus::Working {
+                    elapsed_secs: self
+                        .turn_monitor
+                        .as_ref()
+                        .map_or(0, |monitor| monitor.elapsed_secs()),
+                },
+                AgentTurnState::Completed => super::PaneLiveStatus::Done,
+                AgentTurnState::Closed => super::PaneLiveStatus::Idle,
+                AgentTurnState::Blocked => super::PaneLiveStatus::NeedsInput {
+                    hint: "Esperando confirmación",
+                },
+                AgentTurnState::Ready | AgentTurnState::Waiting => {
+                    super::PaneLiveStatus::NeedsInput {
+                        hint: "Esperando entrada",
+                    }
+                }
+            };
+        }
         let now = Instant::now();
-        let (osc_running, osc_started, last_exit) = self
+        let (osc_running, osc_started, last_exit, pending_exit, resumed) = self
             .osc133
             .lock()
-            .map(|s| (s.command_running, s.command_started_at, s.last_exit_code))
-            .unwrap_or((false, None, None));
+            .map(|s| {
+                (
+                    s.command_running,
+                    s.command_started_at,
+                    s.last_exit_code,
+                    s.pending_exit,
+                    s.resumed_progress,
+                )
+            })
+            .unwrap_or_default();
 
         // Shell line editing echoes PTY bytes just like a burst of command output.
         // Keep confirmed jobs visible and resume normal detection on submit.
@@ -423,27 +506,32 @@ impl super::session::PtySession {
         } else {
             self.activity_state()
         };
-        if activity == super::PaneActivity::Working {
+        let progress = self.progress();
+        if matches!(progress, Some(super::ProgressStatus::Pause(_))) {
+            return super::PaneLiveStatus::NeedsInput {
+                hint: "Esperando entrada",
+            };
+        }
+        let streaming = activity == super::PaneActivity::Working;
+        let signal = if !osc_running && osc_started.is_some() && progress.is_none() {
+            ScreenSignal::Unknown
+        } else {
+            self.interactive_signal(osc_running || progress.is_some(), snap)
+        };
+        if !resumed && let Some(hint) = signal.hint(streaming) {
+            return super::PaneLiveStatus::NeedsInput { hint };
+        }
+        if streaming
+            || osc_running
+            || signal == ScreenSignal::Busy
+            || matches!(
+                progress,
+                Some(super::ProgressStatus::Indeterminate | super::ProgressStatus::Set(_))
+            )
+        {
             let elapsed_secs = osc_started
                 .or_else(|| self.timing.lock().ok().and_then(|t| t.work_started_at))
                 .map_or(0, |start| now.saturating_duration_since(start).as_secs());
-            return super::PaneLiveStatus::Working { elapsed_secs };
-        }
-
-        // Check for interactive approval / password prompt when idle with an active child, OSC 133 C, or TUI.
-        if let Some(snap) = snap
-            && (osc_running
-                || self.has_running_child_cached()
-                || self.alt_screen_active()
-                || self.is_virtual())
-            && let (Some(hint), _) = self.screen_prompt(Some(snap))
-        {
-            return super::PaneLiveStatus::NeedsInput { hint };
-        }
-
-        if osc_running {
-            let elapsed_secs =
-                osc_started.map_or(0, |start| now.saturating_duration_since(start).as_secs());
             return super::PaneLiveStatus::Working { elapsed_secs };
         }
 
@@ -453,7 +541,7 @@ impl super::session::PtySession {
             return super::PaneLiveStatus::Failed { exit_code: code };
         }
 
-        if needs_attention || activity == super::PaneActivity::NeedsAttention {
+        if pending_exit == Some(0) || activity == super::PaneActivity::NeedsAttention {
             return super::PaneLiveStatus::Done;
         }
 
@@ -468,15 +556,49 @@ impl super::session::PtySession {
             .and_then(|s| (!s.command_running).then_some(s.last_exit_code).flatten())
     }
 
-    // A snapshot read during parser contention is only a provisional answer.
-    fn screen_prompt(&self, snap: Option<&super::TermSnapshot>) -> (Option<&'static str>, bool) {
-        match self.dirty_screen_tail(16) {
-            super::DirtyTail::Dirty(lines) => (detect_prompt(lines.into_iter()), true),
-            state => (
-                snap.and_then(|s| detect_needs_input(&s.lines)),
-                state == super::DirtyTail::Clean && snap.is_some(),
-            ),
+    // Share one scan per output revision across tabs, Mission Control and control clients.
+    fn interactive_signal(
+        &self,
+        running: bool,
+        snap: Option<&super::TermSnapshot>,
+    ) -> ScreenSignal {
+        if self.exited.load(Ordering::Acquire)
+            || !(running
+                || self.direct_command
+                || self.is_virtual()
+                || self.alt_screen_active()
+                || self.has_running_child_cached())
+        {
+            return ScreenSignal::Unknown;
         }
+        let (cached, last) = self
+            .timing
+            .lock()
+            .map(|t| (t.screen_signal, t.last_activity_at))
+            .unwrap_or_default();
+        if let Some(signal) = cached {
+            return signal;
+        }
+        let (signal, cacheable) = match self.dirty_screen_tail(16) {
+            super::DirtyTail::Dirty(lines) => (detect_prompt(lines.into_iter()), true),
+            state => {
+                let Some(snap) = snap else {
+                    return ScreenSignal::Unknown;
+                };
+                (
+                    detect_prompt(snap.lines.iter().rev().map(TermLine::plain_text)),
+                    state == super::DirtyTail::Clean,
+                )
+            }
+        };
+        // A snapshot read during parser contention is only a provisional answer.
+        if cacheable
+            && let Ok(mut t) = self.timing.lock()
+            && t.last_activity_at == last
+        {
+            t.screen_signal = Some(signal);
+        }
+        signal
     }
 
     /// Sample on radar updates only. Never inspect a PTY on an animation frame.
@@ -488,12 +610,23 @@ impl super::session::PtySession {
         snap: Option<&super::TermSnapshot>,
     ) -> super::TitleActivity {
         use super::{PaneActivity, ProgressStatus, TitleActivity::*};
+        if let Some(turn) = self.agent_turn() {
+            return match turn {
+                AgentTurnState::Working => Working,
+                AgentTurnState::Completed => Done,
+                AgentTurnState::Closed => Idle,
+                AgentTurnState::Ready | AgentTurnState::Waiting | AgentTurnState::Blocked => {
+                    Waiting
+                }
+            };
+        }
         let Ok(mut osc) = self.osc133.lock() else {
             return Idle;
         };
         if active {
             osc.pending_exit = None;
         }
+        let resumed = osc.resumed_progress;
         let running = osc.command_running;
         let integrated = osc.command_started_at.is_some();
         let exit = osc.pending_exit;
@@ -510,32 +643,13 @@ impl super::session::PtySession {
                 None => Idle,
             };
         }
-        if activity == PaneActivity::Working {
-            return Working;
+        let signal = self.interactive_signal(running || progress.is_some(), snap);
+        let streaming = activity == PaneActivity::Working;
+        if !resumed && signal.hint(streaming).is_some() {
+            return Waiting;
         }
-        if !active && (running || progress.is_some()) {
-            // Inspect the tail once per quiet period. New bytes invalidate the result.
-            let (cached, last) = self
-                .timing
-                .lock()
-                .map(|t| (t.prompt_pending, t.last_activity_at))
-                .unwrap_or_default();
-            if last
-                .is_some_and(|at| at.elapsed() >= Duration::from_millis(super::WORKING_WINDOW_MS))
-                && cached.unwrap_or_else(|| {
-                    let (hint, cacheable) = self.screen_prompt(snap);
-                    let waiting = hint.is_some();
-                    if cacheable
-                        && let Ok(mut t) = self.timing.lock()
-                        && t.last_activity_at == last
-                    {
-                        t.prompt_pending = Some(waiting);
-                    }
-                    waiting
-                })
-            {
-                return Waiting;
-            }
+        if streaming || signal == ScreenSignal::Busy {
+            return Working;
         }
         if running || progress.is_some() {
             Working

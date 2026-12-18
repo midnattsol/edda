@@ -251,6 +251,15 @@ pub(super) fn execute_wait_loop(
     let (peer_pid, peer_identity, origin, metadata) = peer;
     let started = Instant::now();
     let deadline = started + Duration::from_secs(timeout_secs);
+    let agent_state = until.strip_prefix("agent:");
+    if let Some(state) = agent_state
+        && serde_json::from_value::<edda::plugin_host::AgentTurnState>(json!(state)).is_err()
+    {
+        return ControlResponse::err_with_code(
+            ControlErrorCode::InvalidRequest,
+            "unknown agent state",
+        );
+    }
     let match_pat = until.strip_prefix("match:").map(str::to_ascii_lowercase);
     let (lock, cvar) = &*router.wait_signal;
 
@@ -282,7 +291,9 @@ pub(super) fn execute_wait_loop(
             ControlResponse::Ok { data, .. } => {
                 let status = data.get("status").and_then(Value::as_str).unwrap_or("idle");
                 let tail = data.get("tail").and_then(Value::as_str).unwrap_or("");
-                let matched = if let Some(ref pat) = match_pat {
+                let matched = if let Some(expected) = agent_state {
+                    data["agent_state"].as_str() == Some(expected)
+                } else if let Some(ref pat) = match_pat {
                     tail.to_ascii_lowercase().contains(pat)
                 } else if until.eq_ignore_ascii_case("needs_input") {
                     status == "needs_input"
@@ -293,7 +304,7 @@ pub(super) fn execute_wait_loop(
                     return ControlResponse::ok(json!({
                         "pane_id": data.get("pane_id"),
                         "matched": true,
-                        "status": status,
+                        "status": status, "agent_state": data.get("agent_state"),
                         "tail": tail,
                     }));
                 }
@@ -304,13 +315,13 @@ pub(super) fn execute_wait_loop(
                         "pane_id": data.get("pane_id"),
                         "matched": false,
                         "timed_out": true,
-                        "status": status,
+                        "status": status, "agent_state": data.get("agent_state"),
                         "tail": tail,
                     }));
                 }
 
                 let progress = json!({
-                    "pane_id": data.get("pane_id"), "status": status, "tail": tail,
+                    "pane_id": data.get("pane_id"), "status": status, "agent_state": data.get("agent_state"), "tail": tail,
                 });
                 if let Err(resp) = park_wait(&mut wait, lock, cvar, seen_seq, started, progress) {
                     return resp;

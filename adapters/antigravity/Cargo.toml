@@ -1,0 +1,11 @@
+[workspace]
+
+[package]
+name = "edda-adapter-antigravity"
+version = "0.1.0"
+edition = "2024"
+description = "Turn telemetry for Antigravity CLI in Edda"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+edda-plugin-sdk = { version = "0.1.0", path = "../../sdk/edda-plugin-sdk" }

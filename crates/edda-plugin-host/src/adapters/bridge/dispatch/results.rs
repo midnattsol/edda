@@ -118,6 +118,16 @@ impl<B: BridgeHostBackend> HostAdapterBridgeHandler<B> {
             }
         }
 
+        if let Some(grant) = auth {
+            self.backend.report_turn(
+                grant,
+                if req.close_session || req.revoke_token {
+                    AgentTurnState::Closed
+                } else {
+                    AgentTurnState::Completed
+                },
+            );
+        }
         let mut token_revoked = false;
         if (req.close_session || req.revoke_token)
             && let Some(reg) = &self.token_registry

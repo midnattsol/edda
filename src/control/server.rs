@@ -160,7 +160,8 @@ impl Drop for SharedControlServer {
 }
 
 pub struct ControlServer {
-    statuses: tieline::ChangePublisher<u64, &'static str>,
+    statuses:
+        tieline::ChangePublisher<u64, (&'static str, Option<edda::plugin_host::AgentTurnState>)>,
     shared: Arc<SharedControlServer>,
     window_id: u64,
 }

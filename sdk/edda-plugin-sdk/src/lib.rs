@@ -8,6 +8,7 @@
 pub mod client;
 pub mod protocol;
 pub mod testing;
+pub mod turn;
 
 pub use client::{
     AdapterClient, AdapterClientConfig, AdapterEndpoint, ClientError, ExecutionPluginAdapter,

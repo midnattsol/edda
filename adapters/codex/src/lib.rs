@@ -166,7 +166,13 @@ pub fn classify_codex_tool(tool: &str) -> (ExecutionHookKind, ExecutionAction, C
 const TOML_SNIPPET_BEGIN: &str = "# BEGIN EDDA CODEX ADAPTER";
 const TOML_SNIPPET_END: &str = "# END EDDA CODEX ADAPTER";
 
-pub const CODEX_HOOK_EVENTS: [&str; 4] = ["SessionStart", "PreToolUse", "PostToolUse", "Stop"];
+pub const CODEX_HOOK_EVENTS: [&str; 5] = [
+    "SessionStart",
+    "PreToolUse",
+    "PostToolUse",
+    "Stop",
+    "UserPromptSubmit",
+];
 
 static REQUEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -486,6 +492,20 @@ pub fn handle_app_server_line<B: BridgeRpcCaller>(
             .or_else(|| frame.params.get("sessionId"))
             .and_then(|v| v.as_str())
             .unwrap_or("codex-app-server");
+        let turn = match frame.method.as_str() {
+            "turn/started" => Some("working"),
+            "turn/completed" if frame.params["turn"]["status"] == "failed" => Some("blocked"),
+            "turn/completed" => Some("completed"),
+            "turn/aborted" => Some("ready"),
+            _ => None,
+        };
+        if let Some(state) = turn
+            && std::env::var_os("EDDA_EXECUTION_SESSION_ID").is_some()
+        {
+            let _ = bridge.call_bridge(edda_plugin_sdk::turn::METHOD_AGENT_TURN, serde_json::json!({
+                "adapter_id":ADAPTER_ID, "session_id":effective_session_id(Some(sid)), "state":state,
+            }));
+        }
         if matches!(frame.method.as_str(), "turn/aborted" | "item/cancelled") {
             let pending_id = frame
                 .params
@@ -1287,7 +1307,11 @@ pub fn install_codex_hooks_json(
     let mut changed = false;
 
     for event in CODEX_HOOK_EVENTS {
-        let desired = build_codex_hook_entry(&hook_cmd, event);
+        let desired = if event == "UserPromptSubmit" {
+            build_codex_hook_entry(&format!("{adapter_binary_command} turn-hook"), event)
+        } else {
+            build_codex_hook_entry(&hook_cmd, event)
+        };
         let list = hooks_obj
             .entry(event.to_owned())
             .or_insert_with(|| serde_json::Value::Array(Vec::new()))

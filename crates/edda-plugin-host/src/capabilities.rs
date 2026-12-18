@@ -554,7 +554,7 @@ pub fn required_capability_for_method(method: &str) -> Option<PluginCapability> 
         "ui.notify" => Some(PluginCapability::UiNotify),
         "agent/register" | "agent.register" => Some(PluginCapability::AgentRegister),
         "agent/session" | "agent.session" => Some(PluginCapability::AgentSession),
-        "agent/observe" | "agent.observe" => Some(PluginCapability::AgentObserve),
+        "agent/turn" | "agent/observe" | "agent.observe" => Some(PluginCapability::AgentObserve),
         "agent/authorize" | "agent.authorize" => Some(PluginCapability::AgentAuthorize),
         "agent/tool_call" | "agent.tool_call" => Some(PluginCapability::AgentToolCall),
         "execution/evaluate" | "execution.evaluate" => Some(PluginCapability::ExecutionEvaluate),

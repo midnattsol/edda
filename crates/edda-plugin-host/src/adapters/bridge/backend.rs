@@ -99,6 +99,18 @@ pub enum BridgeConfirmResolution {
     },
 }
 
+/// State of an agent turn, independent of tool authorization and command exit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentTurnState {
+    Ready,
+    Working,
+    Waiting,
+    Blocked,
+    Completed,
+    Closed,
+}
+
 /// Audit event emitted by [`HostAdapterBridgeHandler`] to host audit sinks.
 #[derive(Debug, Clone)]
 pub enum BridgeAuditEvent<'a> {
@@ -151,6 +163,11 @@ pub enum BridgeAuditEvent<'a> {
 /// Host-agnostic backend interface powering [`HostAdapterBridgeHandler`] across Edda and
 /// standalone hosts (`edda-headless-host` / Cynamon).
 pub trait BridgeHostBackend: Send + Sync + 'static {
+    /// Advisory turn state. Routing always follows the verified grant.
+    fn report_turn(&self, _grant: &ScopedTokenGrant, _state: AgentTurnState) -> bool {
+        false
+    }
+
     fn host_app_config(&self) -> &HostAppConfig;
     fn coordinator(&self) -> Arc<ExecutionCoordinator>;
     fn adapter_registry(&self) -> &AdapterRegistry;

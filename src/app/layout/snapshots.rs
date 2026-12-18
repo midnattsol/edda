@@ -394,11 +394,13 @@ impl EddaApp {
         }
         self.pump_plugin_telemetry_and_bridge(cx);
 
-        if (published || filter_pane_updated)
+        // A hidden split may change state while its sibling keeps the same
+        // aggregate tab indicator. Tieline deduplicates per pane.
+        let status_changed = self.publish_pane_status_events();
+        if (published || filter_pane_updated || status_changed)
             && let Some(srv) = &self.control_server
         {
             srv.notify_state_changed();
-            self.publish_pane_status_events();
         }
         (
             published,
@@ -407,16 +409,17 @@ impl EddaApp {
         )
     }
 
-    pub(in crate::app) fn publish_pane_status_events(&self) {
+    pub(in crate::app) fn publish_pane_status_events(&self) -> bool {
         let Some(srv) = &self.control_server else {
-            return;
+            return false;
         };
         if self.config.control.allow_read == crate::config::ControlScope::None
             || (self.config.control.allow_read == crate::config::ControlScope::Shared
                 && self.pane_grants.is_empty())
         {
-            return;
+            return false;
         }
+        let mut changed = false;
         let mut leaf_ids = Vec::new();
         for tab in &self.tabs {
             leaf_ids.clear();
@@ -426,16 +429,20 @@ impl EddaApp {
                     continue;
                 }
                 let snap = self.snapshots.get(&pane_id).map(|s| s.as_ref());
-                let status_str = self.panes.get(&pane_id).map_or("idle", |s| {
-                    s.live_status(snap, tab.needs_attention).as_str()
-                });
-                srv.publish_status(pane_id.0, status_str, || {
-                    tab.custom_title
-                        .clone()
-                        .or_else(|| snap.map(|s| s.title.clone()).filter(|s| !s.is_empty()))
-                        .unwrap_or_else(|| "shell".to_owned())
-                });
+                let (status_str, agent_state) = self
+                    .panes
+                    .get(&pane_id)
+                    .map_or(("idle", None), |s| s.control_status(snap));
+                changed |= srv
+                    .publish_pane_state(pane_id.0, status_str, agent_state, || {
+                        tab.custom_title
+                            .clone()
+                            .or_else(|| snap.map(|s| s.title.clone()).filter(|s| !s.is_empty()))
+                            .unwrap_or_else(|| "shell".to_owned())
+                    })
+                    .is_some();
             }
         }
+        changed
     }
 }

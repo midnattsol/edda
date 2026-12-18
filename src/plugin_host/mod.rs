@@ -1,6 +1,7 @@
 //! Thin re-export facade for [`edda_plugin_host`] plus [`EddaContextProviderBridge`].
 
 pub mod adapter_bridge;
+pub use edda_plugin_host::adapters::bridge::AgentTurnState;
 pub mod bus;
 pub mod capabilities;
 pub mod manifest;

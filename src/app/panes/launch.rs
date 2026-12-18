@@ -197,6 +197,7 @@ impl EddaApp {
                 ))
             })?;
 
+        let mut turn_monitor = None;
         let mut env_pairs = std::mem::take(&mut req.extra_env);
         if let Some(server) = &self.control_server {
             if !env_pairs.iter().any(|(k, _)| k == "EDDA_SOCKET") {
@@ -270,7 +271,7 @@ impl EddaApp {
             }
             if let Some(adapter) = crate::adapter_config::Adapter::required_guard(canonical_adapter)
                 && !adapter.config_path().is_some_and(|path| {
-                    adapter.hook_status(&path) == crate::adapter_config::HookStatus::Configured
+                    adapter.guard_status(&path) == crate::adapter_config::HookStatus::Configured
                 })
             {
                 return Err(LaunchPtyError::Failed(format!(
@@ -282,14 +283,22 @@ impl EddaApp {
                 .security_runtime
                 .as_ref()
                 .ok_or_else(|| LaunchPtyError::Failed("Adapter runtime unavailable".into()))?;
+            let wake = self.wake_tx.clone();
+            let monitor = std::sync::Arc::new(edda::plugin_host::adapter_bridge::TurnMonitor::new(
+                move || {
+                    let _ = wake.try_send(());
+                },
+            ));
             let scoped_env = crate::plugins::mint_scoped_adapter_env_for_config(
                 rt,
                 &self.config,
                 canonical_adapter,
                 &session_id,
                 &req.target,
+                &monitor,
             )
             .map_err(LaunchPtyError::Failed)?;
+            turn_monitor = Some(monitor);
             if scoped_env.is_empty() {
                 return Err(LaunchPtyError::Failed(
                     "Adapter access has not been granted".into(),
@@ -364,6 +373,7 @@ impl EddaApp {
         };
         let mut session = session_res.map_err(LaunchPtyError::Failed)?;
         session.profile = req.profile;
+        session.turn_monitor = turn_monitor;
 
         let resolved_sid = session.execution_session_id().unwrap_or(session_id);
         let resolved_sid_for_cov = resolved_sid.clone();
@@ -435,7 +445,10 @@ impl EddaApp {
         }
         self.snapshots.insert(pane_id, std::sync::Arc::new(snap));
         if let edda::sandbox::LaunchTarget::AgentAdapter { ref adapter_id } = req.target {
-            self.record_adapter_activation_coverage(adapter_id, pane_id, &resolved_sid_for_cov);
+            // The passive Antigravity adapter observes turns without intercepting tool calls.
+            if adapter_id != "com.edda.adapter.antigravity" {
+                self.record_adapter_activation_coverage(adapter_id, pane_id, &resolved_sid_for_cov);
+            }
         }
         Ok(pane_id)
     }

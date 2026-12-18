@@ -228,6 +228,11 @@ impl<B: BridgeHostBackend> HostAdapterBridgeHandler<B> {
             });
 
         if req.action == AgentSessionAction::Close
+            && let Some(grant) = auth
+        {
+            self.backend.report_turn(grant, AgentTurnState::Closed);
+        }
+        if req.action == AgentSessionAction::Close
             && let Some(reg) = &self.token_registry
         {
             let _ = reg.revoke_session(Some(&req.adapter_id), &req.session_id);

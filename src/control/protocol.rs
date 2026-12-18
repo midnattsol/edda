@@ -125,7 +125,7 @@ pub enum ControlRequest {
     Status {
         pane_id: Option<u64>,
     },
-    /// Blocks on the control worker until `until` (`idle`, `needs_input`, `match:<text>`, or
+    /// Blocks on the control worker until `until` (`idle`, `needs_input`, `agent:<state>`, `match:<text>`, or
     /// `confirmed:<pending_id>`) matches or `timeout_secs` elapses — streams `progress` events and supports cooperative `cancel`.
     Wait {
         pane_id: Option<u64>,

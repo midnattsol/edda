@@ -37,6 +37,34 @@ impl<B: BridgeHostBackend> AdapterBridgeHandler for HostAdapterBridgeHandler<B> 
             METHOD_AGENT_SESSION | "agent.session" => {
                 self.handle_session(peer, auth, method_trimmed, params)
             }
+            "agent/turn" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Turn {
+                    adapter_id: String,
+                    session_id: ExecutionSessionId,
+                    state: AgentTurnState,
+                }
+                let req: Turn = serde_json::from_value(params)
+                    .map_err(|e| RpcErrorObject::new(ERR_INVALID_PARAMS, e.to_string()))?;
+                self.verify_peer_and_scope(
+                    peer,
+                    auth,
+                    method_trimmed,
+                    Some(&req.adapter_id),
+                    Some(&req.session_id),
+                    &[PluginCapability::AgentObserve],
+                )?;
+                let grant = auth
+                    .filter(|g| self.backend.is_adapter_consented(&g.adapter_id))
+                    .ok_or_else(|| {
+                        RpcErrorObject::new(
+                            ERR_CAPABILITY_DENIED,
+                            "consented scoped session required",
+                        )
+                    })?;
+                Ok(serde_json::json!({"recorded": self.backend.report_turn(grant, req.state)}))
+            }
             METHOD_AGENT_OBSERVE | "agent.observe" => {
                 self.handle_observe(peer, auth, method_trimmed, params)
             }

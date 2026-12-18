@@ -29,6 +29,7 @@ use crate::plugin_host::adapters::{
     BridgeConfirmResolution, BridgeHostBackend, BridgePeerIdentity, HostAdapterBridgeHandler,
     IssuedAdapterToken, ScopedAdapterTokenRegistry, ScopedTokenSpec,
 };
+use crate::plugin_host::{AgentTurnState, ScopedTokenGrant};
 use crate::plugin_host::{
     HostAppConfig, PluginCapability, PluginEventBus, PluginHost, RpcErrorObject, global_plugin_host,
 };
@@ -111,6 +112,59 @@ pub struct EddaBridgeContext {
     policy_provider: RwLock<Option<AdapterPolicyProvider>>,
     host_snapshot_provider: RwLock<Option<AdapterHostSnapshotProvider>>,
     recent_cancellations: Mutex<Vec<AdapterCancelRecord>>,
+    turns: Mutex<HashMap<String, std::sync::Weak<TurnMonitor>>>,
+}
+
+/// Owned by one PTY. The bridge only keeps a weak reference keyed by token ID,
+/// so a replaced pane cannot receive delayed reports from its previous launch.
+pub struct TurnMonitor {
+    state: Mutex<Option<(AgentTurnState, std::time::Instant)>>,
+    binding: OnceLock<(
+        std::sync::Weak<EddaBridgeContext>,
+        String,
+        std::time::Instant,
+    )>,
+    wake: Box<dyn Fn() + Send + Sync>,
+}
+
+impl TurnMonitor {
+    pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Self {
+        Self {
+            state: Mutex::new(None),
+            binding: OnceLock::new(),
+            wake: Box::new(wake),
+        }
+    }
+
+    pub fn current(&self) -> Option<AgentTurnState> {
+        let (context, adapter, expires) = self.binding.get()?;
+        if std::time::Instant::now() >= *expires
+            || !context.upgrade()?.is_adapter_consented(adapter)
+        {
+            return None;
+        }
+        self.state.lock().ok()?.map(|(state, _)| state)
+    }
+
+    pub fn elapsed_secs(&self) -> u64 {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|s| s.map(|(_, at)| at.elapsed().as_secs()))
+            .unwrap_or(0)
+    }
+
+    fn set(&self, next: AgentTurnState) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.map(|(current, _)| current) != Some(next) {
+            *state = Some((next, std::time::Instant::now()));
+            drop(state);
+            (self.wake)();
+        }
+    }
 }
 
 impl EddaBridgeContext {
@@ -129,6 +183,7 @@ impl EddaBridgeContext {
             policy_provider: RwLock::new(None),
             host_snapshot_provider: RwLock::new(None),
             recent_cancellations: Mutex::new(Vec::new()),
+            turns: Mutex::new(HashMap::new()),
         }
     }
 
@@ -149,6 +204,7 @@ impl EddaBridgeContext {
             policy_provider: RwLock::new(None),
             host_snapshot_provider: RwLock::new(None),
             recent_cancellations: Mutex::new(Vec::new()),
+            turns: Mutex::new(HashMap::new()),
         }
     }
 
@@ -385,6 +441,18 @@ impl BridgeHostBackend for EddaBridgeBackend {
         });
     }
 
+    fn report_turn(&self, grant: &ScopedTokenGrant, state: AgentTurnState) -> bool {
+        let monitor = self
+            .context
+            .turns
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&grant.token_id)?.upgrade());
+        let Some(monitor) = monitor else { return false };
+        monitor.set(state);
+        true
+    }
+
     fn on_bridge_audit(&self, event: BridgeAuditEvent<'_>) {
         let app_id = self.context.host_config.app_id.clone();
         let record = match event {
@@ -556,6 +624,14 @@ impl AdapterBridgeHandler for EddaAdapterBridgeHandler {
         method: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, RpcErrorObject> {
+        if auth.is_some_and(|grant| grant.adapter_id == "com.edda.adapter.antigravity")
+            && method.trim() != "agent/turn"
+        {
+            return Err(RpcErrorObject::new(
+                crate::plugin_host::ERR_CAPABILITY_DENIED,
+                "turn telemetry only",
+            ));
+        }
         self.inner
             .handle_authenticated_request(peer, auth, method, params)
     }
@@ -723,6 +799,16 @@ pub fn mint_scoped_adapter_env(
     session_id: &ExecutionSessionId,
     target: &LaunchTarget,
 ) -> Result<Vec<(String, String)>, String> {
+    mint_monitored_adapter_env(runtime, adapter_id, session_id, target, None)
+}
+
+pub fn mint_monitored_adapter_env(
+    runtime: &ProductionSecurityRuntime,
+    adapter_id: &str,
+    session_id: &ExecutionSessionId,
+    target: &LaunchTarget,
+    monitor: Option<&Arc<TurnMonitor>>,
+) -> Result<Vec<(String, String)>, String> {
     if !target.allows_adapter_bridge_env() {
         return Ok(Vec::new());
     }
@@ -752,13 +838,33 @@ pub fn mint_scoped_adapter_env(
     let spec = ScopedTokenSpec::for_session(
         adapter_id,
         session_id.clone(),
-        default_scoped_adapter_capabilities(),
+        if adapter_id == "com.edda.adapter.antigravity" {
+            vec![PluginCapability::AgentObserve]
+        } else {
+            default_scoped_adapter_capabilities()
+        },
     );
     let issued: IssuedAdapterToken = context
         .token_registry()
         .issue_token(spec)
         .map_err(|e| format!("failed to issue scoped adapter token: {e}"))?;
 
+    if let Some(monitor) = monitor {
+        monitor
+            .binding
+            .set((
+                Arc::downgrade(&context),
+                issued.adapter_id.clone(),
+                issued.expires_at,
+            ))
+            .map_err(|_| "turn monitor already bound")?;
+        let mut turns = context
+            .turns
+            .lock()
+            .map_err(|_| "turn registry unavailable")?;
+        turns.retain(|_, handle| handle.strong_count() > 0);
+        turns.insert(issued.token_id.clone(), Arc::downgrade(monitor));
+    }
     Ok(vec![
         ("EDDA_ADAPTER_BRIDGE".to_owned(), state.endpoint.to_string()),
         (

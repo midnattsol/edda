@@ -50,7 +50,6 @@ pub(super) fn render_adapters_section(
         let installed = item.status == HookStatus::Configured;
         let path_clone = item.config_path.clone();
         let adapter_id = adapter.adapter_id;
-        let hook_event = adapter.hook_event;
         let key_name = adapter.key;
 
         let btn = if installed {
@@ -67,9 +66,7 @@ pub(super) fn render_adapters_section(
                         .background_executor()
                         .spawn(async move {
                             let consent = edda::plugin_host::InstallConsent::allow_update();
-                            edda::plugin_host::uninstall_json_hook_entry(
-                                &path_bg, adapter_id, hook_event, &consent,
-                            )
+                            adapter.update_hooks(&path_bg, false, &consent)
                         })
                         .await;
                     let statuses = cx
@@ -117,10 +114,7 @@ pub(super) fn render_adapters_section(
                         .background_executor()
                         .spawn(async move {
                             let consent = edda::plugin_host::InstallConsent::allow_update();
-                            let hook_entry = adapter.hook_entry()?;
-                            edda::plugin_host::install_json_hook_entry(
-                                &path_bg, adapter_id, hook_event, hook_entry, &consent,
-                            )
+                            adapter.update_hooks(&path_bg, true, &consent)
                         })
                         .await;
                     let statuses = cx
@@ -164,12 +158,8 @@ pub(super) fn render_adapters_section(
             s.pl_adapter_not_installed
         };
         let row = inventory_row(adapter.label, status, btn, compact, t);
-        section = section.child(if key_name == "claude" {
-            row.border_b_0()
-        } else {
-            row
-        });
-        if key_name == "claude" {
+        section = section.child(row.border_b_0());
+        {
             let enabled = crate::plugins::is_adapter_consented(&app.config, key_name);
             let label = match (is_en, enabled) {
                 (true, true) => "Revoke access",
@@ -177,48 +167,61 @@ pub(super) fn render_adapters_section(
                 (false, true) => "Revocar acceso",
                 (false, false) => "Permitir acceso",
             };
-            let btn = quiet_action_tone("claude-bridge-access", t.accent_hsla())
-                .child(label)
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    cx.stop_propagation();
-                    super::super::security::gate_policy_mutation(
-                        app,
-                        "plugins.consented_adapters",
-                        format!("claude-code={}", !enabled),
-                        cx,
-                        move |app, cx| {
-                            let id = crate::plugins::canonical_adapter_id("claude");
-                            let set = &mut app.config.plugins.consented_adapters;
-                            if enabled {
-                                set.retain(|entry| {
-                                    crate::plugins::canonical_adapter_id(entry) != id
-                                });
-                            } else {
-                                set.insert(id.to_owned());
-                            }
-                            if let Some(rt) = &app.security_runtime {
-                                crate::plugins::sync_adapter_runtime_from_config(rt, &app.config);
-                            }
-                            cx.notify();
-                        },
-                    );
-                }));
-            let hint = if is_en {
+            let btn = quiet_action_tone(
+                SharedString::from(format!("{key_name}-bridge-access")),
+                t.accent_hsla(),
+            )
+            .child(label)
+            .on_click(cx.listener(move |app, _, _, cx| {
+                cx.stop_propagation();
+                super::super::security::gate_policy_mutation(
+                    app,
+                    "plugins.consented_adapters",
+                    format!("{key_name}={}", !enabled),
+                    cx,
+                    move |app, cx| {
+                        let id = crate::plugins::canonical_adapter_id(key_name);
+                        let set = &mut app.config.plugins.consented_adapters;
+                        if enabled {
+                            set.retain(|entry| crate::plugins::canonical_adapter_id(entry) != id);
+                        } else {
+                            set.insert(id.to_owned());
+                        }
+                        if let Some(rt) = &app.security_runtime {
+                            crate::plugins::sync_adapter_runtime_from_config(rt, &app.config);
+                        }
+                        cx.notify();
+                    },
+                );
+            }));
+            let hint = if key_name == "antigravity" {
+                if is_en {
+                    "Report turn state for managed launches. No tool checks."
+                } else {
+                    "Informa del estado del turno en sesiones gestionadas. Sin revisión de herramientas."
+                }
+            } else if key_name != "claude" {
+                if is_en {
+                    "Allow the adapter bridge when a profile launches this agent."
+                } else {
+                    "Permite el puente del adaptador cuando un perfil inicia este agente."
+                }
+            } else if is_en {
                 "Tool checks apply when a profile starts claude. Manual launches skip them."
             } else {
                 "Las herramientas se revisan si el perfil inicia claude. El inicio manual omite esa revisión."
             };
             let access = div()
-                .id("claude-access-label")
+                .id(SharedString::from(format!("{key_name}-access-label")))
                 .flex()
                 .items_center()
                 .gap(space::xs())
                 .text_size(text::lg())
                 .text_color(t.muted_hsla())
                 .child(if is_en {
-                    "Claude Code access"
+                    format!("{} access", adapter.label)
                 } else {
-                    "Acceso de Claude Code"
+                    format!("Acceso de {}", adapter.label)
                 })
                 .child(icons::icon(icons::INFO, 14., t.muted_hsla()))
                 .tooltip(ds::tooltip(hint, t));

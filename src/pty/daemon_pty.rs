@@ -608,6 +608,7 @@ impl PtySession {
         }
 
         Ok(Self {
+            turn_monitor: None,
             title,
             term,
             listener: listener_session,

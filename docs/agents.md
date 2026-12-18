@@ -4,9 +4,17 @@ Edda exposes a local **`tieline/1`** IPC server (`$XDG_RUNTIME_DIR/edda.sock`, `
 
 ## Optional agent hooks
 
-The terminal and MCP server work without agent adapters. The optional executables are `edda-adapter-claude-code`, `edda-adapter-codex` and `edda-adapter-gemini-cli`. Install the selected binary next to Edda or in an absolute directory on its PATH. Use `edda adapters list --json` to check the resolved executable and hook status. Installing hooks and granting bridge access are separate operations.
+The terminal and MCP server work without agent adapters. The optional executables are `edda-adapter-antigravity`, `edda-adapter-claude-code`, `edda-adapter-codex` and `edda-adapter-gemini-cli`. Install the selected binary next to Edda or in an absolute directory on its PATH. Use `edda adapters list --json` to check the resolved executable and hook status. Installing hooks and granting bridge access are separate operations.
 
 For Claude Code, [install the adapter](../adapters/claude-code/README.md) and repair any old global hook. The legacy `edda adapters claude-hook` command delegates managed sessions only to a sibling executable. Missing adapters block managed sessions. Ordinary shells without bridge credentials or a protected scope remain unaffected.
+
+### Enable turn reporting
+
+Build the selected adapter from the same checkout as Edda and place it next to Edda or on its PATH. In **Settings → Plugins**, install or repair the hooks and grant access to that adapter. Existing tool guards can remain active during the upgrade. A guard alone cannot report all turn boundaries.
+
+Start a new Edda profile with a literal startup command such as `agy --no-server`, `claude`, `codex` or `gemini`. An absolute executable path works too. Shell scripts and commands typed into an existing shell do not receive adapter credentials. A shared server or detached process that lacks the scoped environment cannot report a turn for the pane. See [Antigravity CLI setup](../adapters/antigravity/README.md).
+
+The optional SDK method `AdapterClient::report_turn` sends `agent/turn` over the authenticated adapter bridge. Supply the canonical adapter ID, the host-issued `EDDA_EXECUTION_SESSION_ID` and an `AgentTurnState`. The bridge checks consent, the scoped token and the observation capability. The reply field `recorded` indicates whether a live pane monitor accepted the update. A report contains no tool arguments, prompt text or answer. It grants no permissions.
 
 ## Enabling & Permissions
 
@@ -46,15 +54,16 @@ edda ctl [--socket <path>] [--idempotency-key KEY] <subcommand>
 |---|---|
 | `edda ctl describe` | Print the `tieline/1` capability manifest |
 | `edda ctl list` | List accessible tabs, panes, CWDs, grants, and live activity |
+| `edda ctl status [pane_id]` | Read live status and a redacted output tail |
 | `edda ctl read [pane_id] [--lines N] [--cursor C] [--max-bytes B] [--forward] [--raw]` | Read pane output (Secret Shield redacted by default; incremental `--cursor`) |
-| `edda ctl wait [pane_id] [--until idle\|needs_input\|match:<pat>] [--timeout S]` | Block (1–300s) with streaming progress until condition matches |
+| `edda ctl wait [pane_id] [--until idle\|needs_input\|agent:<state>\|match:<pat>] [--timeout S]` | Block (1–300s) with streaming progress until condition matches |
 | `edda ctl send <pane_id> <text>` | Write text directly to a shared pane (supports `\n`, `\r`, `\t`, `\\`) |
 | `edda ctl propose <pane_id> <text> [--reason <reason>]` | Propose a command for 1-click user approval in Edda's UI |
 | `edda ctl tab [--group <name>] [--color 0..5] [--cwd <dir>] [--cmd <cmd>] [--private]` | Open a new tab (`--private` disables auto-sharing) |
 | `edda ctl split [right\|down] [--pane <id>] [--cwd <dir>] [--cmd <cmd>] [--private]` | Split an existing pane |
 | `edda ctl notify [--pane <id>] <message>` | Show an in-app toast notification |
 
-> `read`, `wait`, `split`, and `notify` default to `$EDDA_PANE_ID` when `pane_id` / `--pane` is omitted.
+> `status`, `read`, `wait`, `split`, and `notify` default to `$EDDA_PANE_ID` when `pane_id` / `--pane` is omitted.
 
 ---
 
@@ -78,14 +87,41 @@ edda ctl [--socket <path>] [--idempotency-key KEY] <subcommand>
 }
 ```
 
-## Reliable local control with Tieline 0.3.1
+## Reliable local control with Tieline 0.3.2
+
+### Observe a pane
+
+Use `status` for coordination. Both `list` and `status` report `working`, `needs_input`, `idle`, `done` or `failed` for readable panes. A send-only entry has a null status. The legacy `activity` field measures terminal output, so a prompt that redraws can still have `activity: "working"` and `status: "needs_input"`. A waiting pane may need approval or a password. Check the context before sending input. A waiting prompt alone cannot establish task success.
+
+For readable panes, inspect `agent_state` in `list`, `status`, `wait` and the data of `pane.*` status events. A null value means Edda has no current adapter report. A change from blocked to waiting generates an event even though both map to the same pane status.
+
+| Adapter state | Pane status | Meaning |
+|---|---|---|
+| `ready` | `needs_input` | Session started |
+| `working` | `working` | Turn in progress |
+| `waiting` | `needs_input` | The agent requests input |
+| `blocked` | `needs_input` | Intervention is required |
+| `completed` | `done` | The turn ended. Check its result separately |
+| `closed` | `idle` | The adapter reported session closure |
+
+Only events supported by the selected client are available. For example, `edda ctl wait 7 --until agent:completed --timeout 60` checks the current state and may match a previous turn if called before the next start. For repeated tasks, subscribe before submitting work and track the sequence through `working` and the next terminal state. These are sampled pane states. Rapid transitions between UI updates can coalesce. A missing hook can leave the last reported state visible until another report or expiry.
+
+An adapter writing to the pane can use the existing OSC 9;4 progress signals. Use pause when the agent needs input, resume when it starts work, and clear the indicator when finished. Shell integration tracks the enclosing command separately.
+
+```sh
+printf '\033]9;4;4;0\007'  # paused
+printf '\033]9;4;3\007'    # indeterminate progress
+printf '\033]9;4;0\007'    # clear
+```
+
+Edda also checks visible prompts and interruption hints. Progress and prompt detection are advisory. A status event carries `data.published_at_ms` in Unix milliseconds. Compare it with the receiver's timestamp to diagnose delayed delivery. Replay retains the original publication time. Use the Tieline epoch and sequence for ordering.
 
 ### Discover support and reduce response size
 
 Read `data.manifest.metadata.capabilities` from `describe` before using optional features. Edda derives subscription, replay, cancellation and frame limits from its live server configuration. The manifest also lists keyed operations and the operations that accept field projection. Look for `batch` in the operation catalog. Older clients can keep sending individual requests.
 
 ```json
-{"op":"list","params":{"fields":["pane_id","activity"]}}
+{"op":"list","params":{"fields":["pane_id","activity","status"]}}
 {"op":"status","params":{"pane_id":7,"fields":["status"]}}
 {"op":"read","params":{"pane_id":7,"direction":"forward","fields":["text","gap"]},"max_bytes":4096}
 ```
@@ -104,7 +140,7 @@ An unsupported operation rejects the whole batch before dispatch. The outer byte
 
 ### Inspect a running server
 
-With the Tieline 0.3.1 CLI installed, run these commands inside Edda with control enabled.
+With the Tieline 0.3.2 CLI installed, run these commands inside Edda with control enabled.
 
 ```sh
 socket="${EDDA_SOCKET:-$XDG_RUNTIME_DIR/edda.sock}"

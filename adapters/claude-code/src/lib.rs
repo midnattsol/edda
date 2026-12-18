@@ -78,6 +78,7 @@ pub fn run_hook(args: &[String], mode: HookMode) -> i32 {
         protected_scope,
         ..Default::default()
     };
+    edda_plugin_sdk::turn::report_hook(ADAPTER_ID, &input.hook_event_name, None);
     let outcome = process_claude_hook(&mut client, &input, &opts);
     if let Some(msg) = &outcome.stderr_message {
         eprintln!("{msg}");
@@ -179,8 +180,13 @@ pub fn send_cancel<B: BridgeRpcCaller>(
 
 static REQUEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
-pub const CLAUDE_HOOK_EVENTS: [&str; 4] =
-    ["PreToolUse", "PermissionRequest", "PostToolUse", "Stop"];
+pub const CLAUDE_HOOK_EVENTS: [&str; 5] = [
+    "PreToolUse",
+    "PermissionRequest",
+    "PostToolUse",
+    "Stop",
+    "UserPromptSubmit",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaudeCodeLimitations {

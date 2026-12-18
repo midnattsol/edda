@@ -45,7 +45,7 @@ rio-graphics = { version = "0.5.32", features = ["image"] }
 rio-vt = { version = "0.5.32", default-features = false, features = ["graphics"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tieline = { version = "0.3.1", features = ["mcp-bridge"] }
+tieline = { version = "0.3.2", features = ["mcp-bridge"] }
 smallvec = "1.15"
 sysinfo = { version = "0.35", default-features = false, features = ["system"] }
 toml = "0.8"
