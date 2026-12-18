@@ -5,6 +5,7 @@ pub(super) fn render_adapters_section(
     app: &EddaApp,
     ui: &PluginsUiState,
     lang: Language,
+    compact: bool,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> Div {
@@ -20,29 +21,30 @@ pub(super) fn render_adapters_section(
         live_cov.headline,
     );
 
-    let mut section = div().flex().flex_col().child(row_shell(
-        s.pl_adapters_heading,
-        Some(s.pl_live_coverage_label),
-        div()
-            .flex()
-            .items_center()
-            .gap(ds::space::sm())
-            .text_size(text::xl())
-            .text_color(live_variant.color(t))
-            .child(ds::shield_indicator(
-                "pl-live-cov-badge",
-                live_variant,
-                14.,
-                false,
-                lang,
-                t,
-            ))
-            .child(live_variant.label(lang))
-            .into_any_element(),
-        false,
-        t,
-    ));
-
+    let coverage = div()
+        .id("plugin-coverage")
+        .pr(space::md())
+        .flex()
+        .items_center()
+        .gap(space::xs())
+        .text_size(text::lg())
+        .font_weight(FontWeight::NORMAL)
+        .text_color(live_variant.color(t))
+        .child(ds::shield_indicator(
+            "pl-live-cov-badge",
+            live_variant,
+            14.,
+            false,
+            lang,
+            t,
+        ))
+        .child(live_variant.label(lang))
+        .tooltip(ds::tooltip(s.pl_live_coverage_label, t));
+    let mut section = div().flex().flex_col().flex_shrink_0().child(
+        heading(s.pl_adapters_heading, t)
+            .pt(space::xxl())
+            .child(coverage),
+    );
     for (idx, item) in ui.adapter_statuses.iter().enumerate() {
         let adapter = item.adapter;
         let installed = item.status == HookStatus::Configured;
@@ -161,13 +163,12 @@ pub(super) fn render_adapters_section(
         } else {
             s.pl_adapter_not_installed
         };
-        section = section.child(row_shell(
-            adapter.label,
-            Some(status),
-            btn.into_any_element(),
-            false,
-            t,
-        ));
+        let row = inventory_row(adapter.label, status, btn, compact, t);
+        section = section.child(if key_name == "claude" {
+            row.border_b_0()
+        } else {
+            row
+        });
         if key_name == "claude" {
             let enabled = crate::plugins::is_adapter_consented(&app.config, key_name);
             let label = match (is_en, enabled) {
@@ -202,21 +203,32 @@ pub(super) fn render_adapters_section(
                         },
                     );
                 }));
-            section = section.child(row_shell(
-                if is_en {
+            let hint = if is_en {
+                "Tool checks apply when a profile starts claude. Manual launches skip them."
+            } else {
+                "Las herramientas se revisan si el perfil inicia claude. El inicio manual omite esa revisión."
+            };
+            let access = div()
+                .id("claude-access-label")
+                .flex()
+                .items_center()
+                .gap(space::xs())
+                .text_size(text::lg())
+                .text_color(t.muted_hsla())
+                .child(if is_en {
                     "Claude Code access"
                 } else {
                     "Acceso de Claude Code"
-                },
-                Some(if is_en {
-                    "Start claude from a profile for tool checks. Manual launches skip them."
-                } else {
-                    "El hook revisa las herramientas si el perfil inicia claude. El inicio manual omite esa revisión."
-                }),
-                btn.into_any_element(),
-                false,
-                t,
-            ));
+                })
+                .child(icons::icon(icons::INFO, 14., t.muted_hsla()))
+                .tooltip(ds::tooltip(hint, t));
+            let status = match (is_en, enabled) {
+                (true, true) => "Allowed",
+                (true, false) => "Not granted",
+                (false, true) => "Permitido",
+                (false, false) => "Sin conceder",
+            };
+            section = section.child(inventory_row(access, status, btn, compact, t));
         }
     }
 

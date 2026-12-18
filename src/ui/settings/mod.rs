@@ -317,7 +317,7 @@ pub fn render_settings_overlay(
         SettingsTab::Profiles => profiles::render(app, state, lang, t, cx),
         SettingsTab::Agents => render_agents(app, state, lang, t, cx),
         SettingsTab::Security => render_security(app, state, lang, t, cx),
-        SettingsTab::Plugins => render_plugins(app, state, lang, t, cx),
+        SettingsTab::Plugins => render_plugins(app, state, lang, width < 840., t, cx),
         SettingsTab::Shortcuts => render_shortcuts(app, lang, t),
     };
 
@@ -340,6 +340,8 @@ pub fn render_settings_overlay(
         )
         .child(if state.active_tab == SettingsTab::Profiles {
             profiles::header(state, lang, t, cx).flex_1().min_w_0()
+        } else if state.active_tab == SettingsTab::Plugins {
+            plugins::header(lang, t, cx)
         } else {
             div()
                 .flex_1()
@@ -366,7 +368,14 @@ pub fn render_settings_overlay(
         .flex_col()
         .items_center()
         .gap(space::md())
-        .child(content_header.flex_shrink_0())
+        .child(
+            div()
+                .w_full()
+                .max_w(px(680.))
+                .pr(space::lg())
+                .flex_shrink_0()
+                .child(content_header),
+        )
         .child(
             state
                 .page_scroll

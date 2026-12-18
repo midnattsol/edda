@@ -5,6 +5,7 @@ pub(super) fn render_manifest_plugin_card(
     ui: &PluginsUiState,
     plugin: &edda::plugin_host::PluginRecordSnapshot,
     is_en: bool,
+    compact: bool,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> Div {
@@ -61,29 +62,6 @@ pub(super) fn render_manifest_plugin_card(
         ));
     }
 
-    let mut actions = div().flex().items_center().flex_wrap().gap(ds::space::xs());
-    if needs_consent {
-        let pid_approve = pid.clone();
-        actions = actions.child(
-            compact_button(
-                SharedString::from(format!("pl-approve-{pid}")),
-                if is_en {
-                    "Approve permissions"
-                } else {
-                    "Aprobar permisos"
-                },
-                ButtonTone::Warning,
-                t,
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                if let Some(st) = this.settings_overlay.as_mut() {
-                    st.plugins_ui.pending_consent_plugin = Some(pid_approve.clone());
-                }
-                cx.notify();
-            })),
-        );
-    }
     let key = format!("manifest-{pid}");
     let mut items = div().flex().flex_col();
     if ui.menu.as_ref() == Some(&key) {
@@ -356,63 +334,46 @@ pub(super) fn render_manifest_plugin_card(
             })),
         );
     }
-    actions = actions.child(menu::trigger(key, items, ui, t, cx));
+    let actions = menu::trigger(key, items, ui, t, cx);
     let (kind_lbl, kind_col) = plugin_kind_badge(plugin.kind, is_en, t);
     let proto_lbl = negotiated_protocol_label(plugin);
 
     let mut card = div()
         .flex_shrink_0()
-        .py(ds::space::md())
+        .pb(space::lg())
         .border_b_1()
-        .border_color(t.border_hsla())
+        .border_color(t.border_hsla().opacity(0.45))
         .flex()
         .flex_col()
-        .gap(ds::space::sm())
+        .gap(space::sm())
+        .child(
+            inventory_row(
+                SharedString::from(plugin.name.clone()),
+                ds::tinted_badge(badge_lbl, badge_col),
+                actions,
+                compact,
+                t,
+            )
+            .border_b_0(),
+        )
         .child(
             div()
                 .flex()
                 .items_center()
-                .justify_between()
                 .flex_wrap()
-                .gap(ds::space::md())
+                .gap(space::sm())
+                .child(ds::tinted_badge(kind_lbl, kind_col))
+                .child(ds::subtle_badge(proto_lbl, t))
                 .child(
                     div()
-                        .min_w(px(210.))
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .flex_wrap()
-                        .gap(ds::space::sm())
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(text::xl())
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.fg_hsla())
-                                .child(SharedString::from(plugin.name.clone())),
-                        )
-                        .child(ds::tinted_badge(kind_lbl, kind_col))
-                        .child(ds::subtle_badge(proto_lbl, t))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(text::lg())
-                                .text_color(t.muted_hsla())
-                                .child(SharedString::from(format!(
-                                    "v{} · {} · {}",
-                                    plugin.version, plugin.author, plugin.id
-                                ))),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .flex_wrap()
-                        .gap(ds::space::xs())
-                        .child(ds::tinted_badge(badge_lbl, badge_col))
-                        .child(actions),
+                        .min_w_0()
+                        .truncate()
+                        .text_size(text::lg())
+                        .text_color(t.muted_hsla())
+                        .child(format!(
+                            "v{} · {} · {}",
+                            plugin.version, plugin.author, plugin.id
+                        )),
                 ),
         )
         .child(
@@ -449,6 +410,30 @@ pub(super) fn render_manifest_plugin_card(
         card = card.child(caps_row);
     }
 
+    if needs_consent {
+        let pid_approve = pid.clone();
+        card = card.child(
+            div().flex().justify_end().child(
+                compact_button(
+                    SharedString::from(format!("pl-approve-{pid}")),
+                    if is_en {
+                        "Approve permissions"
+                    } else {
+                        "Aprobar permisos"
+                    },
+                    ButtonTone::Warning,
+                    t,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(st) = this.settings_overlay.as_mut() {
+                        st.plugins_ui.pending_consent_plugin = Some(pid_approve.clone());
+                    }
+                    cx.notify();
+                })),
+            ),
+        );
+    }
     if logs_open {
         let mut logs_box = div()
             .p(ds::space::sm())

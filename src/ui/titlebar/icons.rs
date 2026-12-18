@@ -42,6 +42,8 @@ pub const GROUP_CLOSED: &[u8] = outline!("M8 5l5 5-5 5");
 pub const SEARCH: &[u8] =
     outline!("M14 8.5a5.5 5.5 0 1 1-11 0 5.5 5.5 0 1 1 11 0ZM12.5 12.5l4.5 4.5");
 pub const BACK: &[u8] = outline!("M16 10H4M10 4l-6 6 6 6");
+pub const INFO: &[u8] = outline!("M17.5 10a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0ZM10 9v5M10 6v.4");
+pub const RELOAD: &[u8] = outline!("M16.5 8a6.7 6.7 0 1 0 0 4M16.5 3.5V8H12");
 pub const ADD: &[u8] = outline!("M10 3.5v13M3.5 10h13");
 pub const CLOSE: &[u8] = outline!("M4 4l12 12M4 16L16 4");
 #[cfg(not(target_os = "macos"))]

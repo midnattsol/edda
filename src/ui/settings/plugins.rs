@@ -23,8 +23,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use gpui::{
-    Context, Div, FontWeight, IntoElement, KeyDownEvent, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px,
+    Context, Div, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 
 use super::controls::quiet_action_tone;
@@ -32,10 +32,11 @@ use crate::app::EddaApp;
 use crate::config::ConsentedPluginRecord;
 use crate::i18n::{Language, strings};
 use crate::theme::Theme;
-use crate::ui::ds;
 use crate::ui::ds::button::{ButtonTone, action_button, compact_button};
 use crate::ui::ds::controls::{checkbox, row_shell, seg_btn, seg_group, text_field};
+use crate::ui::ds::{self, space};
 use crate::ui::ds::{ShieldVariant, shield_badge, text};
+use crate::ui::titlebar::icons;
 
 use crate::ui::text_input::{TextInput, TextInputOutcome};
 
@@ -176,37 +177,43 @@ pub(crate) fn handle_key(
     false
 }
 
-pub(super) fn render_plugins(
-    app: &EddaApp,
-    state: &super::SettingsOverlayState,
-    lang: Language,
-    t: Theme,
-    cx: &mut Context<EddaApp>,
-) -> Div {
+pub(super) fn header(lang: Language, t: Theme, cx: &mut Context<EddaApp>) -> Div {
     let is_en = lang == Language::En;
-    let s = strings(lang);
-    let ui = &state.plugins_ui;
-    let mut page = div().flex().flex_col();
-
-    let install = quiet_action_tone("plugins-install-btn", t.accent_hsla())
-        .child(if is_en {
+    let install = action_button(
+        "plugins-install-btn",
+        if is_en {
             "+ Install plugin"
         } else {
             "+ Instalar plugin"
-        })
-        .on_click(cx.listener(|app, _, window, cx| {
-            window.focus(&app.focus, cx);
-            if let Some(st) = app.settings_overlay.as_mut() {
-                let ui = &mut st.plugins_ui;
-                ui.focused_setting = None;
-                ui.menu = None;
-                ui.status_banner = None;
-                ui.installer = Some(Default::default());
-                cx.notify();
-            }
-        }));
+        },
+        ButtonTone::Accent,
+        t,
+    )
+    .text_size(text::lg())
+    .on_click(cx.listener(|app, _, window, cx| {
+        window.focus(&app.focus, cx);
+        if let Some(st) = app.settings_overlay.as_mut() {
+            let ui = &mut st.plugins_ui;
+            ui.focused_setting = None;
+            ui.menu = None;
+            ui.status_banner = None;
+            ui.installer = Some(Default::default());
+            cx.notify();
+        }
+    }));
     let reload = quiet_action_tone("plugins-reload-btn", t.muted_hsla())
-        .child(if is_en { "Reload" } else { "Recargar" })
+        .w(px(30.))
+        .px_0()
+        .justify_center()
+        .child(icons::icon(icons::RELOAD, 17., t.muted_hsla()))
+        .tooltip(ds::tooltip(
+            if is_en {
+                "Reload plugins"
+            } else {
+                "Recargar plugins"
+            },
+            t,
+        ))
         .on_click(cx.listener(|this, _, _, cx| {
             cx.stop_propagation();
             refresh_legacy_plugins_async(this, cx);
@@ -224,7 +231,7 @@ pub(super) fn render_plugins(
                         "Plugins recargados".to_owned()
                     };
                     if let Some(st) = app.settings_overlay.as_mut() {
-                        st.plugins_ui.status_banner = Some((msg.clone(), false));
+                        st.plugins_ui.status_banner = None;
                     }
                     app.show_toast(msg, cx);
                     cx.notify();
@@ -232,6 +239,95 @@ pub(super) fn render_plugins(
             })
             .detach();
         }));
+    div()
+        .flex_1()
+        .flex()
+        .justify_end()
+        .items_center()
+        .gap(space::md())
+        .child(reload)
+        .child(install)
+}
+
+fn heading(label: &'static str, t: Theme) -> Div {
+    div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_between()
+        .flex_wrap()
+        .gap(space::xs())
+        .pt(space::xl())
+        .pb(space::sm())
+        .text_size(text::lg())
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(t.muted_hsla())
+        .child(label.to_uppercase())
+}
+
+// Share the status and action columns across plugins and agent integrations.
+// At small widths the status sits directly under its label.
+fn inventory_row(
+    label: impl IntoElement,
+    status: impl IntoElement,
+    action: impl IntoElement,
+    compact: bool,
+    t: Theme,
+) -> Div {
+    let name = div()
+        .min_w_0()
+        .truncate()
+        .text_size(text::xl())
+        .text_color(t.fg_hsla())
+        .child(label);
+    let status = div()
+        .flex()
+        .items_center()
+        .text_size(text::lg())
+        .text_color(t.muted_hsla())
+        .child(status);
+    let mut info = div().flex().min_w_0().flex_1();
+    info = if compact {
+        info.flex_col().gap(space::xxs()).child(name).child(status)
+    } else {
+        info.items_center()
+            .gap(space::md())
+            .child(name.flex_1())
+            .child(status.w(px(180.)).flex_shrink_0())
+    };
+    div()
+        .flex_shrink_0()
+        .min_h(px(48.))
+        .py(space::sm())
+        .flex()
+        .items_center()
+        .gap(space::md())
+        .border_b_1()
+        .border_color(t.border_hsla().opacity(0.45))
+        .child(info)
+        .child(
+            div()
+                .w(px(126.))
+                .flex_shrink_0()
+                .flex()
+                .justify_end()
+                .child(action),
+        )
+}
+
+pub(super) fn render_plugins(
+    app: &EddaApp,
+    state: &super::SettingsOverlayState,
+    lang: Language,
+    compact: bool,
+    t: Theme,
+    cx: &mut Context<EddaApp>,
+) -> Div {
+    let is_en = lang == Language::En;
+    let s = strings(lang);
+    let ui = &state.plugins_ui;
+    let mut page = div().flex().flex_col();
+
     if let Some((banner_msg, is_err)) = &ui.status_banner {
         let color = if *is_err {
             t.error_hsla()
@@ -262,29 +358,34 @@ pub(super) fn render_plugins(
     }
 
     let empty = ui.legacy_loaded && ui.legacy_plugins.is_empty() && manifest_plugins.is_empty();
-    page = page.child(row_shell(
-        if is_en {
-            "Installed plugins"
-        } else {
-            "Plugins instalados"
-        },
-        empty.then_some(if is_en {
-            "No plugins installed yet"
-        } else {
-            "Aún no hay plugins instalados"
-        }),
-        div()
-            .flex()
-            .items_center()
-            .gap(ds::space::xs())
-            .child(reload)
-            .child(install)
-            .into_any_element(),
-        false,
-        t,
-    ));
+    page = page.child(
+        heading(
+            if is_en {
+                "Installed plugins"
+            } else {
+                "Plugins instalados"
+            },
+            t,
+        )
+        .pt(space::md()),
+    );
+    if empty {
+        page = page.child(
+            div()
+                .py(space::lg())
+                .text_size(text::lg())
+                .text_color(t.muted_hsla())
+                .child(if is_en {
+                    "No plugins installed yet"
+                } else {
+                    "Aún no hay plugins instalados"
+                }),
+        );
+    }
     for plugin in &manifest_plugins {
-        page = page.child(render_manifest_plugin_card(app, ui, plugin, is_en, t, cx));
+        page = page.child(render_manifest_plugin_card(
+            app, ui, plugin, is_en, compact, t, cx,
+        ));
     }
 
     // Legacy executable plugins section (cached off-thread in PluginsUiState)
@@ -324,28 +425,27 @@ pub(super) fn render_plugins(
             }
             crate::plugins::LegacyPluginSource::PathEnv => "$PATH",
         };
-        page = page.child(row_shell(
+        let origin = div()
+            .id(("plugin-source", index))
+            .child(source)
+            .tooltip(ds::tooltip(
+                if is_en {
+                    "Executable without platform capabilities"
+                } else {
+                    "Ejecutable sin permisos de la plataforma"
+                },
+                t,
+            ));
+        page = page.child(inventory_row(
             SharedString::from(item.name.clone()),
-            Some(if is_en {
-                "Executable without platform capabilities"
-            } else {
-                "Ejecutable sin permisos de la plataforma"
-            }),
-            div()
-                .text_size(text::xl())
-                .text_color(t.muted_hsla())
-                .flex()
-                .items_center()
-                .gap(ds::space::xs())
-                .child(source)
-                .child(menu::legacy(index, &item.path, ui, is_en, t, cx))
-                .into_any_element(),
-            false,
+            origin,
+            menu::legacy(index, &item.path, ui, is_en, t, cx),
+            compact,
             t,
         ));
     }
-    page = page.child(render_adapters_section(app, ui, lang, t, cx));
-    let toggle = quiet_action_tone("plugins-details", t.accent_hsla())
+    page = page.child(render_adapters_section(app, ui, lang, compact, t, cx));
+    let toggle = quiet_action_tone("plugins-details", t.muted_hsla())
         .child(match (ui.show_details, is_en) {
             (true, true) => "Hide",
             (true, false) => "Ocultar",
