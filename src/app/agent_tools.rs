@@ -190,6 +190,26 @@ impl EddaApp {
         }
     }
 
+    pub(crate) fn prefer_pane_menu(&self, id: PaneId) -> bool {
+        use crate::config::RightClick;
+        match self.config.terminal.right_click {
+            RightClick::Menu => true,
+            RightClick::Application => false,
+            RightClick::Auto => {
+                self.tabs
+                    .iter()
+                    .find(|t| t.focused_pane == id)
+                    .and_then(|t| t.active_process.as_deref())
+                    .and_then(looks_like_agent_label)
+                    .is_some()
+                    || self.snapshots.get(&id).is_some_and(|snap| {
+                        looks_like_agent_label(&snap.title).is_some()
+                            || detect_agent_from_lines(&snap.lines).is_some()
+                    })
+            }
+        }
+    }
+
     /// Single source of truth for detecting what is running in `pid`: returns
     /// `Some((label, is_agent))` using 4-layer agent detection (`tieline` owner -> `sysinfo`
     /// descendant tree -> visible screen TUI signature -> custom/OSC title) or falls back to
@@ -1061,6 +1081,10 @@ mod tests {
 
     #[test]
     fn detects_agent_from_screen_tui_banner() {
+        assert_eq!(
+            detect_agent_from_text(">_ OpenAI Codex (v0.179.0)"),
+            Some("codex")
+        );
         assert_eq!(
             detect_agent_from_text("  Antigravity CLI 1.5.30  "),
             Some("antigravity")

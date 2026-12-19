@@ -236,14 +236,16 @@ impl EddaApp {
             PendingOperationKind::PrivilegeGrantChange {
                 pane_id,
                 scope,
-                ttl_secs,
+                access,
+                revision,
                 allow_protected,
             } => {
                 let _ = token.is_consumed();
                 self.execute_confirmed_privilege_grant(
                     pane_id,
                     scope,
-                    ttl_secs,
+                    access,
+                    revision,
                     allow_protected,
                     cx,
                 );

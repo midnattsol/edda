@@ -209,6 +209,16 @@ fn pane_events_filter_live_and_replay_across_grant_changes() {
             .replayed,
         0
     );
+    // A local restriction still applies to an otherwise globally open window.
+    srv.sync_restricted_access(
+        ControlScope::All,
+        &grants,
+        Some(3),
+        HashMap::from([(3, (true, None)), (1, (false, None))]),
+    );
+    assert_eq!(emit(3), 0);
+    assert_eq!(emit(1), 0);
+    assert_eq!(emit(4), 1);
     drop(resumed);
     for _ in 0..257 {
         srv.publish_event("pane.done", json!({"pane_id":1}));

@@ -584,11 +584,23 @@ pub(super) fn recent_text_with_cursor<T: EventListener>(
     term: &Crosswords<T>,
     max_lines: usize,
 ) -> (String, u64) {
+    scoped_text_with_cursor(term, max_lines, true)
+}
+
+pub(super) fn scoped_text_with_cursor<T: EventListener>(
+    term: &Crosswords<T>,
+    max_lines: usize,
+    history: bool,
+) -> (String, u64) {
     let base = term.lines_evicted() + term.history_size() as u64;
     let cap = max_lines.clamp(1, 500);
     let cols = term.columns();
     let rows = term.screen_lines();
-    let hist = term.history_size().min(MAX_SYNC_SCAN_HISTORY);
+    let hist = if history {
+        term.history_size().min(MAX_SYNC_SCAN_HISTORY)
+    } else {
+        0
+    };
     let first_line = -(hist as i32);
 
     // Find the last non-blank row so blank bottom viewport rows do not crowd out real output.

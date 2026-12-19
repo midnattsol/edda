@@ -1,6 +1,8 @@
 //! Floating right-click context menu for panes, tabs, and tab groups.
 
+mod access;
 mod pane_menu;
+pub(crate) use access::tooltip as access_tooltip;
 mod send_submenu;
 mod tab_menu;
 
@@ -142,6 +144,8 @@ pub enum ContextMenuTarget {
 pub struct ContextMenuState {
     pub target: ContextMenuTarget,
     pub position: Point<Pixels>,
+    pub(crate) access_only: bool,
+    access_draft: Option<crate::app::pane_access::PaneAccess>,
     pub scroll: gpui::ScrollHandle,
     pub submenu_scroll: gpui::ScrollHandle,
     pub submenu_focus: Option<FocusHandle>,
@@ -181,6 +185,8 @@ impl ContextMenuState {
         Self {
             target,
             position,
+            access_only: false,
+            access_draft: None,
             scroll: gpui::ScrollHandle::new(),
             submenu_scroll: gpui::ScrollHandle::new(),
             submenu_focus: None,
@@ -391,6 +397,7 @@ pub fn render(
 ) -> impl IntoElement {
     let vp = window.viewport_size();
     let (menu_w, menu_h) = match menu.target {
+        ContextMenuTarget::Pane(_) if menu.access_only => (276., 360.),
         ContextMenuTarget::Pane(pane_id) => {
             let has_splits = app
                 .tabs
@@ -500,6 +507,9 @@ pub fn render(
 
     let mono_font = app.font_family.clone();
     popup = match menu.target {
+        ContextMenuTarget::Pane(id) if menu.access_only => {
+            access::render(popup, app, id, None, t, cx)
+        }
         ContextMenuTarget::Tab(tab_id) => {
             tab_menu::populate_tab_menu(popup, app, menu, tab_id, mono_font, t, cx)
         }
@@ -542,7 +552,7 @@ pub fn render(
             Page::Split => 71.,
             Page::Broadcast => 13. + 29. * pane_menu::broadcast_actions(app).len() as f32,
             Page::Security => 100.,
-            Page::Access => 100.,
+            Page::Access => 360.,
             Page::TabGroups => (app.tab_groups.len() as f32 * 29. + 52.).min(360.),
             Page::Profiles => (app.config.profiles.len() as f32 * 29. + 81.).min(360.),
         };

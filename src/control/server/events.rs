@@ -1,11 +1,14 @@
 use super::*;
 
+type PaneRestrictions = HashMap<u64, (bool, Option<edda::identity::ProcessFingerprint>)>;
+
 // A grant change invalidates only that pane's retained events. The window
 // identity also prevents collisions across independent pane namespaces.
 pub(super) struct EventAccess {
     scope: crate::config::ControlScope,
     grants: tieline::GrantTable,
     generations: HashMap<u64, u64>,
+    restricted: PaneRestrictions,
 }
 
 pub(super) type EventWindows = Arc<Mutex<HashMap<u64, EventAccess>>>;
@@ -32,10 +35,20 @@ pub(super) fn visible_event(
         return false;
     }
     use crate::config::ControlScope;
+    let restriction = state.restricted.get(&pane);
+    if let Some((false, _)) = restriction {
+        return false;
+    }
+    if let Some((_, Some(fp))) = restriction
+        && (pid.map(grant_owner) != Some(fp.pid)
+            || edda::process_supervision::ProcessSupervisor::read_fingerprint(fp.pid) != Some(*fp))
+    {
+        return false;
+    }
     match state.scope {
         ControlScope::None => false,
-        ControlScope::All => true,
-        ControlScope::Shared => {
+        ControlScope::All if restriction.is_none() => true,
+        ControlScope::All | ControlScope::Shared => {
             let resource = pane.to_string();
             let now = tieline::unix_now_secs();
             state
@@ -53,11 +66,22 @@ pub(super) fn visible_event(
 }
 
 impl ControlServer {
+    #[cfg(test)]
     pub fn sync_event_access(
         &self,
         scope: crate::config::ControlScope,
         grants: &tieline::GrantTable,
         changed: Option<u64>,
+    ) {
+        self.sync_restricted_access(scope, grants, changed, HashMap::new());
+    }
+
+    pub fn sync_restricted_access(
+        &self,
+        scope: crate::config::ControlScope,
+        grants: &tieline::GrantTable,
+        changed: Option<u64>,
+        restricted: PaneRestrictions,
     ) {
         let Ok(mut windows) = self.shared.access.lock() else {
             return;
@@ -68,6 +92,7 @@ impl ControlServer {
                 scope,
                 grants: Default::default(),
                 generations: Default::default(),
+                restricted: Default::default(),
             });
         let retired = if state.scope != scope {
             std::mem::take(&mut state.generations)
@@ -79,6 +104,7 @@ impl ControlServer {
         };
         state.scope = scope;
         state.grants = grants.clone();
+        state.restricted = restricted;
         // Revoke replay first. Release access before touching the publisher
         // since its synchronous filter takes this same lock.
         drop(windows);

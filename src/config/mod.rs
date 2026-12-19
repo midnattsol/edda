@@ -538,6 +538,7 @@ pub struct WindowConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TerminalConfig {
+    pub right_click: RightClick,
     pub scrollback_lines: usize,
     pub shell: Option<String>,
     /// Desktop notification threshold in seconds for background long commands (`0` = disabled).
@@ -626,9 +627,23 @@ impl TerminalConfig {
     }
 }
 
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RightClick {
+    #[default]
+    Auto,
+    Menu,
+    Application,
+}
+
+impl RightClick {
+    pub const OPTIONS: [Self; 3] = [Self::Auto, Self::Menu, Self::Application];
+}
+
 impl Default for TerminalConfig {
     fn default() -> Self {
         Self {
+            right_click: RightClick::Auto,
             scrollback_lines: 5_000,
             shell: None,
             notify_long_command_secs: 0,

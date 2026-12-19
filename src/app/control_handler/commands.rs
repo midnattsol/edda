@@ -45,19 +45,18 @@ impl EddaApp {
                     let mut pane_ids = Vec::new();
                     tab.root.for_each_leaf(&mut |id| pane_ids.push(id));
                     for pane_id in pane_ids {
-                        if !self.can_read_pane_for(pane_id, peer_pid)
-                            && !self.can_send_pane_for(pane_id, peer_pid)
-                        {
+                        let readable = self.can_read_pane_for(pane_id, peer_pid);
+                        if !readable && !self.can_send_pane_for(pane_id, peer_pid) {
                             private_count += 1;
                             continue;
                         }
-                        let title = wants("title").then(|| {
+                        let title = (readable && wants("title")).then(|| {
                             self.snapshots
                                 .get(&pane_id)
                                 .map(|s| s.title.clone())
                                 .unwrap_or_default()
                         });
-                        let cwd = wants("cwd").then(|| {
+                        let cwd = (readable && wants("cwd")).then(|| {
                             self.panes
                                 .get(&pane_id)
                                 .and_then(PtySession::current_cwd)
@@ -66,12 +65,12 @@ impl EddaApp {
                         let snap = self.snapshots.get(&pane_id).map(|s| s.as_ref());
                         let observation =
                             (["status", "agent_state", "turn_id"].into_iter().any(wants)
-                                && self.can_read_pane_for(pane_id, peer_pid))
-                            .then(|| {
-                                self.panes
-                                    .get(&pane_id)
-                                    .map_or(("idle", None, 0), |s| s.control_status(snap))
-                            });
+                                && readable)
+                                .then(|| {
+                                    self.panes
+                                        .get(&pane_id)
+                                        .map_or(("idle", None, 0), |s| s.control_status(snap))
+                                });
                         let activity =
                             self.panes
                                 .get(&pane_id)
@@ -81,6 +80,19 @@ impl EddaApp {
                                     PaneActivity::NeedsAttention => "needs_attention",
                                 });
                         let eff = self.tab_protection(tab_idx);
+                        // Keep the Tieline scope for existing clients. A write grant
+                        // can be narrower than ReadWrite (even input without reads).
+                        let access = self.pane_policies.get(&pane_id).map(|p| {
+                            use crate::app::pane_access::{InputAccess, ReadAccess};
+                            let send = self.can_send_pane_for(pane_id, peer_pid);
+                            json!({
+                                "read": if readable {p.access.read} else {ReadAccess::None},
+                                "input": if send {p.access.input} else {InputAccess::None},
+                                "split": send && p.access.split && self.config.control.allow_spawn,
+                                "confirm": p.access.confirm,
+                                "expires_at_unix": p.expires
+                            })
+                        });
                         accessible.push(json!({
                             "pane_id": pane_id.0,
                             "tab_index": tab_idx,
@@ -90,6 +102,7 @@ impl EddaApp {
                             "group": group_name,
                             "shared": self.pane_grant_scope(pane_id) != tieline::CapabilityScope::None,
                             "scope": self.pane_grant_scope(pane_id),
+                            "access": access,
                             "allow_protected": self.pane_allows_protected_write(pane_id),
                             "protected": eff.protected,
                             "protection_origin": eff.origin,
@@ -133,7 +146,14 @@ impl EddaApp {
                 ) {
                     return resp;
                 }
-                let (raw, base_cursor) = session.recent_text_with_cursor(lines);
+                let (raw, base_cursor) =
+                    if self.pane_policies.get(&target).is_some_and(|p| {
+                        p.access.read != crate::app::pane_access::ReadAccess::History
+                    }) {
+                        session.screen_text_with_cursor(lines)
+                    } else {
+                        session.recent_text_with_cursor(lines)
+                    };
                 if forward {
                     let (text, count) = if redact {
                         redact_secrets(&raw)
@@ -213,7 +233,16 @@ impl EddaApp {
                 }
                 let eff = self.pane_protection(target);
                 let shell_cap = self.shell_capability_for_pane(target);
-                let tail = wants("tail").then(|| redact_secrets(&session.recent_plain_text(12)).0);
+                let tail = wants("tail").then(|| {
+                    redact_secrets(&if self.pane_policies.get(&target).is_some_and(|p| {
+                        p.access.read != crate::app::pane_access::ReadAccess::History
+                    }) {
+                        session.screen_text_with_cursor(12).0
+                    } else {
+                        session.recent_plain_text(12)
+                    })
+                    .0
+                });
                 let fidelity = shell_cap.map(|c| fidelity_label(c.osc133_preexec));
                 let transport = shell_cap.map(|c| transport_label(c.transport));
                 ControlResponse::ok(json!({

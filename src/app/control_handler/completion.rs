@@ -122,8 +122,14 @@ impl EddaApp {
                         eval_verdict,
                         (
                             format!(
-                                "Confirm {} ({})",
-                                exec_ctx.meta.operation, exec_ctx.meta.origin_label
+                                "{} {} ({})",
+                                if self.language() == crate::i18n::Language::Es {
+                                    "Confirmar"
+                                } else {
+                                    "Confirm"
+                                },
+                                exec_ctx.meta.operation,
+                                exec_ctx.meta.origin_label
                             ),
                             reason.clone(),
                             exec_ctx
@@ -240,7 +246,10 @@ impl EddaApp {
             .execution_coordinator
             .is_hook_interested(edda::execution::ExecutionHookKind::AfterAction)
             .then(|| req.clone());
-        let resp = self.handle_control_request(req, &exec_ctx, cx);
+        let resp = match self.preflight_control_access(&req, source.peer_pid, &targets) {
+            Ok(()) => self.handle_control_request(req, &exec_ctx, cx),
+            Err(err) => err,
+        };
         let ok = matches!(resp, ControlResponse::Ok { .. });
         if ok && let Some(ref snap) = req_snapshot {
             self.emit_control_after_action(after_action, &exec_ctx, snap, cx);

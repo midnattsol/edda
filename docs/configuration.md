@@ -97,6 +97,7 @@ persist_sessions = "selected"   # "never", "selected" or "always" (Linux/macOS)
 daemon_detached_ttl_days = 30   # auto-reap detached daemon sessions after N days (0 = never)
 
 [terminal]
+right_click = "auto"            # "auto" | "menu" | "application"
 scrollback_lines = 5000         # 0 = Unlimited (1M lazy cap), or clamped 100..=100000
 # shell = "/bin/zsh"            # optional; also supports args & "wsl:<distro>" on Windows
 notify_long_command_secs = 0    # desktop notification threshold in seconds (0 = disabled)
@@ -112,6 +113,21 @@ allow_send = "shared"           # "none" | "shared" | "all"
 ```
 
 ---
+
+## Right-click and pane access
+
+In **Settings → Terminal → Right-click**, Auto opens the Edda menu for recognized agent terminals such as Codex. Other mouse-aware applications receive the click. Menu always opens Edda’s menu. Application gives mouse-aware programs priority. Shift + right-click always opens Edda’s menu.
+
+With local control enabled, open **AI Access** from the pane menu. Choose a preset or adjust the permissions and select **Apply access**. Click the eye or pencil in a shared pane to review or revoke access. Closing the menu discards unapplied changes.
+
+- Click Read to cycle between off, the live screen and the screen with scrollback. Screen-only access excludes earlier rows from reads and status previews. You can enable input independently.
+- Sending text permits printable input. Control keys also permit Enter, escape sequences and other control characters. Even printable input can trigger actions in interactive applications. Enable confirmation to review each direct write or split. Explicit command proposals still require approval.
+- Split permission covers creating a new pane from this pane, including a launch command. New tabs remain subject to the global `allow_spawn` setting. Disable it to prevent all remote launches.
+- Click Duration to cycle through 15 minutes, 60 minutes, no expiry and 5 minutes. Applying starts a fresh interval. Mission Control quick grants last 15 minutes.
+- Client cycles through all clients and recently observed local control processes with verified PID and start time. A shared MCP bridge counts as one client. Coordinator names and terminal titles cannot authenticate a client.
+- Explicit pane choices restrict even `all` for the lifetime of that pane. Global `none` still blocks the corresponding operation. Untouched panes follow the global configuration.
+
+For explicit pane settings, `edda ctl list` returns the detailed `access` object alongside the legacy Tieline `scope`. Check `access.read`, `access.input`, `access.split`, `access.confirm` and `access.expires_at_unix` before acting. A coarse `read_write` scope can represent text input with reading disabled.
 
 ## Named Workspaces
 

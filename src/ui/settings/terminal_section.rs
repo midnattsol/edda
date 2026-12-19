@@ -234,6 +234,48 @@ pub(super) fn render_terminal(
         cx,
     );
 
+    use crate::config::RightClick;
+    let click = app.config.terminal.right_click;
+    let click_label = |mode| match (mode, is_en) {
+        (RightClick::Auto, _) => "Auto",
+        (RightClick::Menu, true) => "Edda menu",
+        (RightClick::Menu, false) => "Menú de Edda",
+        (RightClick::Application, true) => "Application",
+        (RightClick::Application, false) => "Aplicación",
+    };
+    let click_items = if state.open_dropdown == Some(SettingsDropdown::RightClick) {
+        RightClick::OPTIONS
+            .into_iter()
+            .map(|mode| {
+                let active = mode == click;
+                let weight = if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                };
+                dropdown_option(
+                    active,
+                    plain_label(click_label(mode), weight, t.fg_hsla()),
+                    t,
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let click_control = dropdown_control(
+        super::controls::DropdownIds {
+            row: offset + 8,
+            trigger_id: "settings-right-click",
+            menu_id: "settings-right-click-menu",
+        },
+        state,
+        SettingsDropdown::RightClick,
+        plain_label(click_label(click), FontWeight::MEDIUM, t.fg_hsla()),
+        click_items,
+        t,
+        cx,
+    );
     let mut col = div().flex().flex_col();
     if offset != 0 {
         let cur_shell = app.config.terminal.shell.as_deref();
@@ -433,6 +475,17 @@ pub(super) fn render_terminal(
         },
         None,
         notify_control,
+        false,
+        t,
+    ))
+    .child(row_shell(
+        if is_en { "Right-click" } else { "Clic derecho" },
+        Some(if is_en {
+            "Auto opens Edda’s menu in agent terminals"
+        } else {
+            "Auto abre el menú de Edda en agentes"
+        }),
+        click_control,
         true,
         t,
     ))

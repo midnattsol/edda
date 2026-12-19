@@ -640,6 +640,10 @@ impl PtySession {
         recent_plain_text_locked(&guard, max_lines)
     }
 
+    pub fn screen_text_with_cursor(&self, lines: usize) -> (String, u64) {
+        super::query::scoped_text_with_cursor(&self.lock_term(), lines, false)
+    }
+
     pub fn recent_text_with_cursor(&self, lines: usize) -> (String, u64) {
         super::query::recent_text_with_cursor(&self.lock_term(), lines)
     }

@@ -5,8 +5,9 @@ use std::ops::Range;
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler, Entity,
     InputHandler, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ObjectFit, ParentElement, Pixels, Point, ScrollDelta, ScrollEvent, SharedString, Styled,
-    StyledImage, TextInputConfiguration, UTF16Selection, Window, canvas, div, img, px,
+    ObjectFit, ParentElement, Pixels, Point, ScrollDelta, ScrollEvent, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, TextInputConfiguration, UTF16Selection,
+    Window, canvas, div, img, px,
 };
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -425,8 +426,10 @@ pub(super) fn render_terminal_pane(
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                let menu = this.prefer_pane_menu(pane_id);
                 this.focus_pane(pane_id, window, cx);
-                if let Some((row, col)) = this.point_to_cell_click(pane_id, event.position)
+                if !menu
+                    && let Some((row, col)) = this.point_to_cell_click(pane_id, event.position)
                     && try_forward_tui_mouse_down(this, pane_id, 2, row, col, event)
                 {
                     return;
@@ -709,7 +712,7 @@ pub(super) fn render_terminal_pane(
     }
 
     let grant_scope = app.pane_grant_scope(pane_id);
-    let is_shared = grant_scope != tieline::CapabilityScope::None;
+    let is_shared = app.config.control.enabled && grant_scope != tieline::CapabilityScope::None;
     let has_diff_baseline = diff_baseline.is_some();
     if pane_group.is_some() || is_shared || has_diff_baseline {
         let mut badges = div()
@@ -735,11 +738,43 @@ pub(super) fn render_terminal_pane(
             );
         }
         if is_shared {
-            let (ai_label, ai_color): (&'static str, gpui::Hsla) = match grant_scope {
-                tieline::CapabilityScope::ReadOnly => ("AI RO", t.info_hsla()),
-                _ => ("AI RW", t.accent_hsla()),
+            use crate::ui::titlebar::icons;
+            let glyph = if grant_scope.allows_write() {
+                icons::PENCIL
+            } else {
+                icons::EYE
             };
-            badges = badges.child(ds::tinted_badge(ai_label, ai_color));
+            badges = badges.child(
+                div()
+                    .id(("pane-access", pane_id.0))
+                    .size(px(22.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(ds::radius::md())
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(t.row_hover_hsla()))
+                    .child(icons::icon(glyph, 15., t.muted_hsla()))
+                    .tooltip(ds::tooltip(
+                        crate::ui::context_menu::access_tooltip(app, pane_id),
+                        t,
+                    ))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.focus_pane(pane_id, window, cx);
+                            this.open_context_menu(
+                                ContextMenuTarget::Pane(pane_id),
+                                event.position,
+                                cx,
+                            );
+                            if let Some(menu) = this.context_menu.as_mut() {
+                                menu.access_only = true;
+                            }
+                        }),
+                    ),
+            );
         }
         if let Some(group) = pane_group {
             let g_color = group_color(group, t);

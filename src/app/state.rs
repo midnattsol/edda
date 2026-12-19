@@ -485,7 +485,8 @@ pub enum PendingOperationKind {
     PrivilegeGrantChange {
         pane_id: PaneId,
         scope: tieline::CapabilityScope,
-        ttl_secs: Option<u64>,
+        access: crate::app::pane_access::PaneAccess,
+        revision: u64,
         allow_protected: bool,
     },
     NetworkConnect {
@@ -546,13 +547,15 @@ impl std::fmt::Debug for PendingOperationKind {
             Self::PrivilegeGrantChange {
                 pane_id,
                 scope,
-                ttl_secs,
+                access,
+                revision,
                 allow_protected,
             } => f
                 .debug_struct("PrivilegeGrantChange")
                 .field("pane_id", pane_id)
                 .field("scope", scope)
-                .field("ttl_secs", ttl_secs)
+                .field("access", access)
+                .field("revision", revision)
                 .field("allow_protected", allow_protected)
                 .finish(),
             Self::NetworkConnect { target } => f

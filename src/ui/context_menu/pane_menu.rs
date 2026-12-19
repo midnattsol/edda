@@ -6,7 +6,7 @@ use gpui::{
 };
 
 use crate::app::{BroadcastMode, EddaApp};
-use crate::i18n::{Language, UiStrings, strings};
+use crate::i18n::{Language, strings};
 use crate::pane::{PaneId, PaneNode, SplitAxis};
 use crate::theme::Theme;
 use crate::ui::ds;
@@ -14,16 +14,6 @@ use crate::ui::ds::surface::MenuTrigger;
 use crate::ui::format_shortcut;
 
 use super::{ContextMenuState, Page, menu_item, navigation_row, parent_row_tab_stop, trigger_row};
-use tieline::CapabilityScope;
-
-fn access_label(scope: CapabilityScope, s: &UiStrings) -> &'static str {
-    match scope {
-        CapabilityScope::None => s.ctx_access_off,
-        CapabilityScope::ReadOnly => s.ctx_access_ro,
-        CapabilityScope::ReadWrite => s.ctx_access_rw,
-    }
-}
-
 macro_rules! item {
     ($rows:expr, $cx:expr, $mono:expr, $t:expr; $id:expr, $label:expr, $sc:expr, $en:expr, $danger:expr, $auto:expr, $act:expr $(,)?) => {
         menu_item(
@@ -248,18 +238,7 @@ pub(super) fn populate_submenu(
             }
         }
         Page::Access if app.config.control.enabled => {
-            let current = app.pane_grant_scope(pane_id);
-            for (id, scope, ttl) in [
-                ("ctx-ai-off", CapabilityScope::None, None),
-                ("ctx-ai-ro", CapabilityScope::ReadOnly, Some(15 * 60)),
-                ("ctx-ai-rw", CapabilityScope::ReadWrite, None),
-            ] {
-                let mark = if scope == current { "✓" } else { "" };
-                popup = popup.child(attach_focus(item!(rows, cx, mono_font, t;
-                    id, access_label(scope, s), mark.to_owned(), true, false, true,
-                    Box::new(move |this, _, cx| this.set_pane_grant(pane_id, scope, ttl, cx)),
-                )));
-            }
+            return super::access::render(popup, app, pane_id, first_focus, t, cx);
         }
         _ => {}
     }
@@ -510,7 +489,7 @@ pub(super) fn populate_pane_menu(
         popup = popup.child(navigation_row(
             rows.next(),
             s.ctx_ai_access,
-            access_label(app.pane_grant_scope(pane_id), s).to_owned(),
+            super::access::label(app, pane_id, s).to_owned(),
             Page::Access,
             menu,
             t,

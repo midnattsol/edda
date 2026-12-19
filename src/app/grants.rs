@@ -5,6 +5,7 @@ use gpui::Context;
 use crate::control::ControlServer;
 use crate::pane::PaneId;
 
+use super::pane_access::{InputAccess, PaneAccess};
 use super::{BroadcastMode, EddaApp};
 
 #[derive(Default)]
@@ -711,10 +712,31 @@ impl EddaApp {
     }
 
     pub fn pane_grant_scope(&self, pane_id: PaneId) -> tieline::CapabilityScope {
+        use crate::config::ControlScope;
+        if self.config.control.enabled
+            && !self.pane_policies.contains_key(&pane_id)
+            && !self.pane_owners.contains_key(&pane_id)
+        {
+            if self.config.control.allow_send == ControlScope::All {
+                return tieline::CapabilityScope::ReadWrite;
+            }
+            if self.config.control.allow_read == ControlScope::All
+                && !self
+                    .pane_grants
+                    .scope_for(&pane_id.0.to_string())
+                    .allows_write()
+            {
+                return tieline::CapabilityScope::ReadOnly;
+            }
+        }
         if !self.has_pane_grants && self.pane_owners.is_empty() {
             return tieline::CapabilityScope::None;
         }
-        let owner_pid = self.pane_owners.get(&pane_id).map(|(pid, _)| *pid);
+        let owner_pid = self
+            .pane_policies
+            .get(&pane_id)
+            .and_then(|p| p.access.agent.map(|fp| fp.pid))
+            .or_else(|| self.pane_owners.get(&pane_id).map(|(pid, _)| *pid));
         self.pane_grants.scope_for_full(
             &pane_id.0.to_string(),
             tieline::unix_now_secs(),
@@ -1081,34 +1103,54 @@ impl EddaApp {
         ttl_secs: Option<u64>,
         cx: &mut Context<Self>,
     ) {
-        self.set_pane_grant_with_protected(pane_id, scope, ttl_secs, false, cx);
+        let mut access = self.access_options(pane_id);
+        access.ttl = ttl_secs.or(Some(900));
+        access.read = super::pane_access::ReadAccess::History;
+        access.input = if scope.allows_write() {
+            InputAccess::Full
+        } else {
+            InputAccess::None
+        };
+        access.split = false;
+        access.confirm &= scope.allows_write();
+        self.set_pane_access(pane_id, scope, access, cx);
     }
 
-    pub fn set_pane_grant_with_protected(
+    pub(crate) fn set_pane_access(
         &mut self,
         pane_id: PaneId,
         scope: tieline::CapabilityScope,
-        ttl_secs: Option<u64>,
-        allow_protected: bool,
+        mut access: PaneAccess,
         cx: &mut Context<Self>,
     ) {
+        if !self.panes.contains_key(&pane_id) {
+            return;
+        }
+        if scope != tieline::CapabilityScope::None && !access.matches(access.agent.map(|fp| fp.pid))
+        {
+            self.show_toast(
+                crate::i18n::strings(self.language())
+                    .access_expired
+                    .to_owned(),
+                cx,
+            );
+            return;
+        }
+        let allow_protected = false;
         let s = crate::i18n::strings(self.language());
-        let key = pane_id.0.to_string();
-        self.pane_owners.remove(&pane_id);
+        let seq = self.access_revisions.entry(pane_id).or_default();
+        *seq += 1;
+        let revision = *seq;
+        let ttl_secs = access.ttl;
         match scope {
             tieline::CapabilityScope::None => {
-                self.pane_grants.revoke(&key);
-                self.sync_event_access(Some(pane_id));
+                access = PaneAccess::default();
+                self.install_access(pane_id, access, access.grant(scope), cx);
                 self.protected_write_grants.remove(&pane_id);
                 self.show_toast(s.grant_pane_private.to_owned(), cx);
             }
             tieline::CapabilityScope::ReadOnly => {
-                let grant = match ttl_secs {
-                    Some(secs) => tieline::Grant::with_ttl_secs(scope, secs),
-                    None => tieline::Grant::permanent(scope),
-                };
-                self.pane_grants.set(key, grant);
-                self.sync_event_access(Some(pane_id));
+                self.install_access(pane_id, access, access.grant(scope), cx);
                 self.protected_write_grants.remove(&pane_id);
                 self.has_pane_grants = true;
                 let msg = match ttl_secs {
@@ -1143,7 +1185,8 @@ impl EddaApp {
                                     app.execute_confirmed_privilege_grant(
                                         pane_id,
                                         scope,
-                                        ttl_secs,
+                                        access,
+                                        revision,
                                         allow_protected,
                                         cx,
                                     );
@@ -1162,7 +1205,8 @@ impl EddaApp {
                                         super::PendingOperationKind::PrivilegeGrantChange {
                                             pane_id,
                                             scope,
-                                            ttl_secs,
+                                            access,
+                                            revision,
                                             allow_protected,
                                         },
                                         cx,
@@ -1201,7 +1245,8 @@ impl EddaApp {
                                 super::PendingOperationKind::PrivilegeGrantChange {
                                     pane_id,
                                     scope,
-                                    ttl_secs,
+                                    access,
+                                    revision,
                                     allow_protected,
                                 },
                                 cx,
@@ -1217,7 +1262,8 @@ impl EddaApp {
                 self.execute_confirmed_privilege_grant(
                     pane_id,
                     scope,
-                    ttl_secs,
+                    access,
+                    revision,
                     allow_protected,
                     cx,
                 );
@@ -1231,30 +1277,35 @@ impl EddaApp {
         &mut self,
         pane_id: PaneId,
         scope: tieline::CapabilityScope,
-        ttl_secs: Option<u64>,
+        access: crate::app::pane_access::PaneAccess,
+        revision: u64,
         allow_protected: bool,
         cx: &mut Context<Self>,
     ) {
         let s = crate::i18n::strings(self.language());
-        let key = pane_id.0.to_string();
-        let grant = match ttl_secs {
-            Some(secs) => tieline::Grant::with_ttl_secs(scope, secs),
-            None => tieline::Grant::permanent(scope),
-        };
+        if self.access_revisions.get(&pane_id) != Some(&revision) {
+            return;
+        }
+        let grant = access.grant(scope);
         if allow_protected {
             self.protected_write_grants.insert(pane_id, grant.clone());
         } else {
             self.protected_write_grants.remove(&pane_id);
         }
-        self.pane_grants.set(key, grant);
-        self.sync_event_access(Some(pane_id));
+        self.install_access(pane_id, access, grant, cx);
         self.has_pane_grants = true;
         self.emit_after_action(
             edda::execution::ExecutionAction::PrivilegeChange,
             Some(pane_id),
             "grant:read_write",
         );
-        self.show_toast(s.grant_shared_rw.to_owned(), cx);
+        self.show_toast(
+            access.ttl.map_or_else(
+                || s.grant_shared_rw.to_owned(),
+                |ttl| format!("{} ({} min)", s.grant_shared_rw, ttl / 60),
+            ),
+            cx,
+        );
         self.bump_protection_epoch();
     }
 

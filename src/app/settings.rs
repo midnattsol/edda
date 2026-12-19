@@ -5,7 +5,7 @@ use gpui::{Context, KeyDownEvent, Window, WindowBackgroundAppearance};
 
 use crate::config::{
     ControlScope, CursorBlinkConfig, EddaConfig, MAX_LINE_HEIGHT, MAX_WINDOW_OPACITY,
-    MIN_LINE_HEIGHT, MIN_WINDOW_OPACITY, SessionPersistence,
+    MIN_LINE_HEIGHT, MIN_WINDOW_OPACITY, RightClick, SessionPersistence,
 };
 use crate::i18n::Language;
 use crate::theme::THEMES;
@@ -91,6 +91,14 @@ pub(super) fn apply_dropdown_config_choice(
         SettingsDropdown::Persistence => {
             if let Some(&mode) = SessionPersistence::OPTIONS.get(idx) {
                 config.window.persist_sessions = mode;
+                true
+            } else {
+                false
+            }
+        }
+        SettingsDropdown::RightClick => {
+            if let Some(&mode) = RightClick::OPTIONS.get(idx) {
+                config.terminal.right_click = mode;
                 true
             } else {
                 false
@@ -325,6 +333,7 @@ impl EddaApp {
                 &SessionPersistence::OPTIONS,
                 &self.config.window.persist_sessions,
             ),
+            SettingsDropdown::RightClick => pos(&RightClick::OPTIONS, &terminal.right_click),
             SettingsDropdown::CursorBlink => pos(&CURSOR_BLINK_OPTIONS, &terminal.cursor_blink),
             SettingsDropdown::Scrollback => pos(&SCROLLBACK_OPTIONS, &terminal.scrollback_lines),
             SettingsDropdown::NotifyLongCommand => {
@@ -382,6 +391,13 @@ impl EddaApp {
                 if apply_dropdown_config_choice(&mut self.config, kind, idx) {
                     self.save_config_debounced(cx);
                     self.sync_titlebar(cx);
+                    cx.notify();
+                }
+            }
+            SettingsDropdown::RightClick => {
+                if let Some(&mode) = RightClick::OPTIONS.get(idx) {
+                    self.config.terminal.right_click = mode;
+                    self.save_config_debounced(cx);
                     cx.notify();
                 }
             }

@@ -707,6 +707,16 @@ fn continuous_redraw_has_a_frame_deadline() {
 }
 
 #[test]
+fn screen_only_read_never_backfills_from_history() {
+    let session = small_terminal();
+    session.feed_output(b"secret\r\nold\r\nold\r\nvisible\r\n\r\n\r\n");
+    assert!(session.recent_text_with_cursor(500).0.contains("secret"));
+    let (text, base) = session.screen_text_with_cursor(500);
+    assert_eq!(text, "visible");
+    assert_eq!(base, 3);
+}
+
+#[test]
 fn incremental_read_uses_live_absolute_rows_after_eviction() {
     let session = small_terminal();
     session.feed_output("old\r\n".repeat(40).as_bytes());

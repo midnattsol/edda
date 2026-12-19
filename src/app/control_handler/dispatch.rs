@@ -29,6 +29,18 @@ impl EddaApp {
             }
         }
 
+        if let Some(fp) = peer_identity.as_ref().and_then(|i| i.process_fingerprint())
+            && !self.control_peers.iter().any(|(peer, _)| *peer == fp)
+        {
+            let name = peer_identity
+                .as_ref()
+                .and_then(|i| i.executable_path.clone())
+                .unwrap_or_else(|| "PID".into());
+            self.control_peers.retain(|(old, _)| old.pid != fp.pid);
+            self.control_peers.insert(0, (fp, name));
+            self.control_peers.truncate(32);
+        }
+
         let mut resolved_identity = peer_identity.unwrap_or_else(|| {
             edda::identity::ExecutionIdentity::declared(
                 format!("ctl:pid:{}", peer_pid.unwrap_or(0)),
@@ -275,11 +287,31 @@ impl EddaApp {
         } else {
             Vec::new()
         };
-        let op_rules = op_exec_req
+        let mut op_rules = op_exec_req
             .as_ref()
             .map(|r| self.collect_control_scoped_policy_rules(r.hook, &targets))
             .unwrap_or_default();
 
+        if matches!(
+            req,
+            ControlRequest::Send { .. } | ControlRequest::SpawnSplit { .. }
+        ) && targets
+            .panes
+            .first()
+            .and_then(|id| self.pane_policies.get(id))
+            .is_some_and(|p| p.access.confirm)
+        {
+            op_rules.push(edda::policy::ScopedPolicyRule {
+                rule_id: "host:pane_access_confirm".into(),
+                scope_level: edda::policy::PolicyScopeLevel::Global,
+                scope_id: None,
+                enforcement: edda::policy::PolicyEnforcement::Mandatory,
+                decision: edda::policy::PolicyDecisionKind::Confirm,
+                reason: crate::i18n::strings(self.language()).access_confirm.into(),
+                reason_es: None,
+                code: Some("pane_access_confirm".into()),
+            });
+        }
         let prepared = PreparedControlEval {
             tool_call_req,
             tool_policies,
@@ -400,7 +432,7 @@ impl EddaApp {
         targets: &ResolvedControlTargets,
     ) -> Result<(), ControlResponse> {
         match req {
-            ControlRequest::Send { pane_id, .. } => {
+            ControlRequest::Send { pane_id, text } => {
                 let target = PaneId(*pane_id);
                 check_pane_ownership_then_access(
                     self.panes.contains_key(&target),
@@ -411,6 +443,17 @@ impl EddaApp {
                         format!("pane {} is private ({hint})", target.0)
                     },
                 )?;
+                if let Some(policy) = self.pane_policies.get(&target)
+                    && !policy.access.input.accepts(text)
+                {
+                    return Err(ControlResponse::protected_denied(
+                        if policy.access.input == crate::app::pane_access::InputAccess::Text {
+                            "pane allows text only, control keys including Enter are disabled"
+                        } else {
+                            "direct input disabled for this pane"
+                        },
+                    ));
+                }
             }
             ControlRequest::ProposeSend { pane_id, .. } => {
                 let target = PaneId(*pane_id);
@@ -457,6 +500,13 @@ impl EddaApp {
                 let Some(&target) = targets.panes.first() else {
                     return Err(ControlResponse::err("no active pane to split"));
                 };
+                if let Some(policy) = self.pane_policies.get(&target)
+                    && (!policy.access.split || !self.can_send_pane_for(target, peer_pid))
+                {
+                    return Err(ControlResponse::protected_denied(
+                        "split denied by pane access",
+                    ));
+                }
                 if !self.tabs.iter().any(|t| t.root.contains(target)) {
                     return Err(ControlResponse::err(format!("pane {} not found", target.0)));
                 }

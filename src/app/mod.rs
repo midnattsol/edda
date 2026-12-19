@@ -20,6 +20,7 @@ pub(crate) mod mac_menu;
 mod mission_control_input;
 mod operations;
 mod overlays;
+pub(crate) mod pane_access;
 mod panes;
 mod plugin_bridge;
 mod plugin_events;
@@ -115,6 +116,9 @@ pub struct EddaApp {
     pub panes: HashMap<PaneId, PtySession>,
     pub snapshots: HashMap<PaneId, Arc<TermSnapshot>>,
     pub pane_groups: HashMap<PaneId, u8>,
+    pub(crate) pane_policies: HashMap<PaneId, pane_access::PanePolicy>,
+    pub(crate) access_revisions: HashMap<PaneId, u64>,
+    pub(crate) control_peers: Vec<(edda::identity::ProcessFingerprint, String)>,
     pub pane_grants: tieline::GrantTable,
     pub has_pane_grants: bool,
     pub pane_owners: HashMap<PaneId, (u32, String)>,

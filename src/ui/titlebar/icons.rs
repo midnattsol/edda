@@ -39,6 +39,9 @@ pub const GROUP_LEFT: &[u8] = group_edge!("translate(0 0)");
 pub const GROUP_RIGHT: &[u8] = group_edge!("translate(36 0) scale(-1 1)");
 pub const GROUP_OPEN: &[u8] = outline!("M5 8l5 5 5-5");
 pub const GROUP_CLOSED: &[u8] = outline!("M8 5l5 5-5 5");
+pub const EYE: &[u8] =
+    outline!("M1.5 10Q10-2.5 18.5 10Q10 22.5 1.5 10ZM13 10a3 3 0 1 1-6 0 3 3 0 1 1 6 0Z");
+pub const PENCIL: &[u8] = outline!("M3 17l1-4L14 3q1-1 2 0l1 1q1 1 0 2L7 16ZM12 5l3 3");
 pub const SEARCH: &[u8] =
     outline!("M14 8.5a5.5 5.5 0 1 1-11 0 5.5 5.5 0 1 1 11 0ZM12.5 12.5l4.5 4.5");
 pub const BACK: &[u8] = outline!("M16 10H4M10 4l-6 6 6 6");

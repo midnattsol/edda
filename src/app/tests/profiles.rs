@@ -296,6 +296,7 @@ fn choose_settings_option_ignores_out_of_range_indices_without_panic() {
         SettingsDropdown::Shell,
         SettingsDropdown::Persistence,
         SettingsDropdown::CursorBlink,
+        SettingsDropdown::RightClick,
         SettingsDropdown::Scrollback,
         SettingsDropdown::NotifyLongCommand,
         SettingsDropdown::AllowRead,
@@ -309,6 +310,16 @@ fn choose_settings_option_ignores_out_of_range_indices_without_panic() {
         1
     ));
     assert_eq!(cfg.language, crate::i18n::Language::En);
+    assert_eq!(cfg.terminal.right_click, crate::config::RightClick::Auto);
+    assert!(apply_dropdown_config_choice(
+        &mut cfg,
+        SettingsDropdown::RightClick,
+        2
+    ));
+    assert_eq!(
+        cfg.terminal.right_click,
+        crate::config::RightClick::Application
+    );
 }
 
 #[test]

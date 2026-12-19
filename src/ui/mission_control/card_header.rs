@@ -57,7 +57,7 @@ pub(super) fn render_card_header(
     let s = strings(lang);
     let green = t.success_hsla();
     let amber = t.warning_hsla();
-    let cyan = t.info_hsla();
+
     let pane_id = card.pane_id;
     let tab_idx = card.tab_idx;
 
@@ -248,23 +248,11 @@ pub(super) fn render_card_header(
         );
     }
 
-    // Active MCP badge (shown inline only when granted; toggleable via right-click or ^M).
+    use crate::ui::titlebar::icons;
     let active_grant = match card.grant_scope {
         tieline::CapabilityScope::None => None,
-        tieline::CapabilityScope::ReadOnly => {
-            let lbl = match card.owner_name.as_deref() {
-                Some(owner) => format!("⚡ R · {owner}"),
-                None => "⚡ R".to_owned(),
-            };
-            Some((lbl, cyan))
-        }
-        tieline::CapabilityScope::ReadWrite => {
-            let lbl = match card.owner_name.as_deref() {
-                Some(owner) => format!("⚡ RW · {owner}"),
-                None => "⚡ RW".to_owned(),
-            };
-            Some((lbl, green))
-        }
+        tieline::CapabilityScope::ReadOnly => Some(icons::EYE),
+        tieline::CapabilityScope::ReadWrite => Some(icons::PENCIL),
     };
     let current_scope = card.grant_scope;
 
@@ -278,7 +266,7 @@ pub(super) fn render_card_header(
             "Open pane full screen (Enter)",
             "Interactive mode: type directly in pane (Esc to exit)",
             "Currently focused pane in the main window",
-            "AI agent access (click to cycle RO / RW / Off)",
+            "AI access · Click to change (15 min)",
         ),
         Language::Es => (
             if is_pinned {
@@ -289,7 +277,7 @@ pub(super) fn render_card_header(
             "Abrir panel a pantalla completa (Enter)",
             "Modo interactivo: escribe directo en el panel (Esc salir)",
             "Panel activo en la ventana principal",
-            "Acceso de agentes IA (clic para cambiar RO / RW / Off)",
+            "Acceso IA · Clic para cambiar (15 min)",
         ),
     };
 
@@ -418,12 +406,22 @@ pub(super) fn render_card_header(
         };
         right_header = right_header.child(ds::tinted_badge(progress_badge_label(prog), pcol));
     }
-    if let Some((grant_label, grant_color)) = active_grant {
+    if let Some(glyph) = active_grant {
+        let tip = card.owner_name.as_ref().map_or_else(
+            || grant_tip.to_owned(),
+            |name| format!("{grant_tip}\n{name}"),
+        );
         right_header = right_header.child(
-            ds::tinted_badge(grant_label, grant_color)
+            div()
                 .id(("mc-grant", pane_id.0))
-                .tooltip(tooltip(grant_tip, t))
-                .hover(move |s| s.bg(grant_color.opacity(0.28)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(22.))
+                .rounded(ds::radius::md())
+                .child(icons::icon(glyph, 15., t.muted_hsla()))
+                .tooltip(tooltip(tip, t))
+                .hover(move |s| s.bg(t.row_hover_hsla()))
                 .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
