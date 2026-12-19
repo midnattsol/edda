@@ -106,6 +106,69 @@ fn unescape_ctl_send(raw: &str) -> String {
     out
 }
 
+fn wait_arg<'a>(args: &mut std::slice::Iter<'a, String>, message: &str) -> Result<&'a str, String> {
+    args.next()
+        .map(String::as_str)
+        .ok_or_else(|| message.to_owned())
+}
+fn wait_request(args: &[String]) -> Result<ControlRequest, String> {
+    let mut args = args.iter();
+    let mut pane_id = env_pane_id();
+    let mut until = "idle";
+    let mut timeout_secs = 30u64;
+    let mut after_turn = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--until" => until = wait_arg(&mut args, "--until requires a condition")?,
+            "--timeout" => {
+                timeout_secs = wait_number(
+                    &mut args,
+                    "--timeout requires seconds",
+                    "invalid --timeout seconds",
+                )?
+            }
+            "--after-turn" => {
+                after_turn = Some(wait_number(
+                    &mut args,
+                    "--after-turn requires a turn ID",
+                    "invalid turn ID",
+                )?)
+            }
+            other => pane_id = Some(wait_pane(other)?),
+        }
+    }
+    checked_wait(pane_id, until, after_turn, timeout_secs)
+}
+fn wait_number(
+    args: &mut std::slice::Iter<'_, String>,
+    missing: &str,
+    invalid: &str,
+) -> Result<u64, String> {
+    wait_arg(args, missing)?.parse().map_err(|_| invalid.into())
+}
+fn wait_pane(s: &str) -> Result<u64, String> {
+    if s.starts_with('-') {
+        return Err(format!("unknown flag: {s}"));
+    }
+    s.parse().map_err(|_| "invalid pane_id".into())
+}
+fn checked_wait(
+    pane_id: Option<u64>,
+    until: &str,
+    after_turn: Option<u64>,
+    timeout_secs: u64,
+) -> Result<ControlRequest, String> {
+    if after_turn.is_some() && (!until.starts_with("agent:") || pane_id.is_none()) {
+        return Err("--after-turn requires a pane and --until agent:<state>".into());
+    }
+    Ok(ControlRequest::Wait {
+        after_turn,
+        pane_id,
+        until: until.into(),
+        timeout_secs: timeout_secs.clamp(1, 300),
+    })
+}
+
 pub(super) fn parse_ctl_request(sub: &str, args: &[String]) -> Result<ControlRequest, String> {
     match sub {
         "describe" => {
@@ -179,40 +242,7 @@ pub(super) fn parse_ctl_request(sub: &str, args: &[String]) -> Result<ControlReq
                 forward,
             })
         }
-        "wait" => {
-            let mut pane_id = env_pane_id();
-            let mut until = "idle".to_owned();
-            let mut timeout_secs = 30u64;
-            let mut i = 0;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--until" => {
-                        until = args
-                            .get(i + 1)
-                            .ok_or("--until requires a condition")?
-                            .clone();
-                        i += 2;
-                    }
-                    "--timeout" => {
-                        let val = args.get(i + 1).ok_or("--timeout requires seconds")?;
-                        timeout_secs = val.parse().map_err(|_| "invalid --timeout seconds")?;
-                        i += 2;
-                    }
-                    other if other.starts_with('-') => {
-                        return Err(format!("unknown flag: {other}"));
-                    }
-                    other => {
-                        pane_id = Some(other.parse().map_err(|_| "invalid pane_id")?);
-                        i += 1;
-                    }
-                }
-            }
-            Ok(ControlRequest::Wait {
-                pane_id,
-                until,
-                timeout_secs: timeout_secs.clamp(1, 300),
-            })
-        }
+        "wait" => wait_request(args),
         "send" => {
             if args.len() < 2 {
                 return Err("usage: edda ctl send <pane_id> <text>".to_owned());
@@ -372,7 +402,7 @@ fn print_ctl_help() {
          \x20 edda ctl [--socket <path>] list\n\
          \x20 edda ctl [--socket <path>] status [pane_id]\n\
          \x20 edda ctl [--socket <path>] read [pane_id] [--lines N] [--cursor C] [--max-bytes B] [--forward] [--raw]\n\
-         \x20 edda ctl [--socket <path>] wait [pane_id] [--until idle|needs_input|agent:<state>|match:<pat>] [--timeout S]\n\
+         \x20 edda ctl [--socket <path>] wait [pane_id] [--until idle|needs_input|agent:<state>|match:<pat>] [--after-turn N] [--timeout S]\n\
          \x20 edda ctl [--socket <path>] [--idempotency-key KEY] send <pane_id> <text>\n\
          \x20 edda ctl [--socket <path>] [--idempotency-key KEY] propose <pane_id> <text> [--reason <reason>]\n\
          \x20 edda ctl [--socket <path>] [--idempotency-key KEY] tab [--group <name>] [--color 0..5] [--cwd <dir>] [--cmd <cmd>] [--private]\n\
@@ -384,6 +414,20 @@ fn print_ctl_help() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turn_checkpoint_requires_an_agent_condition() {
+        let args = ["7", "--until", "agent:completed", "--after-turn", "41"].map(String::from);
+        assert!(matches!(
+            parse_ctl_request("wait", &args),
+            Ok(ControlRequest::Wait {
+                after_turn: Some(41),
+                ..
+            })
+        ));
+        let args = ["7", "--after-turn", "41"].map(String::from);
+        assert!(parse_ctl_request("wait", &args).is_err());
+    }
 
     #[test]
     fn status_accepts_one_optional_pane() {

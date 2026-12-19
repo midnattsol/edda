@@ -180,6 +180,8 @@ define_ui_strings!(
     pal_live_filter,
     pal_diff_before_after,
     pal_split_diff,
+    pal_coordination,
+    mc_coordination,
     pal_mission_control,
     pal_ssh_connect,
     pal_detach_tmux,

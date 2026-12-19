@@ -397,34 +397,28 @@ fn check_linux_display_env(
     )
 }
 
+fn run_subcommand(name: &str, args: &[String]) -> Option<i32> {
+    Some(match name {
+        "coord" => control::run_coord_cli(args),
+        "ctl" => control::run_ctl_cli(args),
+        "mcp" => control::run_mcp_stdio(args),
+        "bench" => bench::run_bench_cli(),
+        "daemon" => daemon::run_daemon_cli(args),
+        "plugins" => plugins::run_plugins_cli(args),
+        "audit" => run_audit_cli(args),
+        "adapters" => adapter_config::run_cli(args),
+        "sandbox" => run_sandbox_cli(args),
+        _ => return None,
+    })
+}
+
 fn parse_cli_args_from(
     raw_args: Vec<String>,
     load_config: impl FnOnce() -> EddaConfig,
 ) -> Result<LaunchArgs, i32> {
     if let Some(first) = raw_args.first().map(String::as_str) {
-        if first == "ctl" {
-            return Err(control::run_ctl_cli(&raw_args[1..]));
-        }
-        if first == "mcp" {
-            return Err(control::run_mcp_stdio(&raw_args[1..]));
-        }
-        if first == "bench" {
-            return Err(bench::run_bench_cli());
-        }
-        if first == "daemon" {
-            return Err(daemon::run_daemon_cli(&raw_args[1..]));
-        }
-        if first == "plugins" {
-            return Err(plugins::run_plugins_cli(&raw_args[1..]));
-        }
-        if first == "audit" {
-            return Err(run_audit_cli(&raw_args[1..]));
-        }
-        if first == "adapters" {
-            return Err(adapter_config::run_cli(&raw_args[1..]));
-        }
-        if first == "sandbox" {
-            return Err(run_sandbox_cli(&raw_args[1..]));
+        if let Some(code) = run_subcommand(first, &raw_args[1..]) {
+            return Err(code);
         }
         if first == "ssh" {
             let mut auto_tmux = true;
@@ -476,6 +470,7 @@ fn parse_cli_args_from(
                        edda [OPTIONS]\n  \
                        edda ssh [--no-tmux] <TARGET>  Connect via SSH (ControlMaster + optional tmux -CC)\n  \
                        edda ctl <COMMAND>             Control a running Edda window over local Unix socket\n  \
+                       edda coord                     Coordinate authenticated agents (see edda coord help)\n  \
                        edda mcp                       Run stdio MCP server for AI agents\n  \
                        edda bench                     Run terminal throughput & latency micro-benchmarks\n  \
                        edda daemon [status|ls|stop]   Run or manage persistent PTY session daemon\n  \

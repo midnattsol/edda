@@ -11,6 +11,11 @@ impl EddaApp {
         let peer_pid = exec_ctx.peer_pid;
         let meta = exec_ctx.meta;
         let targets = exec_ctx.targets;
+        let wants = |field: &str| {
+            meta.fields
+                .as_ref()
+                .is_none_or(|fields| fields.iter().any(|f| f == field))
+        };
 
         match req {
             ControlRequest::Describe => {
@@ -46,22 +51,27 @@ impl EddaApp {
                             private_count += 1;
                             continue;
                         }
-                        let title = self
-                            .snapshots
-                            .get(&pane_id)
-                            .map(|s| s.title.clone())
-                            .unwrap_or_default();
-                        let cwd = self
-                            .panes
-                            .get(&pane_id)
-                            .and_then(PtySession::current_cwd)
-                            .map(|p| p.to_string_lossy().into_owned());
-                        let snap = self.snapshots.get(&pane_id).map(|s| s.as_ref());
-                        let observation = self.can_read_pane_for(pane_id, peer_pid).then(|| {
+                        let title = wants("title").then(|| {
+                            self.snapshots
+                                .get(&pane_id)
+                                .map(|s| s.title.clone())
+                                .unwrap_or_default()
+                        });
+                        let cwd = wants("cwd").then(|| {
                             self.panes
                                 .get(&pane_id)
-                                .map_or(("idle", None), |s| s.control_status(snap))
+                                .and_then(PtySession::current_cwd)
+                                .map(|p| p.to_string_lossy().into_owned())
                         });
+                        let snap = self.snapshots.get(&pane_id).map(|s| s.as_ref());
+                        let observation =
+                            (["status", "agent_state", "turn_id"].into_iter().any(wants)
+                                && self.can_read_pane_for(pane_id, peer_pid))
+                            .then(|| {
+                                self.panes
+                                    .get(&pane_id)
+                                    .map_or(("idle", None, 0), |s| s.control_status(snap))
+                            });
                         let activity =
                             self.panes
                                 .get(&pane_id)
@@ -86,6 +96,7 @@ impl EddaApp {
                             "activity": activity,
                             "status": observation.map(|o| o.0),
                             "agent_state": observation.and_then(|o| o.1),
+                            "turn_id": observation.map(|o| o.2),
                         }));
                     }
                 }
@@ -194,30 +205,22 @@ impl EddaApp {
                     return resp;
                 }
                 let snap = self.snapshots.get(&target).map(|s| s.as_ref());
-                let (status_str, agent_state) = session.control_status(snap);
+                let (status_str, agent_state, turn_id) = session.control_status(snap);
+                if meta.fields.as_deref().is_some_and(state_fields_only) {
+                    return ControlResponse::ok(
+                        json!({"pane_id":target.0,"status":status_str,"agent_state":agent_state,"turn_id":turn_id}),
+                    );
+                }
                 let eff = self.pane_protection(target);
                 let shell_cap = self.shell_capability_for_pane(target);
-                let (tail, _) = redact_secrets(&session.recent_plain_text(12));
-                let fidelity = shell_cap.map(|c| match c.osc133_preexec {
-                    crate::pty::TelemetryFidelity::Exact => "exact",
-                    crate::pty::TelemetryFidelity::Partial => "partial",
-                    crate::pty::TelemetryFidelity::None => "none",
-                });
-                let transport = shell_cap.map(|c| match c.transport {
-                    crate::pty::ShellTransport::Zsh => "zsh",
-                    crate::pty::ShellTransport::Bash => "bash",
-                    crate::pty::ShellTransport::Fish => "fish",
-                    crate::pty::ShellTransport::Pwsh => "pwsh",
-                    crate::pty::ShellTransport::Cmd => "cmd",
-                    crate::pty::ShellTransport::Ssh => "ssh",
-                    crate::pty::ShellTransport::Wsl => "wsl",
-                    crate::pty::ShellTransport::Tmux => "tmux",
-                    crate::pty::ShellTransport::Unknown => "unknown",
-                });
+                let tail = wants("tail").then(|| redact_secrets(&session.recent_plain_text(12)).0);
+                let fidelity = shell_cap.map(|c| fidelity_label(c.osc133_preexec));
+                let transport = shell_cap.map(|c| transport_label(c.transport));
                 ControlResponse::ok(json!({
                     "pane_id": target.0,
                     "status": status_str,
                     "agent_state": agent_state,
+                    "turn_id": turn_id,
                     "tail": tail,
                     "protected": eff.protected,
                     "protection_origin": eff.origin,
@@ -421,4 +424,33 @@ fn forward_pages_round_trip_utf8_and_detect_grid_changes() {
     assert!(forward_page("changed", 88, cursor, 4).unwrap().gap);
     assert!(forward_page(text, 89, cursor, 4).unwrap().gap);
     assert!(forward_page(text, 88, None, 1).is_err());
+}
+
+fn state_fields_only(fields: &[String]) -> bool {
+    fields
+        .iter()
+        .all(|f| matches!(f.as_str(), "status" | "pane_id" | "agent_state" | "turn_id"))
+}
+
+fn fidelity_label(value: crate::pty::TelemetryFidelity) -> &'static str {
+    use crate::pty::TelemetryFidelity::*;
+    match value {
+        Exact => "exact",
+        Partial => "partial",
+        None => "none",
+    }
+}
+fn transport_label(value: crate::pty::ShellTransport) -> &'static str {
+    use crate::pty::ShellTransport::*;
+    match value {
+        Zsh => "zsh",
+        Bash => "bash",
+        Fish => "fish",
+        Pwsh => "pwsh",
+        Cmd => "cmd",
+        Ssh => "ssh",
+        Wsl => "wsl",
+        Tmux => "tmux",
+        Unknown => "unknown",
+    }
 }

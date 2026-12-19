@@ -90,6 +90,7 @@ fn wait_confirmed_pending_id_wakes_immediately_on_approval_or_denial() {
     let wait_resp = send_request(
         &sock,
         &ControlRequest::Wait {
+            after_turn: None,
             pane_id: None,
             until: "confirmed:pending-ctrl-1".to_owned(),
             timeout_secs: 5,
@@ -117,6 +118,7 @@ fn wait_confirmed_pending_id_wakes_immediately_on_approval_or_denial() {
     let denied_wait = send_request(
         &sock,
         &ControlRequest::Wait {
+            after_turn: None,
             pane_id: None,
             until: format!("confirmed:{pid2}"),
             timeout_secs: 2,
@@ -131,6 +133,7 @@ fn wait_confirmed_pending_id_wakes_immediately_on_approval_or_denial() {
     let missing_wait = send_request(
         &sock,
         &ControlRequest::Wait {
+            after_turn: None,
             pane_id: None,
             until: "confirmed:does-not-exist".to_owned(),
             timeout_secs: 2,

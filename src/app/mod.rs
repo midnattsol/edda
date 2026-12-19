@@ -7,6 +7,8 @@ mod clipboard;
 mod close_policy;
 mod confirmation;
 mod control_handler;
+mod coordination;
+pub(crate) use coordination::ProjectMode;
 mod coverage;
 mod diff;
 mod execution;
@@ -167,6 +169,7 @@ pub struct EddaApp {
     pub history: Option<HistoryOverlayState>,
     pub palette: Option<PaletteState>,
     pub diff_modal: Option<DiffModalState>,
+    pub(crate) coordination: coordination::Coordination,
     pub mission_control: Option<MissionControlState>,
     pub detached_sessions: Vec<DetachedSessionInfo>,
     pub daemon_status: crate::daemon::DaemonStatus,

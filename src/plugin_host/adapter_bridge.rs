@@ -118,7 +118,7 @@ pub struct EddaBridgeContext {
 /// Owned by one PTY. The bridge only keeps a weak reference keyed by token ID,
 /// so a replaced pane cannot receive delayed reports from its previous launch.
 pub struct TurnMonitor {
-    state: Mutex<Option<(AgentTurnState, std::time::Instant)>>,
+    state: Mutex<Option<(AgentTurnState, std::time::Instant, u64)>>,
     binding: OnceLock<(
         std::sync::Weak<EddaBridgeContext>,
         String,
@@ -137,20 +137,29 @@ impl TurnMonitor {
     }
 
     pub fn current(&self) -> Option<AgentTurnState> {
+        self.observation().map(|(state, _)| state)
+    }
+
+    pub fn adapter(&self) -> Option<&str> {
         let (context, adapter, expires) = self.binding.get()?;
         if std::time::Instant::now() >= *expires
             || !context.upgrade()?.is_adapter_consented(adapter)
         {
             return None;
         }
-        self.state.lock().ok()?.map(|(state, _)| state)
+        Some(adapter)
+    }
+
+    pub fn observation(&self) -> Option<(AgentTurnState, u64)> {
+        self.adapter()?;
+        self.state.lock().ok()?.map(|(state, _, id)| (state, id))
     }
 
     pub fn elapsed_secs(&self) -> u64 {
         self.state
             .lock()
             .ok()
-            .and_then(|s| s.map(|(_, at)| at.elapsed().as_secs()))
+            .and_then(|s| s.map(|(_, at, _)| at.elapsed().as_secs()))
             .unwrap_or(0)
     }
 
@@ -159,8 +168,25 @@ impl TurnMonitor {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.map(|(current, _)| current) != Some(next) {
-            *state = Some((next, std::time::Instant::now()));
+        let previous = state.map(|s| s.0);
+        if previous != Some(next) {
+            // Count starts at the authenticated bridge, before UI samples can merge.
+            // A tool resuming after a permission wait belongs to the same turn.
+            let mut id = state.map_or(0, |s| s.2);
+            if next == AgentTurnState::Working
+                && (id == 0
+                    || matches!(
+                        previous,
+                        Some(
+                            AgentTurnState::Ready
+                                | AgentTurnState::Completed
+                                | AgentTurnState::Closed
+                        )
+                    ))
+            {
+                id = id.saturating_add(1);
+            }
+            *state = Some((next, std::time::Instant::now(), id));
             drop(state);
             (self.wake)();
         }

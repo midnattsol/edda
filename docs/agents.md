@@ -56,7 +56,7 @@ edda ctl [--socket <path>] [--idempotency-key KEY] <subcommand>
 | `edda ctl list` | List accessible tabs, panes, CWDs, grants, and live activity |
 | `edda ctl status [pane_id]` | Read live status and a redacted output tail |
 | `edda ctl read [pane_id] [--lines N] [--cursor C] [--max-bytes B] [--forward] [--raw]` | Read pane output (Secret Shield redacted by default; incremental `--cursor`) |
-| `edda ctl wait [pane_id] [--until idle\|needs_input\|agent:<state>\|match:<pat>] [--timeout S]` | Block (1–300s) with streaming progress until condition matches |
+| `edda ctl wait [pane_id] [--until idle\|needs_input\|agent:<state>\|match:<pat>] [--after-turn N] [--timeout S]` | Block (1–300s) with streaming progress until condition matches |
 | `edda ctl send <pane_id> <text>` | Write text directly to a shared pane (supports `\n`, `\r`, `\t`, `\\`) |
 | `edda ctl propose <pane_id> <text> [--reason <reason>]` | Propose a command for 1-click user approval in Edda's UI |
 | `edda ctl tab [--group <name>] [--color 0..5] [--cwd <dir>] [--cmd <cmd>] [--private]` | Open a new tab (`--private` disables auto-sharing) |
@@ -87,7 +87,7 @@ edda ctl [--socket <path>] [--idempotency-key KEY] <subcommand>
 }
 ```
 
-## Reliable local control with Tieline 0.3.2
+## Reliable local control with Tieline 0.4.1
 
 ### Observe a pane
 
@@ -104,7 +104,15 @@ For readable panes, inspect `agent_state` in `list`, `status`, `wait` and the da
 | `completed` | `done` | The turn ended. Check its result separately |
 | `closed` | `idle` | The adapter reported session closure |
 
-Only events supported by the selected client are available. For example, `edda ctl wait 7 --until agent:completed --timeout 60` checks the current state and may match a previous turn if called before the next start. For repeated tasks, subscribe before submitting work and track the sequence through `working` and the next terminal state. These are sampled pane states. Rapid transitions between UI updates can coalesce. A missing hook can leave the last reported state visible until another report or expiry.
+Only events supported by the selected client are available. For example, `edda ctl wait 7 --until agent:completed --timeout 60` checks the current state and may match a previous turn if called before the next start. For repeated tasks, capture the readable pane's `turn_id` from `status` **before** submitting work. Then wait for a strictly newer turn on the same pane.
+
+```sh
+edda ctl status 7
+# Suppose the current turn_id is 41. Submit the next task, then run
+edda ctl wait 7 --until agent:completed --after-turn 41 --timeout 60
+```
+
+The wire parameter is `params.after_turn`, an unsigned integer requiring a pane and an `agent:` condition. Check `matched` before using the result. Checkpoint waits return an empty `tail` to avoid reading the terminal. Use `read` separately for output. The sequence starts at zero and advances when the scoped adapter enters `working` for the first time or following `ready`, `completed` or `closed`. A tool resuming after a permission wait keeps its turn. The counter belongs to one monitored PTY launch. Discard it on replacement, restart or loss of adapter coverage. Missing start or stop hooks can prevent a new turn from being recognized. Serialize submissions if you need to correlate a specific task with its completion. For a stream of transitions, subscribe before submitting work. These are sampled pane states. Rapid transitions between UI updates can coalesce. A missing hook can leave the last reported state visible until another report or expiry.
 
 An adapter writing to the pane can use the existing OSC 9;4 progress signals. Use pause when the agent needs input, resume when it starts work, and clear the indicator when finished. Shell integration tracks the enclosing command separately.
 
@@ -140,7 +148,7 @@ An unsupported operation rejects the whole batch before dispatch. The outer byte
 
 ### Inspect a running server
 
-With the Tieline 0.3.2 CLI installed, run these commands inside Edda with control enabled.
+With the Tieline 0.4.1 CLI installed, run these commands inside Edda with control enabled.
 
 ```sh
 socket="${EDDA_SOCKET:-$XDG_RUNTIME_DIR/edda.sock}"
@@ -185,9 +193,88 @@ The terminal is an editable grid. A checkpoint fingerprints the consumed prefix 
 
 ### Integration choices
 
-- Each window retains a Tieline change publisher for up to 1,024 panes, matching the routing cache capacity. It compares the status before constructing a title or event. Repeated observations consume no sequence numbers. Title changes alone do not trigger events. A closed pane or changed grant resets its observation. Eviction at capacity can cause a repeat when a pane is observed again. `publish_latest` stays disabled because working → done → working must preserve all three transitions.
-- Run `cargo test --bin edda event_transition_cost -- --ignored --nocapture` to compare the previous map with `publish_if_changed`. The test alternates execution order, warms up both implementations and reports medians over eleven rounds per case. Each round feeds 100,000 synthetic observations through the Edda publication path, checks 10,000 title builds and includes redaction, event history and, with a reader, filtering and socket delivery. A separate replay test reads all 10,000 offline transitions in 50 windows of 200 events.
+- Each window retains a Tieline change publisher for up to 1,024 panes, matching the routing cache capacity. It compares status, adapter state and turn ID before constructing a title or event. Each subscriber has a bounded queue of 64 frames. Publication counts accepted frames. On overflow, reconnect and replay from the last processed sequence. Repeated observations consume no sequence numbers. Title changes alone do not trigger events. A closed pane or changed grant resets its observation. Eviction at capacity can cause a repeat when a pane is observed again. `publish_latest` stays disabled because working → done → working must preserve all three transitions.
+- Run `cargo test --bin edda event_transition_cost -- --ignored --nocapture` to compare the previous map with `publish_if_changed`. The test alternates execution order, warms up both implementations and reports medians over eleven rounds per case. Each round feeds 100,000 synthetic observations through the synchronous Edda publication path for comparison across releases, checks 10,000 title builds and includes redaction, event history and, with a reader, filtering and socket delivery. A separate replay test reads all 10,000 offline transitions in 50 windows of 200 events.
 - `WaitContext` checks cancellation, suppresses duplicate progress and parks on the existing notification signal. Waits retain periodic progress and the existing timeout response.
-- Tieline’s optional agent service supports addressed questions, explicit receipt acknowledgements, one answer per question, pending inboxes and snapshot recovery. Delivery and human authorization are separate actions. Edda has no persistent participant directory or session credentials that survive pane replacement. Using pane IDs as mailbox identities would risk exposing old conversations to a new process. The service and disk persistence remain disabled. Existing proposals continue to require human approval.
+- Agent waits for an explicit pane skip output-only redraws. Cancellation checks stay on the worker. A state change or a two-second refresh triggers a fresh authorized query. Pattern waits still observe terminal updates. Status projections without `tail` skip terminal text extraction.
 
-See the [0.3.1 measurements and interoperability checks](audits/tieline-0.3.1.md).
+See the [0.4.1 measurements and checks](audits/tieline-0.4.1.md).
+
+## Optional agent coordination
+
+`edda coord` runs separately from the terminal. It never writes to a PTY, launches an agent or approves a pane operation. A ping signals that work is available. The recipient chooses what to do. Use one coordinator per trust boundary and separate credentials for each participant. Keep credentials out of repositories, command arguments, shared profiles and logs.
+
+### Mission Control
+
+Press Ctrl+Shift+M and select **Agents**, or search the command palette for **Coordinate tasks and permissions**. Page Up and Page Down scroll the board. Escape returns to Mission Control and keeps the coordinator connected. Disconnect closes the connection and stops any local coordinator.
+
+- **In memory** starts a private coordinator for this window. Disconnecting or closing the window loses its state.
+- **Disk** opens a named project. Reopen the same name to recover it after a restart. Choose a new name when changing trust boundaries. The store under Edda’s configuration directory at `coordination-state/<name>` contains plaintext data, including reports. Only one coordinator can own a store at a time. If the local service exits, disconnect and reopen the project.
+- **Profile** connects to an existing service. Save `coordination.json` in Edda’s configuration directory (normally `~/.config/edda` on Linux). Use a regular file owned by you with mode 0600 on Unix. Replace both placeholders below. The profile accepts one to eight credentials for a single project. Optional recipients add destinations without adding credentials or permission to act as them.
+
+```json
+{
+  "socket": "/absolute/path/to/service.sock",
+  "credentials": [
+    {"session_id":"project", "agent":"builder", "token":"REPLACE_WITH_BUILDER_TOKEN"}
+  ],
+  "recipients": ["reviewer"]
+}
+```
+
+Local projects create four identities (`lead`, `builder`, `reviewer`, `tester`) with fresh tokens sent to a child process through a private pipe. **Act as** selects the identity for your actions. **Recipient** selects the destination. The operator controls every configured credential. Use independent profiles when participants must keep credentials separate.
+
+1. Select a recipient, type an objective and delegate it. **Use as dependency** adds a prerequisite to the next delegation. Switch to the recipient, claim the job and review the draft. The board renews its 60-second claim every 20 seconds while connected. Validate the result explicitly to unblock dependents, or mark the attempt failed and retry. A completed adapter turn alone never validates work.
+2. Share a reviewed report (up to 8192 UTF-8 bytes) with five minutes of read access. Inspect, approve, deny or revoke grants in **Reports and temporary access**. Revocation prevents future reads. It cannot erase copies a reader already made. Redaction is best effort. Keep secrets out of drafts.
+3. Save shared context and offer it to a recipient. The recipient can accept or decline the transfer. Attaching a report reference requires separate read access. Objectives and context are project-visible. A transfer changes context ownership independently of a queue claim.
+4. Link a live, authorized adapter session to an identity to enable a one-shot completion alert for the current or next turn. Replacing the session or losing authorization invalidates the link. Links and alerts are window-local. Pasting a reviewed draft goes through the pane write policy and does not press Enter. Starting an agent, submitting input and validating results remain operator decisions.
+
+The board subscribes to changes, reconciles after reconnecting to an external service and does not automatically retry uncertain writes. Inspect the board before resubmitting. Role capabilities route work cooperatively. They are self-declared and do not enforce access control. A CLI worker can run `edda coord register reviewer` before claiming work addressed to `reviewer`. Use `edda coord task list`, `task inspect ID` and `task claim ID KEY`. Keep the returned fence for heartbeat, completion or failure. See `edda coord help` for context, handoff and grant commands.
+
+### Standalone coordinator
+
+The following example generates a private credential file on Unix. Run it once in a trusted host shell. Give each client only its own token using your secret manager. Processes with the same OS account may be able to read each other's files and environment.
+
+```sh
+export TIELINE_SOCKET="$XDG_RUNTIME_DIR/edda-coord/service.sock"
+python3 - <<'PYTHON'
+import json, os, secrets
+with open("credentials.json", "x", opener=lambda path, flags: os.open(path, flags, 0o600)) as f:
+    json.dump([dict(session_id="project", agent=name, token=secrets.token_hex(32))
+               for name in ("builder", "reviewer")], f)
+PYTHON
+edda coord serve "$TIELINE_SOCKET" < credentials.json
+```
+
+The server prints `ready` and stays in the foreground. Give it a dedicated private socket directory (0700). It accepts 1–256 unique identities and tokens of 32–256 bytes. For restart recovery add `--persist "$HOME/.local/state/edda-coord/project"` before the redirection. Keep this directory private and separate from credentials. Only one coordinator may own it. The store includes messages, reports, grants and replay history. Use a fresh directory when reassigning identities. To rotate credentials restart with the same participant names and new tokens. Without persistence, stopping the coordinator discards all state.
+
+### Notify a reviewer
+
+Set `TIELINE_SOCKET` and `TIELINE_TOKEN` in each client. The coordinator derives the session from the token. Commands print the Tieline response as JSON.
+
+1. The reviewer runs `edda coord snapshot`, records `data.epoch` and `data.cursor`, and reconciles `edda coord pending` and `edda coord access list`.
+2. The builder runs `edda coord ping reviewer build_42` after writing the result. Alternatively, `edda coord ping reviewer build_42 --after-turn 7 41` waits up to 300 seconds for a newer completed turn using the local Edda control socket. Use a stable message ID when retrying. Completion alone says nothing about success.
+3. The reviewer runs `edda coord wake "$epoch" "$cursor" builder` with the saved values. Omit the sender to accept all default wake sources. After a 30-second timeout, retry with the same checkpoint. After an expired cursor or epoch change, repeat step 1.
+4. On wake, inspect `pending`, `get build_42` and `access list`. Check the sender and kind before acting. Both lists accept the last ID as the next page argument. Run `ack build_42` after processing and save the returned wake checkpoint only after reconciliation. Keep separate checkpoints per filter. Acknowledging a message has no effect on access.
+
+### Share a report temporarily
+
+```sh
+# Builder, from a reviewed UTF-8 report of at most 8192 bytes
+edda coord put log_42 < report.txt
+
+# Reviewer
+edda coord access request r42 builder tieline://project/log_42 read 300000
+
+# Builder, after checking the subject, scope and expiration
+edda coord access get r42
+edda coord access approve r42 "$revision"
+
+# Reviewer
+edda coord read tieline://project/log_42
+
+# Builder
+edda coord access revoke r42 "$revision"
+```
+
+Use the opaque revision from the reviewed record for approve, deny and revoke. A stale revision requires a new review. The TTL is in milliseconds (1–3,600,000), starting at creation. The owner can also issue a direct grant with `access create` or an automatic rule with `access policy`, using the subject in place of the owner. Revoking a policy also revokes derived grants. Reports pass through Secret Shield on upload. Review contents before sharing. Read pages are bounded to 4096 bytes. While `data.more` is true, pass `data.next` as the second argument to `read`. Each page is authorized independently. Expiring a grant leaves the stored report intact. These grants apply to coordinator resources. Edda's existing pane permissions and confirmation policy still apply to all terminal operations.

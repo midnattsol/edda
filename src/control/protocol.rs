@@ -19,6 +19,8 @@ pub const CONTROL_EXEC_METADATA_KEY: &str = "_edda_exec";
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlExecutionMetadata {
     #[serde(skip)]
+    pub fields: Option<Vec<String>>,
+    #[serde(skip)]
     pub retry_key: Option<String>,
     /// Origin surface (`"mcp"` | `"control_api"` | `"acp"` | `"cli"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -131,6 +133,8 @@ pub enum ControlRequest {
         pane_id: Option<u64>,
         #[serde(default = "default_wait_until")]
         until: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_turn: Option<u64>,
         #[serde(default = "default_wait_timeout")]
         timeout_secs: u64,
     },
@@ -408,9 +412,10 @@ impl ControlRequest {
             Self::Wait {
                 pane_id,
                 until,
+                after_turn,
                 timeout_secs,
             } => format!(
-                "wait:pane={:?}:until={until}:timeout={timeout_secs}",
+                "wait:pane={:?}:until={until}:after_turn={after_turn:?}:timeout={timeout_secs}",
                 pane_id
             ),
             Self::List => "list".to_owned(),

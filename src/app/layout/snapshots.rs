@@ -393,14 +393,17 @@ impl EddaApp {
             self.sync_titlebar(cx);
         }
         self.pump_plugin_telemetry_and_bridge(cx);
+        self.observe_participants(cx);
 
         // A hidden split may change state while its sibling keeps the same
         // aggregate tab indicator. Tieline deduplicates per pane.
         let status_changed = self.publish_pane_status_events();
-        if (published || filter_pane_updated || status_changed)
-            && let Some(srv) = &self.control_server
-        {
-            srv.notify_state_changed();
+        if let Some(srv) = &self.control_server {
+            if status_changed {
+                srv.notify_state_changed();
+            } else if published || filter_pane_updated {
+                srv.notify_output_changed();
+            }
         }
         (
             published,
@@ -429,12 +432,12 @@ impl EddaApp {
                     continue;
                 }
                 let snap = self.snapshots.get(&pane_id).map(|s| s.as_ref());
-                let (status_str, agent_state) = self
+                let (status_str, agent_state, turn_id) = self
                     .panes
                     .get(&pane_id)
-                    .map_or(("idle", None), |s| s.control_status(snap));
+                    .map_or(("idle", None, 0), |s| s.control_status(snap));
                 changed |= srv
-                    .publish_pane_state(pane_id.0, status_str, agent_state, || {
+                    .publish_pane_state(pane_id.0, status_str, agent_state, turn_id, || {
                         tab.custom_title
                             .clone()
                             .or_else(|| snap.map(|s| s.title.clone()).filter(|s| !s.is_empty()))

@@ -187,6 +187,7 @@ pub(crate) struct PreviewShapeCache {
 
 #[derive(Default)]
 pub struct MissionControlState {
+    pub coordinating: bool,
     pub preview_panes: Vec<PaneId>,
     pub(crate) history: std::collections::HashMap<PaneId, PreviewHistory>,
     pub(crate) home_dir: std::cell::OnceCell<Option<String>>,
@@ -455,6 +456,7 @@ pub struct MissionCounts {
 }
 
 pub struct MissionCard {
+    pub participant: Option<String>,
     pub tab_idx: usize,
     pub pane_id: PaneId,
     pub title: String,
@@ -809,7 +811,9 @@ pub fn collect_mission_cards_with_counts(
                         app.language(),
                     )
                 });
+            let participant = app.participant_for(pane_id);
             base_cards.push(MissionCard {
+                participant,
                 tab_idx,
                 pane_id,
                 title,

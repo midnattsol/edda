@@ -446,9 +446,18 @@ impl super::session::PtySession {
     pub(crate) fn control_status(
         &self,
         snap: Option<&super::TermSnapshot>,
-    ) -> (&'static str, Option<AgentTurnState>) {
-        let turn = self.agent_turn();
-        (self.status_for_turn(snap, None, turn).as_str(), turn)
+    ) -> (&'static str, Option<AgentTurnState>, u64) {
+        let observation = self
+            .turn_monitor
+            .as_ref()
+            .filter(|_| !self.is_exited())
+            .and_then(|m| m.observation());
+        let turn = observation.map(|o| o.0);
+        (
+            self.status_for_turn(snap, None, turn).as_str(),
+            turn,
+            observation.map_or(0, |o| o.1),
+        )
     }
 
     fn status_for_turn(

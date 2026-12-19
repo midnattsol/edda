@@ -32,19 +32,7 @@ pub(in crate::control) fn tieline_to_control_request(
         "status" => Ok(ControlRequest::Status {
             pane_id: p.get("pane_id").and_then(Value::as_u64),
         }),
-        "wait" => Ok(ControlRequest::Wait {
-            pane_id: p.get("pane_id").and_then(Value::as_u64),
-            until: p
-                .get("until")
-                .and_then(Value::as_str)
-                .unwrap_or("idle")
-                .to_owned(),
-            timeout_secs: p
-                .get("timeout_secs")
-                .and_then(Value::as_u64)
-                .unwrap_or(30)
-                .clamp(1, 300),
-        }),
+        "wait" => decode_wait(p),
         "send" => {
             let pane_id = p
                 .get("pane_id")
@@ -258,15 +246,9 @@ pub(in crate::control) fn control_request_to_tieline(req: &ControlRequest) -> ti
         ControlRequest::Wait {
             pane_id,
             until,
+            after_turn,
             timeout_secs,
-        } => tieline::Request::new(
-            "wait",
-            json!({
-                "pane_id": pane_id,
-                "until": until,
-                "timeout_secs": timeout_secs,
-            }),
-        ),
+        } => encode_wait(*pane_id, until, *after_turn, *timeout_secs),
         ControlRequest::Send { pane_id, text } => {
             tieline::Request::new("send", json!({ "pane_id": pane_id, "text": text }))
         }
@@ -382,4 +364,40 @@ pub(in crate::control) fn control_to_tieline_response(
             out
         }
     }
+}
+
+fn decode_wait(p: &Value) -> Result<ControlRequest, String> {
+    Ok(ControlRequest::Wait {
+        after_turn: p
+            .get("after_turn")
+            .map(|v| v.as_u64().ok_or("invalid after_turn"))
+            .transpose()?,
+        pane_id: p.get("pane_id").and_then(Value::as_u64),
+        until: p
+            .get("until")
+            .and_then(Value::as_str)
+            .unwrap_or("idle")
+            .to_owned(),
+        timeout_secs: p
+            .get("timeout_secs")
+            .and_then(Value::as_u64)
+            .unwrap_or(30)
+            .clamp(1, 300),
+    })
+}
+fn encode_wait(
+    pane_id: Option<u64>,
+    until: &str,
+    after_turn: Option<u64>,
+    timeout_secs: u64,
+) -> tieline::Request {
+    let mut params = json!({
+        "pane_id": pane_id,
+        "until": until,
+        "timeout_secs": timeout_secs,
+    });
+    if let Some(turn) = after_turn {
+        params["after_turn"] = json!(turn);
+    }
+    tieline::Request::new("wait", params)
 }

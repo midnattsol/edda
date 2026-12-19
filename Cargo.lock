@@ -1530,6 +1530,19 @@ name = "edda-adapter-install"
 version = "0.1.0"
 
 [[package]]
+name = "edda-coordination"
+version = "0.1.0"
+dependencies = [
+ "async-channel",
+ "edda-security-core",
+ "getrandom 0.3.4",
+ "libc",
+ "serde",
+ "serde_json",
+ "tieline",
+]
+
+[[package]]
 name = "edda-exec-runtime"
 version = "0.1.0"
 dependencies = [
@@ -1634,6 +1647,7 @@ version = "0.1.0"
 dependencies = [
  "apple-native-keyring-store",
  "async-channel",
+ "edda-coordination",
  "edda-exec-runtime",
  "edda-gpui-linux",
  "edda-plugin-host",
@@ -5875,9 +5889,9 @@ dependencies = [
 
 [[package]]
 name = "tieline"
-version = "0.3.2"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "123d799f5ea6236913eb110e0eb590ff226cc6fd1b3e1560b0d46329496be9e7"
+checksum = "22723574e281c21b944bd5a574cb884d56c8ebbf30fa2b3078ac9859fe66878d"
 dependencies = [
  "libc",
  "serde",

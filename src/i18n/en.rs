@@ -102,6 +102,8 @@ pub const EN: UiStrings = UiStrings {
     pal_live_filter: "Filter output live (Live Filter)",
     pal_diff_before_after: "Before / After Diff (freeze baseline)",
     pal_split_diff: "Compare panes (Split Diff)",
+    pal_coordination: "Agents · Coordinate tasks and permissions",
+    mc_coordination: "Coordinate agents",
     pal_mission_control: "Mission Control (live overview)",
     pal_ssh_connect: "Connect via SSH (ControlMaster / auto tmux -CC)",
     pal_detach_tmux: "Detach tmux -CC session",

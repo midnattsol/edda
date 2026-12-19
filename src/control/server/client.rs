@@ -102,14 +102,23 @@ pub fn send_keyed_request(
     let mut tl_req = control_request_to_tieline_with_metadata(req, &cli_meta).with_id(1);
     tl_req.idempotency_key = key;
     validate_request_size(&tl_req)?;
-    let call_timeout = match req {
-        ControlRequest::Wait { timeout_secs, .. } => {
-            Duration::from_secs((*timeout_secs).clamp(1, 300) + 5)
-        }
-        _ => CLIENT_TIMEOUT,
+    let (call_timeout, checkpoint) = match req {
+        ControlRequest::Wait {
+            timeout_secs,
+            after_turn,
+            ..
+        } => (
+            Duration::from_secs((*timeout_secs).clamp(1, 300) + 5),
+            *after_turn,
+        ),
+        _ => (CLIENT_TIMEOUT, None),
     };
-    let mut session = connect_with_fallback(socket, call_timeout)?;
-
+    // A turn checkpoint is local to this instance. Never silently reroute it.
+    let mut session = if checkpoint.is_some() {
+        connect_session_retry_eintr(socket, call_timeout).map_err(|e| e.to_string())?
+    } else {
+        connect_with_fallback(socket, call_timeout)?
+    };
     let resp = session
         .call_with_events(&tl_req, call_timeout, |ev| {
             if matches!(req, ControlRequest::Wait { .. }) && ev.event == "progress" {
@@ -128,60 +137,78 @@ pub fn send_keyed_request(
         })
         .map_err(|e| format!("tieline call error: {e}"))?;
 
+    decode_response(resp, checkpoint)
+}
+
+fn decode_response(
+    resp: tieline::Response,
+    checkpoint: Option<u64>,
+) -> Result<ControlResponse, String> {
     if resp.ok {
-        Ok(ControlResponse::ok(resp.data.unwrap_or(Value::Null)))
-    } else {
-        let pending_id = resp
-            .data
-            .as_ref()
-            .and_then(|d| d.get("pending_id"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let (tl_code, msg) = resp.error.map_or_else(
-            || (tieline::ErrorCode::Internal, "unknown error".to_owned()),
-            |e| (e.code, e.message),
-        );
-        if let Some(stripped) = msg.strip_prefix("[protected_denied] ") {
-            Ok(ControlResponse::protected_denied(stripped))
-        } else if let Some(stripped) = msg.strip_prefix("[requires_confirmation] ") {
-            if let Some(pid) = pending_id {
-                Ok(ControlResponse::requires_confirmation_with_pending(
-                    stripped, pid,
-                ))
-            } else {
-                Ok(ControlResponse::requires_confirmation(stripped))
-            }
-        } else {
-            match tl_code {
-                tieline::ErrorCode::NotFound => Ok(ControlResponse::err_with_code(
-                    ControlErrorCode::NotFound,
-                    msg,
-                )),
-                tieline::ErrorCode::Cancelled => Ok(ControlResponse::err_with_code(
-                    ControlErrorCode::Cancelled,
-                    msg,
-                )),
-                tieline::ErrorCode::Timeout => Ok(ControlResponse::err_with_code(
-                    ControlErrorCode::Timeout,
-                    msg,
-                )),
-                tieline::ErrorCode::InvalidRequest => Ok(ControlResponse::err_with_code(
-                    ControlErrorCode::InvalidRequest,
-                    msg,
-                )),
-                tieline::ErrorCode::Denied => {
-                    let code = if msg.contains("private") {
-                        ControlErrorCode::PrivatePane
-                    } else {
-                        ControlErrorCode::ProtectedDenied
-                    };
-                    Ok(ControlResponse::err_with_code(code, msg))
-                }
-                tieline::ErrorCode::Busy => {
-                    Ok(ControlResponse::err_with_code(ControlErrorCode::Busy, msg))
-                }
-                tieline::ErrorCode::Internal => Ok(ControlResponse::err(msg)),
-            }
+        let data = resp.data.unwrap_or(Value::Null);
+        if let Some(turn) = checkpoint
+            && data["matched"] == true
+            && data["turn_id"].as_u64().is_none_or(|id| id <= turn)
+        {
+            return Err("server did not confirm a newer agent turn".into());
         }
+        Ok(ControlResponse::ok(data))
+    } else {
+        decode_error(resp)
+    }
+}
+fn decode_error(resp: tieline::Response) -> Result<ControlResponse, String> {
+    let pending_id = resp
+        .data
+        .as_ref()
+        .and_then(|d| d.get("pending_id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let (tl_code, msg) = resp.error.map_or_else(
+        || (tieline::ErrorCode::Internal, "unknown error".to_owned()),
+        |e| (e.code, e.message),
+    );
+    if let Some(stripped) = msg.strip_prefix("[protected_denied] ") {
+        Ok(ControlResponse::protected_denied(stripped))
+    } else if let Some(stripped) = msg.strip_prefix("[requires_confirmation] ") {
+        if let Some(pid) = pending_id {
+            Ok(ControlResponse::requires_confirmation_with_pending(
+                stripped, pid,
+            ))
+        } else {
+            Ok(ControlResponse::requires_confirmation(stripped))
+        }
+    } else {
+        control_error(tl_code, msg)
+    }
+}
+fn control_error(tl_code: tieline::ErrorCode, msg: String) -> Result<ControlResponse, String> {
+    match tl_code {
+        tieline::ErrorCode::NotFound => Ok(ControlResponse::err_with_code(
+            ControlErrorCode::NotFound,
+            msg,
+        )),
+        tieline::ErrorCode::Cancelled => Ok(ControlResponse::err_with_code(
+            ControlErrorCode::Cancelled,
+            msg,
+        )),
+        tieline::ErrorCode::Timeout => Ok(ControlResponse::err_with_code(
+            ControlErrorCode::Timeout,
+            msg,
+        )),
+        tieline::ErrorCode::InvalidRequest => Ok(ControlResponse::err_with_code(
+            ControlErrorCode::InvalidRequest,
+            msg,
+        )),
+        tieline::ErrorCode::Denied => {
+            let code = if msg.contains("private") {
+                ControlErrorCode::PrivatePane
+            } else {
+                ControlErrorCode::ProtectedDenied
+            };
+            Ok(ControlResponse::err_with_code(code, msg))
+        }
+        tieline::ErrorCode::Busy => Ok(ControlResponse::err_with_code(ControlErrorCode::Busy, msg)),
+        tieline::ErrorCode::Internal => Ok(ControlResponse::err(msg)),
     }
 }

@@ -1,6 +1,8 @@
 //! Local `tieline/1` IPC server (`edda ctl`) and `tieline::mcp_bridge` stdio MCP server (`edda mcp`).
 
 mod cli;
+mod coord;
+pub use coord::run_coord_cli;
 mod mcp;
 mod protocol;
 mod server;

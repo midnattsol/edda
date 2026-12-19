@@ -1,5 +1,5 @@
 [workspace]
-members = ["patches/gpui-pre-linux", "crates/edda-adapter-install", "crates/edda-security-core", "crates/edda-plugin-host", "crates/edda-exec-runtime", "crates/edda-headless-host"]
+members = ["crates/edda-coordination", "patches/gpui-pre-linux", "crates/edda-adapter-install", "crates/edda-security-core", "crates/edda-plugin-host", "crates/edda-exec-runtime", "crates/edda-headless-host"]
 exclude = [
     "sdk/edda-plugin-sdk",
     "adapters/claude-code",
@@ -32,6 +32,7 @@ name = "edda"
 path = "src/main.rs"
 
 [dependencies]
+edda-coordination = { version = "0.1.0", path = "crates/edda-coordination" }
 edda-security-core = { version = "0.1.0", path = "crates/edda-security-core" }
 edda-plugin-host = { version = "0.1.0", path = "crates/edda-plugin-host" }
 edda-exec-runtime = { version = "0.1.0", path = "crates/edda-exec-runtime" }
@@ -45,7 +46,7 @@ rio-graphics = { version = "0.5.32", features = ["image"] }
 rio-vt = { version = "0.5.32", default-features = false, features = ["graphics"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tieline = { version = "0.3.2", features = ["mcp-bridge"] }
+tieline = { version = "0.4.1", features = ["mcp-bridge"] }
 smallvec = "1.15"
 sysinfo = { version = "0.35", default-features = false, features = ["system"] }
 toml = "0.8"

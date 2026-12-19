@@ -55,6 +55,7 @@ pub enum PaletteAction {
     ToggleActiveGroupCollapsed,
     UngroupActiveTab,
     ToggleMissionControl,
+    OpenCoordination,
     OpenSshConnect,
     DetachTmux,
     SetTheme(usize),
@@ -228,6 +229,11 @@ impl PaletteState {
                 PaletteAction::TogglePaneDiff,
             ),
             PaletteEntry::new(s.pal_split_diff, "", PaletteAction::ToggleSplitDiff),
+            PaletteEntry::new(
+                s.pal_coordination,
+                "Mission Control",
+                PaletteAction::OpenCoordination,
+            ),
             PaletteEntry::new(
                 s.pal_mission_control,
                 format_shortcut(&kb.mission_control),
@@ -523,6 +529,16 @@ impl PaletteState {
     }
 }
 
+fn on_active_pane(
+    app: &mut EddaApp,
+    cx: &mut Context<EddaApp>,
+    operation: impl FnOnce(&mut EddaApp, crate::pane::PaneId, &mut Context<EddaApp>),
+) {
+    if let Some(id) = app.active_pane_id() {
+        operation(app, id, cx);
+    }
+}
+
 pub fn execute_action(
     app: &mut EddaApp,
     action: PaletteAction,
@@ -559,11 +575,7 @@ pub fn execute_action(
         PaletteAction::CopyForLlm => {
             app.copy_for_llm(cx);
         }
-        PaletteAction::PasteRedacted => {
-            if let Some(id) = app.active_pane_id() {
-                app.paste_redacted(id, cx);
-            }
-        }
+        PaletteAction::PasteRedacted => on_active_pane(app, cx, EddaApp::paste_redacted),
         PaletteAction::OpenSearch => {
             app.open_search(cx);
         }
@@ -571,9 +583,7 @@ pub fn execute_action(
             app.open_live_filter(cx);
         }
         PaletteAction::TogglePaneDiff => {
-            if let Some(id) = app.active_pane_id() {
-                app.toggle_pane_diff_baseline(id, cx);
-            }
+            on_active_pane(app, cx, EddaApp::toggle_pane_diff_baseline)
         }
         PaletteAction::ToggleSplitDiff => {
             app.toggle_split_diff(cx);
@@ -609,6 +619,7 @@ pub fn execute_action(
         PaletteAction::UngroupActiveTab => {
             app.assign_tab_to_group(app.active_tab, None, cx);
         }
+        PaletteAction::OpenCoordination => app.open_coordination(cx),
         PaletteAction::ToggleMissionControl => {
             app.toggle_mission_control(cx);
         }

@@ -49,7 +49,8 @@ struct SharedControlServer {
     #[cfg(unix)]
     tieline_dir: PathBuf,
     event_bus: tieline::EventBus,
-    wait_signal: Arc<(Mutex<u64>, Condvar)>,
+    wait_signal: (Mutex<u64>, Condvar),
+    output_signal: (Mutex<u64>, Condvar),
     windows: Mutex<Vec<(u64, async_channel::Sender<PendingControlRequest>)>>,
     next_window_id: AtomicU64,
     pane_window_cache: Mutex<HashMap<u64, u64>>,
@@ -85,7 +86,11 @@ impl SharedControlServer {
     }
 
     fn notify_state_changed(&self) {
-        let (lock, cvar) = &*self.wait_signal;
+        Self::signal(&self.wait_signal);
+        Self::signal(&self.output_signal);
+    }
+
+    fn signal((lock, cvar): &(Mutex<u64>, Condvar)) {
         if let Ok(mut seq) = lock.lock() {
             *seq = seq.wrapping_add(1);
             cvar.notify_all();
@@ -131,12 +136,14 @@ impl SharedControlServer {
         if let ControlRequest::Wait {
             pane_id,
             until,
+            after_turn,
             timeout_secs,
         } = request
         {
             return execute_wait_loop(
                 pane_id,
                 &until,
+                after_turn,
                 timeout_secs.clamp(1, 300),
                 (peer_pid, peer_identity, origin, metadata),
                 self,
@@ -160,8 +167,10 @@ impl Drop for SharedControlServer {
 }
 
 pub struct ControlServer {
-    statuses:
-        tieline::ChangePublisher<u64, (&'static str, Option<edda::plugin_host::AgentTurnState>)>,
+    statuses: tieline::ChangePublisher<
+        u64,
+        (&'static str, Option<edda::plugin_host::AgentTurnState>, u64),
+    >,
     shared: Arc<SharedControlServer>,
     window_id: u64,
 }
@@ -231,10 +240,10 @@ impl ControlServer {
         };
         let latest_symlink = symlink_dir.join("edda.sock");
 
-        let wait_signal = Arc::new((Mutex::new(0u64), Condvar::new()));
         let access = EventWindows::default();
         let filter = access.clone();
         let event_bus = tieline::EventBus::with_history(256)
+            .with_delivery_queue(64)
             .with_event_filter(move |peer, _, event| visible_event(&filter, peer.pid, event));
 
         let mut cfg = tieline::ServerConfig::new(socket_path.clone())
@@ -259,7 +268,8 @@ impl ControlServer {
             #[cfg(unix)]
             tieline_dir: tieline_dir.to_path_buf(),
             event_bus,
-            wait_signal,
+            wait_signal: Default::default(),
+            output_signal: Default::default(),
             windows: Mutex::new(Vec::new()),
             next_window_id: AtomicU64::new(1),
             pane_window_cache: Mutex::new(HashMap::new()),
@@ -294,6 +304,10 @@ impl ControlServer {
     /// Wakes any blocked `wait` clients immediately when pane state or output changes.
     pub fn notify_state_changed(&self) {
         self.shared.notify_state_changed();
+    }
+
+    pub fn notify_output_changed(&self) {
+        SharedControlServer::signal(&self.shared.output_signal);
     }
 
     pub fn retry_cache(&self) -> (u64, Arc<tieline::IdempotencyCache>) {

@@ -125,27 +125,39 @@ fn park_wait(
     // suppress unchanged frames between ticks.
     let tick = WAIT_PROGRESS_INTERVAL.as_secs();
     progress["elapsed_secs"] = (started.elapsed().as_secs() / tick * tick).into();
-    match wait.park(
-        lock,
-        changed,
-        guard,
-        Duration::from_millis(200),
-        Some(tieline::Event::new("progress", progress)),
-    ) {
-        Ok(_) => Ok(()),
-        // Recheck the condition and return Edda's legacy timed_out payload.
-        Err(resp)
-            if resp
-                .error
-                .as_ref()
-                .is_some_and(|e| e.code == tieline::ErrorCode::Timeout) =>
-        {
-            Ok(())
+    // Tieline wakes at least every 100 ms to check cancellation. Keep those
+    // ticks on the worker. Re-authorize through the window on change or heartbeat.
+    let mut guard = guard;
+    let parked = Instant::now();
+    // Pending confirmations have independent expiry times with no UI signal.
+    let refresh = refresh_interval(&progress);
+    let mut frame = Some(tieline::Event::new("progress", progress));
+    loop {
+        match wait.park(
+            lock,
+            changed,
+            guard,
+            Duration::from_millis(200),
+            frame.take(),
+        ) {
+            Ok(next) if *next == seen && parked.elapsed() < refresh => guard = next,
+            Ok(_) => return Ok(()),
+            // Recheck the condition and return Edda's legacy timed_out payload.
+            Err(resp)
+                if resp
+                    .error
+                    .as_ref()
+                    .is_some_and(|e| e.code == tieline::ErrorCode::Timeout) =>
+            {
+                return Ok(());
+            }
+            Err(_) => {
+                return Err(ControlResponse::err_with_code(
+                    ControlErrorCode::Cancelled,
+                    "wait cancelled",
+                ));
+            }
         }
-        Err(_) => Err(ControlResponse::err_with_code(
-            ControlErrorCode::Cancelled,
-            "wait cancelled",
-        )),
     }
 }
 
@@ -164,7 +176,7 @@ fn execute_confirmed_wait_loop(
     }
     let started = Instant::now();
     let deadline = started + Duration::from_secs(timeout_secs);
-    let (lock, cvar) = &*router.wait_signal;
+    let (lock, cvar) = &router.wait_signal;
     let mut wait = tieline::WaitContext::new(events, "wait", Duration::from_secs(timeout_secs))
         .with_heartbeat(WAIT_PROGRESS_INTERVAL);
 
@@ -179,37 +191,8 @@ fn execute_confirmed_wait_loop(
                 format!("pending confirmation '{pid}' not found"),
             );
         };
-        match snap.status {
-            PendingConfirmStatus::Approved => {
-                return ControlResponse::ok(json!({
-                    "pending_id": snap.pending_id,
-                    "matched": true,
-                    "status": "confirmed",
-                    "outcome": "approved",
-                    "detail": snap.detail,
-                }));
-            }
-            PendingConfirmStatus::Denied => {
-                return ControlResponse::protected_denied(
-                    snap.detail
-                        .unwrap_or_else(|| format!("pending confirmation '{pid}' denied")),
-                );
-            }
-            PendingConfirmStatus::Cancelled | PendingConfirmStatus::Invalidated => {
-                return ControlResponse::err_with_code(
-                    ControlErrorCode::Cancelled,
-                    snap.detail
-                        .unwrap_or_else(|| format!("pending confirmation '{pid}' cancelled")),
-                );
-            }
-            PendingConfirmStatus::Expired => {
-                return ControlResponse::err_with_code(
-                    ControlErrorCode::Timeout,
-                    snap.detail
-                        .unwrap_or_else(|| format!("pending confirmation '{pid}' expired")),
-                );
-            }
-            PendingConfirmStatus::Pending => {}
+        if let Some(response) = confirmed_response(&snap) {
+            return response;
         }
 
         let now = Instant::now();
@@ -235,6 +218,7 @@ fn execute_confirmed_wait_loop(
 pub(super) fn execute_wait_loop(
     pane_id: Option<u64>,
     until: &str,
+    after_turn: Option<u64>,
     timeout_secs: u64,
     peer: (
         Option<u32>,
@@ -245,23 +229,18 @@ pub(super) fn execute_wait_loop(
     router: &SharedControlServer,
     events: &tieline::EventSender,
 ) -> ControlResponse {
+    let agent_state = until.strip_prefix("agent:");
+    if let Err(resp) = validate_agent_wait(agent_state, pane_id, after_turn) {
+        return resp;
+    }
     if let Some(pending_id) = until.strip_prefix("confirmed:") {
         return execute_confirmed_wait_loop(pending_id, timeout_secs, router, events);
     }
     let (peer_pid, peer_identity, origin, metadata) = peer;
     let started = Instant::now();
     let deadline = started + Duration::from_secs(timeout_secs);
-    let agent_state = until.strip_prefix("agent:");
-    if let Some(state) = agent_state
-        && serde_json::from_value::<edda::plugin_host::AgentTurnState>(json!(state)).is_err()
-    {
-        return ControlResponse::err_with_code(
-            ControlErrorCode::InvalidRequest,
-            "unknown agent state",
-        );
-    }
     let match_pat = until.strip_prefix("match:").map(str::to_ascii_lowercase);
-    let (lock, cvar) = &*router.wait_signal;
+    let (lock, cvar) = wait_signal(router, pane_id, agent_state);
 
     let mut wait = tieline::WaitContext::new(events, "wait", Duration::from_secs(timeout_secs))
         .with_heartbeat(WAIT_PROGRESS_INTERVAL);
@@ -271,14 +250,7 @@ pub(super) fn execute_wait_loop(
             return ControlResponse::err_with_code(ControlErrorCode::Cancelled, "wait cancelled");
         }
         let seen_seq = lock.lock().map_or(0, |g| *g);
-        let status_req = ControlRequest::Status { pane_id };
-        let mut status_meta = status_req.default_metadata();
-        if pane_id.is_none() {
-            status_meta.target_panes = metadata.target_panes.clone();
-            status_meta.target_groups = metadata.target_groups.clone();
-            status_meta.target_profile = metadata.target_profile.clone();
-            status_meta.target_tab = metadata.target_tab;
-        }
+        let (status_req, status_meta) = wait_status_request(pane_id, after_turn, &metadata);
         let resp = router.dispatch_single(
             status_req,
             peer_pid,
@@ -287,46 +259,146 @@ pub(super) fn execute_wait_loop(
             status_meta,
         );
         match resp {
-            ControlResponse::Error { error, .. } => return ControlResponse::err(error),
+            err @ ControlResponse::Error { .. } => return err,
             ControlResponse::Ok { data, .. } => {
-                let status = data.get("status").and_then(Value::as_str).unwrap_or("idle");
-                let tail = data.get("tail").and_then(Value::as_str).unwrap_or("");
-                let matched = if let Some(expected) = agent_state {
-                    data["agent_state"].as_str() == Some(expected)
-                } else if let Some(ref pat) = match_pat {
-                    tail.to_ascii_lowercase().contains(pat)
-                } else if until.eq_ignore_ascii_case("needs_input") {
-                    status == "needs_input"
-                } else {
-                    status != "working"
-                };
-                if matched {
-                    return ControlResponse::ok(json!({
-                        "pane_id": data.get("pane_id"),
-                        "matched": true,
-                        "status": status, "agent_state": data.get("agent_state"),
-                        "tail": tail,
-                    }));
+                let (matched, mut progress) =
+                    wait_progress(&data, agent_state, after_turn, match_pat.as_deref(), until);
+                if matched || Instant::now() >= deadline {
+                    progress["matched"] = matched.into();
+                    if !matched {
+                        progress["timed_out"] = true.into();
+                    }
+                    return ControlResponse::ok(progress);
                 }
-
-                let now = Instant::now();
-                if now >= deadline {
-                    return ControlResponse::ok(json!({
-                        "pane_id": data.get("pane_id"),
-                        "matched": false,
-                        "timed_out": true,
-                        "status": status, "agent_state": data.get("agent_state"),
-                        "tail": tail,
-                    }));
-                }
-
-                let progress = json!({
-                    "pane_id": data.get("pane_id"), "status": status, "agent_state": data.get("agent_state"), "tail": tail,
-                });
                 if let Err(resp) = park_wait(&mut wait, lock, cvar, seen_seq, started, progress) {
                     return resp;
                 }
             }
         }
+    }
+}
+
+fn refresh_interval(progress: &Value) -> Duration {
+    if progress.get("pending_id").is_some() {
+        Duration::from_millis(100)
+    } else {
+        WAIT_PROGRESS_INTERVAL
+    }
+}
+
+fn confirmed_response(snap: &PendingConfirmSnapshot) -> Option<ControlResponse> {
+    let pid = &snap.pending_id;
+    Some(match snap.status {
+        PendingConfirmStatus::Approved => ControlResponse::ok(json!({
+            "pending_id": snap.pending_id,
+            "matched": true,
+            "status": "confirmed",
+            "outcome": "approved",
+            "detail": snap.detail,
+        })),
+        PendingConfirmStatus::Denied => ControlResponse::protected_denied(
+            snap.detail
+                .clone()
+                .unwrap_or_else(|| format!("pending confirmation '{pid}' denied")),
+        ),
+        PendingConfirmStatus::Cancelled | PendingConfirmStatus::Invalidated => {
+            ControlResponse::err_with_code(
+                ControlErrorCode::Cancelled,
+                snap.detail
+                    .clone()
+                    .unwrap_or_else(|| format!("pending confirmation '{pid}' cancelled")),
+            )
+        }
+        PendingConfirmStatus::Expired => ControlResponse::err_with_code(
+            ControlErrorCode::Timeout,
+            snap.detail
+                .clone()
+                .unwrap_or_else(|| format!("pending confirmation '{pid}' expired")),
+        ),
+        PendingConfirmStatus::Pending => return None,
+    })
+}
+
+fn wait_status_request(
+    pane_id: Option<u64>,
+    after_turn: Option<u64>,
+    metadata: &ControlExecutionMetadata,
+) -> (ControlRequest, ControlExecutionMetadata) {
+    let status_req = ControlRequest::Status { pane_id };
+    let mut status_meta = status_req.default_metadata();
+    // The opt-in turn checkpoint is a state-only operation. A silent
+    // completion notification never needs to collect terminal contents.
+    if after_turn.is_some() {
+        status_meta.fields = Some(
+            ["pane_id", "status", "agent_state", "turn_id"]
+                .map(String::from)
+                .into(),
+        );
+    }
+    if pane_id.is_none() {
+        status_meta.target_panes = metadata.target_panes.clone();
+        status_meta.target_groups = metadata.target_groups.clone();
+        status_meta.target_profile = metadata.target_profile.clone();
+        status_meta.target_tab = metadata.target_tab;
+    }
+    (status_req, status_meta)
+}
+
+fn wait_progress(
+    data: &Value,
+    agent_state: Option<&str>,
+    after_turn: Option<u64>,
+    match_pat: Option<&str>,
+    until: &str,
+) -> (bool, Value) {
+    let status = data.get("status").and_then(Value::as_str).unwrap_or("idle");
+    let tail = data.get("tail").and_then(Value::as_str).unwrap_or("");
+    let matched = if let Some(expected) = agent_state {
+        data["agent_state"].as_str() == Some(expected)
+            && after_turn.is_none_or(|id| data["turn_id"].as_u64().is_some_and(|now| now > id))
+    } else if let Some(pat) = match_pat {
+        tail.to_ascii_lowercase().contains(pat)
+    } else if until.eq_ignore_ascii_case("needs_input") {
+        status == "needs_input"
+    } else {
+        status != "working"
+    };
+    let progress = json!({
+        "pane_id": data.get("pane_id"),
+        "status": status,
+        "agent_state": data.get("agent_state"),
+        "turn_id": data.get("turn_id"),
+        "tail": tail,
+    });
+    (matched, progress)
+}
+
+fn validate_agent_wait(
+    state: Option<&str>,
+    pane: Option<u64>,
+    after: Option<u64>,
+) -> Result<(), ControlResponse> {
+    let invalid = |msg| ControlResponse::err_with_code(ControlErrorCode::InvalidRequest, msg);
+    if after.is_some() && (pane.is_none() || state.is_none()) {
+        return Err(invalid("after_turn requires a pane and agent state"));
+    }
+    if let Some(name) = state
+        && serde_json::from_value::<edda::plugin_host::AgentTurnState>(json!(name)).is_err()
+    {
+        return Err(invalid("unknown agent state"));
+    }
+    Ok(())
+}
+
+fn wait_signal<'a>(
+    router: &'a SharedControlServer,
+    pane_id: Option<u64>,
+    agent_state: Option<&str>,
+) -> &'a (Mutex<u64>, Condvar) {
+    // Only explicit agent-state waits can ignore ordinary terminal redraws.
+    if pane_id.is_some() && agent_state.is_some() {
+        &router.wait_signal
+    } else {
+        &router.output_signal
     }
 }

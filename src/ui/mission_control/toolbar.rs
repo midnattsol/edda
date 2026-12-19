@@ -139,6 +139,7 @@ pub(super) fn render_header_bar(
                 )),
         );
     }
+    tools = tools.child(agents_button(app, en, t, cx));
     let group_for_new = state.group_filter;
     tools = tools
         .child(
@@ -846,4 +847,31 @@ pub(super) fn run_clean_done<C>(
         }
     }
     (closed > 0 && !has_pending_close(ctx)).then_some(closed)
+}
+
+fn agents_button(
+    app: &EddaApp,
+    en: bool,
+    t: Theme,
+    cx: &mut Context<EddaApp>,
+) -> gpui::Stateful<gpui::Div> {
+    let unread = app.coordination.board.pending.iter().sum::<usize>();
+    let title = if en { "Agents" } else { "Agentes" };
+    ds::compact_button(
+        "mc-agent-board",
+        if unread > 0 {
+            format!("{title} · {unread}")
+        } else {
+            title.to_owned()
+        },
+        ds::ButtonTone::Neutral,
+        t,
+    )
+    .on_mouse_down(
+        MouseButton::Left,
+        cx.listener(|app, _, _, cx| {
+            cx.stop_propagation();
+            app.open_coordination(cx);
+        }),
+    )
 }

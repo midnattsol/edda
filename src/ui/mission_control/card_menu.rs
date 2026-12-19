@@ -150,6 +150,13 @@ pub(super) fn render_card_context_menu(
             }),
         ));
 
+    panel = panel.child(row_item(
+        "mc-coord",
+        s.mc_coordination.into(),
+        "",
+        false,
+        Box::new(move |app, _, cx| app.open_pane_coordination(pane_id, cx)),
+    ));
     if has_groups {
         panel = panel.child(row_item(
             "mc-cm-group",

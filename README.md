@@ -68,10 +68,13 @@ edda ssh user@host            # Connect via SSH (ControlMaster + optional tmux -
 edda daemon status            # Compare client and daemon builds and capabilities
 edda daemon ls                # List hosted sessions and attachment status
 edda daemon stop              # Stop the daemon and terminate all hosted sessions
+edda coord help               # Tasks, handoffs, notifications and temporary access
 edda ctl list                 # Inspect open panes via tieline/1
 edda mcp                      # Run stdio MCP server for AI agents
 edda bench                    # Run built-in terminal performance benchmarks
 ```
+
+Open **Mission Control → Agents** (Ctrl+Shift+M) to [delegate tasks, share reports and transfer context](docs/agents.md#optional-agent-coordination).
 
 Press **`Ctrl+,`** (`Cmd+,` on macOS) for Settings or **`Ctrl+Shift+P`** (`Cmd+Shift+P`) for the Command Palette.
 

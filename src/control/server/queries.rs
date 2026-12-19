@@ -24,10 +24,12 @@ impl SharedControlServer {
     ) -> Response {
         let (peer_pid, identity, origin) = resolve_control_peer(pid);
         let dispatch = |item: &Request| {
-            let env = match tieline_to_control_envelope(item, peer_pid, identity.as_ref(), origin) {
-                Ok(env) => env,
-                Err(err) => return Response::err(ErrorCode::InvalidRequest, err),
-            };
+            let mut env =
+                match tieline_to_control_envelope(item, peer_pid, identity.as_ref(), origin) {
+                    Ok(env) => env,
+                    Err(err) => return Response::err(ErrorCode::InvalidRequest, err),
+                };
+            env.metadata.fields = requested_fields(item).or(env.metadata.fields);
             let origin = if env.metadata.origin.as_deref() == Some("mcp") {
                 edda::execution::ExecutionOrigin::McpStdio
             } else {
@@ -126,4 +128,17 @@ fn project(req: &Request, mut response: Response) -> Response {
         }
         Err(err) => err,
     }
+}
+
+fn requested_fields(item: &Request) -> Option<Vec<String>> {
+    if !matches!(item.op.as_str(), "status" | "list") {
+        return None;
+    }
+    item.params
+        .get("fields")?
+        .as_array()
+        .filter(|a| (1..=64).contains(&a.len()))?
+        .iter()
+        .map(|f| f.as_str().map(str::to_owned))
+        .collect()
 }

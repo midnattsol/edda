@@ -178,6 +178,12 @@ pub(super) fn render_card_header(
                 .tooltip(tooltip(tip, t)),
         );
     }
+    title_row = title_row.children(card.participant.iter().map(|role| {
+        div()
+            .text_size(ds::text::xs())
+            .text_color(t.accent_hsla())
+            .child(role.clone())
+    }));
     title_row = title_row.child(
         div()
             .min_w_0()

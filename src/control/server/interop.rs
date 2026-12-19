@@ -241,7 +241,7 @@ fn projected_batch_preserves_permissions_order_cursors_and_budget() {
 }
 
 #[test]
-#[ignore = "requires the Tieline 0.3.1 CLI via TIELINE_BIN or PATH"]
+#[ignore = "requires the Tieline CLI via TIELINE_BIN or PATH"]
 fn inspector_check_doctor_watch() {
     use std::process::{Command, Stdio};
     let binary = std::env::var_os("TIELINE_BIN").unwrap_or_else(|| "tieline".into());
@@ -391,6 +391,9 @@ fn observe(srv: &ControlServer, client: &Client, changes: bool, live: bool) -> D
 #[ignore = "manual paired benchmark of 100k observations with 10k transitions"]
 fn event_transition_cost() {
     fixture(|srv, client| {
+        // This unpaced microbenchmark sends 10,000 frames without flow control.
+        // Keep delivery synchronous to compare directly with previous releases.
+        let _bus = srv.shared.event_bus.clone().with_delivery_queue(0);
         for live in [false, true] {
             let mut results = [Vec::new(), Vec::new()];
             for round in 0..=11 {
@@ -573,6 +576,7 @@ fn check_adapter_turns(name: &str, steps: &[(&str, &str, &str)]) {
         subscriber
             .subscribe_from(&["pane.*"], 0, None, None)
             .unwrap();
+        let mut expected_turn = 0;
         for &(hook, state, status) in steps {
             if let Some(dir) = std::env::var_os("EDDA_TEST_ADAPTER_DIR") {
                 use std::io::Write;
@@ -605,25 +609,97 @@ fn check_adapter_turns(name: &str, steps: &[(&str, &str, &str)]) {
                 assert_eq!(send(sid.as_str(), state).unwrap()["recorded"], true);
             }
             rx.try_recv().expect("turn should wake the UI");
-            let (live, turn) = pane.control_status(Some(&pane.snapshot()));
+            let (live, turn, turn_id) = pane.control_status(Some(&pane.snapshot()));
             assert_eq!(live, status);
             assert_eq!(serde_json::to_value(turn).unwrap(), state);
             assert!(
                 server
-                    .publish_pane_state(7, live, turn, || "agent".into())
+                    .publish_pane_state(7, live, turn, turn_id, || "agent".into())
                     .is_some()
             );
             assert!(
                 server
-                    .publish_pane_state(7, live, turn, || unreachable!())
+                    .publish_pane_state(7, live, turn, turn_id, || unreachable!())
                     .is_none()
             );
             let event = subscriber.read_event().unwrap().unwrap();
             assert_eq!(event.event, format!("pane.{status}"));
             assert_eq!(event.data["agent_state"], state);
+            assert_eq!(event.data["turn_id"], turn_id);
+            if matches!(hook, "UserPromptSubmit" | "BeforeAgent" | "PreInvocation") {
+                expected_turn += 1;
+            }
+            assert_eq!(turn_id, expected_turn, "{name} {hook}");
         }
         drop(pane);
         assert_eq!(send(sid.as_str(), "working").unwrap()["recorded"], false);
         host::stop_adapter_bridge_for_runtime(&rt);
+    });
+}
+
+#[test]
+fn wait_skips_previous_turn_without_polling_the_window() {
+    let dir = std::env::temp_dir().join(format!("edda-wait-turn-{}", std::process::id()));
+    ensure_secure_runtime_dir(&dir).unwrap();
+    let (tx, rx) = async_channel::unbounded();
+    let srv = ControlServer::start_in_dir(&dir, &dir.join("tieline"), tx).unwrap();
+    let client = Client::new(srv.socket_path());
+    let worker = thread::spawn(move || {
+        client
+            .call(&Request::new(
+                "wait",
+                json!({
+                    "pane_id":7,"until":"agent:completed","after_turn":41,"timeout_secs":3
+                }),
+            ))
+            .unwrap()
+    });
+    let result = |turn| {
+        ControlResponse::ok(
+            json!({"pane_id":7,"status":"done","agent_state":"completed","turn_id":turn}),
+        )
+    };
+    let first = rx.recv_blocking().unwrap();
+    assert!(!first.metadata.fields.unwrap().iter().any(|f| f == "tail"));
+    first.reply.send(result(41)).unwrap();
+    srv.notify_output_changed();
+    thread::sleep(Duration::from_millis(350));
+    assert!(rx.is_empty());
+    assert!(!worker.is_finished());
+    srv.notify_state_changed();
+    rx.recv_blocking().unwrap().reply.send(result(42)).unwrap();
+    let data = worker.join().unwrap().data.unwrap();
+    assert_eq!(data["turn_id"], 42);
+    assert_eq!(data["matched"], true);
+    drop(srv);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn stalled_receiver_is_disconnected_and_can_replay() {
+    fixture(|srv, client| {
+        let mut slow = client.connect_session().unwrap();
+        let checkpoint = slow.subscribe_from(&["pane.*"], 0, None, None).unwrap();
+        let mut accepted = 0;
+        for i in 0..192 {
+            let count = srv.publish_event(
+                "pane.test",
+                json!({"pane_id":7,"i":i,"padding":"x".repeat(32768)}),
+            );
+            if count == 0 {
+                break;
+            }
+            accepted += 1;
+        }
+        assert!((1..192).contains(&accepted));
+        drop(slow);
+        let mut resumed = client.connect_session().unwrap();
+        let ack = resumed
+            .subscribe_from(&["pane.*"], checkpoint.head, Some(&checkpoint.epoch), None)
+            .unwrap();
+        assert_eq!(ack.replayed, accepted + 1);
+        for i in 0..ack.replayed {
+            assert_eq!(resumed.read_event().unwrap().unwrap().data["i"], i);
+        }
     });
 }

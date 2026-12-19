@@ -159,6 +159,7 @@ impl EddaApp {
             history: None,
             palette: None,
             diff_modal: None,
+            coordination: Default::default(),
             mission_control: None,
             detached_sessions: Vec::new(),
             daemon_status: Default::default(),

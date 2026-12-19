@@ -1,0 +1,17 @@
+[package]
+name = "edda-coordination"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Local participant, task and resource coordination for Edda"
+
+[dependencies]
+async-channel = "2"
+edda-security-core = { version = "0.1.0", path = "../edda-security-core" }
+getrandom = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tieline = { version = "0.4.1", features = ["persistence"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -101,6 +101,7 @@ fn evaluate_control_write_policy(
 #[derive(Debug, Clone)]
 pub(super) struct ControlMetaContext {
     retry_key: Option<String>,
+    fields: Option<Vec<String>>,
     pub(super) origin_label: String,
     pub(super) tool_name: Option<String>,
     pub(super) provider: Option<String>,
@@ -130,6 +131,7 @@ impl ControlMetaContext {
         };
         Self {
             retry_key: m.retry_key.clone(),
+            fields: m.fields.clone(),
             origin_label: m
                 .origin
                 .clone()

@@ -186,6 +186,7 @@ fn build_mcp_execution_metadata(
 
     ControlExecutionMetadata {
         retry_key: None,
+        fields: None,
         origin: Some("mcp".to_owned()),
         tool_name: Some(original_tool_name.to_owned()),
         provider,

@@ -352,6 +352,54 @@ pub fn uninstall_toml_section(
     })
 }
 
+/// Native Antigravity hook files store named groups at the root, without a hooks array.
+pub fn update_named_hook_group(
+    target_path: &Path,
+    name: &str,
+    group: Option<serde_json::Value>,
+    consent: &InstallConsent,
+) -> Result<AtomicInstallResult, InstallError> {
+    if !consent.approved {
+        return Err(InstallError::ConsentRequired);
+    }
+    validate_target_not_symlink(target_path)?;
+    let mut root: serde_json::Value = match std::fs::read_to_string(target_path) {
+        Ok(raw) if !raw.trim().is_empty() => {
+            serde_json::from_str(&raw).map_err(|e| InstallError::ParseError(e.to_string()))?
+        }
+        Ok(_) => serde_json::json!({}),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(e) => return Err(InstallError::Io(e.to_string())),
+    };
+    let obj = root
+        .as_object_mut()
+        .ok_or_else(|| InstallError::ParseError("expected hook groups".into()))?;
+    if obj.get(name) == group.as_ref() {
+        return Ok(AtomicInstallResult {
+            target_path: target_path.to_owned(),
+            backup_path: None,
+            modified: false,
+        });
+    }
+    if obj.contains_key(name) && !consent.allow_overwrite {
+        return Err(InstallError::OverwriteRequiresConsent(name.to_owned()));
+    }
+    if let Some(value) = group {
+        obj.insert(name.to_owned(), value);
+    } else {
+        obj.remove(name);
+    }
+    let mut bytes =
+        serde_json::to_vec_pretty(&root).map_err(|e| InstallError::ParseError(e.to_string()))?;
+    bytes.push(b'\n');
+    let backup_path = atomic_replace_with_backup(target_path, &bytes, "config")?;
+    Ok(AtomicInstallResult {
+        target_path: target_path.to_owned(),
+        backup_path,
+        modified: true,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -483,52 +531,4 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
-}
-
-/// Native Antigravity hook files store named groups at the root, without a hooks array.
-pub fn update_named_hook_group(
-    target_path: &Path,
-    name: &str,
-    group: Option<serde_json::Value>,
-    consent: &InstallConsent,
-) -> Result<AtomicInstallResult, InstallError> {
-    if !consent.approved {
-        return Err(InstallError::ConsentRequired);
-    }
-    validate_target_not_symlink(target_path)?;
-    let mut root: serde_json::Value = match std::fs::read_to_string(target_path) {
-        Ok(raw) if !raw.trim().is_empty() => {
-            serde_json::from_str(&raw).map_err(|e| InstallError::ParseError(e.to_string()))?
-        }
-        Ok(_) => serde_json::json!({}),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
-        Err(e) => return Err(InstallError::Io(e.to_string())),
-    };
-    let obj = root
-        .as_object_mut()
-        .ok_or_else(|| InstallError::ParseError("expected hook groups".into()))?;
-    if obj.get(name) == group.as_ref() {
-        return Ok(AtomicInstallResult {
-            target_path: target_path.to_owned(),
-            backup_path: None,
-            modified: false,
-        });
-    }
-    if obj.contains_key(name) && !consent.allow_overwrite {
-        return Err(InstallError::OverwriteRequiresConsent(name.to_owned()));
-    }
-    if let Some(value) = group {
-        obj.insert(name.to_owned(), value);
-    } else {
-        obj.remove(name);
-    }
-    let mut bytes =
-        serde_json::to_vec_pretty(&root).map_err(|e| InstallError::ParseError(e.to_string()))?;
-    bytes.push(b'\n');
-    let backup_path = atomic_replace_with_backup(target_path, &bytes, "config")?;
-    Ok(AtomicInstallResult {
-        target_path: target_path.to_owned(),
-        backup_path,
-        modified: true,
-    })
 }

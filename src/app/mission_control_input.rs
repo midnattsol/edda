@@ -14,16 +14,29 @@ use crate::ui::text_input::TextInputOutcome;
 use super::EddaApp;
 
 impl EddaApp {
-    pub(super) fn handle_mission_control_key(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if self.mission_control.is_none() {
-            return false;
+    fn coordination_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let key = event.keystroke.key.as_str();
+        if let Some(mc) = self.mission_control.as_mut()
+            && mc.coordinating
+        {
+            if key == "escape" {
+                mc.coordinating = false;
+            } else if matches!(key, "pageup" | "pagedown") {
+                let handle = &self.coordination.scroll.handle;
+                let mut pos = handle.offset();
+                let amount = handle.bounds().size.height * 0.8;
+                pos.y = (pos.y + if key == "pageup" { amount } else { -amount })
+                    .clamp(-handle.max_offset().y, gpui::px(0.));
+                handle.set_offset(pos);
+            } else if key != "enter" {
+                self.coordination.draft.handle_key(event, cx);
+            }
+            cx.notify();
+            return true;
         }
-
+        false
+    }
+    fn dismiss_mission_overlay(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
         let key = event.keystroke.key.as_str();
         if let Some(mc) = &mut self.mission_control
             && std::mem::take(&mut mc.show_shortcuts)
@@ -43,6 +56,26 @@ impl EddaApp {
             && std::mem::take(&mut mc.more_open)
         {
             cx.notify();
+            return true;
+        }
+
+        false
+    }
+    pub(super) fn handle_mission_control_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.mission_control.is_none() {
+            return false;
+        }
+
+        let key = event.keystroke.key.as_str();
+        if self.coordination_key(event, cx) {
+            return true;
+        }
+        if self.dismiss_mission_overlay(event, cx) {
             return true;
         }
 

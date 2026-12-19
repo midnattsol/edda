@@ -94,7 +94,7 @@ impl ControlServer {
         status: &'static str,
         title: impl FnOnce() -> String,
     ) -> Option<usize> {
-        self.publish_pane_state(pane, status, None, title)
+        self.publish_pane_state(pane, status, None, 0, title)
     }
 
     pub fn publish_pane_state(
@@ -102,14 +102,16 @@ impl ControlServer {
         pane: u64,
         status: &'static str,
         agent_state: Option<edda::plugin_host::AgentTurnState>,
+        turn_id: u64,
         title: impl FnOnce() -> String,
     ) -> Option<usize> {
-        self.statuses.publish_if_changed(pane, (status, agent_state), || {
+        self.statuses.publish_if_changed(pane, (status, agent_state, turn_id), || {
             self.pane_event(
                 format!("pane.{status}"),
                 pane,
                 json!({
-                    "pane_id": pane, "status": status, "agent_state": agent_state, "title": title(),
+                    "pane_id": pane, "status": status, "agent_state": agent_state,
+                    "turn_id": turn_id, "title": title(),
                     "published_at_ms": std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
                 }),

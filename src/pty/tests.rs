@@ -2149,7 +2149,7 @@ fn explicit_resume_overrides_stale_footer_until_progress_clears() {
     ] {
         pane.feed_output(format!("\x1b]9;4;{state}\x07").as_bytes());
         let snap = pane.snapshot();
-        assert_eq!(pane.control_status(Some(&snap)), (expected, None));
+        assert_eq!(pane.control_status(Some(&snap)), (expected, None, 0));
         assert_eq!(
             pane.title_activity(false, pane.activity_state(), pane.progress(), Some(&snap)),
             title

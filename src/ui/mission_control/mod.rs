@@ -7,6 +7,7 @@ mod card_footer;
 mod card_header;
 mod card_menu;
 mod chrome;
+mod coordination;
 mod detached;
 mod layout;
 mod state;
@@ -91,12 +92,27 @@ pub(crate) fn render_empty(app: &EddaApp, t: Theme, cx: &mut Context<EddaApp>) -
         )
 }
 
+fn keep_live_visible(state: &mut MissionControlState, cards: &[state::MissionCard], shown: usize) {
+    // Keep the keyboard target visible if an earlier tab closes or urgency changes.
+    if let Some(id) = state.interactive_pane {
+        if let Some(index) = cards.iter().position(|card| card.pane_id == id) {
+            state.selected = index;
+        } else {
+            state.exit_live();
+        }
+    }
+    state.clamp_selection(shown);
+}
+
 pub fn render_mission_control(
     app: &mut EddaApp,
     t: Theme,
     window: &Window,
     cx: &mut Context<EddaApp>,
 ) -> Option<gpui::Stateful<gpui::Div>> {
+    if app.mission_control.as_ref()?.coordinating {
+        return Some(coordination::render(app, t, cx));
+    }
     let detached = app.mission_control.as_ref()?.status_filter == StatusFilter::Detached;
     if !detached {
         app.refresh_mission_previews();
@@ -119,15 +135,7 @@ pub fn render_mission_control(
         Vec::new()
     };
     let shown = if detached { sessions.len() } else { total };
-    // Keep the keyboard target visible if an earlier tab closes or urgency changes.
-    if let Some(id) = state.interactive_pane {
-        if let Some(index) = cards.iter().position(|card| card.pane_id == id) {
-            state.selected = index;
-        } else {
-            state.exit_live();
-        }
-    }
-    state.clamp_selection(shown);
+    keep_live_visible(state, &cards, shown);
     let ghost = !detached
         && state.filter.text.trim().is_empty()
         && state.status_filter == StatusFilter::All

@@ -177,6 +177,7 @@ pub fn build_control_metadata_from_request(
     };
 
     ControlExecutionMetadata {
+        fields: None,
         retry_key: None,
         origin: Some(origin_str.to_owned()),
         tool_name: tool_name.map(str::to_owned),
