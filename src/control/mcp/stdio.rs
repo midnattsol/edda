@@ -32,8 +32,8 @@ impl Drop for ActiveMcpCallGuard {
 
 struct McpToolCallTask {
     id: Value,
-    raw_msg: Value,
-    slot: Arc<McpCancelSlot>,
+    message: Value,
+    guard: ActiveMcpCallGuard,
 }
 
 fn write_mcp_json_line<W: io::Write>(out: &Arc<Mutex<W>>, frame: &str) -> io::Result<()> {
@@ -135,146 +135,152 @@ fn dispatch_mcp_cancel_with_retry(slot: &McpCancelSlot, socket_path: &Path, tiel
     }
 }
 
-fn execute_mcp_tool_call_task<E>(
+fn tool_request(args: &Value, op: &str, id: u64) -> Result<tieline::Request, &'static str> {
+    if args.get("params").is_some_and(|p| !p.is_object()) {
+        return Err("invalid params");
+    }
+    let params = args.get("params").cloned().unwrap_or_else(|| json!({}));
+    let mut request = tieline::Request::new(op, params).with_id(id);
+    if let Some(key) = args.get("idempotency_key") {
+        request = request.with_idempotency_key(key.as_str().ok_or("invalid idempotency_key")?);
+    }
+    if let Some(cursor) = args.get("cursor") {
+        request = request.with_cursor(cursor.as_u64().ok_or("invalid cursor")?);
+    }
+    if let Some(bytes) = args.get("max_bytes") {
+        let bytes = bytes
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or("invalid max_bytes")?;
+        request = request.with_max_bytes(bytes);
+    }
+    if let Some(timeout) = args.get("timeout_ms") {
+        request =
+            request.with_timeout_ms(timeout.as_u64().ok_or("invalid timeout_ms")?.min(600_000));
+    }
+    Ok(request)
+}
+
+fn execute_mcp_tool_call_task(
     hub: &tieline::Hub,
-    session: &mut McpSessionContext,
     task: &McpToolCallTask,
-    mut on_event: E,
-) -> String
-where
-    E: FnMut(tieline::Event),
-{
-    let mut normalized = task.raw_msg.clone();
-    normalize_mcp_jsonrpc_value(&mut normalized, session);
-
-    let params = normalized.get("params").cloned().unwrap_or(Value::Null);
-    let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
-    let args = params
-        .get("arguments")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-
-    let Some(service) = args.get("service").and_then(Value::as_str) else {
-        let fallback_line = serde_json::to_string(&normalized).unwrap_or_default();
-        return tieline::mcp_bridge::handle_mcp_line_with_config(
-            hub,
-            &fallback_line,
-            tieline::mcp_bridge::McpBridgeConfig {
-                expose_legacy_tieline_call: true,
-            },
-            mcp_authorize,
+    on_event: impl FnMut(tieline::Event),
+) -> String {
+    let params = &task.message["params"];
+    let tool = params["name"].as_str().unwrap_or("");
+    let args = &params["arguments"];
+    let req_id = NEXT_MCP_TIELINE_REQ_ID.fetch_add(1, Ordering::Relaxed);
+    let slot = &task.guard.slot;
+    let cancelled = || {
+        mcp_tool_result(
+            &task.id,
+            &tieline::Response::err(tieline::ErrorCode::Cancelled, "cancelled by client")
+                .with_id(Some(req_id)),
         )
-        .unwrap_or_default();
+        .to_string()
     };
-    let Some(op) = args.get("op").and_then(Value::as_str) else {
-        let fallback_line = serde_json::to_string(&normalized).unwrap_or_default();
-        return tieline::mcp_bridge::handle_mcp_line_with_config(
-            hub,
-            &fallback_line,
-            tieline::mcp_bridge::McpBridgeConfig {
-                expose_legacy_tieline_call: true,
-            },
-            mcp_authorize,
-        )
-        .unwrap_or_default();
-    };
-
-    if service == "hub" || !matches!(tool_name, "tieline_read" | "tieline_write" | "tieline_call") {
-        let fallback_line = serde_json::to_string(&normalized).unwrap_or_default();
-        return tieline::mcp_bridge::handle_mcp_line_with_config(
-            hub,
-            &fallback_line,
-            tieline::mcp_bridge::McpBridgeConfig {
-                expose_legacy_tieline_call: true,
-            },
-            mcp_authorize,
-        )
-        .unwrap_or_default();
+    if slot.cancelled.load(Ordering::SeqCst) {
+        return cancelled();
     }
 
-    if hub.find(service).is_none() {
+    // Let Tieline handle its catalog, unsupported tools and missing fields.
+    let (service, op) = match (args["service"].as_str(), args["op"].as_str()) {
+        (Some(service), Some(op))
+            if service != "hub"
+                && matches!(tool, "tieline_read" | "tieline_write" | "tieline_call") =>
+        {
+            (service, op)
+        }
+        _ => {
+            return tieline::mcp_bridge::handle_mcp_line_with_config(
+                hub,
+                &task.message.to_string(),
+                tieline::mcp_bridge::McpBridgeConfig {
+                    expose_legacy_tieline_call: true,
+                },
+                mcp_authorize,
+            )
+            .unwrap_or_default();
+        }
+    };
+    let request = match tool_request(args, op, req_id) {
+        Ok(request) => request,
+        Err(message) => {
+            return json!({"jsonrpc":"2.0","id":task.id,"error":{"code":-32602,"message":message}})
+                .to_string();
+        }
+    };
+    if hub
+        .resolve(service)
+        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    {
         hub.refresh();
     }
-    let tieline_req_id = NEXT_MCP_TIELINE_REQ_ID.fetch_add(1, Ordering::Relaxed);
-    if task.slot.cancelled.load(Ordering::SeqCst) {
-        return mcp_tool_result(
-            &task.id,
-            &tieline::Response::err(tieline::ErrorCode::Cancelled, "cancelled by client")
-                .with_id(Some(tieline_req_id)),
-        )
-        .to_string();
-    }
-
-    if tool_name == "tieline_read"
-        && !matches!(op, "describe" | "ping")
-        && let Some(svc) = hub.find(service)
-        && !svc
-            .manifest
-            .ops
-            .iter()
-            .find(|o| o.op == op)
-            .is_some_and(|s| !s.is_write())
-    {
-        return mcp_tool_result(
-            &task.id,
-            &tieline::Response::err(
-                tieline::ErrorCode::Denied,
-                format!(
-                    "operation '{service}.{op}' denied in tieline_read: only read-only ops are allowed"
-                ),
-            )
-            .with_id(Some(tieline_req_id)),
-        )
-        .to_string();
-    }
-
-    let op_params = args.get("params").cloned().unwrap_or_else(|| json!({}));
-    let mut tieline_req = tieline::Request::new(op, op_params).with_id(tieline_req_id);
-    if let Some(key) = args.get("idempotency_key") {
-        let Some(key) = key.as_str() else {
-            return json!({"jsonrpc":"2.0","id":task.id,"error":{"code":-32602,"message":"invalid idempotency_key"}}).to_string();
-        };
-        tieline_req = tieline_req.with_idempotency_key(key);
-    }
-    if let Some(c) = args.get("cursor").and_then(Value::as_u64) {
-        tieline_req = tieline_req.with_cursor(c);
-    }
-    if let Some(mb) = args.get("max_bytes").and_then(Value::as_u64) {
-        tieline_req = tieline_req.with_max_bytes(mb as usize);
-    }
-    if let Some(ms) = args.get("timeout_ms").and_then(Value::as_u64) {
-        tieline_req = tieline_req.with_timeout_ms(ms.min(600_000));
-    }
-
-    let client_timeout = tieline_req
+    let timeout = request
         .timeout_ms
-        .map(|ms| Duration::from_millis(ms.min(600_000)).saturating_add(Duration::from_secs(2)))
+        .map(|ms| Duration::from_millis(ms) + Duration::from_secs(2))
         .unwrap_or_else(|| hub.timeout().max(Duration::from_secs(62)));
-
-    if let Some(sock) = hub.socket_for(service) {
-        *task
-            .slot
-            .target
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some((sock, tieline_req_id));
-    }
-    if task.slot.cancelled.load(Ordering::SeqCst) {
-        return mcp_tool_result(
-            &task.id,
-            &tieline::Response::err(tieline::ErrorCode::Cancelled, "cancelled by client")
-                .with_id(Some(tieline_req_id)),
-        )
-        .to_string();
-    }
-
-    let resp = hub.call_with_events(
+    let mut cancelled_before_send = false;
+    let response = hub.call_with_events(
         service,
-        &tieline_req,
-        client_timeout,
-        mcp_authorize,
-        &mut on_event,
+        &request,
+        timeout,
+        |svc, req, spec| {
+            // Check the exact route of this request, including the cancellation target.
+            if tool == "tieline_read"
+                && spec.map_or_else(
+                    || !matches!(op, "describe" | "ping"),
+                    tieline::OpSpec::is_write,
+                )
+            {
+                return Err(format!("operation '{service}.{op}' denied in tieline_read"));
+            }
+            mcp_authorize(svc, req, spec)?;
+            *slot.target.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some((svc.endpoint.socket_path.clone(), req_id));
+            if slot.cancelled.load(Ordering::SeqCst) {
+                cancelled_before_send = true;
+                return Err("cancelled by client".into());
+            }
+            Ok(())
+        },
+        on_event,
     );
-    mcp_tool_result(&task.id, &resp).to_string()
+    if cancelled_before_send {
+        return cancelled();
+    }
+    mcp_tool_result(&task.id, &response).to_string()
+}
+
+// One ordered worker for Edda. Keep the reader available for cancellation under load.
+const MCP_QUEUE_DEPTH: usize = 8;
+
+fn admit(
+    active: &ActiveMcpCalls,
+    tx: &mpsc::SyncSender<McpToolCallTask>,
+    id: Value,
+    message: Value,
+) -> io::Result<Option<Value>> {
+    let key = id.to_string();
+    let slot = Arc::new(McpCancelSlot::default());
+    active
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(key.clone(), slot.clone());
+    let guard = ActiveMcpCallGuard {
+        active_calls: active.clone(),
+        key,
+        slot,
+    };
+    // Dropping a rejected task releases its reservation immediately.
+    match tx.try_send(McpToolCallTask { id, message, guard }) {
+        Ok(()) => Ok(None),
+        Err(mpsc::TrySendError::Full(task)) => Ok(Some(mcp_tool_result(
+            &task.id,
+            &tieline::Response::err(tieline::ErrorCode::Busy, "bridge queue full"),
+        ))),
+        Err(mpsc::TrySendError::Disconnected(_)) => Err(io::Error::other("MCP worker stopped")),
+    }
 }
 
 pub(super) fn run_mcp_io_with_session<R, W>(
@@ -288,27 +294,16 @@ where
 {
     let stdout = Arc::new(Mutex::new(writer));
     let active_calls: ActiveMcpCalls = Arc::new(Mutex::new(HashMap::new()));
-    let session_ctx = Arc::new(Mutex::new(McpSessionContext::default()));
-    let (tx, rx) = mpsc::channel::<McpToolCallTask>();
+    let mut session = McpSessionContext::default();
+    let (tx, rx) = mpsc::sync_channel::<McpToolCallTask>(MCP_QUEUE_DEPTH);
 
     std::thread::scope(|scope| {
         let out_worker = Arc::clone(&stdout);
-        let active_worker = Arc::clone(&active_calls);
-        let session_worker = Arc::clone(&session_ctx);
         let worker = scope.spawn(move || -> io::Result<()> {
             while let Ok(task) = rx.recv() {
-                let _guard = ActiveMcpCallGuard {
-                    active_calls: Arc::clone(&active_worker),
-                    key: task.id.to_string(),
-                    slot: Arc::clone(&task.slot),
-                };
-                let progress_token = task.raw_msg.pointer("/params/_meta/progressToken").cloned();
-                let mut sess = session_worker
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clone();
-                let reply = execute_mcp_tool_call_task(hub, &mut sess, &task, |ev| {
-                    if let Some(ref tok) = progress_token
+                let progress_token = task.message.pointer("/params/_meta/progressToken");
+                let reply = execute_mcp_tool_call_task(hub, &task, |ev| {
+                    if let Some(tok) = progress_token
                         && let Some(note) = format_mcp_progress(tok, &ev)
                     {
                         let _ = write_mcp_json_line(&out_worker, &note.to_string());
@@ -327,7 +322,7 @@ where
                     if trimmed.is_empty() {
                         continue;
                     }
-                    let req: Value = match serde_json::from_str(trimmed) {
+                    let mut req: Value = match serde_json::from_str(trimmed) {
                         Ok(v) => v,
                         Err(e) => {
                             let err = json!({
@@ -349,7 +344,9 @@ where
                                 .get(&rid.to_string())
                                 .cloned()
                         {
-                            slot.cancelled.store(true, Ordering::SeqCst);
+                            if slot.cancelled.swap(true, Ordering::SeqCst) {
+                                continue;
+                            }
                             let target = slot
                                 .target
                                 .lock()
@@ -366,22 +363,23 @@ where
                     let Some(id) = req.get("id").cloned() else {
                         continue;
                     };
-                    if method == "tools/call" {
-                        let slot = Arc::new(McpCancelSlot::default());
-                        active_calls
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .insert(id.to_string(), Arc::clone(&slot));
-                        let _ = tx.send(McpToolCallTask {
-                            id,
-                            raw_msg: req,
-                            slot,
-                        });
-                    } else {
-                        let mut sess = session_ctx.lock().unwrap_or_else(PoisonError::into_inner);
-                        if let Some(reply) = handle_mcp_line_with_session(hub, &mut sess, trimmed) {
-                            write_mcp_json_line(&stdout, &reply)?;
+                    // Only this reader reserves IDs. The worker can only release them.
+                    if active_calls
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .contains_key(&id.to_string())
+                    {
+                        let err = json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"duplicate active request id"}});
+                        write_mcp_json_line(&stdout, &err.to_string())?;
+                    } else if method == "tools/call" {
+                        normalize_mcp_jsonrpc_value(&mut req, &mut session);
+                        if let Some(reply) = admit(&active_calls, &tx, id, req)? {
+                            write_mcp_json_line(&stdout, &reply.to_string())?;
                         }
+                    } else if let Some(reply) =
+                        handle_mcp_line_with_session(hub, &mut session, trimmed)
+                    {
+                        write_mcp_json_line(&stdout, &reply)?;
                     }
                 }
                 Ok(None) => break Ok(()),
@@ -393,6 +391,7 @@ where
                     })
                     .to_string();
                     write_mcp_json_line(&stdout, &err)?;
+                    break Ok(());
                 }
                 Err(tieline::TransportError::Io(e)) => break Err(e),
                 Err(e) => break Err(io::Error::other(e.to_string())),
@@ -407,27 +406,106 @@ where
     })
 }
 
-pub fn run_mcp_stdio(args: &[String]) -> i32 {
-    let mut socket = default_socket_path();
-    let mut idx = 0usize;
-    while idx < args.len() {
-        if args[idx] == "--socket" {
-            let Some(path) = args.get(idx + 1) else {
-                eprintln!("edda mcp: --socket requires a path");
-                return 2;
-            };
-            socket = PathBuf::from(path);
-            idx += 2;
-        } else {
-            idx += 1;
-        }
-    }
-
+fn mcp_hub(socket: Option<PathBuf>) -> tieline::Hub {
     let hub = tieline::Hub::new();
-    hub.register_socket("edda", socket);
+    if let Some(socket) = socket {
+        let hub = hub.with_pinned_only();
+        // Resolve an explicit latest-window alias once. A subsequent refresh must
+        // retry this window, even if another window takes over the alias.
+        #[cfg(unix)]
+        let socket = socket.canonicalize().unwrap_or_else(|_| {
+            socket
+                .read_link()
+                .map(|target| socket.with_file_name(target))
+                .unwrap_or(socket)
+        });
+        if !hub.register_socket("edda", socket) {
+            // Tieline retains the pin when describe fails. A later call can recover.
+            eprintln!("edda mcp: selected socket unavailable, waiting for the same endpoint");
+        }
+        return hub;
+    }
+    #[cfg(not(windows))]
+    if hub.register_socket("edda", crate::control::runtime_dir().join("edda.sock")) {
+        return hub;
+    }
+    hub.refresh();
+    hub
+}
+
+pub fn run_mcp_stdio(args: &[String]) -> i32 {
+    let socket = match args {
+        [] => inherited_socket(),
+        [flag, path] if flag == "--socket" && !path.is_empty() => Some(PathBuf::from(path)),
+        _ => {
+            eprintln!("usage: edda mcp [--socket PATH]");
+            return 2;
+        }
+    };
+    let hub = mcp_hub(socket);
     if let Err(err) = run_mcp_io_with_session(&hub, io::stdin(), io::stdout()) {
         eprintln!("edda mcp error: {err}");
         return 1;
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frames(input: &[u8]) -> Vec<Value> {
+        let hub = tieline::Hub::new().with_pinned_only();
+        let mut output = Vec::new();
+        run_mcp_io_with_session(&hub, input, &mut output).unwrap();
+        String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn rejects_invalid_options_before_contacting_a_service() {
+        for args in [
+            json!({"params":[]}),
+            json!({"max_bytes":"wrong"}),
+            json!({"timeout_ms":-1}),
+            json!({"cursor":1.5}),
+            json!({"idempotency_key":12}),
+            json!({"service":null}),
+        ] {
+            let frame = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"edda.list","arguments":args}});
+            let replies = frames(format!("{frame}\n").as_bytes());
+            assert_eq!(
+                replies[0]["error"]["code"], -32602,
+                "{frame} => {replies:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stops_after_an_oversized_frame() {
+        let mut input = vec![b'x'; tieline::DEFAULT_MAX_LINE_BYTES + 1];
+        input.extend_from_slice(b"\n{\"id\":1,\"method\":\"tools/list\"}\n");
+        let replies = frames(&input);
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["error"]["code"], -32600);
+    }
+
+    #[test]
+    fn queue_rejects_excess_calls_and_releases_their_ids() {
+        let active = ActiveMcpCalls::default();
+        let (tx, rx) = mpsc::sync_channel(1);
+        assert!(admit(&active, &tx, json!(1), json!({})).unwrap().is_none());
+        let reply = admit(&active, &tx, json!(2), json!({})).unwrap().unwrap();
+        let resp: Value =
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(resp["error"]["code"], "busy");
+        assert_eq!(active.lock().unwrap().len(), 1);
+        drop(rx.recv().unwrap());
+        assert!(active.lock().unwrap().is_empty());
+        assert!(admit(&active, &tx, json!(2), json!({})).unwrap().is_none());
+    }
 }

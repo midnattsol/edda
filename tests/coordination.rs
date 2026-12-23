@@ -1,7 +1,7 @@
 //! Exercise the real child process, including unclean restart and idle overhead.
 #![cfg(unix)]
 use edda_coordination::{Action, Board, Runtime, Update, Workspace, call, request};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, Command, Stdio};
@@ -16,24 +16,26 @@ impl Drop for Service {
     }
 }
 fn start(root: &Path, credentials: &str) -> Service {
+    start_service(root, credentials, false)
+}
+fn start_service(root: &Path, credentials: &str, host: bool) -> Service {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_edda"));
+    cmd.args(["coord", if host { "host" } else { "serve" }])
+        .arg(root.join("s"));
+    if !host {
+        cmd.arg("--persist");
+    }
     let mut child = Service(
-        Command::new(env!("CARGO_BIN_EXE_edda"))
-            .args(["coord", "serve"])
-            .arg(root.join("s"))
-            .arg("--persist")
-            .arg(root.join("store"))
+        cmd.arg(root.join("store"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
     );
-    child
-        .0
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(credentials.as_bytes())
-        .unwrap();
+    writeln!(child.0.stdin.as_mut().unwrap(), "{credentials}").unwrap();
+    if !host {
+        drop(child.0.stdin.take());
+    }
     let mut line = String::new();
     BufReader::new(child.0.stdout.take().unwrap())
         .read_line(&mut line)
@@ -70,6 +72,74 @@ fn fixture(tag: &str) -> (std::path::PathBuf, String) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
     (root, credentials.to_string())
 }
+
+#[test]
+fn closing_the_host_pipe_releases_live_sessions_and_preserves_a_guarded_reply() {
+    let (root, credentials) = fixture("host");
+    let socket = root.join("s");
+    let cli = |actor: &str, args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_edda"))
+            .arg("coord")
+            .args(args)
+            .env("TIELINE_SOCKET", &socket)
+            .env("TIELINE_TOKEN", actor.repeat(32))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["data"].take()
+    };
+    let mut host = start_service(&root, &credentials, true);
+    cli("a", &["question", "b", "q", "Ready?"]);
+    let question = cli("b", &["get", "q"]);
+    let generation = question["message"]["generation"].as_str().unwrap();
+    cli("b", &["answer", "a", "r", "q", generation, "Yes"]);
+    let snapshot = cli("a", &["snapshot"]);
+    let mut subscription = tieline::Client::new(&socket).connect_session().unwrap();
+    let topic = tieline::agents::Identity {
+        session_id: "project".into(),
+        agent: "a".into(),
+    }
+    .inbox();
+    subscription
+        .subscribe_from(
+            &[&topic],
+            snapshot["cursor"].as_u64().unwrap(),
+            snapshot["epoch"].as_str(),
+            Some(&"a".repeat(32)),
+        )
+        .unwrap();
+    drop(host.0.stdin.take());
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while host.0.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "coordinator did not stop on EOF");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(host.0.wait().unwrap().success());
+    assert!(!socket.exists());
+    let restarted = start(&root, &credentials);
+    assert_eq!(cli("a", &["snapshot"]), snapshot);
+    let stats = cli("a", &["metrics", "--sizes", "--timings"]);
+    assert_eq!(stats["capacity"]["messages"], 2);
+    assert_eq!(stats["capacity"]["answers_reserved"], 0);
+    let answer = cli("a", &["get", "r"]);
+    assert_eq!(answer["message"]["text"], "Yes");
+    cli(
+        "a",
+        &[
+            "ack",
+            "r",
+            answer["message"]["generation"].as_str().unwrap(),
+        ],
+    );
+    assert_eq!(cli("a", &["pending"])["ids"], json!([]));
+    drop(restarted);
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn reconnect_and_resume_without_replaying_writes() {
     let (root, credentials) = fixture("resume");
@@ -104,6 +174,16 @@ fn replacing_store_invalidates_queued_commands() {
     let old = wait(&rx, |_| true);
     drop(server);
     fs::rename(root.join("store"), root.join("previous")).unwrap();
+    // A replacement store cannot claim an orphan recorded by another writer.
+    let rejected = edda_coordination::bind(
+        &root.join("s"),
+        Some(&root.join("store")),
+        credentials.as_bytes(),
+    );
+    assert!(rejected.is_err());
+    assert!(!root.join("store").exists());
+    // The test writer was killed and reaped. Preserve its socket beside its old store.
+    fs::rename(root.join("s"), root.join("previous.sock")).unwrap();
     let server = start(&root, &credentials);
     let new = wait(&rx, |b| b.epoch != old.epoch);
     assert!(client.submit(&old.epoch, "a", Action::Ping("b".into())));

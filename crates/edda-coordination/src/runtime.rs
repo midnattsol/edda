@@ -22,6 +22,16 @@ pub enum Action {
     Page(usize),
     Refresh,
     Ping(String),
+    Question {
+        to: String,
+        text: String,
+    },
+    Answer {
+        to: String,
+        question: String,
+        generation: String,
+        text: String,
+    },
     Enqueue {
         objective: String,
         to: String,
@@ -62,6 +72,8 @@ pub struct Board {
     pub offers: Vec<Value>,
     pub messages: Vec<Value>,
     pub pending: Vec<usize>,
+    pub capacity: Value,
+    pub capabilities: Vec<String>,
     pub page: usize,
     pub more: bool,
     pub epoch: String,
@@ -71,6 +83,10 @@ pub struct Board {
 pub enum Update {
     State(Box<Board>),
     Error(String),
+    Rejected {
+        actor: String,
+        error: CoordinatorError,
+    },
     Result {
         actor: String,
         op: String,
@@ -81,6 +97,7 @@ pub enum Update {
 struct Agent {
     cred: Credential,
     socket: PathBuf,
+    managed: bool,
     connection: Option<tieline::Session>,
     last_call: Instant,
     epoch: String,
@@ -90,6 +107,21 @@ impl Agent {
         let mut session = Client::new(&self.socket)
             .with_timeout(Duration::from_secs(3))
             .connect_session()?;
+        if !self.managed {
+            // Negotiate before presenting a profile credential to this endpoint.
+            let hello = Request::new(
+                "hello",
+                json!({
+                    "versions":["tieline/1"], "require":["grants","queue","handoff","replay"]
+                }),
+            );
+            let info = checked(session.call(&hello)?)?
+                .data
+                .ok_or("missing hello")?;
+            if info["protocol"] != "tieline/1" {
+                return Err("unsupported coordination protocol".into());
+            }
+        }
         let who = checked(
             session
                 .call(&Request::new("agent.identity", json!({})).with_token(&self.cred.token))?,
@@ -112,6 +144,7 @@ impl Agent {
         // The default server reaps idle command sockets after 35 seconds.
         // Reconnect before writing, never repeat an ambiguous mutation.
         if self.connection.is_none() || self.last_call.elapsed() >= Duration::from_secs(25) {
+            self.connection = None;
             let mut session = self.connect()?;
             // Check the new socket before sending any command based on prior state.
             let state = self.checkpoint(&mut session)?;
@@ -119,6 +152,10 @@ impl Agent {
                 return Err("coordinator changed, refresh required".into());
             }
             self.connection = Some(session);
+            if req.op == "agent.snapshot" {
+                self.last_call = Instant::now();
+                return Ok(state);
+            }
         }
         self.last_call = Instant::now();
         req.params["session_id"] = json!(self.cred.session_id);
@@ -135,18 +172,38 @@ impl Agent {
     fn get(&mut self, op: &str, id: &str) -> Result<Value> {
         self.send(Request::new(op, json!({"id":id})))
     }
-    fn ids(&mut self, op: &str) -> Result<Vec<String>> {
+    fn release_inactive(&mut self) {
+        // An external service may allow only 16 clients. Keep the inbox
+        // subscription, but release this unselected command connection.
+        if !self.managed {
+            self.connection = None;
+        }
+    }
+    fn ids(&mut self, op: &str, first: Option<(&Value, &str)>) -> Result<Vec<String>> {
         let mut ids = Vec::new();
+        let mut first = first;
         loop {
-            let after = ids.last().cloned().unwrap_or_default();
-            let page = self.send(Request::new(op, json!({"after":after})))?;
-            let next: Vec<String> = serde_json::from_value(page["ids"].clone())?;
-            if next.first().is_some_and(|id| id <= &after) || ids.len() + next.len() > 4096 {
+            let after = ids.last().map(String::as_str).unwrap_or_default();
+            let page;
+            let (items, more) = if let Some((state, field)) = first.take() {
+                (&state[field], state["more"][field] == true)
+            } else {
+                page = self.send(Request::new(op, json!({"after":after})))?;
+                (&page["ids"], page["more"] == true)
+            };
+            let next = items.as_array().ok_or("missing coordination page")?;
+            if (next.is_empty() && more) || ids.len() + next.len() > 4096 {
                 return Err("invalid coordination page".into());
             }
-            let done = next.len() < 100;
-            ids.extend(next);
-            if done {
+            for item in next {
+                let id = item.as_str().ok_or("invalid coordination record ID")?;
+                if id.is_empty() || ids.last().is_some_and(|prev| id <= prev.as_str()) {
+                    return Err("coordination page failed to advance".into());
+                }
+                ids.push(id.to_owned());
+            }
+            // A small frame can truncate any list before the 100-ID limit.
+            if !more && next.len() < 100 {
                 return Ok(ids);
             }
         }
@@ -163,8 +220,28 @@ impl Agent {
         Ok((op, data))
     }
 
+    fn capabilities(&mut self) -> Result<Vec<String>> {
+        if self.managed {
+            return Ok(vec![role_capability(&self.cred.agent)?]);
+        }
+        let req = Request::new("agent.info", json!({"name":self.cred.agent}));
+        match self.send(req) {
+            Ok(info) => Ok(serde_json::from_value(info["capabilities"].clone())?),
+            Err(error)
+                if error
+                    .downcast_ref::<CoordinatorError>()
+                    .is_some_and(|e| e.code == tieline::ErrorCode::NotFound) =>
+            {
+                Ok(Vec::new())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn claim(&mut self, task: &str) -> Result<Request> {
-        self.send(request(&["register", &self.cred.agent])?)?;
+        if self.managed {
+            self.send(request(&["register", &self.cred.agent])?)?;
+        }
         request(&["task", "claim", task, &new_id()?])
     }
     fn share(&mut self, to: &str, text: &str, ttl_ms: u64) -> Result<Request> {
@@ -187,12 +264,27 @@ fn board_operation(args: &[String]) -> Result<Request> {
     if matches!(args.first().map(String::as_str), Some("put" | "wake")) {
         return Err("interactive operation unavailable".into());
     }
-    request(&args.iter().map(String::as_str).collect::<Vec<_>>())
+    let req = request(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
+    if matches!(
+        req.op.as_str(),
+        "agent.ack" | "handoff.accept" | "handoff.decline" | "handoff.cancel"
+    ) && !req.params["generation"].is_string()
+    {
+        return Err("missing record generation".into());
+    }
+    Ok(req)
 }
 impl Action {
     fn message(self, id: &str) -> Result<Request> {
         match self {
             Self::Ping(to) => request(&["ping", &to, id]),
+            Self::Question { to, text } => request(&["question", &to, id, &text]),
+            Self::Answer {
+                to,
+                question,
+                generation,
+                text,
+            } => request(&["answer", &to, id, &question, &generation, &text]),
             Self::Context(text) => request(&["context", id, "0", &text]),
             Self::Enqueue {
                 objective,
@@ -208,24 +300,13 @@ impl Action {
                 to,
                 objective,
                 refs,
-            } => Ok(Request::new(
-                "handoff",
-                json!({"id":id,"task":task,"revision":revision,"to":to,"objective":clean(&objective),"refs":refs}),
-            )),
+            } => Ok(offer(id, &task, revision, &to, &objective, &refs)),
             _ => Err("expected a participant action".into()),
         }
     }
 }
 
-fn pending_count(agent: &mut Agent, state: &Value, field: &str, op: &str) -> Result<usize> {
-    let ids = state[field].as_array().ok_or("missing pending items")?;
-    // The protocol caps each snapshot list at 100.
-    if ids.len() == 100 {
-        return Ok(agent.ids(op)?.len());
-    }
-    Ok(ids.len())
-}
-
+const PAGE: usize = 24;
 impl Board {
     fn participant(&mut self, agent: &mut Agent) -> Result<()> {
         self.roles.push(agent.cred.agent.clone());
@@ -236,18 +317,41 @@ impl Board {
         }
         self.epoch = epoch.into();
         agent.epoch = epoch.into();
-        self.pending.push(
-            pending_count(agent, &state, "messages", "agent.pending")?
-                + pending_count(agent, &state, "handoffs", "handoff.pending")?,
-        );
-        if agent.cred.agent == self.actor {
-            self.cursor = state["cursor"].as_u64().ok_or("missing cursor")?;
+        let messages = agent.ids("agent.pending", Some((&state, "messages")))?;
+        let offers = agent.ids("handoff.pending", Some((&state, "handoffs")))?;
+        self.pending.push(messages.len() + offers.len());
+        if agent.cred.agent != self.actor {
+            agent.release_inactive();
+            return Ok(());
+        }
+
+        // Preserve the original replay watermark as we finish the snapshot pages.
+        self.cursor = state["cursor"].as_u64().ok_or("missing cursor")?;
+        let jobs = agent.ids("task.queue", None)?;
+        let contexts: Vec<_> = agent
+            .ids("task.list", Some((&state, "tasks")))?
+            .into_iter()
+            .filter(|id| jobs.binary_search(id).is_err())
+            .collect();
+        let grants = agent.ids("grant.list", None)?;
+        self.capacity = agent.send(request(&["metrics"])?)?["capacity"].take();
+        self.capabilities = agent.capabilities()?;
+        for (ids, op, out) in [
+            (jobs, "task.inspect", &mut self.jobs),
+            (contexts, "task.get", &mut self.contexts),
+            (grants, "grant.get", &mut self.grants),
+            (messages, "agent.get", &mut self.messages),
+            (offers, "handoff.get", &mut self.offers),
+        ] {
+            self.more |= ids.len() > (self.page + 1) * PAGE;
+            for id in ids.iter().skip(self.page * PAGE).take(PAGE) {
+                out.push(agent.get(op, id)?);
+            }
         }
         Ok(())
     }
 }
 
-const PAGE: usize = 24;
 fn snapshot(agents: &mut [Agent], actor: usize, page: usize) -> Result<Board> {
     let mut board = Board {
         project: agents[actor].cred.session_id.clone(),
@@ -258,29 +362,12 @@ fn snapshot(agents: &mut [Agent], actor: usize, page: usize) -> Result<Board> {
     for agent in agents.iter_mut() {
         board.participant(agent)?;
     }
-    let a = &mut agents[actor];
-    let jobs = a.ids("task.queue")?;
-    let tasks = a.ids("task.list")?;
-    let contexts: Vec<_> = tasks
-        .into_iter()
-        .filter(|id| jobs.binary_search(id).is_err())
-        .collect();
-    for (ids, op, out) in [
-        (jobs, "task.inspect", &mut board.jobs),
-        (contexts, "task.get", &mut board.contexts),
-        (a.ids("grant.list")?, "grant.get", &mut board.grants),
-        (a.ids("agent.pending")?, "agent.get", &mut board.messages),
-        (a.ids("handoff.pending")?, "handoff.get", &mut board.offers),
-    ] {
-        board.more |= ids.len() > (page + 1) * PAGE;
-        let items = ids.iter().skip(page * PAGE).take(PAGE);
-        out.extend(items.map(|id| a.get(op, id)).collect::<Result<Vec<_>>>()?);
-    }
     Ok(board)
 }
 
 enum Input {
     Change,
+    SubscriptionError(usize, String),
     Act(String, String, Action),
     Stop,
 }
@@ -328,6 +415,18 @@ fn follow(session: &mut tieline::Session, point: &mut (String, u64), signal: &Si
         }
     }
 }
+fn replay_rejected(error: &tieline::TransportError) -> bool {
+    match error.error_reason() {
+        Some("cursor_expired" | "cursor_future" | "stream_reset") => true,
+        // A 0.4.1 coordinator rejects an old epoch or cursor without a reason.
+        // Request a new checkpoint once, without interpreting a text message.
+        None => {
+            matches!(error, tieline::TransportError::Io(e) if e.kind() == io::ErrorKind::InvalidInput)
+        }
+        _ => false,
+    }
+}
+
 fn watch(agent: Agent, index: usize, signal: Arc<Signal>) {
     let who = agents::Identity {
         session_id: agent.cred.session_id.clone(),
@@ -341,6 +440,7 @@ fn watch(agent: Agent, index: usize, signal: Arc<Signal>) {
     }
     let mut point: Option<(String, u64)> = None;
     let mut retry = Duration::from_millis(100);
+    let mut reported = false;
     while !signal.stopped() {
         let stream = || -> Result<_> {
             let mut session = agent.connect()?;
@@ -351,16 +451,35 @@ fn watch(agent: Agent, index: usize, signal: Arc<Signal>) {
             session.subscribe_from(&topics, cursor, Some(&epoch), Some(&agent.cred.token))?;
             Ok((session, epoch, cursor))
         };
-        if let Ok((mut session, epoch, cursor)) = stream() {
-            let mut current = (epoch, cursor);
-            signal.offline.fetch_and(!(1 << index), Ordering::AcqRel);
-            signal.wake();
-            retry = Duration::from_millis(100);
-            follow(&mut session, &mut current, &signal);
-            point = Some(current);
-        } else {
-            // Gap, epoch change or failed transport. Reconcile from a fresh snapshot.
-            point = None;
+        match stream() {
+            Ok((mut session, epoch, cursor)) => {
+                let mut current = (epoch, cursor);
+                signal.offline.fetch_and(!(1 << index), Ordering::AcqRel);
+                signal.wake();
+                reported = false;
+                retry = Duration::from_millis(100);
+                follow(&mut session, &mut current, &signal);
+                point = Some(current);
+            }
+            Err(error) => {
+                // A failed connection does not invalidate the last processed event.
+                // Reconcile from a fresh snapshot only when replay is impossible.
+                let transport = error.downcast_ref::<tieline::TransportError>();
+                if point.is_some() && transport.is_some_and(replay_rejected) {
+                    point = None;
+                } else if !reported
+                    && !matches!(
+                        transport,
+                        Some(tieline::TransportError::Io(e))
+                            if !matches!(e.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidInput)
+                    )
+                {
+                    reported = signal
+                        .tx
+                        .try_send(Input::SubscriptionError(index, clean(&error.to_string())))
+                        .is_ok();
+                }
+            }
         }
         signal.offline.fetch_or(1 << index, Ordering::AcqRel);
         signal.wake();
@@ -419,6 +538,7 @@ fn run(
     let make = |c: &Credential| Agent {
         cred: c.clone(),
         socket: project.socket.clone(),
+        managed: project.is_local(),
         connection: None,
         last_call: Instant::now(),
         epoch: String::new(),
@@ -452,6 +572,13 @@ fn run(
         match input {
             Ok(Input::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Ok(Input::Act(epoch, actor, action)) => worker.act(&epoch, actor, action)?,
+            Ok(Input::SubscriptionError(i, message)) => {
+                if signal.offline.load(Ordering::Acquire) & (1 << i) != 0 {
+                    worker.ready()?;
+                    let name = &worker.agents[i].cred.agent;
+                    updates.send_blocking(Update::Error(format!("{name} · {message}")))?;
+                }
+            }
             Ok(Input::Change) => thread::sleep(Duration::from_millis(30)),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
@@ -498,12 +625,17 @@ impl Worker<'_> {
         self.next_beat = Instant::now() + BEAT;
         let before = self.claims.len();
         self.claims.retain(|(index, id), fence| {
-            self.agents[*index]
+            let agent = &mut self.agents[*index];
+            let renewed = agent
                 .send(Request::new(
                     "task.heartbeat",
                     json!({"id":id,"fence":fence,"ttl_ms":60000}),
                 ))
-                .is_ok()
+                .is_ok();
+            if *index != self.selected {
+                agent.release_inactive();
+            }
+            renewed
         });
         if before != self.claims.len() {
             self.updates.send_blocking(Update::Error(
@@ -517,7 +649,13 @@ impl Worker<'_> {
         let update = match self.apply(epoch, &actor, action) {
             Ok(None) => return Ok(()),
             Ok(Some((op, data))) => Update::Result { actor, op, data },
-            Err(e) => Update::Error(e.to_string()),
+            Err(e) => match e.downcast::<CoordinatorError>() {
+                Ok(error) => Update::Rejected {
+                    actor,
+                    error: *error,
+                },
+                Err(e) => Update::Error(e.to_string()),
+            },
         };
         self.updates.send_blocking(update)?;
         Ok(())
@@ -640,12 +778,38 @@ pub fn now_ms() -> u64 {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn reasonless_legacy_replay_rejection_requires_a_fresh_snapshot() {
+        use io::ErrorKind::*;
+        let reset = |kind| replay_rejected(&tieline::TransportError::Io(io::Error::from(kind)));
+        assert!(reset(InvalidInput));
+        for kind in [PermissionDenied, WouldBlock, TimedOut, ConnectionRefused] {
+            assert!(!reset(kind));
+        }
+    }
+
+    #[test]
+    fn board_decisions_require_a_generation_even_when_it_is_empty() {
+        for args in [
+            vec!["ack", "id"],
+            vec!["handoff", "accept", "id"],
+            vec!["handoff", "decline", "id"],
+            vec!["handoff", "cancel", "id"],
+        ] {
+            let mut op: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            assert!(board_operation(&op).is_err());
+            op.push(String::new());
+            assert_eq!(board_operation(&op).unwrap().params["generation"], "");
+        }
+    }
     fn recv(rx: &async_channel::Receiver<Update>, test: impl Fn(&Board) -> bool) -> Board {
         let deadline = Instant::now() + Duration::from_secs(6);
         while Instant::now() < deadline {
             match rx.try_recv() {
                 Ok(Update::State(b)) if test(&b) => return *b,
                 Ok(Update::Error(s)) if s != "offline" => panic!("{s}"),
+                Ok(Update::Rejected { error, .. }) => panic!("{error}"),
                 _ => thread::sleep(Duration::from_millis(5)),
             }
         }
@@ -701,6 +865,13 @@ mod tests {
             )
             .is_err()
         );
+        // This is a shared profile. Its owners manage the registrations.
+        call(
+            &sock,
+            creds[0]["token"].as_str().unwrap(),
+            request(&["register", a]).unwrap(),
+        )
+        .unwrap();
         send(a, Action::Claim(first.into()));
         let state = recv(&rx, |s| s.jobs.iter().any(|j| j["state"] == "running"));
         let fence =
@@ -729,6 +900,7 @@ mod tests {
                 "handoff",
                 "accept",
                 state.offers[0]["proposal"]["id"].as_str().unwrap(),
+                state.offers[0]["generation"].as_str().unwrap(),
             ]),
         );
         recv(&rx, |s| s.contexts[0]["owner"] == b);
@@ -762,6 +934,7 @@ mod tests {
                 }
                 Ok(Update::State(s)) => assert_eq!(s.pending, [0, 0]),
                 Ok(Update::Result { .. }) => panic!("stale action succeeded"),
+                Ok(Update::Rejected { .. }) => panic!("stale action reached the coordinator"),
                 Err(_) => thread::sleep(Duration::from_millis(5)),
             }
         }

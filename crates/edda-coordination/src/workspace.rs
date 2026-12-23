@@ -30,6 +30,12 @@ pub(super) struct Project {
     child: Option<Child>,
 }
 
+impl Project {
+    pub fn is_local(&self) -> bool {
+        self.child.is_some()
+    }
+}
+
 impl Drop for Project {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
@@ -43,10 +49,13 @@ pub fn host(socket: &Path, store: Option<&Path>) -> Result<()> {
     let mut pipe = io::stdin().lock();
     let mut line = String::new();
     (&mut pipe).take(65536).read_line(&mut line)?;
-    let _server = bind(socket, store, line.as_bytes())?;
+    let server = bind(socket, store, line.as_bytes())?;
     println!("ready");
     io::stdout().flush()?;
     pipe.read_line(&mut String::new())?;
+    if !server.shutdown(Duration::from_secs(3)) {
+        return Err("coordinator shutdown timed out".into());
+    }
     Ok(())
 }
 
@@ -93,7 +102,7 @@ impl Profile {
         serde_json::from_reader(file.take(65537)).map_err(|_| "invalid coordination profile".into())
     }
     fn validate(&self) -> Result<()> {
-        if !(1..=8).contains(&self.credentials.len()) || !self.socket.is_absolute() {
+        if !(1..=MAX_PARTICIPANTS).contains(&self.credentials.len()) || !self.socket.is_absolute() {
             return Err("expected an absolute socket and 1 to 8 participants".into());
         }
         let session = &self.credentials[0].session_id;
@@ -173,7 +182,12 @@ fn local(name: String, runtime: PathBuf, store: Option<PathBuf>) -> Result<Proje
     let suffix = &nonce()?[..16];
     #[cfg(unix)]
     let socket = runtime.join("edda-coord").join(format!("{suffix}.sock"));
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let socket = {
+        let _ = runtime;
+        PathBuf::from(format!(r"\\.\pipe\edda-coord-{suffix}"))
+    };
+    #[cfg(not(any(unix, windows)))]
     let socket = runtime.join(format!("edda-coord-{suffix}.sock"));
     // Keep using this build even if a package update replaced its path.
     #[cfg(target_os = "linux")]

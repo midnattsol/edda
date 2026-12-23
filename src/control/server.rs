@@ -157,10 +157,16 @@ impl SharedControlServer {
 impl Drop for SharedControlServer {
     fn drop(&mut self) {
         self.notify_state_changed();
-        if let Ok(mut guard) = self.server.lock() {
-            // Drop `tieline::Server` first so its socket and symlink cleanup runs before fallback repair.
-            drop(guard.take());
-        }
+        // A failed bind never owned the alias and must not try to repair it.
+        let Some(server) = self
+            .server
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        else {
+            return;
+        };
+        drop(server);
         #[cfg(unix)]
         restore_latest_symlink(&self.symlink_dir, &self.tieline_dir, &self.socket_path);
     }
@@ -224,21 +230,10 @@ impl ControlServer {
         symlink_dir: &Path,
         tieline_dir: &Path,
     ) -> Result<Arc<SharedControlServer>, String> {
-        static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
-        let pid = std::process::id();
-        let primary_socket = tieline_dir.join(format!("edda-{pid}.sock"));
-        #[cfg(unix)]
-        let primary_in_use = primary_socket.exists()
-            && std::os::unix::net::UnixStream::connect(&primary_socket).is_ok();
-        #[cfg(not(unix))]
-        let primary_in_use = primary_socket.exists();
-        let socket_path = if !primary_in_use {
-            primary_socket
-        } else {
-            let seq = NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed);
-            tieline_dir.join(format!("edda-{pid}_{seq}.sock"))
-        };
-        let latest_symlink = symlink_dir.join("edda.sock");
+        #[cfg(windows)]
+        let socket_path = tieline::tieline_pipe_path("edda", std::process::id());
+        #[cfg(not(windows))]
+        let socket_path = instance_socket(tieline_dir, std::process::id())?;
 
         let access = EventWindows::default();
         let filter = access.clone();
@@ -246,9 +241,14 @@ impl ControlServer {
             .with_delivery_queue(64)
             .with_event_filter(move |peer, _, event| visible_event(&filter, peer.pid, event));
 
-        let mut cfg = tieline::ServerConfig::new(socket_path.clone())
-            .with_latest_symlink(latest_symlink)
-            .with_event_bus(event_bus.clone());
+        let mut cfg =
+            tieline::ServerConfig::new(socket_path.clone()).with_event_bus(event_bus.clone());
+        #[cfg(unix)]
+        {
+            cfg = cfg.with_latest_symlink(symlink_dir.join("edda.sock"));
+        }
+        #[cfg(windows)]
+        let _ = (symlink_dir, tieline_dir);
         cfg.max_line_bytes = MAX_REQUEST_BYTES;
 
         let mut capabilities = cfg.capabilities();
@@ -290,9 +290,10 @@ impl ControlServer {
         })
         .map_err(|e| format!("failed to bind tieline control server: {e}"))?;
 
-        if let Ok(mut slot) = shared.server.lock() {
-            *slot = Some(server);
-        }
+        *shared
+            .server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(server);
         Ok(shared)
     }
 
@@ -363,46 +364,81 @@ impl Drop for ControlServer {
     }
 }
 
-#[cfg(unix)]
-fn is_edda_instance_sock(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    name.starts_with("edda-") && name.ends_with(".sock")
+#[cfg(not(windows))]
+fn instance_socket(dir: &Path, pid: u32) -> Result<PathBuf, String> {
+    // Decimal padding preserves both the tool name and the PID in Tieline discovery.
+    // Even dangling symlinks and stale sockets belong to their original creator.
+    let mut name = format!("edda-{pid}.sock");
+    loop {
+        let path = dir.join(&name);
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(path),
+            Err(e) => return Err(format!("stat control socket {}: {e}", path.display())),
+            Ok(_) => name.insert("edda-".len(), '0'),
+        }
+    }
 }
 
 #[cfg(unix)]
-fn find_live_edda_socket(dir: &Path, exclude: Option<&Path>) -> Option<PathBuf> {
-    use std::os::unix::net::UnixStream;
+fn sole_live_socket(dir: &Path, exclude: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
-    let entries = std::fs::read_dir(dir).ok()?;
-    let mut candidates: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| is_edda_instance_sock(p) && exclude.is_none_or(|ex| p != ex))
-        .collect();
-    candidates.sort();
-    candidates
-        .into_iter()
-        .rev()
-        .find(|p| UnixStream::connect(p).is_ok())
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut live = None;
+    for entry in entries {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if Some(path.as_path()) == exclude {
+            continue;
+        }
+        let Some(pid) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|s| s.strip_prefix("edda-")?.strip_suffix(".sock"))
+        else {
+            continue;
+        };
+        // Accept the older PID_sequence filenames while older windows are open.
+        if !pid
+            .splitn(2, '_')
+            .all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()))
+        {
+            continue;
+        }
+        let meta = match path.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("cannot inspect {}: {e}", path.display())),
+        };
+        if !meta.file_type().is_socket() || meta.uid() != unsafe { libc::geteuid() } {
+            continue;
+        }
+        match connect_session_retry_eintr(&path, Duration::from_millis(100)) {
+            Ok(_) if live.is_some() => {
+                return Err("multiple Edda instances available, select one with --socket".into());
+            }
+            Ok(_) => live = Some(path),
+            Err(tieline::TransportError::Io(e))
+                if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) => {}
+            Err(e) => return Err(format!("cannot identify a unique Edda instance: {e}")),
+        }
+    }
+    Ok(live)
 }
 
 #[cfg(unix)]
 fn restore_latest_symlink(symlink_dir: &Path, tieline_dir: &Path, dropped_socket: &Path) {
-    use std::os::unix::net::UnixStream;
-
     let latest = symlink_dir.join("edda.sock");
-    if UnixStream::connect(&latest).is_ok() {
-        return;
-    }
-    let Some(live) = find_live_edda_socket(tieline_dir, Some(dropped_socket)) else {
-        return;
-    };
-    let tmp = latest.with_extension(format!("tmp.repair.{}", std::process::id()));
-    let _ = std::fs::remove_file(&tmp);
-    if std::os::unix::fs::symlink(&live, &tmp).is_ok() && std::fs::rename(&tmp, &latest).is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    if latest
+        .symlink_metadata()
+        .is_err_and(|e| e.kind() == ErrorKind::NotFound)
+        && let Ok(Some(live)) = sole_live_socket(tieline_dir, Some(dropped_socket))
+    {
+        // Exclusive creation also preserves a file published after the check.
+        let _ = std::os::unix::fs::symlink(live, latest);
     }
 }
 

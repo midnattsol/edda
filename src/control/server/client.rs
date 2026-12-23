@@ -16,15 +16,6 @@ fn is_eintr(err: &tieline::TransportError) -> bool {
     matches!(err, tieline::TransportError::Io(e) if e.kind() == ErrorKind::Interrupted)
 }
 
-#[cfg(unix)]
-fn is_connect_recoverable(err: &tieline::TransportError) -> bool {
-    matches!(
-        err,
-        tieline::TransportError::Io(e)
-            if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound)
-    )
-}
-
 pub(in crate::control) fn connect_session_retry_eintr(
     socket: &Path,
     timeout: Duration,
@@ -42,36 +33,39 @@ pub(in crate::control) fn connect_session_retry_eintr(
     }
 }
 
-fn connect_with_fallback(socket: &Path, timeout: Duration) -> Result<tieline::Session, String> {
-    match connect_session_retry_eintr(socket, timeout) {
-        Ok(session) => Ok(session),
-        Err(first_err) => {
-            #[cfg(unix)]
-            if is_connect_recoverable(&first_err)
-                && socket.file_name().is_some_and(|n| n == "edda.sock")
-            {
-                let mut search_dirs = Vec::new();
-                if let Some(parent) = socket.parent() {
-                    search_dirs.push(parent.join("tieline"));
-                    search_dirs.push(parent.to_path_buf());
-                }
-                let global_tieline = tieline::tieline_runtime_dir();
-                if !search_dirs.contains(&global_tieline) {
-                    search_dirs.push(global_tieline);
-                }
-                for dir in search_dirs {
-                    if let Some(live) = find_live_edda_socket(&dir, None)
-                        && let Ok(session) = connect_session_retry_eintr(&live, timeout)
-                    {
-                        return Ok(session);
-                    }
-                }
-            }
-            Err(format!(
-                "cannot connect to edda control socket ({}): {first_err}\n\
-                 Hint: enable `[control] enabled = true` in ~/.config/edda/config.toml and restart edda.",
-                socket.display()
-            ))
+fn control_socket(socket: Option<&Path>, checkpoint: Option<u64>) -> Result<PathBuf, String> {
+    if let Some(path) = socket {
+        return Ok(path.to_owned());
+    }
+    #[cfg(not(windows))]
+    {
+        let alias = runtime_dir().join("edda.sock");
+        // Turn IDs are scoped to one server. Never search for another one.
+        #[cfg(unix)]
+        if checkpoint.is_none()
+            && alias
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == ErrorKind::NotFound)
+            && let Some(live) = sole_live_socket(&tieline::tieline_runtime_dir(), None)?
+        {
+            return Ok(live);
+        }
+        Ok(alias)
+    }
+    #[cfg(windows)]
+    {
+        if checkpoint.is_some() {
+            return Err(
+                "select an Edda instance with --socket or EDDA_SOCKET for --after-turn".into(),
+            );
+        }
+        let mut instances = tieline::discover_services()
+            .into_iter()
+            .filter(|s| s.tool == "edda");
+        match (instances.next(), instances.next()) {
+            (Some(endpoint), None) => Ok(endpoint.socket_path),
+            (None, _) => Err("no Edda control pipe found".into()),
+            _ => Err("multiple Edda instances available, select one with --socket".into()),
         }
     }
 }
@@ -79,11 +73,11 @@ fn connect_with_fallback(socket: &Path, timeout: Duration) -> Result<tieline::Se
 /// Sends a single `ControlRequest` to a running Edda instance over `tieline/1`.
 #[cfg(test)]
 pub fn send_request(socket: &Path, req: &ControlRequest) -> Result<ControlResponse, String> {
-    send_keyed_request(socket, req, None)
+    send_keyed_request(Some(socket), req, None)
 }
 
 pub fn send_keyed_request(
-    socket: &Path,
+    socket: Option<&Path>,
     req: &ControlRequest,
     key: Option<String>,
 ) -> Result<ControlResponse, String> {
@@ -113,12 +107,14 @@ pub fn send_keyed_request(
         ),
         _ => (CLIENT_TIMEOUT, None),
     };
-    // A turn checkpoint is local to this instance. Never silently reroute it.
-    let mut session = if checkpoint.is_some() {
-        connect_session_retry_eintr(socket, call_timeout).map_err(|e| e.to_string())?
-    } else {
-        connect_with_fallback(socket, call_timeout)?
-    };
+    let socket = control_socket(socket, checkpoint)?;
+    let mut session = connect_session_retry_eintr(&socket, call_timeout).map_err(|e| {
+        format!(
+            "cannot connect to edda control socket ({}): {e}\n\
+             Hint: check --socket or EDDA_SOCKET and enable [control] in Edda.",
+            socket.display()
+        )
+    })?;
     let resp = session
         .call_with_events(&tl_req, call_timeout, |ev| {
             if matches!(req, ControlRequest::Wait { .. }) && ev.event == "progress" {

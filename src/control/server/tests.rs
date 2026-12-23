@@ -283,3 +283,45 @@ fn wire_keys_and_forward_mode_reach_dispatch_and_wait_cancels() {
     drop(srv);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn startup_skips_occupied_names_and_preserves_existing_files_on_failure_and_drop() {
+    use std::fs;
+    use std::os::unix::fs::{FileTypeExt, symlink};
+    use std::os::unix::net::UnixListener;
+
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("edda-occupied-{pid}"));
+    let sockets = dir.join("tieline");
+    ensure_secure_runtime_dir(&dir).unwrap();
+    ensure_secure_runtime_dir(&sockets).unwrap();
+    let alias = dir.join("edda.sock");
+    let primary = sockets.join(format!("edda-{pid}.sock"));
+    let other = sockets.join(format!("edda-0{pid}.sock"));
+    let dangling = sockets.join(format!("edda-00{pid}.sock"));
+    drop(UnixListener::bind(&primary).unwrap());
+    let _listener = UnixListener::bind(&other).unwrap();
+    symlink("missing", &dangling).unwrap();
+    let (tx, _rx) = async_channel::unbounded();
+    fs::write(&alias, "preserve this").unwrap();
+    assert!(ControlServer::start_in_dir(&dir, &sockets, tx.clone()).is_err());
+    assert_eq!(fs::read_to_string(&alias).unwrap(), "preserve this");
+
+    fs::remove_file(&alias).unwrap();
+    let server = ControlServer::start_in_dir(&dir, &sockets, tx).unwrap();
+    assert_eq!(fs::read_link(&alias).unwrap(), server.socket_path());
+    assert!(
+        tieline::discover_services_in(&sockets)
+            .iter()
+            .any(|entry| entry.socket_path == server.socket_path()
+                && entry.tool == "edda"
+                && entry.pid == Some(pid))
+    );
+    fs::remove_file(&alias).unwrap();
+    fs::write(&alias, "new file").unwrap();
+    drop(server);
+    assert_eq!(fs::read_to_string(&alias).unwrap(), "new file");
+    assert!(primary.symlink_metadata().unwrap().file_type().is_socket());
+    assert_eq!(dangling.read_link().unwrap(), Path::new("missing"));
+    fs::remove_dir_all(dir).unwrap();
+}

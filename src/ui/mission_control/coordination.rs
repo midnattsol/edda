@@ -366,8 +366,8 @@ impl View<'_, '_> {
         let t = self.t;
         let text = c.draft.text.trim();
         let compose = section(t, self.tr("Draft", "Borrador")).child(self.draft(self.tr(
-            "Task objective, report or handoff context",
-            "Objetivo, informe o contexto para transferir",
+            "Task, report, question or reply",
+            "Tarea, informe, pregunta o respuesta",
         )));
         let mut actions = row();
         if !to.is_empty() {
@@ -378,6 +378,14 @@ impl View<'_, '_> {
             ));
             if !text.is_empty() {
                 actions = actions
+                    .child(self.send(
+                        format!("{} {to}", self.tr("Ask", "Preguntar a")),
+                        Neutral,
+                        Action::Question {
+                            to: to.clone(),
+                            text: text.into(),
+                        },
+                    ))
                     .child(self.send(
                         format!("{} {to}", self.tr("Delegate to", "Delegar a")),
                         Accent,
@@ -434,13 +442,33 @@ impl View<'_, '_> {
             .child(div().text_color(t.muted_hsla()).child(hint))
     }
     fn tasks(&mut self) -> Div {
-        let app = self.app;
-        let c = &app.coordination;
-        let board = &c.board;
+        let board = &self.app.coordination.board;
         let t = self.t;
         let mut tasks = section(t, self.tr("Work queue", "Cola de tareas"));
         if board.jobs.is_empty() {
-            tasks = tasks.child(self.tr("No queued work", "No hay tareas en cola"));
+            return tasks.child(self.tr("No queued work", "No hay tareas en cola"));
+        }
+        if board.jobs.iter().any(|job| {
+            job["state"] == "queued"
+                && job["spec"]["capabilities"]
+                    .as_array()
+                    .is_some_and(|c| !c.is_empty())
+        }) {
+            let hint = if board.capabilities.is_empty() {
+                self.tr(
+                    "Register the required capabilities with the coordinator, then refresh.",
+                    "Registra las capacidades necesarias en el coordinador y pulsa Actualizar.",
+                )
+                .to_owned()
+            } else {
+                format!(
+                    "{} · {} · {}",
+                    self.tr("Capabilities", "Capacidades"),
+                    board.actor,
+                    board.capabilities.join(", ")
+                )
+            };
+            tasks = tasks.child(div().text_color(t.muted_hsla()).child(hint));
         }
         for job in &board.jobs {
             tasks = tasks.child(self.job(job));
@@ -457,10 +485,16 @@ impl View<'_, '_> {
         let spec = &job["spec"];
         let id = str_val(&spec["id"]);
         let status = str_val(&job["state"]);
-        let target = str_val(&spec["capabilities"][0])
-            .strip_prefix("role_")
-            .unwrap_or("");
-        let objective = str_val(&spec["objective"]).to_string();
+        let required = spec["capabilities"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(str_val)
+            .collect::<Vec<_>>();
+        let eligible = required
+            .iter()
+            .all(|cap| board.capabilities.iter().any(|c| c == cap));
+        let objective = clean(str_val(&spec["objective"]));
         let dep = spec["depends"]
             .as_array()
             .into_iter()
@@ -469,14 +503,21 @@ impl View<'_, '_> {
             .collect::<Vec<_>>()
             .join(", ");
         let mut controls = row().child(format!(
-            "{id} · {} · {} → {target}",
+            "{id} · {} · {}",
             status_label(status, es),
             str_val(&job["creator"])
         ));
+        if !required.is_empty() {
+            controls = controls.child(format!(
+                "{} {}",
+                self.tr("Requires", "Requiere"),
+                required.join(", ")
+            ));
+        }
         if !dep.is_empty() {
             controls = controls.child(format!("{} {dep}", self.tr("Depends on", "Depende de")));
         }
-        if status == "queued" && (target.is_empty() || actor == target) {
+        if status == "queued" && eligible {
             controls = controls.child(self.send(
                 self.tr("Claim", "Aceptar tarea"),
                 Accent,
@@ -525,57 +566,157 @@ impl View<'_, '_> {
             .child(objective)
             .child(controls)
     }
+    fn message(&mut self, data: &Value) -> Div {
+        let from = str_val(&data["from"]);
+        let kind = str_val(&data["kind"]);
+        let id = str_val(&data["id"]);
+        let label = match kind {
+            "question" => self.tr("Question", "Pregunta"),
+            "answer" => self.tr("Answer", "Respuesta"),
+            "ping" => self.tr("Notification", "Aviso"),
+            _ => kind,
+        };
+        let mut line = row().child(format!("{from} · {label} · {id}"));
+        if let Some(question) = data["reply_to"].as_str() {
+            line = line.child(format!("↪ {question}"));
+        }
+        if let Some(text) = data["text"].as_str().filter(|s| !s.is_empty()) {
+            line = line.child(clean(text));
+        }
+        let Some(generation) = data["generation"].as_str() else {
+            return line.child(self.tr(
+                "Update the coordinator to act",
+                "Actualiza el coordinador para actuar",
+            ));
+        };
+        if kind == "question" {
+            let text = self.app.coordination.draft.text.trim();
+            if text.is_empty() {
+                return line.child(self.tr(
+                    "Write your reply in Draft",
+                    "Escribe la respuesta en Borrador",
+                ));
+            }
+            return line.child(self.send(
+                format!(
+                    "{} {from}",
+                    self.tr("Send draft as reply to", "Responder con el borrador a")
+                ),
+                Accent,
+                Action::Answer {
+                    to: from.into(),
+                    question: id.into(),
+                    generation: generation.into(),
+                    text: text.into(),
+                },
+            ));
+        }
+        line.child(self.send(
+            self.tr("Acknowledge", "Acusar recibo"),
+            Neutral,
+            Action::op(&["ack", id, generation]),
+        ))
+    }
+    fn transfer(&mut self, offer: &Value) -> Div {
+        let p = &offer["proposal"];
+        let id = str_val(&p["id"]);
+        let mut details = div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap(ds::space::sm())
+            .child(format!(
+                "{} → {} · {} · {} {}",
+                str_val(&offer["from"]),
+                str_val(&p["to"]),
+                str_val(&p["task"]),
+                self.tr("Revision", "Revisión"),
+                p["revision"]
+            ))
+            .child(clean(str_val(&p["objective"])));
+        for (field, label) in [
+            ("completed", self.tr("Completed", "Completado")),
+            ("decisions", self.tr("Decisions", "Decisiones")),
+            ("pending", self.tr("Pending", "Pendiente")),
+            ("refs", self.tr("References", "Referencias")),
+        ] {
+            if let Some(items) = p[field].as_array().filter(|items| !items.is_empty()) {
+                let text = items.iter().map(str_val).collect::<Vec<_>>().join(" · ");
+                details = details.child(format!("{label} · {}", clean(&text)));
+            }
+        }
+        details = details.child(div().text_color(self.t.muted_hsla()).child(self.tr(
+            "Accepting replaces the task notes with this proposal.",
+            "Al aceptar, esta propuesta sustituirá las notas de la tarea.",
+        )));
+        let Some(generation) = offer["generation"].as_str() else {
+            return details.child(self.tr(
+                "Update the coordinator to act",
+                "Actualiza el coordinador para actuar",
+            ));
+        };
+        let decision = |op| Action::op(&["handoff", op, id, generation]);
+        details.child(
+            row()
+                .child(self.send(
+                    self.tr("Accept transfer", "Aceptar transferencia"),
+                    Accent,
+                    decision("accept"),
+                ))
+                .child(self.send(self.tr("Decline", "Rechazar"), Neutral, decision("decline"))),
+        )
+    }
     fn inbox(&mut self) -> Div {
-        let app = self.app;
-        let c = &app.coordination;
+        let c = &self.app.coordination;
         let board = &c.board;
         let to = &c.recipient;
         let actor = &board.actor;
-        let t = self.t;
-        let mut inbox = section(t, self.tr("Inbox and transfers", "Buzón y transferencias"));
+        let mut inbox = section(
+            self.t,
+            self.tr("Inbox and transfers", "Buzón y transferencias"),
+        );
+        let cap = &board.capacity;
+        if let (Some(sent), Some(limit), Some(total), Some(max)) = (
+            cap["sender_messages"].as_u64(),
+            cap["sender_limit"].as_u64(),
+            cap["messages"].as_u64(),
+            cap["per_collection"].as_u64(),
+        ) {
+            let reserved = cap["answers_reserved"].as_u64().unwrap_or_default();
+            let archived = cap["archived_messages"].as_u64().unwrap_or_default();
+            let used = total.saturating_add(reserved);
+            let usage = if self.es {
+                format!(
+                    "Mensajes · {actor} {sent}/{limit} · proyecto {used}/{max} · reservas {reserved} · archivados {archived}"
+                )
+            } else {
+                format!(
+                    "Messages · {actor} {sent}/{limit} · project {used}/{max} · reserved replies {reserved} · archived {archived}"
+                )
+            };
+            let full = sent >= limit || used >= max;
+            let color = if full {
+                self.t.warning_hsla()
+            } else {
+                self.t.muted_hsla()
+            };
+            inbox = inbox.child(div().text_color(color).child(usage));
+        }
         for msg in &board.messages {
-            let data = &msg["message"];
-            inbox = inbox.child(
-                row()
-                    .child(format!(
-                        "{} · {} · {}",
-                        str_val(&data["from"]),
-                        str_val(&data["kind"]),
-                        str_val(&data["text"])
-                    ))
-                    .child(self.send(
-                        self.tr("Acknowledge", "Acusar recibo"),
-                        Neutral,
-                        Action::op(&["ack", str_val(&data["id"])]),
-                    )),
-            );
+            inbox = inbox.child(self.message(&msg["message"]));
         }
         for offer in &board.offers {
-            let p = &offer["proposal"];
-            let id = str_val(&p["id"]);
-            inbox = inbox.child(
-                row()
-                    .child(format!(
-                        "{} → {actor} · {} · {}",
-                        str_val(&offer["from"]),
-                        str_val(&p["objective"]),
-                        p["refs"]
-                    ))
-                    .child(self.send(
-                        self.tr("Accept transfer", "Aceptar transferencia"),
-                        Accent,
-                        Action::op(&["handoff", "accept", id]),
-                    ))
-                    .child(self.send(
-                        self.tr("Decline", "Rechazar"),
-                        Neutral,
-                        Action::op(&["handoff", "decline", id]),
-                    )),
-            );
+            inbox = inbox.child(self.transfer(offer));
+        }
+        if board.contexts.iter().any(|ctx| ctx["owner"] == *actor) && !to.is_empty() {
+            inbox = inbox.child(self.tr(
+                "Offers include the objective and attached reference only. Accepting replaces the owner's notes.",
+                "Las ofertas solo incluyen el objetivo y la referencia adjunta. Aceptar sustituye las notas del titular."
+            ));
         }
         for ctx in &board.contexts {
             let task = &ctx["task"];
-            let objective = str_val(&task["progress"]).to_owned();
+            let objective = clean(str_val(&task["progress"]));
             let copy = objective.clone();
             let mut context = row()
                 .child(format!("{} · {}", str_val(&ctx["owner"]), objective))

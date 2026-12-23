@@ -966,7 +966,8 @@ fn cynamon_space_multi_workspace_concurrent_agents_workflow_acp_and_aws_shield()
     let plugins_dir = tmp.path().join("plugins");
     let (_staged, binary_sha256) = build_and_stage_aws_shield(&plugins_dir);
 
-    let space_root = tmp.path().join("cynamon-space-root");
+    // Leave room for the bridge's Unix socket name even with seven-digit PIDs.
+    let space_root = tmp.path().join("space");
     let ws_a_dir = tmp.path().join("ws-alpha");
     let ws_b_dir = tmp.path().join("ws-beta");
 

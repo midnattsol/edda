@@ -1,6 +1,6 @@
 # AI Agents (`edda ctl` & `edda mcp`)
 
-Edda exposes a local **`tieline/1`** IPC server (`$XDG_RUNTIME_DIR/edda.sock`, `0600` permissions) for scripting and AI agent integration.
+Edda exposes a local **`tieline/1`** IPC server for scripting and AI agent integration. Each process has its own Unix socket or Windows named pipe. On Unix, `$XDG_RUNTIME_DIR/edda.sock` normally points to the latest control socket.
 
 ## Optional agent hooks
 
@@ -28,7 +28,9 @@ allow_read = "shared"   # "none" | "shared" | "all"
 allow_send = "shared"   # "none" | "shared" | "all"
 ```
 
-Inside Edda, `ctl` and `mcp` use the window socket in `EDDA_SOCKET`. An explicit `--socket` takes precedence. Outside Edda, the default is the most recently opened control socket. If a persistent shell still points to a closed window, use `--socket` to select the intended window.
+Both `ctl` and `mcp` use `--socket PATH` first, then `EDDA_SOCKET` from the shell. A missing selected socket gives an error. If a persistent shell still points to a closed instance, select the intended one explicitly.
+
+Without either setting, `ctl` uses the latest Unix socket link. If the link is absent, it can recover a single live Edda socket. On Windows it can select a single discovered Edda pipe. When discovery finds several instances, specify the path. Turn numbers are local to an instance. Pin the path for `--after-turn` because that operation skips discovery.
 
 When the OS identifies the local `edda ctl` executable and its parent, auto-shared panes belong to the invoking process. Run subsequent `ctl` commands from the same shell or script. Persistent MCP clients retain their own process identity.
 
@@ -69,10 +71,16 @@ edda ctl [--socket <path>] [--idempotency-key KEY] <subcommand>
 
 ## `edda mcp` (Stdio MCP Server)
 
-`edda mcp [--socket <path>]` runs a stdio MCP JSON-RPC 2.0 bridge backed by `tieline::mcp_bridge`, exposing two tools:
+`edda mcp [--socket <path>]` runs a stdio MCP JSON-RPC 2.0 bridge with two main tools.
 
 - **`tieline_read`** (`readOnlyHint: true`): Read-only operations (`describe`, `list`, `read`, `status`, `batch`, `wait`, `subscribe`, `notify`). **Secret Shield redaction is always enforced** — passing `redact: false` is rejected.
 - **`tieline_write`** (`readOnlyHint: false`): Mutating / proposal operations (`propose_send`, `send`, `spawn_tab`, `spawn_split`).
+
+Selecting a socket limits the bridge to that path, including after `hub.refresh`. On Unix the bridge resolves an existing link at startup. If the chosen service stops, the bridge can reconnect when that path becomes available again. A new process can reuse a path.
+
+For general discovery, start `edda mcp` without `--socket` and with `EDDA_SOCKET` unset. Use `tieline_read` with `{"service":"hub","op":"refresh"}`, then `{"service":"hub","op":"list"}`. Use the current service ID from the catalog. A single PID can have several sockets and a short name can be ambiguous.
+
+Send one UTF-8 JSON object per line. Give each outstanding call a distinct JSON-RPC ID. Edda runs one call at a time and queues up to eight, returning `busy` on overflow. A cancellation can still reach a queued or running request. Invalid numeric fields such as a string `max_bytes` return `-32602`. A duplicate active ID returns `-32600`.
 
 ### Example MCP Client Config
 
@@ -87,7 +95,7 @@ edda ctl [--socket <path>] [--idempotency-key KEY] <subcommand>
 }
 ```
 
-## Reliable local control with Tieline 0.4.1
+## Reliable local control with Tieline 0.5.2
 
 ### Observe a pane
 
@@ -148,7 +156,7 @@ An unsupported operation rejects the whole batch before dispatch. The outer byte
 
 ### Inspect a running server
 
-With the Tieline 0.4.1 CLI installed, run these commands inside Edda with control enabled.
+With the Tieline 0.5.2 CLI installed, run these commands inside Edda with control enabled.
 
 ```sh
 socket="${EDDA_SOCKET:-$XDG_RUNTIME_DIR/edda.sock}"
@@ -226,10 +234,13 @@ Local projects create four identities (`lead`, `builder`, `reviewer`, `tester`) 
 
 1. Select a recipient, type an objective and delegate it. **Use as dependency** adds a prerequisite to the next delegation. Switch to the recipient, claim the job and review the draft. The board renews its 60-second claim every 20 seconds while connected. Validate the result explicitly to unblock dependents, or mark the attempt failed and retry. A completed adapter turn alone never validates work.
 2. Share a reviewed report (up to 8192 UTF-8 bytes) with five minutes of read access. Inspect, approve, deny or revoke grants in **Reports and temporary access**. Revocation prevents future reads. It cannot erase copies a reader already made. Redaction is best effort. Keep secrets out of drafts.
-3. Save shared context and offer it to a recipient. The recipient can accept or decline the transfer. Attaching a report reference requires separate read access. Objectives and context are project-visible. A transfer changes context ownership independently of a queue claim.
+3. Save shared context and offer it to a recipient. Edda sends the objective and any explicitly attached references. It supplies empty completed, decisions and pending lists to prevent implicit sharing of existing notes. Inspect the proposed revision, notes and references before accepting. Acceptance replaces the owner's notes with the proposal. Attaching a reference requires separate read access. A transfer changes context ownership independently of a queue claim.
 4. Link a live, authorized adapter session to an identity to enable a one-shot completion alert for the current or next turn. Replacing the session or losing authorization invalidates the link. Links and alerts are window-local. Pasting a reviewed draft goes through the pane write policy and does not press Enter. Starting an agent, submitting input and validating results remain operator decisions.
+5. To ask a question, review the draft and select **Ask** for the intended recipient. To answer, type the reply in **Draft** and send it from the original question in the inbox. The reply goes to the author of that question.
 
-The board subscribes to changes, reconciles after reconnecting to an external service and does not automatically retry uncertain writes. Inspect the board before resubmitting. Role capabilities route work cooperatively. They are self-declared and do not enforce access control. A CLI worker can run `edda coord register reviewer` before claiming work addressed to `reviewer`. Use `edda coord task list`, `task inspect ID` and `task claim ID KEY`. Keep the returned fence for heartbeat, completion or failure. See `edda coord help` for context, handoff and grant commands.
+Local projects register the acting role when claiming a task. Profiles preserve the service's registration, including capabilities and status. A job may require several capabilities. The worker must have all of them. A CLI worker with a single role can run `edda coord register reviewer` to register `role_reviewer`. This replaces its existing registration. Refresh the board after changing a registration externally. Capabilities are self-declared routing hints. Use `edda coord task list`, `task inspect ID` and `task claim ID KEY`. Keep the returned fence for heartbeat, completion or failure.
+
+The board subscribes to changes, reconciles after reconnecting and leaves uncertain writes for the operator to check. It follows partial pages before computing pending counts and shows up to 24 records per list on each page. An external profile uses one subscription per participant and keeps the selected command session open. Allow room for short-lived command connections during refresh.
 
 ### Standalone coordinator
 
@@ -255,7 +266,36 @@ Set `TIELINE_SOCKET` and `TIELINE_TOKEN` in each client. The coordinator derives
 1. The reviewer runs `edda coord snapshot`, records `data.epoch` and `data.cursor`, and reconciles `edda coord pending` and `edda coord access list`.
 2. The builder runs `edda coord ping reviewer build_42` after writing the result. Alternatively, `edda coord ping reviewer build_42 --after-turn 7 41` waits up to 300 seconds for a newer completed turn using the local Edda control socket. Use a stable message ID when retrying. Completion alone says nothing about success.
 3. The reviewer runs `edda coord wake "$epoch" "$cursor" builder` with the saved values. Omit the sender to accept all default wake sources. After a 30-second timeout, retry with the same checkpoint. After an expired cursor or epoch change, repeat step 1.
-4. On wake, inspect `pending`, `get build_42` and `access list`. Check the sender and kind before acting. Both lists accept the last ID as the next page argument. Run `ack build_42` after processing and save the returned wake checkpoint only after reconciliation. Keep separate checkpoints per filter. Acknowledging a message has no effect on access.
+4. On wake, inspect `pending`, `get build_42` and `access list`. Check the sender and kind. Save `data.message.generation` from the reviewed record and run `edda coord ack build_42 "$generation"` after processing. Save the wake checkpoint after reconciliation. Keep separate checkpoints per filter. Acknowledging a message has no effect on access.
+
+Continue a partial `pending`, `task list`, `handoff pending` or `access list` with the last ID as the next argument. Check `data.more` and the per-list flags in `snapshot`. A small frame can end a page early.
+
+### Questions, transfers and capacity
+
+```sh
+# Builder
+edda coord question reviewer q42 'Is the build ready?'
+
+# Reviewer
+edda coord get q42
+# Review data.message and save data.message.generation as question_generation.
+edda coord answer builder r42 q42 "$question_generation" 'Ready'
+
+# Recipient
+edda coord handoff get offer42
+# Review data.proposal and save data.generation as offer_generation.
+edda coord handoff accept offer42 "$offer_generation"
+```
+
+Use fresh IDs. Supply the generation you reviewed for `ack`, `answer` and `handoff accept`, `decline` or `cancel`. The board does this automatically. An older record may have an empty generation. Pass it as `""`. For compatibility, `ack` and handoff decisions still accept an ID alone, which can affect a replacement record if an ID gets reused. Review the current record after a mismatch.
+
+`edda coord metrics` reports retained messages, per-sender usage and reserved replies in `data.capacity`. Add `--sizes` for serialized session bytes and `--timings` for commit statistics. A question reserves a slot until answered. Acknowledging a message leaves it in storage. `Busy [sender_quota]` means the sender has exhausted its allowance. `Busy [session_capacity]` means the project's message slots are full or reserved. Review retention with the coordinator owner. Edda never prunes history automatically.
+
+### Upgrading a persistent coordinator from Tieline 0.4.1
+
+1. Stop the old writer and back up the entire private data directory, including `state.json`, `updates.wal` and `writer.lock`. Keep the backup separate. Use the old binary with this stopped backup for rollback.
+2. Keep the existing frame and replay limits. Use a fresh private socket path if an older writer or a different store left a socket behind. Only the store that recorded an orphan can recover it. Update client paths and profiles when changing the socket.
+3. Start the new coordinator with the original project directory. Verify the epoch, cursor and pending records for each identity before resuming work. Preserve the journal even when empty. See the [Tieline upgrade guide](https://github.com/midnattsol/tieline/blob/59d8d5c2bfe86eb772b8baed3decf274e6d4937f/docs/upgrade.md).
 
 ### Share a report temporarily
 

@@ -275,6 +275,25 @@ impl EddaApp {
                     err
                 };
             }
+            Update::Rejected { actor, error } => {
+                c.report = None;
+                let message = match (error.reason.as_deref(), es) {
+                    (Some("sender_quota"), true) => {
+                        "Cuota del remitente agotada. Los mensajes confirmados siguen contando."
+                    }
+                    (Some("sender_quota"), false) => {
+                        "Sender quota reached. Acknowledged messages still count."
+                    }
+                    (Some("session_capacity"), true) => {
+                        "Proyecto sin espacio para mensajes. Revisa los mensajes conservados y las respuestas reservadas."
+                    }
+                    (Some("session_capacity"), false) => {
+                        "Project message limit reached. Check retained messages and reserved replies."
+                    }
+                    _ => &error.to_string(),
+                };
+                c.feedback = format!("{actor} · {message}");
+            }
             Update::Result { actor, op, data } => {
                 if actor == c.board.actor {
                     c.result(&op, &data);

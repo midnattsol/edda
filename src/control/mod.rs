@@ -42,12 +42,9 @@ pub(super) fn runtime_dir() -> PathBuf {
     runtime_dir_from(xdg.as_deref())
 }
 
-pub fn default_socket_path() -> PathBuf {
-    // A shell belongs to the window that created it, even after another opens.
-    std::env::var_os("EDDA_SOCKET")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| runtime_dir().join("edda.sock"))
+/// Only an unscoped client may discover another socket if the default is gone.
+pub(super) fn inherited_socket() -> Option<PathBuf> {
+    tieline::resolve_socket_path("EDDA_SOCKET", None)
 }
 
 #[cfg(test)]

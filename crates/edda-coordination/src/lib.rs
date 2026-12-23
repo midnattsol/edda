@@ -13,6 +13,28 @@ pub use workspace::{Workspace, host};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+const MAX_PARTICIPANTS: usize = 8;
+
+/// Keep machine-readable rejections distinct from transport errors. A failed
+/// transport can leave the outcome of a mutation unknown.
+#[derive(Debug)]
+pub struct CoordinatorError {
+    pub code: tieline::ErrorCode,
+    pub reason: Option<String>,
+    pub message: String,
+}
+
+impl std::fmt::Display for CoordinatorError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self.code)?;
+        if let Some(reason) = &self.reason {
+            write!(f, " [{reason}]")?;
+        }
+        write!(f, ": {}", self.message)
+    }
+}
+impl std::error::Error for CoordinatorError {}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Credential {
@@ -50,45 +72,33 @@ fn credentials(input: impl Read) -> Result<Vec<(Grant, agents::Identity)>> {
     }
     Ok(identities)
 }
+fn create_parents(dir: &Path) -> io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.recursive(true).create(dir)
+}
+
 #[cfg(unix)]
 fn private_dir(dir: &Path) -> Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
+    use std::os::unix::fs::MetadataExt;
     let meta = dir.symlink_metadata()?;
     if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o777 != 0o700 {
         return Err("coordinator directories must be private (0700) and owned by this user".into());
     }
     Ok(())
 }
-#[cfg(unix)]
-fn prepare_socket(socket: &Path, directory: Option<&Path>) -> Result<()> {
-    // Tieline unlinks a socket path on bind. Never overwrite another service
-    // or change permissions on a shared parent directory.
-    use std::os::unix::fs::FileTypeExt;
-    use std::os::unix::net::UnixStream;
-    let parent = socket
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or("use a dedicated private socket directory")?;
-    for dir in std::iter::once(parent).chain(directory) {
-        private_dir(dir)?;
-    }
-    match socket.symlink_metadata() {
-        Ok(meta)
-            if meta.file_type().is_socket()
-                && UnixStream::connect(socket)
-                    .is_err_and(|e| e.kind() == io::ErrorKind::ConnectionRefused) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        _ => return Err("coordinator path already in use".into()),
-    }
-    Ok(())
-}
 
 pub fn bind(socket: &Path, directory: Option<&Path>, input: impl Read) -> Result<Server> {
     let identities = credentials(input)?;
+    let mut config = ServerConfig::new(socket);
+    // Allow a full board to subscribe, issue commands and still admit CLI clients.
+    config.max_concurrent_clients = config
+        .max_concurrent_clients
+        .max(2 * identities.len().min(MAX_PARTICIPANTS) + 4);
     let auth = move |token: Option<&str>, _: tieline::PeerCred| {
         identities
             .iter()
@@ -96,8 +106,25 @@ pub fn bind(socket: &Path, directory: Option<&Path>, input: impl Read) -> Result
             .map(|(_, who)| who.clone())
     };
     #[cfg(unix)]
-    prepare_socket(socket, directory)?;
-    let config = ServerConfig::new(socket);
+    {
+        let parent = socket
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or("use a dedicated private socket directory")?;
+        create_parents(parent)?;
+        private_dir(parent)?;
+    }
+    // Let Tieline recover an orphan under the writer lock and create a
+    // new store only after binding succeeds.
+    if let Some(dir) = directory {
+        if let Some(parent) = dir.parent() {
+            create_parents(parent)?;
+        }
+        #[cfg(unix)]
+        if dir.try_exists()? {
+            private_dir(dir)?;
+        }
+    }
     Ok(match directory {
         Some(dir) => agents::bind_persistent_authorized(config, 512, 4096, dir, auth)?,
         None => agents::bind_authorized(config, 512, 4096, auth)?,
@@ -106,7 +133,12 @@ pub fn bind(socket: &Path, directory: Option<&Path>, input: impl Read) -> Result
 
 fn checked(reply: Response) -> Result<Response> {
     if let Some(err) = &reply.error {
-        return Err(format!("{:?}: {}", err.code, err.message).into());
+        return Err(CoordinatorError {
+            code: err.code,
+            reason: reply.error_reason().map(str::to_owned),
+            message: err.message.clone(),
+        }
+        .into());
     }
     Ok(reply)
 }
@@ -145,6 +177,17 @@ pub fn request(args: &[&str]) -> Result<Request> {
         Some("access") => access_request(args),
         Some("read" | "put" | "register") => resource_request(args),
         Some("wake") => wake_request(args),
+        Some("metrics") => {
+            let mut params = json!({});
+            for flag in &args[1..] {
+                match *flag {
+                    "--timings" => params["timings"] = json!(true),
+                    "--sizes" => params["sizes"] = json!(true),
+                    _ => return Err(INVALID.into()),
+                }
+            }
+            Ok(Request::new("metrics", params))
+        }
         _ => inbox_request(args),
     }
 }
@@ -180,6 +223,7 @@ fn resource_request(args: &[&str]) -> Result<Request> {
 fn task_request(args: &[&str]) -> Result<Request> {
     let (op, params) = match args {
         ["task", "list"] => ("task.queue", json!({})),
+        ["task", "list", after] => ("task.queue", json!({"after":after})),
         ["task", "inspect", id] => ("task.inspect", json!({"id":id})),
         ["task", "enqueue", id, objective, deps @ ..] => (
             "task.enqueue",
@@ -202,6 +246,24 @@ fn task_request(args: &[&str]) -> Result<Request> {
     };
     Ok(Request::new(op, params))
 }
+fn offer(
+    id: &str,
+    task: &str,
+    revision: u64,
+    to: &str,
+    objective: &str,
+    refs: &[impl Serialize],
+) -> Request {
+    // Tieline inherits the owner's notes when these lists are omitted.
+    Request::new(
+        "handoff",
+        json!({
+            "id":id, "task":task, "revision":revision, "to":to, "objective":clean(objective),
+            "refs":refs, "completed":[], "decisions":[], "pending":[],
+        }),
+    )
+}
+
 fn context_request(args: &[&str]) -> Result<Request> {
     let (op, params) = match args {
         ["context", id, revision, objective] => (
@@ -218,16 +280,21 @@ fn context_request(args: &[&str]) -> Result<Request> {
             to,
             objective,
             refs @ ..,
-        ] => (
-            "handoff",
-            json!({"id":id,"task":task,"revision":revision.parse::<u64>()?,"to":to,"objective":clean(objective),"refs":refs}),
-        ),
+        ] => return Ok(offer(id, task, revision.parse()?, to, objective, refs)),
         [
             "handoff",
             op @ ("accept" | "decline" | "cancel" | "get"),
             id,
-        ] => return Ok(Request::new(format!("handoff.{op}"), json!({"id":id}))),
+            rest @ ..,
+        ] if rest.len() <= 1 => {
+            let mut params = json!({"id":id});
+            if let [generation] = rest {
+                params["generation"] = json!(generation);
+            }
+            return Ok(Request::new(format!("handoff.{op}"), params));
+        }
         ["handoff", "pending"] => ("handoff.pending", json!({})),
+        ["handoff", "pending", after] => ("handoff.pending", json!({"after":after})),
         _ => return Err(INVALID.into()),
     };
     Ok(Request::new(op, params))
@@ -240,7 +307,18 @@ fn inbox_request(args: &[&str]) -> Result<Request> {
         ["pending", after] => ("agent.pending", json!({"after":after})),
         ["get", id] => ("agent.get", json!({"id":id})),
         ["ack", id] => ("agent.ack", json!({"id":id})),
+        ["ack", id, generation] => ("agent.ack", json!({"id":id,"generation":generation})),
         ["ping", to, id] => ("agent.ping", json!({"to":to,"id":id})),
+        ["question", to, id, text] => (
+            "agent.question",
+            json!({"to":to,"id":id,"text":clean(text)}),
+        ),
+        ["answer", to, id, question, generation, text] => (
+            "agent.answer",
+            json!({
+                "to":to,"id":id,"text":clean(text),"reply_to":question,"reply_generation":generation
+            }),
+        ),
         _ => return Err(INVALID.into()),
     };
     Ok(Request::new(op, params))
@@ -341,24 +419,8 @@ mod tests {
         );
         assert_eq!(wake["cursor"], 1);
         assert_eq!(data(&a, &["pending"])["ids"], json!([]));
-        drop(service);
-        // Server::drop signals shutdown. The final session worker releases
-        // the checkpoint lock asynchronously.
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        let service = loop {
-            match bind(&socket, Some(&store), credentials.as_bytes()) {
-                Ok(server) => break server,
-                Err(err)
-                    if std::time::Instant::now() < deadline
-                        && err
-                            .downcast_ref::<tieline::TransportError>()
-                            .is_some_and(|e| matches!(e, tieline::TransportError::Io(_))) =>
-                {
-                    std::thread::sleep(Duration::from_millis(10))
-                }
-                Err(err) => panic!("restart failed: {err}"),
-            }
-        };
+        assert!(service.shutdown(Duration::from_secs(2)));
+        let service = start();
         assert_eq!(data(&b, &["pending"])["ids"], json!(["job1"]));
         data(&b, &["ack", "job1"]);
         assert_eq!(data(&b, &["pending"])["ids"], json!([]));

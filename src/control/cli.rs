@@ -4,13 +4,13 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
-use super::default_socket_path;
+use super::inherited_socket;
 use super::protocol::{ControlRequest, ControlResponse};
 #[cfg(test)]
 use super::server::send_request;
 
 pub fn run_ctl_cli(args: &[String]) -> i32 {
-    let mut socket = default_socket_path();
+    let mut socket = inherited_socket();
     let mut key = None;
     let mut idx = 0usize;
     while idx < args.len() {
@@ -26,7 +26,11 @@ pub fn run_ctl_cli(args: &[String]) -> i32 {
                 eprintln!("edda ctl: --socket requires a path");
                 return 2;
             };
-            socket = PathBuf::from(path);
+            if path.is_empty() {
+                eprintln!("edda ctl: --socket requires a path");
+                return 2;
+            }
+            socket = Some(PathBuf::from(path));
             idx += 2;
         } else {
             break;
@@ -49,7 +53,7 @@ pub fn run_ctl_cli(args: &[String]) -> i32 {
         }
     };
 
-    let resp = super::server::send_keyed_request(&socket, &req, key);
+    let resp = super::server::send_keyed_request(socket.as_deref(), &req, key);
     match resp {
         Ok(ControlResponse::Ok { data, .. }) => {
             if let Some(text) = data.get("text").and_then(Value::as_str)

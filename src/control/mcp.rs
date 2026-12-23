@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::default_socket_path;
+use super::inherited_socket;
 use super::protocol::{
     CONTROL_ARGS_PREVIEW_MAX_CHARS, CONTROL_EXEC_METADATA_KEY, ControlExecutionMetadata,
     extract_targets_from_params, sanitize_and_bound_preview, strip_metadata_from_params,
@@ -236,6 +236,10 @@ pub(super) fn normalize_mcp_jsonrpc_value(val: &mut Value, session: &mut McpSess
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
+    if !args.is_object() || args.get("service").is_some_and(|s| !s.is_string()) {
+        // Never reinterpret a malformed address as a request to the default window.
+        return;
+    }
 
     let (bridge_tool_name, service, op, mut op_params, is_direct_alias) =
         match original_tool_name.as_str() {
