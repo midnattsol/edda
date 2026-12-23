@@ -22,7 +22,7 @@ use super::query::{
 };
 use super::radar::{EddaEventListener, SyncTiming, TextureMap};
 use super::shell_integration::ShellCapabilityMatrix;
-use super::{Osc7Location, ProgressStatus, TermLine};
+use super::{CwdLocation, ProgressStatus, TermLine};
 
 #[cfg(unix)]
 pub(super) struct DaemonHandle {
@@ -74,7 +74,7 @@ pub struct PtySession {
     pub(super) timing: Arc<Mutex<SyncTiming>>,
     pub(super) osc133: Arc<Mutex<Osc133State>>,
     pub(super) progress: Arc<Mutex<Option<ProgressStatus>>>,
-    pub(super) osc7: Arc<Mutex<Option<Osc7Location>>>,
+    pub(super) osc7: Arc<Mutex<Option<CwdLocation>>>,
     pub(super) local_host: Option<String>,
     pub(super) tmux_events: Arc<Mutex<Vec<TmuxEvent>>>,
     pub(super) has_tmux_events: Arc<AtomicBool>,

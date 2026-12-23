@@ -240,7 +240,7 @@ fn dummy_snapshot(
         exited: false,
         progress: None,
         last_exit_code: None,
-        osc7: None,
+        cwd: None,
         lines: Vec::new(),
         images: Vec::new(),
     }

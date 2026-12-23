@@ -1,6 +1,52 @@
 use super::*;
 
+#[cfg(target_os = "linux")]
+fn foreground_label(pid: u32) -> Option<String> {
+    let (comm, cmdline) = crate::pty::linux_foreground_child(pid)?;
+    Some(
+        crate::app::agent_tools::looks_like_agent_label(&cmdline)
+            .map(str::to_owned)
+            .unwrap_or(comm),
+    )
+}
+
 impl EddaApp {
+    #[cfg(not(target_os = "linux"))]
+    fn foreground_label(
+        &self,
+        pane: PaneId,
+        tree: &crate::platform::ProcessTreeSnapshot,
+    ) -> Option<String> {
+        self.detect_pane_process(pane, None, tree)
+            .filter(|(name, agent)| *agent || !crate::pty::is_shell_helper(name))
+            .map(|(name, _)| name)
+    }
+
+    /// A silent job can start or stop between activity scans. Refresh just the
+    /// requested pane when its tooltip opens, including manually named tabs.
+    pub(crate) fn tab_program(
+        &self,
+        pane: PaneId,
+        cx: &mut Context<Self>,
+    ) -> gpui::Task<Option<String>> {
+        #[cfg(target_os = "linux")]
+        {
+            let pid = self.panes.get(&pane).and_then(PtySession::shell_pid);
+            cx.background_executor()
+                .spawn(async move { pid.and_then(foreground_label) })
+        }
+        #[cfg(not(target_os = "linux"))]
+        cx.spawn(async move |this, cx| {
+            let tree = cx
+                .background_executor()
+                .spawn(async move { crate::platform::ProcessTreeSnapshot::capture() })
+                .await;
+            this.update(cx, |app, _| app.foreground_label(pane, &tree))
+                .ok()
+                .flatten()
+        })
+    }
+
     pub(in crate::app) fn refresh_visible_snapshots(&mut self) {
         let Some(tab) = self.tabs.get(self.active_tab) else {
             return;
@@ -54,14 +100,7 @@ impl EddaApp {
                         targets
                             .into_iter()
                             .map(|(idx, pane_id, pid_opt)| {
-                                let next = pid_opt.and_then(|pid| {
-                                    let (comm, cmdline) = crate::pty::linux_foreground_child(pid)?;
-                                    Some(
-                                        crate::app::agent_tools::looks_like_agent_label(&cmdline)
-                                            .map(str::to_owned)
-                                            .unwrap_or(comm),
-                                    )
-                                });
+                                let next = pid_opt.and_then(foreground_label);
                                 (idx, pane_id, next)
                             })
                             .collect::<Vec<_>>()
@@ -100,13 +139,7 @@ impl EddaApp {
                             let next = tab
                                 .custom_title
                                 .is_none()
-                                .then(|| {
-                                    app.detect_pane_process(tab.focused_pane, None, &tree)
-                                        .filter(|(name, agent)| {
-                                            *agent || !crate::pty::is_shell_helper(name)
-                                        })
-                                        .map(|(name, _)| name)
-                                })
+                                .then(|| app.foreground_label(tab.focused_pane, &tree))
                                 .flatten();
                             Some((idx, tab.focused_pane, next))
                         })
@@ -292,13 +325,13 @@ impl EddaApp {
                     continue;
                 };
                 if let Some(snap) = session.take_ready_snapshot() {
-                    if active_pane == Some(id) {
-                        titlebar_dirty |= self.snapshots.get(&id).is_none_or(|old| {
-                            old.title != snap.title
-                                || old.last_exit_code != snap.last_exit_code
-                                || old.exited != snap.exited
-                        });
-                    }
+                    titlebar_dirty |= self.snapshots.get(&id).is_none_or(|old| {
+                        old.title != snap.title
+                            || old.cwd != snap.cwd
+                            || (active_pane == Some(id)
+                                && (old.last_exit_code != snap.last_exit_code
+                                    || old.exited != snap.exited))
+                    });
                     self.snapshots.insert(id, std::sync::Arc::new(snap));
                     published = true;
                 } else if session.is_dirty() {
@@ -315,6 +348,7 @@ impl EddaApp {
                         if id == focused_pane {
                             titlebar_dirty |= snapshots.get(&id).is_none_or(|old| {
                                 old.title != snap.title
+                                    || old.cwd != snap.cwd
                                     || old.last_exit_code != snap.last_exit_code
                                     || old.exited != snap.exited
                             });

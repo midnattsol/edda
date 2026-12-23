@@ -8,7 +8,7 @@ use rio_vt::performer::handler::Processor;
 
 use super::osc133::{Osc133State, OscCommitCtx, OscStreamScanner};
 use super::radar::{EddaEventListener, SyncTiming};
-use super::{Osc7Location, ProgressStatus};
+use super::{CwdLocation, ProgressStatus};
 use crate::tmux::{TmuxControlParser, TmuxEvent};
 
 /// Parse, update metadata and record the batch under one lock for every transport.
@@ -74,7 +74,7 @@ pub(super) fn feed_osc(
     bytes: &[u8],
     osc133: &Mutex<Osc133State>,
     progress: &Mutex<Option<ProgressStatus>>,
-    osc7: &Mutex<Option<Osc7Location>>,
+    osc7: &Mutex<Option<CwdLocation>>,
     local_host: Option<&str>,
 ) -> bool {
     if !osc_scanner.needs_feed(bytes) {

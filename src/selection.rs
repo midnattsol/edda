@@ -164,7 +164,7 @@ mod tests {
             exited: false,
             progress: None,
             last_exit_code: None,
-            osc7: None,
+            cwd: None,
             lines: rows
                 .iter()
                 .map(|s| TermLine {

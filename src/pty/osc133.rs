@@ -5,7 +5,7 @@ use std::time::Instant;
 use edda::plugin_host::{CommandLifecyclePhase, PluginEventBus, PluginEventKind};
 
 use super::osc7::parse_osc7_payload;
-use super::{Osc7Location, ProgressStatus};
+use super::{CwdLocation, ProgressStatus};
 
 const OSC_BUF_CAP: usize = 4096;
 const TELEMETRY_QUEUE_CAP: usize = 64;
@@ -17,7 +17,7 @@ pub(crate) enum PtyTelemetryEvent {
         exit_code: Option<i32>,
         duration_ms: Option<u64>,
     },
-    CwdChanged(Osc7Location),
+    CwdChanged(CwdLocation),
 }
 
 pub(super) fn push_telemetry_bounded(queue: &mut Vec<PtyTelemetryEvent>, ev: PtyTelemetryEvent) {
@@ -78,7 +78,7 @@ enum OscScanState {
 pub(super) struct OscCommitCtx<'a> {
     pub(super) osc133: &'a mut Osc133State,
     pub(super) progress: &'a mut Option<ProgressStatus>,
-    pub(super) osc7: &'a mut Option<Osc7Location>,
+    pub(super) osc7: &'a mut Option<CwdLocation>,
     pub(super) local_host: Option<&'a str>,
     pub(super) now: Instant,
     pub(super) telemetry_out: Option<&'a mut Vec<PtyTelemetryEvent>>,
@@ -110,7 +110,7 @@ impl OscStreamScanner {
         bytes: &[u8],
         osc133: &mut Osc133State,
         progress: &mut Option<ProgressStatus>,
-        osc7: &mut Option<Osc7Location>,
+        osc7: &mut Option<CwdLocation>,
         local_host: Option<&str>,
         now: Instant,
     ) {

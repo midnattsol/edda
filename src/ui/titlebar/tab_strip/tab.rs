@@ -35,7 +35,8 @@ pub(super) fn render_tab(
         .map(|(_, input)| input);
     let is_renaming = renaming_tab_input.is_some();
     let group_info = tab.group_id.and_then(|gid| view.tab_group(gid));
-    let title = tab.title.clone();
+    let title = tab.label.title.clone();
+    let instance = tab.label.instance;
     let drag_title = title.clone();
     let drag = TabDrag {
         owner,
@@ -73,10 +74,14 @@ pub(super) fn render_tab(
         .gap(ds::space::xxs())
         .cursor_pointer()
         .on_drag(drag, move |_, grab, _, cx| {
+            let drag_title = match instance {
+                Some(n) => SharedString::from(format!("{drag_title} #{n}")),
+                None => drag_title.clone(),
+            };
             let lbl = if pane_count > 1 {
                 SharedString::from(format!("{drag_title} · {pane_count}"))
             } else {
-                drag_title.clone()
+                drag_title
             };
             cx.new(move |_| TabDragPreview {
                 label: lbl,
@@ -160,6 +165,7 @@ pub(super) fn render_tab(
 
     let label_el = {
         let el = div()
+            .id(("edda-tab-label", id))
             .flex_1()
             .min_w_0()
             .overflow_hidden()
@@ -185,6 +191,12 @@ pub(super) fn render_tab(
             let visible_work = status == TitleActivity::Working && in_viewport;
             *animate |= visible_work;
             let mut title = el
+                .tooltip(crate::ui::titlebar::labels::tab_tooltip(
+                    app_weak.clone(),
+                    id,
+                    t,
+                ))
+                .h_full()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -195,6 +207,14 @@ pub(super) fn render_tab(
                     if visible_work { phase } else { None },
                     t,
                 ));
+            if let Some(n) = instance {
+                title = title.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(ds::text::base())
+                        .child(format!("#{n}")),
+                );
+            }
             if pane_count > 1 {
                 title = title.child(
                     div()

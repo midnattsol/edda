@@ -203,7 +203,14 @@ impl PtySession {
     }
 
     fn enqueue_input(&self, bytes: Arc<[u8]>) -> std::io::Result<()> {
+        let submitted = matches!(bytes.last(), Some(b'\r' | b'\n' | 0x03));
         self.writer.input(bytes)?;
+        // The last keystroke may have cached the previous prompt's directory and
+        // foreground state. A quick `cd` or a silent command may only redraw once.
+        if submitted && let Ok(mut timing) = self.timing.lock() {
+            timing.cached_cwd = None;
+            timing.cached_has_child = None;
+        }
         if let Ok(mut guard) = self.term.try_lock()
             && guard.display_offset() > 0
         {

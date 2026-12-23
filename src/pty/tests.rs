@@ -872,7 +872,7 @@ fn retained_local_pane_reaps_shell_and_rejects_input() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn tab_title_ignores_background_jobs_and_tracks_foreground_command() {
+fn foreground_command_changes_without_replacing_the_directory() {
     let (wake, _) = async_channel::bounded(1);
     let shell = if std::path::Path::new("/usr/bin/zsh").exists() {
         "/usr/bin/zsh"
@@ -912,11 +912,29 @@ fn tab_title_ignores_background_jobs_and_tracks_foreground_command() {
     session.write_input(b"sleep 6 &\r");
     wait(&|| crate::platform::has_child_process(pid));
     assert!(linux_foreground_child(pid).is_none());
+    let before = session.snapshot();
+    assert_eq!(
+        before.cwd.as_ref().unwrap().path,
+        std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+    );
     session.write_input(b"sleep 5\r");
     wait(&|| linux_foreground_child(pid).is_some_and(|(name, _)| name == "sleep"));
+    let running = session.snapshot();
+    assert_eq!(running.title, before.title);
+    assert_eq!(running.cwd, before.cwd);
     session.write_input(b"\x03");
     wait(&|| linux_foreground_child(pid).is_none());
     assert!(crate::platform::has_child_process(pid));
+
+    // Populate the cwd cache as the user types, then submit a fast shell built-in.
+    session.write_input(b"cd /");
+    let _ = session.snapshot();
+    session.write_input(b"\r");
+    wait(&|| crate::platform::process_cwd(pid).as_deref() == Some(std::path::Path::new("/")));
+    assert_eq!(session.snapshot().title, "/");
 }
 
 #[test]

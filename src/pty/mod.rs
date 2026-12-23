@@ -97,7 +97,7 @@ pub enum TermUnderline {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Osc7Location {
+pub struct CwdLocation {
     pub host: Option<String>,
     pub path: String,
     pub is_remote: bool,
@@ -194,7 +194,8 @@ pub struct TermSnapshot {
     pub exited: bool,
     pub progress: Option<ProgressStatus>,
     pub last_exit_code: Option<i32>,
-    pub osc7: Option<Osc7Location>,
+    /// OSC 7 location or the local process directory when no location was reported.
+    pub cwd: Option<CwdLocation>,
     pub lines: Vec<TermLine>,
     pub images: Vec<TermImagePlacement>,
 }

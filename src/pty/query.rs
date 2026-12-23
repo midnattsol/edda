@@ -1,6 +1,6 @@
 //! Snapshot construction, scrollback search, live filtering, command block capture, and URL lookup.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -14,9 +14,7 @@ use rio_vt::event::EventListener;
 use super::extract::{display_width, extract_line};
 use super::radar::EddaEventListener;
 use super::session::PtySession;
-use super::{
-    Osc7Location, ProgressStatus, SearchMatch, TermImagePlacement, TermLine, TermSnapshot,
-};
+use super::{CwdLocation, ProgressStatus, SearchMatch, TermImagePlacement, TermLine, TermSnapshot};
 
 const MAX_SYNC_SCAN_HISTORY: usize = 100_000;
 const MAX_SEARCH_MATCHES: usize = 20_000;
@@ -27,6 +25,35 @@ pub(crate) enum DirtyTail {
     Clean,
     Contended,
     Dirty(Vec<String>),
+}
+
+impl CwdLocation {
+    fn with_host(&self, path: &str) -> String {
+        if self.is_remote {
+            format!("{}:{path}", self.host.as_deref().unwrap_or("remote"))
+        } else {
+            path.to_owned()
+        }
+    }
+
+    pub(crate) fn display_path(&self) -> String {
+        self.with_host(&self.path)
+    }
+
+    /// OSC 7 may describe a different platform. A backslash in a local Unix
+    /// directory name, however, is a literal character.
+    pub(crate) fn components_rev(&self) -> impl Iterator<Item = &str> {
+        let windows_drive =
+            matches!(self.path.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic());
+        let backslash = self.is_remote || cfg!(windows) || windows_drive;
+        self.path
+            .rsplit(move |c| c == '/' || (backslash && c == '\\'))
+            .filter(|part| !part.is_empty() && *part != ".")
+    }
+
+    pub(crate) fn title(&self) -> String {
+        self.with_host(self.components_rev().next().unwrap_or("/"))
+    }
 }
 
 impl PtySession {
@@ -106,7 +133,7 @@ impl PtySession {
         self.snapshot_after_scroll()
     }
 
-    pub fn osc7_location(&self) -> Option<Osc7Location> {
+    pub fn osc7_location(&self) -> Option<CwdLocation> {
         self.osc7.lock().ok().and_then(|g| g.clone())
     }
 
@@ -123,6 +150,10 @@ impl PtySession {
         {
             return Some(PathBuf::from(loc.path));
         }
+        self.process_cwd()
+    }
+
+    fn process_cwd(&self) -> Option<PathBuf> {
         let pid = self.shell_pid()?;
         let now = std::time::Instant::now();
         if let Ok(t) = self.timing.lock()
@@ -138,35 +169,25 @@ impl PtySession {
         fresh
     }
 
-    pub fn display_cwd(&self) -> Option<String> {
-        if let Some(loc) = self.osc7_location()
-            && loc.is_remote
-        {
-            let host = loc.host.as_deref().unwrap_or("remote");
-            return Some(format!("{host}:{}", loc.path));
-        }
-        self.current_cwd().map(|p| p.to_string_lossy().into_owned())
+    fn cwd_location(&self) -> Option<CwdLocation> {
+        self.osc7_location().or_else(|| {
+            self.process_cwd().map(|path| CwdLocation {
+                host: None,
+                path: path
+                    .into_os_string()
+                    .into_string()
+                    .unwrap_or_else(|path| path.to_string_lossy().into_owned()),
+                is_remote: false,
+            })
+        })
     }
 
-    fn live_title_with_osc7(&self, osc7: Option<&super::Osc7Location>) -> String {
-        if let Some(loc) = osc7
-            && loc.is_remote
-        {
-            let host = loc.host.as_deref().unwrap_or("remote");
-            let base = remote_path_basename(&loc.path).unwrap_or(&loc.path);
-            return format!("{host}:{base}");
-        }
-        let cwd = osc7
-            .filter(|loc| !loc.is_remote)
-            .map(|loc| PathBuf::from(&loc.path))
-            .or_else(|| self.current_cwd());
-        cwd.and_then(|p| {
-            p.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .or_else(|| (p == Path::new("/")).then(|| "/".to_owned()))
-        })
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| self.title.clone())
+    pub fn display_cwd(&self) -> Option<String> {
+        self.cwd_location().map(|loc| loc.display_path())
+    }
+
+    pub(crate) fn launch_title(&self) -> &str {
+        &self.title
     }
 
     pub fn snapshot(&self) -> TermSnapshot {
@@ -184,9 +205,13 @@ impl PtySession {
         } else {
             self.last_exit_code()
         };
-        let osc7 = self.osc7_location();
-        snap.title = self.live_title_with_osc7(osc7.as_ref());
-        snap.osc7 = osc7;
+        snap.cwd = self.cwd_location();
+        snap.title = snap
+            .cwd
+            .as_ref()
+            .map(CwdLocation::title)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.title.clone());
         snap
     }
 
@@ -268,7 +293,7 @@ impl PtySession {
             exited,
             progress: None,
             last_exit_code: None,
-            osc7: None,
+            cwd: None,
             lines,
             images,
         }
@@ -742,15 +767,6 @@ pub(super) fn is_command_prompt_line(line: &str) -> bool {
         || t.starts_with("% ")
         || t.starts_with("# ")
         || t.starts_with("λ ")
-}
-
-fn remote_path_basename(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim_end_matches(['/', '\\']);
-    if trimmed.is_empty() {
-        return (!raw.is_empty()).then_some("/");
-    }
-    let name = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
-    (!name.is_empty()).then_some(name)
 }
 
 /// Find the foreground job from the controlling terminal's process group.

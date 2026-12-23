@@ -116,8 +116,8 @@ fn osc7_tracks_local_windows_and_remote_ssh_in_session() {
     let snap = session.snapshot();
     assert_eq!(snap.title, "my workspace");
     assert_eq!(
-        snap.osc7,
-        Some(Osc7Location {
+        snap.cwd,
+        Some(CwdLocation {
             host: None,
             path: "/tmp/my workspace".to_owned(),
             is_remote: false,
@@ -135,8 +135,8 @@ fn osc7_tracks_local_windows_and_remote_ssh_in_session() {
     session.feed_output(b"\x1b]7;file://ssh-prod-01.internal/srv/api\x07");
     let remote_snap = session.snapshot();
     assert_eq!(
-        remote_snap.osc7,
-        Some(Osc7Location {
+        remote_snap.cwd,
+        Some(CwdLocation {
             host: Some("ssh-prod-01.internal".to_owned()),
             path: "/srv/api".to_owned(),
             is_remote: true,

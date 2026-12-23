@@ -177,7 +177,7 @@ fn dummy_snapshot(progress: Option<ProgressStatus>, exited: bool) -> TermSnapsho
         exited,
         progress,
         last_exit_code: None,
-        osc7: None,
+        cwd: None,
         lines: Vec::new(),
         images: Vec::new(),
     }

@@ -86,6 +86,29 @@ pub fn tooltip(
     }
 }
 
+/// Display cached text immediately while a background lookup refreshes it.
+pub(in crate::ui) fn updating_tooltip(
+    text: SharedString,
+    t: Theme,
+    refresh: impl Future<Output = SharedString> + 'static,
+    cx: &mut App,
+) -> AnyView {
+    cx.new(move |cx: &mut Context<DsTooltip>| {
+        cx.spawn(async move |tip, cx| {
+            let next = refresh.await;
+            let _ = tip.update(cx, |tip, cx| {
+                if tip.text != next {
+                    tip.text = next;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        DsTooltip { text, t }
+    })
+    .into()
+}
+
 /// Full-window modal backdrop scrim that blocks scroll propagation.
 pub fn modal_backdrop(id: impl Into<ElementId>, heavy: bool) -> Stateful<Div> {
     div()

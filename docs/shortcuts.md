@@ -51,8 +51,11 @@ All shortcuts below can be customized under `[keybindings]` in `config.toml`.
 | `Shift+PageUp` / `Shift+PageDown` / Wheel | Scroll terminal history |
 | `Shift+Insert` | Paste from primary selection on Linux (falling back to clipboard), or from clipboard on Windows and macOS |
 | `Ctrl+Hover` / `Ctrl+Click` (`Cmd+Hover/Click` on macOS) | Highlight and open HTTP(S), `file:///`, or OSC 8 links, or open `file:line(:col)` in `$EDITOR`. Right-click a link to open it or copy its URL. Use Shift + right-click when the TUI captures the mouse. |
-| Double-click tab | Rename tab inline |
+| Hover over a tab title | Show the foreground program and full working directory when available |
+| Double-click tab | Rename the tab inline. Clear the name and press `Enter` to restore the automatic title. |
 | Drag split divider | Resize split ratio |
+
+Tabs show the focused pane’s working directory. When names match, Edda adds enough of the path to tell them apart, such as `edda/src` and `portfolio/src`. Tabs in the same directory get numbers like `edda #1` and `edda #2`. Custom names take priority. If the directory is unavailable, Edda uses the program name.
 
 ---
 

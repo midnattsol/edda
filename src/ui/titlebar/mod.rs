@@ -3,6 +3,7 @@
 mod actions;
 mod activity;
 pub(crate) mod icons;
+mod labels;
 mod progress;
 mod tab_strip;
 
@@ -47,7 +48,7 @@ pub(crate) struct TitlebarGroupSnapshot {
 pub(crate) struct TitlebarTabSnapshot {
     pub id: u64,
     pub group_id: Option<TabGroupId>,
-    pub title: SharedString,
+    label: labels::TabLabel,
     pub pane_count: usize,
     pub keep_alive: bool,
     pub activity: TitleActivity,
@@ -328,33 +329,39 @@ impl TitlebarSnapshot {
             })
             .collect();
 
+        let labels = labels::tab_labels(app.tabs.iter().map(|tab| {
+            let group_profile = tab
+                .group_id
+                .and_then(|id| app.tab_group(id))
+                .and_then(|g| g.profile.as_deref());
+            let profile = match app.profile_of(tab.focused_pane) {
+                Some(id) if group_profile != Some(id) => Some(app.profile_label(id)),
+                None if group_profile.is_some() => {
+                    Some(crate::i18n::strings(lang).ctx_no_profile.to_owned())
+                }
+                _ => None,
+            };
+            let snap = app.snapshots.get(&tab.focused_pane);
+            let program = tab
+                .active_process
+                .as_deref()
+                .or_else(|| snap.map(|s| s.title.as_str()))
+                .filter(|s| !s.is_empty())
+                .unwrap_or("shell");
+            labels::LabelSource {
+                id: tab.id,
+                profile,
+                custom: tab.custom_title.as_deref(),
+                cwd: snap.and_then(|s| s.cwd.as_ref()),
+                program,
+            }
+        }));
         let tabs = app
             .tabs
             .iter()
-            .map(|tab| {
+            .zip(labels)
+            .map(|(tab, label)| {
                 let group_info = tab.group_id.and_then(|gid| app.tab_group(gid));
-                let base_title = tab
-                    .custom_title
-                    .as_deref()
-                    .or(tab.active_process.as_deref())
-                    .or_else(|| {
-                        app.snapshots
-                            .get(&tab.focused_pane)
-                            .map(|s| s.title.as_str())
-                    })
-                    .unwrap_or("shell");
-                let title = match app.profile_of(tab.focused_pane) {
-                    Some(id) if group_info.and_then(|g| g.profile.as_deref()) != Some(id) => {
-                        SharedString::from(format!("{} · {base_title}", app.profile_label(id)))
-                    }
-                    None if group_info.is_some_and(|g| g.profile.is_some()) => {
-                        SharedString::from(format!(
-                            "{} · {base_title}",
-                            crate::i18n::strings(lang).ctx_no_profile
-                        ))
-                    }
-                    _ => SharedString::from(base_title.to_owned()),
-                };
                 let protection = app.tab_protection_for(tab);
                 let cov = pane_coverage_summary(app, Some(tab.focused_pane));
                 let protection_tooltip = protection.protected.then(|| {
@@ -368,7 +375,7 @@ impl TitlebarSnapshot {
                 TitlebarTabSnapshot {
                     id: tab.id,
                     group_id: tab.group_id,
-                    title,
+                    label,
                     pane_count: tab.root.leaf_count(),
                     keep_alive: tab.keep_alive,
                     activity: activity::status(tab),

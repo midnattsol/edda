@@ -1,6 +1,6 @@
 //! Cross-platform OSC 7 (`file://host/path`) current working directory parser.
 
-use super::Osc7Location;
+use super::CwdLocation;
 
 /// Parses an OSC 7 payload (after `\x1b]7;`).
 ///
@@ -8,7 +8,7 @@ use super::Osc7Location;
 /// - `Some(None)` when the payload is empty (resets stored OSC 7 location).
 /// - `Some(Some(location))` when a valid `file://` or `kitty-shell-cwd://` URI is parsed.
 /// - `None` when the payload is malformed or uses an unsupported scheme.
-pub fn parse_osc7_payload(payload: &str, local_host: Option<&str>) -> Option<Option<Osc7Location>> {
+pub fn parse_osc7_payload(payload: &str, local_host: Option<&str>) -> Option<Option<CwdLocation>> {
     if payload.is_empty() {
         return Some(None);
     }
@@ -36,13 +36,13 @@ pub fn parse_osc7_payload(payload: &str, local_host: Option<&str>) -> Option<Opt
         || local_trimmed.is_some_and(|lh| host_trimmed.eq_ignore_ascii_case(lh));
 
     let location = if is_local {
-        Osc7Location {
+        CwdLocation {
             host: None,
             path,
             is_remote: false,
         }
     } else {
-        Osc7Location {
+        CwdLocation {
             host: Some(host_trimmed.to_owned()),
             path,
             is_remote: true,
@@ -106,7 +106,7 @@ mod tests {
 
         assert_eq!(
             parse_osc7_payload("file://devbox/home/alice/my%20proj?x=1#top", Some("devbox")),
-            Some(Some(Osc7Location {
+            Some(Some(CwdLocation {
                 host: None,
                 path: "/home/alice/my proj".to_owned(),
                 is_remote: false,
@@ -115,7 +115,7 @@ mod tests {
 
         assert_eq!(
             parse_osc7_payload("FILE://LOCALHOST/Users/bob", Some("devbox")),
-            Some(Some(Osc7Location {
+            Some(Some(CwdLocation {
                 host: None,
                 path: "/Users/bob".to_owned(),
                 is_remote: false,
@@ -124,7 +124,7 @@ mod tests {
 
         assert_eq!(
             parse_osc7_payload("file:///C:/Users/alice/src", None),
-            Some(Some(Osc7Location {
+            Some(Some(CwdLocation {
                 host: None,
                 path: "C:/Users/alice/src".to_owned(),
                 is_remote: false,
@@ -133,7 +133,7 @@ mod tests {
 
         assert_eq!(
             parse_osc7_payload("file://prod-1.internal./var/log/app%ZZ", Some("devbox")),
-            Some(Some(Osc7Location {
+            Some(Some(CwdLocation {
                 host: Some("prod-1.internal".to_owned()),
                 path: "/var/log/app%ZZ".to_owned(),
                 is_remote: true,
