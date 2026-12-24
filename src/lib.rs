@@ -1,19 +1,10 @@
-//! Shared core library modules for Edda (`protection`, `policy`, `llm`, `execution`,
-//! `identity`, `plugin_host`, `audit`, `process_supervision`, `sandbox`, `fs_mediation`,
-//! and `credential_broker`).
+//! Public entry points for the Edda terminal and its application host.
+pub use edda_app_host::*;
 
-pub mod audit;
-pub mod credential_broker {
-    //! Thin re-export facade for [`edda_exec_runtime::credential_broker`].
-    pub use edda_exec_runtime::credential_broker::*;
-}
-pub mod execution;
-pub mod fs_mediation;
-pub mod identity;
-pub mod llm;
-pub mod plugin_host;
-pub mod policy;
-pub mod process_supervision;
-pub mod protection;
-pub mod sandbox;
-pub mod security_runtime;
+pub use edda_agents as agents;
+pub use edda_agents::catalog as agent_catalog;
+pub use edda_control as control;
+pub use edda_daemon as daemon;
+pub use edda_platform as platform;
+pub use edda_terminal_core as terminal;
+pub use edda_ui as ui;

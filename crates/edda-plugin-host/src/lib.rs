@@ -21,11 +21,11 @@ use serde::{Deserialize, Serialize};
 pub use adapters::{
     ADAPTER_BRIDGE_TIMEOUT, AdapterBridge, AdapterBridgeClient, AdapterBridgeError,
     AdapterBridgeHandler, AdapterRecord, AdapterRegistry, AdapterRegistryConfig,
-    AdapterRegistryError, AdapterSessionRecord, AdapterState, AdapterTargetKind,
-    AtomicInstallResult, BridgeEndpoint, BridgePeerIdentity, BridgeRequestFrame,
-    EDDA_ADAPTER_TOKEN_ENV, InstallConsent, InstallError, MAX_BRIDGE_INFLIGHT, RequestPermit,
-    RoleSeparationError, constant_time_eq, generate_adapter_token, install_json_hook_entry,
-    install_toml_section, uninstall_json_hook_entry, uninstall_toml_section, validate_plugin_role,
+    AdapterRegistryError, AdapterSessionRecord, AdapterState, AtomicInstallResult, BridgeEndpoint,
+    BridgePeerIdentity, BridgeRequestFrame, EDDA_ADAPTER_TOKEN_ENV, InstallConsent, InstallError,
+    MAX_BRIDGE_INFLIGHT, RequestPermit, RoleSeparationError, constant_time_eq,
+    generate_adapter_token, install_json_hook_entry, install_toml_section,
+    uninstall_json_hook_entry, uninstall_toml_section, validate_plugin_role,
 };
 pub use bus::{
     AdapterLifecyclePhase, BusShutdownError, CommandLifecyclePhase, DispatchedEvent,

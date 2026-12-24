@@ -1,6 +1,7 @@
 [workspace]
 
 [package]
+repository = "https://github.com/midnattsol/edda"
 name = "edda-adapter-antigravity"
 version = "0.1.0"
 edition = "2024"

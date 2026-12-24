@@ -1528,6 +1528,57 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 [[package]]
 name = "edda-adapter-install"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "edda-agents"
+version = "0.1.0"
+dependencies = [
+ "edda-adapter-install",
+ "edda-exec-runtime",
+ "edda-platform",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml 0.8.23",
+ "toml_edit 0.22.27",
+]
+
+[[package]]
+name = "edda-app-host"
+version = "0.1.0"
+dependencies = [
+ "edda-agents",
+ "edda-exec-runtime",
+ "edda-plugin-host",
+ "edda-security-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "edda-control"
+version = "0.1.0"
+dependencies = [
+ "async-channel",
+ "edda-app-host",
+ "edda-coordination",
+ "edda-exec-runtime",
+ "edda-platform",
+ "edda-plugin-host",
+ "edda-security-core",
+ "edda-terminal-core",
+ "libc",
+ "serde",
+ "serde_json",
+ "sysinfo 0.35.2",
+ "tempfile",
+ "tieline",
+]
 
 [[package]]
 name = "edda-coordination"
@@ -1540,6 +1591,22 @@ dependencies = [
  "serde",
  "serde_json",
  "tieline",
+]
+
+[[package]]
+name = "edda-daemon"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "edda-exec-runtime",
+ "edda-platform",
+ "edda-security-core",
+ "libc",
+ "portable-pty",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -1607,6 +1674,15 @@ dependencies = [
  "edda-security-core",
  "serde",
  "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "edda-platform"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "sysinfo 0.35.2",
 ]
 
 [[package]]
@@ -1620,6 +1696,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "tempfile",
  "toml 0.8.23",
  "windows-sys 0.61.2",
 ]
@@ -1645,21 +1722,69 @@ dependencies = [
 name = "edda-terminal"
 version = "0.1.0"
 dependencies = [
- "apple-native-keyring-store",
  "async-channel",
+ "edda-agents",
+ "edda-app-host",
+ "edda-control",
  "edda-coordination",
+ "edda-daemon",
+ "edda-platform",
+ "edda-security-core",
+ "edda-terminal-core",
+ "edda-ui",
+ "image",
+ "libc",
+ "serde_json",
+ "tempfile",
+ "tieline",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "edda-terminal-core"
+version = "0.1.0"
+dependencies = [
+ "async-channel",
+ "edda-daemon",
  "edda-exec-runtime",
- "edda-gpui-linux",
+ "edda-platform",
  "edda-plugin-host",
  "edda-security-core",
+ "image",
+ "libc",
+ "portable-pty",
+ "regex",
+ "rio-graphics",
+ "rio-vt",
+ "serde_json",
+ "smallvec",
+ "tieline",
+ "unicode-segmentation",
+ "unicode-width",
+]
+
+[[package]]
+name = "edda-ui"
+version = "0.1.0"
+dependencies = [
+ "apple-native-keyring-store",
+ "async-channel",
+ "edda-agents",
+ "edda-app-host",
+ "edda-control",
+ "edda-coordination",
+ "edda-daemon",
+ "edda-exec-runtime",
+ "edda-gpui-linux",
+ "edda-platform",
+ "edda-security-core",
+ "edda-terminal-core",
  "gpui-pre",
  "gpui-pre-platform",
  "image",
  "keyring-core",
  "libc",
- "portable-pty",
  "regex",
- "rio-graphics",
  "rio-vt",
  "serde",
  "serde_json",

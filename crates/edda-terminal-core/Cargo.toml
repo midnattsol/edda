@@ -1,0 +1,30 @@
+[package]
+name = "edda-terminal-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "VT emulation, PTY sessions, scrollback, selection and pane geometry for Edda"
+
+[dependencies]
+edda-daemon.workspace = true
+edda-exec-runtime.workspace = true
+edda-platform.workspace = true
+edda-plugin-host.workspace = true
+edda-security-core.workspace = true
+async-channel.workspace = true
+image.workspace = true
+portable-pty.workspace = true
+regex.workspace = true
+rio-graphics = { version = "0.5.32", features = ["image"] }
+rio-vt.workspace = true
+serde_json.workspace = true
+smallvec.workspace = true
+unicode-segmentation.workspace = true
+unicode-width.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tieline.workspace = true

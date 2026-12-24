@@ -1,7 +1,7 @@
 # Plugin & Policy Security Architecture
 
 **Status:** Approved Pre-Implementation Specification (Milestone 0)\
-**Target Modules:** `src/plugin_host/capabilities.rs`, `src/plugin_host/supervisor.rs`, `src/policy.rs`, `src/llm.rs`, `src/control/mcp.rs`, `src/config/mod.rs`
+**Target Modules:** `crates/edda-app-host/src/plugin_host/capabilities.rs`, `crates/edda-app-host/src/plugin_host/supervisor.rs`, `crates/edda-security-core/src/policy.rs`, `crates/edda-app-host/src/llm.rs`, `crates/edda-control/src/mcp.rs`, `crates/edda-ui/src/config/mod.rs`
 
 ---
 
@@ -112,7 +112,7 @@ Edda documents and enforces a **strict distinction** among three security layers
 
 ---
 
-## 5. Policy Engine Security Model (`src/policy.rs`)
+## 5. Policy Engine Security Model (`crates/edda-security-core/src/policy.rs`)
 
 ### All 7 Canonical Policy Hooks (`PolicyHookKind`)
 

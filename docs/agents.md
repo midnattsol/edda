@@ -2,6 +2,40 @@
 
 Edda exposes a local **`tieline/1`** IPC server for scripting and AI agent integration. Each process has its own Unix socket or Windows named pipe. On Unix, `$XDG_RUNTIME_DIR/edda.sock` normally points to the latest control socket.
 
+## Configure an agent client
+
+Enable [local control](#enabling--permissions) in Edda. In **Settings → AI & Agents**, choose a client to install or update its MCP entry and the `edda-tieline` skill. You can also use the CLI.
+
+```sh
+edda agents status --json
+edda agents setup codex --yes
+edda agents status
+edda agents uninstall codex --yes
+```
+
+Choose `agy`, `claude`, `codex` or `opencode`. The target `all` includes every supported profile, even if its CLI was not detected. Restart the client after editing its profile. Installing these files leaves your pane permissions unchanged.
+
+| Client | MCP configuration | Skill directory |
+|---|---|---|
+| Antigravity | `~/.gemini/config/mcp_config.json` | `~/.gemini/config/skills/edda-tieline` |
+| Claude Code | `~/.claude.json` | `~/.claude/skills/edda-tieline` |
+| Codex | `$CODEX_HOME/config.toml` | `$CODEX_HOME/skills/edda-tieline` |
+| OpenCode | `$XDG_CONFIG_HOME/opencode/opencode.json` | `$XDG_CONFIG_HOME/opencode/skills/edda-tieline` |
+
+Codex defaults to `~/.codex` and OpenCode uses `~/.config` when the corresponding variable is unset. Pass `--home DIR` to isolate a profile from both environment variables. You can still select explicit roots with `--codex-home DIR` and `--xdg-config-home DIR`.
+
+- Without component flags, `edda agents setup` installs MCP and the skill. Supply `--mcp`, `--skill` or `--hooks` to select specific components. Use the same selection to uninstall them. OpenCode supports MCP and skills. Gemini CLI supports hooks through `edda adapters`.
+- `edda adapters install` defaults to hooks. Its `--path FILE` option targets a single component and respects explicit profile roots.
+- With `--edda-bin PATH`, Edda records the custom command next to the MCP configuration in `.<filename>.edda-state.json`. OpenCode also needs this record for the default command. A later CLI setup without the flag restores the default executable. Settings retains a custom command.
+- An existing personal skill appears as `custom`. A combined setup keeps it. A skill-only install stops with a conflict. An unmarked server or an entry whose command or transport has changed stays under your control. Rename or remove that entry in your client before asking Edda to configure the same name.
+- Edda validates all selected profiles before writing. It creates private backups of changed configuration files and rolls back earlier replacements if a later write fails. Each replacement is atomic. An interruption between replacements can still leave a partially updated profile.
+
+### How Edda recognizes a client
+
+The [bundled adapter catalog](../crates/edda-agents/catalog.toml) describes client names, commands, profile roots, MCP layouts and hook events. The CLI, Settings and launch code read the same catalog. Adding a client with an existing layout requires a catalog entry and a rebuild. A new file format needs a format handler. Client-specific hook logic belongs in the adapter executable.
+
+Detection, setup and bridge access are independent. A program name or a terminal banner can identify a destination for **Send to**. Only profiles with an MCP section appear in `edda agents`. A bridge identity must be declared separately and access still requires explicit consent. Edda does not load this catalog from the current project or the user profile.
+
 ## Optional agent hooks
 
 The terminal and MCP server work without agent adapters. The optional executables are `edda-adapter-antigravity`, `edda-adapter-claude-code`, `edda-adapter-codex` and `edda-adapter-gemini-cli`. Install the selected binary next to Edda or in an absolute directory on its PATH. Use `edda adapters list --json` to check the resolved executable and hook status. Installing hooks and granting bridge access are separate operations.
@@ -54,6 +88,7 @@ edda ctl [--socket <path>] [--idempotency-key KEY] <subcommand>
 
 | Command | Description |
 |---|---|
+| `edda ctl id` or `edda ctl whoami` | Show the instance PID, socket, service ID, window and calling pane. `caller_pane_id` is null if the caller cannot be matched to a live pane. |
 | `edda ctl describe` | Print the `tieline/1` capability manifest |
 | `edda ctl list` | List accessible tabs, panes, CWDs, grants, and live activity |
 | `edda ctl status [pane_id]` | Read live status and a redacted output tail |
@@ -73,12 +108,14 @@ edda ctl [--socket <path>] [--idempotency-key KEY] <subcommand>
 
 `edda mcp [--socket <path>]` runs a stdio MCP JSON-RPC 2.0 bridge with two main tools.
 
-- **`tieline_read`** (`readOnlyHint: true`): Read-only operations (`describe`, `list`, `read`, `status`, `batch`, `wait`, `subscribe`, `notify`). **Secret Shield redaction is always enforced** — passing `redact: false` is rejected.
+- **`tieline_read`** (`readOnlyHint: true`) supports `describe`, `whoami`, `list`, `read`, `status`, `batch`, `wait`, `subscribe` and `notify`. The target must declare `whoami` as read-only. Secret Shield always redacts reads and rejects `redact: false`.
 - **`tieline_write`** (`readOnlyHint: false`): Mutating / proposal operations (`propose_send`, `send`, `spawn_tab`, `spawn_split`).
 
-Selecting a socket limits the bridge to that path, including after `hub.refresh`. On Unix the bridge resolves an existing link at startup. If the chosen service stops, the bridge can reconnect when that path becomes available again. A new process can reuse a path.
+Selecting a socket limits the bridge to that path, including after a catalog refresh. On Unix the bridge resolves an existing link at startup. If the chosen service stops, the bridge can reconnect when that path becomes available again. A new process can reuse a path.
 
-For general discovery, start `edda mcp` without `--socket` and with `EDDA_SOCKET` unset. Use `tieline_read` with `{"service":"hub","op":"refresh"}`, then `{"service":"hub","op":"list"}`. Use the current service ID from the catalog. A single PID can have several sockets and a short name can be ambiguous.
+For general discovery, start `edda mcp` without `--socket` and with `EDDA_SOCKET` unset. The bridge detects added and removed endpoints during the session. Use `tieline_read` with `{"service":"hub","op":"list"}` to list live services or `{"service":"hub","op":"refresh"}` to reload manifests. If `edda` is ambiguous, use one of the returned IDs. Multiple sockets can share a PID.
+
+Call `tieline_read` with `{"service":"edda","op":"whoami"}` to identify the calling pane. For a long `wait`, put `timeout_secs` in `params`. The bridge allows up to 300 seconds plus two seconds for transport. An explicit top-level `timeout_ms` takes precedence.
 
 Send one UTF-8 JSON object per line. Give each outstanding call a distinct JSON-RPC ID. Edda runs one call at a time and queues up to eight, returning `busy` on overflow. A cancellation can still reach a queued or running request. Invalid numeric fields such as a string `max_bytes` return `-32602`. A duplicate active ID returns `-32600`.
 
@@ -165,7 +202,7 @@ tieline check "$socket" --topic 'pane.*'
 tieline watch "$socket" 'pane.*'
 ```
 
-The inspector is a separate process. A PID-bound grant for another process will not make that pane visible to `watch`. Reserve `--probe-limit` for the isolated test server. To exercise the inspector against that fixture, set `TIELINE_BIN` to the CLI path or put it on PATH and run `cargo test --bin edda inspector_check_doctor_watch -- --ignored --nocapture`.
+The inspector is a separate process. A PID-bound grant for another process will not make that pane visible to `watch`. Reserve `--probe-limit` for the isolated test server. To exercise the inspector against that fixture, set `TIELINE_BIN` to the CLI path or put it on PATH and run `cargo test -p edda-control inspector_check_doctor_watch -- --ignored --nocapture`.
 
 ### Resume pane events
 
@@ -202,7 +239,7 @@ The terminal is an editable grid. A checkpoint fingerprints the consumed prefix 
 ### Integration choices
 
 - Each window retains a Tieline change publisher for up to 1,024 panes, matching the routing cache capacity. It compares status, adapter state and turn ID before constructing a title or event. Each subscriber has a bounded queue of 64 frames. Publication counts accepted frames. On overflow, reconnect and replay from the last processed sequence. Repeated observations consume no sequence numbers. Title changes alone do not trigger events. A closed pane or changed grant resets its observation. Eviction at capacity can cause a repeat when a pane is observed again. `publish_latest` stays disabled because working → done → working must preserve all three transitions.
-- Run `cargo test --bin edda event_transition_cost -- --ignored --nocapture` to compare the previous map with `publish_if_changed`. The test alternates execution order, warms up both implementations and reports medians over eleven rounds per case. Each round feeds 100,000 synthetic observations through the synchronous Edda publication path for comparison across releases, checks 10,000 title builds and includes redaction, event history and, with a reader, filtering and socket delivery. A separate replay test reads all 10,000 offline transitions in 50 windows of 200 events.
+- Run `cargo test -p edda-control event_transition_cost -- --ignored --nocapture` to compare the previous map with `publish_if_changed`. The test alternates execution order, warms up both implementations and reports medians over eleven rounds per case. Each round feeds 100,000 synthetic observations through the synchronous Edda publication path for comparison across releases, checks 10,000 title builds and includes redaction, event history and, with a reader, filtering and socket delivery. A separate replay test reads all 10,000 offline transitions in 50 windows of 200 events.
 - `WaitContext` checks cancellation, suppresses duplicate progress and parks on the existing notification signal. Waits retain periodic progress and the existing timeout response.
 - Agent waits for an explicit pane skip output-only redraws. Cancellation checks stay on the worker. A state change or a two-second refresh triggers a fresh authorized query. Pattern waits still observe terminal updates. Status projections without `tail` skip terminal text extraction.
 

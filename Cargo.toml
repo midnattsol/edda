@@ -1,6 +1,33 @@
 [workspace]
-members = ["crates/edda-coordination", "patches/gpui-pre-linux", "crates/edda-adapter-install", "crates/edda-security-core", "crates/edda-plugin-host", "crates/edda-exec-runtime", "crates/edda-headless-host"]
+members = [
+    "crates/edda-adapter-install",
+    "crates/edda-agents",
+    "crates/edda-app-host",
+    "crates/edda-control",
+    "crates/edda-coordination",
+    "crates/edda-daemon",
+    "crates/edda-exec-runtime",
+    "crates/edda-headless-host",
+    "crates/edda-platform",
+    "crates/edda-plugin-host",
+    "crates/edda-security-core",
+    "crates/edda-terminal-core",
+    "crates/edda-ui",
+    "patches/gpui-pre-linux",
+]
+default-members = [
+    ".",
+    "crates/edda-agents",
+    "crates/edda-app-host",
+    "crates/edda-control",
+    "crates/edda-daemon",
+    "crates/edda-platform",
+    "crates/edda-terminal-core",
+    "crates/edda-ui",
+]
 exclude = [
+    # Unpacked crates under target/ must build as standalone installations.
+    "target",
     "sdk/edda-plugin-sdk",
     "adapters/claude-code",
     "plugins/aws-shield",
@@ -10,15 +37,52 @@ exclude = [
     "examples/offline-suite",
 ]
 
-[package]
-repository = "https://github.com/midnattsol/edda"
-name = "edda-terminal"
+# The executable and application libraries ship together.
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
-description = "Fast, native-feeling Rust terminal manager built on rio-vt and GPUI"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/midnattsol/edda"
 
-include = ["src/**", "assets/edda.png", "build.rs", "README.md", "Cargo.toml", "Cargo.lock"]
+[workspace.dependencies]
+edda-adapter-install = { version = "0.1.0", path = "crates/edda-adapter-install" }
+edda-agents = { version = "0.1.0", path = "crates/edda-agents" }
+edda-app-host = { version = "0.1.0", path = "crates/edda-app-host" }
+edda-control = { version = "0.1.0", path = "crates/edda-control" }
+edda-coordination = { version = "0.1.0", path = "crates/edda-coordination" }
+edda-daemon = { version = "0.1.0", path = "crates/edda-daemon" }
+edda-exec-runtime = { version = "0.1.0", path = "crates/edda-exec-runtime" }
+edda-platform = { version = "0.1.0", path = "crates/edda-platform" }
+edda-plugin-host = { version = "0.1.0", path = "crates/edda-plugin-host" }
+edda-security-core = { version = "0.1.0", path = "crates/edda-security-core" }
+edda-terminal-core = { version = "0.1.0", path = "crates/edda-terminal-core" }
+edda-ui = { version = "0.1.0", path = "crates/edda-ui" }
+
+async-channel = "2"
+image = { version = "0.25.10", default-features = false }
+libc = "0.2"
+portable-pty = "0.9"
+regex = "1"
+rio-vt = { version = "0.5.32", default-features = false, features = ["graphics"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+smallvec = "1.15"
+sysinfo = { version = "0.35", default-features = false, features = ["system"] }
+tempfile = "3"
+tieline = "0.5.2"
+toml = "0.8"
+unicode-segmentation = "1"
+unicode-width = "0.2"
+
+[package]
+name = "edda-terminal"
+repository.workspace = true
+version.workspace = true
+edition.workspace = true
+description = "Fast, native-feeling Rust terminal manager built on rio-vt and GPUI"
+license.workspace = true
+
+include = ["/src/**", "/assets/edda.png", "/build.rs", "/README.md", "/Cargo.toml", "/Cargo.lock"]
 readme = "README.md"
 keywords = ["terminal", "gpu", "pty", "wayland", "mcp"]
 categories = ["command-line-utilities"]
@@ -32,46 +96,26 @@ name = "edda"
 path = "src/main.rs"
 
 [dependencies]
-edda-coordination = { version = "0.1.0", path = "crates/edda-coordination" }
-edda-security-core = { version = "0.1.0", path = "crates/edda-security-core" }
-edda-plugin-host = { version = "0.1.0", path = "crates/edda-plugin-host" }
-edda-exec-runtime = { version = "0.1.0", path = "crates/edda-exec-runtime" }
-async-channel = "2"
-gpui = { package = "gpui-pre", version = "0.3.15" }
-image = { version = "0.25.10", default-features = false }
-keyring-core = "1.0"
-portable-pty = "0.9"
-regex = "1"
-rio-graphics = { version = "0.5.32", features = ["image"] }
-rio-vt = { version = "0.5.32", default-features = false, features = ["graphics"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tieline = { version = "0.5.2", features = ["mcp-bridge"] }
-smallvec = "1.15"
-sysinfo = { version = "0.35", default-features = false, features = ["system"] }
-toml = "0.8"
-unicode-segmentation = "1"
-unicode-width = "0.2"
+edda-agents.workspace = true
+edda-app-host.workspace = true
+edda-control.workspace = true
+edda-daemon.workspace = true
+edda-platform.workspace = true
+edda-terminal-core.workspace = true
+edda-ui.workspace = true
+image = { workspace = true, features = ["png"] }
+serde_json.workspace = true
 
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
+[dev-dependencies]
+async-channel.workspace = true
+edda-coordination.workspace = true
+edda-security-core.workspace = true
+tempfile.workspace = true
+tieline = { workspace = true, features = ["mcp-bridge"] }
+toml.workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
-gpui-linux = { package = "edda-gpui-linux", path = "patches/gpui-pre-linux", version = "=0.3.15", default-features = false, features = ["wayland"] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-# Without font-kit GPUI uses a no-op text system on macOS.
-gpui-platform = { package = "gpui-pre-platform", version = "0.3.15", features = ["font-kit"] }
-apple-native-keyring-store = { version = "1", features = ["keychain"] }
-
-[target.'cfg(target_os = "windows")'.dependencies]
-windows-native-keyring-store = "1"
-
-[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]
-zbus-secret-service-keyring-store = { version = "1", default-features = false, features = ["crypto-rust"] }
-
-[target.'cfg(not(any(target_os = "linux", target_os = "macos")))'.dependencies]
-gpui-platform = { package = "gpui-pre-platform", version = "0.3.15" }
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true
 
 [profile.dev]
 opt-level = 1

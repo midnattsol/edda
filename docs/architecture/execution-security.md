@@ -1,7 +1,7 @@
 # Execution Security & Cross-Host Policy Architecture
 
 **Status:** Approved Pre-Implementation Specification (Milestone M0 — Fase 0)\
-**Target Crates & Modules:** `crates/edda-security-core/`, `crates/edda-plugin-host/`, `crates/edda-exec-runtime/`, `crates/edda-headless-host/`, `src/{lib,protection,policy,execution,identity,audit,config/mod,daemon/*,control/*}.rs`
+**Target Crates & Modules:** `crates/edda-security-core/`, `crates/edda-plugin-host/`, `crates/edda-exec-runtime/`, `crates/edda-headless-host/`, `crates/edda-app-host/`, `crates/edda-ui/src/config/`, `crates/edda-daemon/`, `crates/edda-control/`
 
 ---
 
@@ -40,7 +40,7 @@ flowchart TB
     subgraph Hosts["Independent Host Applications (Strict Per-Host Store Isolation)"]
         direction LR
         subgraph EddaHost["Edda Terminal (GPUI + PTY + Daemon + Control/MCP)"]
-            EDDA_FACADE["src/{protection,policy,execution,audit,sandbox,...}.rs<br/>(Backward-compatible re-exports)"]
+            EDDA_FACADE["edda-app-host<br/>(Runtime and plugin integration)"]
             EDDA_ADAPT["EddaContextProviderBridge + KeyringSecretStore<br/>+ GPUI Modals + Daemon Coordinator"]
             EDDA_FACADE --> SEC
             EDDA_FACADE --> PH
@@ -80,7 +80,7 @@ flowchart TB
 
 ### 2.1 Existing Symbol Compatibility
 
-All existing public symbols in `src/protection.rs`, `src/policy.rs`, and `src/llm.rs` are preserved via thin re-export facades (`edda::{protection, policy, llm}`), ensuring zero regressions for existing Edda subsystems and tests.
+All existing public symbols in `crates/edda-security-core/src/protection.rs`, `crates/edda-security-core/src/policy.rs`, and `crates/edda-app-host/src/llm.rs` are preserved via thin re-export facades (`edda::{protection, policy, llm}`), ensuring zero regressions for existing Edda subsystems and tests.
 
 ### 2.2 Host-Agnostic Scope & Context Types
 
@@ -202,7 +202,7 @@ Edda and all reusable host crates enforce strict **security honesty**: never mis
 
 ## 5. Single-Use `HumanAuthorizationToken` Confirmation Cycle
 
-High-risk operations resolved as `Confirm` require an explicit, single-use, host-controlled `HumanAuthorizationToken` (evolving `ConfirmationToken` in `src/policy.rs`).
+High-risk operations resolved as `Confirm` require an explicit, single-use, host-controlled `HumanAuthorizationToken` (evolving `ConfirmationToken` in `crates/edda-security-core/src/policy.rs`).
 
 ### Security Invariants
 
@@ -286,7 +286,7 @@ flowchart LR
 
 ### 7.1 `config.toml` Precedence, Versioned Migrations & Hot-Reload
 
-- **Schema Versioning**: `config_schema_version` enables idempotent forward migrations (preserving `migrated_production_profiles` opt-out semantics from `src/config/mod.rs`).
+- **Schema Versioning**: `config_schema_version` enables idempotent forward migrations (preserving `migrated_production_profiles` opt-out semantics from `crates/edda-ui/src/config/mod.rs`).
 - **Hot-Reload (`Ctrl+Shift+,`)**: Reloads `SecurityConfig`, `PluginsConfig`, policy overrides, and theme/language settings atomically, recomputing `policy_revision` (`AtomicU64`) and refreshing `PluginHost` without restarting running shells or clearing live `SessionCoverageSnapshot`s.
 - **Zero Plaintext Secrets**: `config.toml` only stores secret variable names or `SecretRefId` identifiers, never raw secret values.
 
@@ -296,10 +296,10 @@ flowchart LR
 - **Integrity & Torn-Write Recovery**: Records are written as NDJSON lines wrapped with a per-record CRC32 (`crc32fast = 1.5.6`) envelope. On startup, `AuditLog::open()` scans the tail of the active log file; any incomplete or CRC-mismatched trailing partial line from an abrupt crash is truncated cleanly and logged as a recovery marker rather than failing startup.
 - **Rotation, Retention, Redacted Export & Deletion**: Rotates on max file size, enforces max retained files/age, provides filtered search (`AuditFilter`), exports strictly redacted reports (`redact_secrets`), and supports controlled deletion from UI/CLI.
 
-### 7.3 Daemon Detached Session Reconnection (`src/daemon/`)
+### 7.3 Daemon Detached Session Reconnection (`crates/edda-daemon/src/`)
 
 - **Decision Ownership**: Policy evaluation and `HumanAuthorizationToken` issuance live strictly inside the active host coordinator (`EddaApp` / host coordinator), never delegated silently to background daemon PTY workers.
-- **Multi-Window Deduplication**: Shared `ControlServer` (`src/control/server.rs`) and daemon client coordination route prompts without duplicate confirmation modals across multiple open windows.
+- **Multi-Window Deduplication**: Shared `ControlServer` (`crates/edda-control/src/server.rs`) and daemon client coordination route prompts without duplicate confirmation modals across multiple open windows.
 - **Zero Persisted Single-Use Authorizations**: On daemon detach/reattach or UI restart, `DaemonResp::Attached` restores pane `ProtectionOverride`, `ProtectionOrigin`, `EffectiveProtection` (via `CAP_PROTECTION_METADATA`), and `SessionCoverageSnapshot`—while any unconsumed `HumanAuthorizationToken` is **never** persisted to disk and is invalid after disconnect/reconnect.
 
 ```mermaid

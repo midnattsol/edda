@@ -36,6 +36,16 @@ fn main() {
                 return;
             }
             if std::env::var_os("EDDA_ADAPTER_TOKEN").is_none_or(|token| token.is_empty()) {
+                let mut stdin_raw = String::new();
+                if std::io::Read::read_to_string(&mut std::io::stdin(), &mut stdin_raw).is_ok()
+                    && let Some(out) =
+                        edda_adapter_claude_code::unbridged_session_start_output(&stdin_raw)
+                {
+                    if let Ok(json_line) = serde_json::to_string(&out) {
+                        println!("{json_line}");
+                    }
+                    return;
+                }
                 eprintln!("Missing Claude Code adapter token. Reopen the Claude Code profile.");
                 std::process::exit(2);
             }

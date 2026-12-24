@@ -138,9 +138,9 @@ fn host_adapter_bridge_handler_enforces_r3_lifecycle_confirm_vs_deny_and_stale_c
         }
     }
 
-    let root = fresh_temp_dir("scoped-handler");
+    let root = tempfile::Builder::new().prefix("b").tempdir().unwrap();
     let cfg = HostAppConfig::isolated_in(
-        &root,
+        root.path(),
         "edda",
         "Edda",
         vec![HostCapability::WORKSPACE.to_owned()],
@@ -450,5 +450,4 @@ fn host_adapter_bridge_handler_enforces_r3_lifecycle_confirm_vs_deny_and_stale_c
 
     bridge.shutdown();
     host.shutdown_all();
-    let _ = std::fs::remove_dir_all(&root);
 }

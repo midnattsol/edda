@@ -10,7 +10,11 @@ on:
       - 'patches/**'
       - 'sdk/**'
       - 'adapters/**'
+      - 'plugins/**'
       - 'scripts/check-crates.sh'
+      - 'scripts/check-architecture.py'
+      - 'scripts/ui-smoke.sh'
+      - 'build.rs'
       - 'release-plz.toml'
       - 'assets/**'
       - 'packaging/**'
@@ -68,9 +72,17 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@v2
+
+      - name: Check crate boundaries, source size and formatting
+        if: runner.os == 'Linux'
+        run: |
+          python3 scripts/check-architecture.py
+          cargo fmt --all -- --check
+          bash -n scripts/check-crates.sh
+          bash -n scripts/ui-smoke.sh
 
       - name: Verify macOS text rendering support
         if: runner.os == 'macOS'
@@ -85,14 +97,15 @@ jobs:
         run: cargo clippy --locked --workspace --exclude edda-gpui-linux --no-deps --all-targets -- -D warnings
 
       - name: Unit tests
-        run: cargo test --locked
+        run: cargo test --locked --workspace --exclude edda-gpui-linux
 
       - name: CLI smoke check
         run: cargo run --locked -- --version
 
-      - name: Test optional adapters
+      - name: Test the SDK, adapters and example plugins
         if: runner.os == 'Linux'
         run: |
-          for adapter in claude-code codex gemini-cli; do
-            cargo test --locked --manifest-path "adapters/$adapter/Cargo.toml"
+          for project in sdk/edda-plugin-sdk adapters/{antigravity,claude-code,codex,gemini-cli,reference-harness} plugins/{aws-shield,edda-arcade}; do
+            cargo fmt --manifest-path "$project/Cargo.toml" -- --check
+            cargo test --locked --manifest-path "$project/Cargo.toml"
           done

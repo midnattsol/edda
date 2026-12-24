@@ -1,0 +1,13 @@
+[package]
+name = "edda-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Operating system paths, process inspection and platform services for Edda"
+
+[dependencies]
+sysinfo.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

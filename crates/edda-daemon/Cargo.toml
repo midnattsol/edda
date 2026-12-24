@@ -1,0 +1,23 @@
+[package]
+name = "edda-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Edda persistent session service, client and sandboxed PTY process management"
+
+[dependencies]
+edda-exec-runtime.workspace = true
+anyhow = "1"
+async-channel.workspace = true
+portable-pty.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+edda-platform.workspace = true
+edda-security-core.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+tempfile.workspace = true

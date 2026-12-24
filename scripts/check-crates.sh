@@ -10,7 +10,7 @@ cargo package --target-dir "$stage" --locked --allow-dirty --workspace --exclude
 # Keep the separate SDK and adapter lockfiles untouched in the checkout.
 mkdir "$stage/optional"
 tar --exclude=target -cf - sdk/edda-plugin-sdk crates/edda-adapter-install \
-    adapters/{claude-code,codex,gemini-cli} | tar -xf - -C "$stage/optional"
+    adapters/{antigravity,claude-code,codex,gemini-cli} | tar -xf - -C "$stage/optional"
 (
     cd "$stage/optional"
     sed -i.bak '/^\[workspace\]$/d' adapters/*/Cargo.toml
@@ -26,6 +26,16 @@ for archive in "$stage"/package/edda-*.crate "$stage"/optional/target/package/ed
     tar -xf "$archive" -C "$stage"
     echo "${dir%-*} = { path = \"$stage/$dir\" }" >> "$stage/patch.toml"
 done
+
+# Check the archives independently from their contents in the checkout.
+terminal=("$stage"/edda-terminal-[0-9]*)
+agents=("$stage"/edda-agents-[0-9]*)
+test -s "${terminal[0]}/assets/edda.png"
+test -s "${terminal[0]}/README.md"
+test ! -e "${terminal[0]}/work"
+test ! -e "${terminal[0]}/examples"
+cmp crates/edda-agents/catalog.toml "${agents[0]}/catalog.toml"
+
 install_package() {
     cargo install --debug --path "$stage/$1"-[0-9]* --root "$stage/home" \
         --target-dir "$target" --config "$stage/patch.toml"

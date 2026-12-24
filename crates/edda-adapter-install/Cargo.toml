@@ -5,3 +5,10 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Consent-aware atomic adapter configuration updates and backups for Edda"
+
+[features]
+formats = ["dep:serde_json", "dep:toml"]
+
+[dependencies]
+serde_json = { version = "1", optional = true }
+toml = { version = "0.8", optional = true }

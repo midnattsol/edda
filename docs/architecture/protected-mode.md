@@ -1,7 +1,7 @@
 # Protected Mode Architecture
 
 **Status:** Approved Pre-Implementation Specification (Milestone 0)\
-**Target Modules:** `src/protection.rs`, `src/policy.rs`, `src/profiles.rs`, `src/config/mod.rs`, `src/workspaces.rs`, `src/session.rs`, `src/app/*`, `src/control/*`, `src/daemon/*`, `src/ui/*`
+**Target Modules:** `crates/edda-security-core/src/protection.rs`, `crates/edda-security-core/src/policy.rs`, `crates/edda-ui/src/profiles.rs`, `crates/edda-ui/src/config/mod.rs`, `crates/edda-ui/src/workspaces.rs`, `crates/edda-ui/src/session.rs`, `crates/edda-ui/src/app/*`, `crates/edda-control/src/*`, `crates/edda-daemon/src/*`, `crates/edda-ui/src/ui/*`
 
 ---
 
@@ -12,15 +12,15 @@ Protected Mode is a runtime/session safety overlay that protects high-risk termi
 ### Core Invariants
 
 1. **Strict Orthogonality (`Profile` vs `TabGroup` vs `Protected Mode`)**:
-   - **`Profile`** (`src/profiles.rs`): Static launch template (`name`, `color`, `secrets`, `common`/`linux`/`macos`/`windows`/`wsl` `Overrides`) stored in `config.toml` under `[profiles.<id>]`. Controls shell, working directory, startup hook, and keyring-backed secrets (`edda.profile.{id}`).
-   - **`TabGroup`** (`src/app/state.rs`): Visual tab organization (`id`, `name`, `color_idx`, `collapsed`, optional `profile`) extended with an optional default protection setting (`default_protected: bool`).
+   - **`Profile`** (`crates/edda-ui/src/profiles.rs`): Static launch template (`name`, `color`, `secrets`, `common`/`linux`/`macos`/`windows`/`wsl` `Overrides`) stored in `config.toml` under `[profiles.<id>]`. Controls shell, working directory, startup hook, and keyring-backed secrets (`edda.profile.{id}`).
+   - **`TabGroup`** (`crates/edda-ui/src/app/state.rs`): Visual tab organization (`id`, `name`, `color_idx`, `collapsed`, optional `profile`) extended with an optional default protection setting (`default_protected: bool`).
    - **`Protected Mode`**: Purely a **runtime/session safety overlay** resolved per tab (and inherited by all panes inside that tab). Toggling Protected Mode **never** restarts the shell, injects or clears environment variables, loads or unloads keyring secrets, mutates `profile_id`, or interrupts running foreground/background processes.
-2. **Single Source of Truth (`src/protection.rs`)**:
+2. **Single Source of Truth (`crates/edda-security-core/src/protection.rs`)**:
    - One pure resolver (`resolve_protection`) computes `EffectiveProtection` from `(tab_override, tab_origin_hint, group_default_protected)`. Every subsystem—titlebar rendering, tooltips, Policy Engine, Broadcast targeting, Control/MCP APIs, Daemon metadata, Mission Control, and Plugin Context API—reads from this single resolver.
 3. **Zero Silent Protection Downgrades**:
    - No structural or visual reorganization (splitting, detaching a pane, dragging between groups, ungrouping, disabling group default protection, closing/reopening tabs, session save/restore, daemon detach/reattach/upgrade, multi-window transfer, workspace launch, or `tmux -CC` gateway propagation) may silently reduce a terminal's effective protection. Every protection reduction requires an explicit, visible user action.
 4. **Zero Per-Keystroke Blocking or Reentrancy**:
-   - Normal interactive keyboard typing in `src/app/shortcuts.rs` writes directly to `PtySession::write_input` with zero Policy Engine IPC.
+   - Normal interactive keyboard typing in `crates/edda-ui/src/app/shortcuts.rs` writes directly to `PtySession::write_input` with zero Policy Engine IPC.
    - All asynchronous titlebar, modal, or protection updates dispatch via GPUI's `cx.defer(...)` / `cx.spawn(...)` to prevent nested `update_window` borrow panics (preserving the fix from commit `fee7b6b`).
 
 ---
@@ -64,7 +64,7 @@ flowchart LR
 
 ---
 
-## 3. Centralized Data Model (`src/protection.rs`)
+## 3. Centralized Data Model (`crates/edda-security-core/src/protection.rs`)
 
 ### Core Types
 
@@ -154,14 +154,14 @@ stateDiagram-v2
 | **Enable `default_protected` on group** | Group toggles `false -> true` | Member tabs with `Inherit` immediately resolve `Protected (GroupDefault)` | Strengthening only |
 | **Collapse / Expand group** | Any `GroupProtectionSummary` | `override` and `EffectiveProtection` unchanged; collapsed chip shows full/partial shield | Never |
 | **Multi-window transfer (menu/API)** | Target window destination | Effective `protected == true` materializes `ProtectionOverride::Protected` unless placed directly into a protected group | Never |
-| **Drag & drop in tab strip** | Intra-window (`drag.owner == owner` in `src/ui/titlebar/tab_strip.rs`) | Delegates to group move logic, materializing `Protected` when leaving a protected group | Never |
-| **Close & Reopen tab (`Ctrl+Shift+U`)** | `ClosedTabRecord` (`src/app/panes.rs`) | `ClosedTabRecord` stores `protection_override`, `protection_origin_hint`, and `effective_protected`; reopen restores `Protected` if it was effectively protected | Never |
-| **Session Save / Restore (`src/session.rs`)** | `SESSION_SCHEMA_VERSION = 1` | `SavedTab` adds `#[serde(default)] protection_override` + `protection_origin_hint`; `SavedTabGroup` adds `#[serde(default)] default_protected`. Legacy v1 files deserialize cleanly | Never |
+| **Drag & drop in tab strip** | Intra-window (`drag.owner == owner` in `crates/edda-ui/src/ui/titlebar/tab_strip.rs`) | Delegates to group move logic, materializing `Protected` when leaving a protected group | Never |
+| **Close & Reopen tab (`Ctrl+Shift+U`)** | `ClosedTabRecord` (`crates/edda-ui/src/app/panes.rs`) | `ClosedTabRecord` stores `protection_override`, `protection_origin_hint`, and `effective_protected`; reopen restores `Protected` if it was effectively protected | Never |
+| **Session Save / Restore (`crates/edda-ui/src/session.rs`)** | `SESSION_SCHEMA_VERSION = 1` | `SavedTab` adds `#[serde(default)] protection_override` + `protection_origin_hint`; `SavedTabGroup` adds `#[serde(default)] default_protected`. Legacy v1 files deserialize cleanly | Never |
 | **Mission Control recovery / detached list** | `DetachedSessionInfo` + `DaemonResp::PaneList` | Recovered pane restores persisted protection metadata from daemon (`PROTECTION_METADATA`) or client-side map | Never |
 | **Daemon detach / reattach / upgrade** | `DaemonInfo.capabilities` | `"protection_metadata"` additive capability on `Spawn`, `Attach`, `Attached`, `DaemonPaneInfo`, and `ClientReq::SetProtection`. Older daemons fall back to client-side metadata map re-synced on attach | Never |
-| **Workspace launch (`src/workspaces.rs`)** | `WorkspaceTabConfig.protected: Option<bool>` | `Some(true)` initializes `ProtectionOverride::Protected` with `ProtectionOrigin::WorkspaceRule` | Never |
+| **Workspace launch (`crates/edda-ui/src/workspaces.rs`)** | `WorkspaceTabConfig.protected: Option<bool>` | `Some(true)` initializes `ProtectionOverride::Protected` with `ProtectionOrigin::WorkspaceRule` | Never |
 | **SSH session (`edda ssh` / `pane_ssh`)** | SSH tab/pane | Orthogonal to protection; user/workspace/group/migrated-profile protection applies identically to SSH terminals | Never |
-| **`tmux -CC` gateway (`src/app/tmux_gateway.rs`)** | Gateway started from a Protected pane | Newly created `tmux` group sets `default_protected = true` and spawned gateway tabs inherit `ProtectionOverride::Protected` | Never |
+| **`tmux -CC` gateway (`crates/edda-ui/src/app/tmux_gateway.rs`)** | Gateway started from a Protected pane | Newly created `tmux` group sets `default_protected = true` and spawned gateway tabs inherit `ProtectionOverride::Protected` | Never |
 
 ---
 
@@ -169,13 +169,13 @@ stateDiagram-v2
 
 ### UI Removal
 
-- Remove the `"PROD · "` prefix from tab titles in `src/ui/titlebar/mod.rs` and command palette profile entries in `src/ui/palette.rs`.
-- Remove the `"Production"` (`"Show PROD on tabs"`) checkbox from profile editing in `src/ui/settings/profiles.rs`.
+- Remove the `"PROD · "` prefix from tab titles in `crates/edda-ui/src/ui/titlebar/mod.rs` and command palette profile entries in `crates/edda-ui/src/ui/palette.rs`.
+- Remove the `"Production"` (`"Show PROD on tabs"`) checkbox from profile editing in `crates/edda-ui/src/ui/settings/profiles.rs`.
 
 ### Idempotent Migration with Persistent Opt-Out
 
-1. `Profile` (`src/profiles.rs`) retains `#[serde(default)] pub production: bool` so existing `config.toml` files under `[profiles.<id>]` continue to deserialize without errors or destructive edits.
-2. `SecurityConfig` (`src/config/mod.rs`) persists two `BTreeSet<String>` collections:
+1. `Profile` (`crates/edda-ui/src/profiles.rs`) retains `#[serde(default)] pub production: bool` so existing `config.toml` files under `[profiles.<id>]` continue to deserialize without errors or destructive edits.
+2. `SecurityConfig` (`crates/edda-ui/src/config/mod.rs`) persists two `BTreeSet<String>` collections:
    - `auto_protect_profile_ids`: Profile IDs whose newly spawned terminals initialize with `ProtectionOverride::Protected` (`ProtectionOrigin::MigratedProfile`).
    - `migrated_production_profiles`: Profile IDs already processed by the one-time migration.
 3. On `EddaConfig` load, for each `(id, profile)` where `profile.production == true` and `!security.migrated_production_profiles.contains(id)`:
@@ -188,7 +188,7 @@ stateDiagram-v2
 
 Based on the approved mockup `work/edda-produccion.html` (Propuesta C — Escudo):
 
-### Visual Indicator (`src/ui/titlebar/icons.rs`, `src/ui/titlebar/tab_strip.rs`)
+### Visual Indicator (`crates/edda-ui/src/ui/titlebar/icons.rs`, `crates/edda-ui/src/ui/titlebar/tab_strip.rs`)
 
 - **SVG Geometry**: `PROTECTED_SHIELD` on `viewBox="0 0 24 24"`, `fill="none"`, `stroke="black"`, `stroke-width="1.75"`, `stroke-linecap="round"`, `stroke-linejoin="round"`:
   ```text
@@ -253,13 +253,13 @@ flowchart TD
 
 | Path | Current Location | Protection & Policy Gate |
 |---|---|---|
-| Interactive keyboard | `src/app/shortcuts.rs` | Lock-free `write_to_active_targets`; **zero** per-keystroke plugin IPC. |
-| Clipboard / Primary / Redacted paste & Drop | `src/app/mod.rs`, `src/app/panes.rs`, `src/app/agent_tools.rs` | `PolicyEngine::check_paste`: triggers modal on `\n`/`\r` or dangerous control chars (`\x1b`, `< 0x20` except `\t`, `0x7f`) on protected tabs. Scan capped at `1 MiB` / `4096` lines; preview capped at `12` lines / `1024` UTF-8 chars with escaped control chars. Preserves `Mode::BRACKETED_PASTE` + `sanitize_bracketed_paste_into`. |
-| Snippets (`run_snippet`) & History (`apply_history_command`) | `src/app/agent_tools.rs`, `src/app/overlays.rs` | Trailing `\r` is deferred into `post_confirm_send_cr` callback; **never** sent before confirmation or upon cancellation. |
-| Broadcast & `mc-stop-all` | `src/app/grants.rs`, `src/app/mod.rs`, `src/app/mission_control_input.rs`, `src/ui/mission_control/toolbar.rs` | Protected panes excluded by default; explicit opt-in lists protected destinations and revalidates `ProtectionTargetDigest` before write; preserves existing cross-profile `BroadcastGuard`. |
-| Control API & MCP (`Send`, `ProposeSend`, `SpawnTab{cmd}`, `SpawnSplit{cmd}`) | `src/app/control_handler.rs`, `src/control/server.rs`, `src/control/mcp.rs` | Strict Read vs Write split. Reads (`Describe`, `List`, `Read`, `Status`, `Wait`) expose `protected` + `protection_origin` (MCP always enforces `redact_secrets`). Writes on protected targets evaluate synchronously: `Deny` -> `ControlError::ProtectedDenied`; `Confirm` -> `ControlError::RequiresConfirmation` (no silent `cmd` execution on `SpawnTab`/`SpawnSplit`). `ProposeSend` queues Protected-tagged `PaneProposal` unless `Deny`. |
-| AI Proposal Approval | `src/app/grants.rs` | `approve_pane_proposal` validates `pane_id`, `ProtectionTargetDigest`, and payload hash. Standard grants do not bypass protection unless explicitly `allow_protected` or reconfirmed. |
-| Mission Control quick actions & reply | `src/ui/mission_control/card_footer.rs`, `src/app/mission_control_input.rs` | `card_footer.rs` `quick_btn` routed through `EddaApp::mc_quick_write(pane_id, bytes, cx)` governed by `PolicyEngine`. |
-| Agent context send | `src/app/agent_tools.rs` | `send_context_to_pane` routed through `PolicyEngine::check_programmatic_write`. |
-| Alt-screen mouse wheel & Clear screen | `src/ui/terminal_view/pane.rs`, `src/pty/input.rs` | Benign navigation/clear control; allowed without confirmation prompts. |
-| Unified close confirm | `src/ui/modals/close_confirm.rs` | Reuses `PtySession::has_running_job_with` + `before_close`; single modal showing active processes and Protected Mode shield/origin. |
+| Interactive keyboard | `crates/edda-ui/src/app/shortcuts.rs` | Lock-free `write_to_active_targets`; **zero** per-keystroke plugin IPC. |
+| Clipboard / Primary / Redacted paste & Drop | `crates/edda-ui/src/app/mod.rs`, `crates/edda-ui/src/app/panes.rs`, `crates/edda-ui/src/app/agent_tools.rs` | `PolicyEngine::check_paste`: triggers modal on `\n`/`\r` or dangerous control chars (`\x1b`, `< 0x20` except `\t`, `0x7f`) on protected tabs. Scan capped at `1 MiB` / `4096` lines; preview capped at `12` lines / `1024` UTF-8 chars with escaped control chars. Preserves `Mode::BRACKETED_PASTE` + `sanitize_bracketed_paste_into`. |
+| Snippets (`run_snippet`) & History (`apply_history_command`) | `crates/edda-ui/src/app/agent_tools.rs`, `crates/edda-ui/src/app/overlays.rs` | Trailing `\r` is deferred into `post_confirm_send_cr` callback; **never** sent before confirmation or upon cancellation. |
+| Broadcast & `mc-stop-all` | `crates/edda-ui/src/app/grants.rs`, `crates/edda-ui/src/app/mod.rs`, `crates/edda-ui/src/app/mission_control_input.rs`, `crates/edda-ui/src/ui/mission_control/toolbar.rs` | Protected panes excluded by default; explicit opt-in lists protected destinations and revalidates `ProtectionTargetDigest` before write; preserves existing cross-profile `BroadcastGuard`. |
+| Control API & MCP (`Send`, `ProposeSend`, `SpawnTab{cmd}`, `SpawnSplit{cmd}`) | `crates/edda-ui/src/app/control_handler.rs`, `crates/edda-control/src/server.rs`, `crates/edda-control/src/mcp.rs` | Strict Read vs Write split. Reads (`Describe`, `List`, `Read`, `Status`, `Wait`) expose `protected` + `protection_origin` (MCP always enforces `redact_secrets`). Writes on protected targets evaluate synchronously: `Deny` -> `ControlError::ProtectedDenied`; `Confirm` -> `ControlError::RequiresConfirmation` (no silent `cmd` execution on `SpawnTab`/`SpawnSplit`). `ProposeSend` queues Protected-tagged `PaneProposal` unless `Deny`. |
+| AI Proposal Approval | `crates/edda-ui/src/app/grants/proposals.rs` | `approve_pane_proposal` validates `pane_id`, `ProtectionTargetDigest`, and payload hash. Standard grants do not bypass protection unless explicitly `allow_protected` or reconfirmed. |
+| Mission Control quick actions & reply | `crates/edda-ui/src/ui/mission_control/card_footer.rs`, `crates/edda-ui/src/app/mission_control_input.rs` | `card_footer.rs` `quick_btn` routed through `EddaApp::mc_quick_write(pane_id, bytes, cx)` governed by `PolicyEngine`. |
+| Agent context send | `crates/edda-ui/src/app/agent_tools.rs` | `send_context_to_pane` routed through `PolicyEngine::check_programmatic_write`. |
+| Alt-screen mouse wheel & Clear screen | `crates/edda-ui/src/ui/terminal_view/pane.rs`, `crates/edda-terminal-core/src/pty/input.rs` | Benign navigation/clear control; allowed without confirmation prompts. |
+| Unified close confirm | `crates/edda-ui/src/ui/modals/close_confirm.rs` | Reuses `PtySession::has_running_job_with` + `before_close`; single modal showing active processes and Protected Mode shield/origin. |

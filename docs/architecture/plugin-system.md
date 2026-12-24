@@ -1,7 +1,7 @@
 # Generic External Plugin Platform Architecture
 
 **Status:** Approved Pre-Implementation Specification (Milestone 0)\
-**Target Modules:** `src/plugin_host/{mod,manifest,rpc,capabilities,bus,supervisor}.rs`, `src/plugins.rs`, `src/policy.rs`, `src/main.rs`
+**Target Modules:** `crates/edda-app-host/src/plugin_host/{mod,manifest,rpc,capabilities,bus,supervisor}.rs`, `crates/edda-ui/src/plugins.rs`, `crates/edda-security-core/src/policy.rs`, `crates/edda-ui/src/lib.rs`
 
 ---
 
@@ -20,7 +20,7 @@
 
 ---
 
-## 2. Discovery & Legacy Compatibility (`src/plugins.rs`, `src/plugin_host/`)
+## 2. Discovery & Legacy Compatibility (`crates/edda-ui/src/plugins.rs`, `crates/edda-app-host/src/plugin_host/`)
 
 Edda supports two plugin tiers side by side:
 
@@ -156,7 +156,7 @@ stateDiagram-v2
 - **Cross-Platform Process Reaping**:
   - **Unix (`#[cfg(unix)]`)**: Spawned in its own process group (`setpgid(0, 0)`). Clean stop sends JSON-RPC `shutdown`, waits up to `1000ms`, then sends `SIGTERM` -> grace wait -> `SIGKILL` to the process group and `waitpid` to prevent zombies.
   - **Windows (`#[cfg(windows)]`)**: Attached to a Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (`CreateJobObjectW`), ensuring child trees cannot outlive Edda even on abrupt termination.
-- **App Exit Hook**: `PluginHost::shutdown_all()` is invoked explicitly inside GPUI's `cx.on_app_quit(...)` in `src/main.rs` (not solely in `Drop` on a `OnceLock`), guaranteeing ordered shutdown and process reaping before `main()` exits.
+- **App Exit Hook**: `PluginHost::shutdown_all()` is invoked explicitly inside GPUI's `cx.on_app_quit(...)` in `crates/edda-ui/src/lib.rs` (not solely in `Drop` on a `OnceLock`), guaranteeing ordered shutdown and process reaping before `main()` exits.
 
 ---
 
@@ -212,7 +212,7 @@ sequenceDiagram
 
 ### Stable Composite Identifiers
 
-Currently `EddaApp::next_id` starts at `1` in each window (`src/app/state.rs`). To avoid cross-window collisions in plugins, Control APIs, and events:
+Currently `EddaApp::next_id` starts at `1` in each window (`crates/edda-ui/src/app/state.rs`). To avoid cross-window collisions in plugins, Control APIs, and events:
 
 - Each GPUI window receives a process-wide unique `WindowId` from a global `AtomicU64` (`NEXT_WINDOW_ID`).
 - `ContextSnapshotV1` exposes globally unique composite external IDs (`win:<w>:tab:<t>`, `win:<w>:pane:<p>`, `win:<w>:grp:<g>`) alongside `window_id`, `tab_id`, `pane_id`, `group_id`—**never** visual array indices, raw PTY file descriptors, environment variable maps, or keyring secret values.
@@ -238,7 +238,7 @@ The [protocol reference](../plugins/protocol-reference.md) lists additional app,
 
 ## 7. Declarative UI Contributions (`Settings → Plugins`)
 
-Plugins **never** inject HTML, JavaScript, or arbitrary GPUI widgets. All UI surfaces are declared in `plugin.toml` (`[contributions]`) and rendered natively by Edda using `src/ui/ds/*`:
+Plugins **never** inject HTML, JavaScript, or arbitrary GPUI widgets. All UI surfaces are declared in `plugin.toml` (`[contributions]`) and rendered natively by Edda using `crates/edda-ui/src/ui/ds/*`:
 
 - **Command Palette Commands**: Localized `title_en` / `title_es`, dispatched as `command.execute`.
 - **Context Menu Entries**: Scoped to `"tab" | "pane" | "group"` and filtered by `when_protected` (`"any" | "protected" | "unprotected"`).
@@ -250,7 +250,7 @@ Plugins **never** inject HTML, JavaScript, or arbitrary GPUI widgets. All UI sur
 
 ## 8. Shell Integration & Honest Capability Matrix
 
-Edda's `src/pty/shell_integration.rs` and `src/pty/osc133.rs` inspect `OSC 133` (`A` prompt, `B` command start, `C` pre-exec, `D` exit status) and `OSC 7` (CWD). Edda **never** fabricates `before_command` guarantees by intercepting raw `Enter` keystrokes in the terminal emulator (which breaks multi-line prompts, vi-mode, TUIs, history expansion, aliases, and subshells).
+Edda's `crates/edda-terminal-core/src/pty/shell_integration.rs` and `crates/edda-terminal-core/src/pty/osc133.rs` inspect `OSC 133` (`A` prompt, `B` command start, `C` pre-exec, `D` exit status) and `OSC 7` (CWD). Edda **never** fabricates `before_command` guarantees by intercepting raw `Enter` keystrokes in the terminal emulator (which breaks multi-line prompts, vi-mode, TUIs, history expansion, aliases, and subshells).
 
 | Environment / Shell | Know Prompt / Start (`OSC 133 A/B`) | Know Pre-Exec (`OSC 133 C`) | Know Final Command Text | Can Block Before Execution (`before_command`) | Accurate CWD (`OSC 7`) | Exposed Capability Level |
 |---|---|---|---|---|---|---|

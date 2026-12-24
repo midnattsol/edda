@@ -1,5 +1,8 @@
 use super::*;
 
+mod activation;
+pub use activation::PendingAdapterToken;
+
 /// Specification for issuing an ephemeral per-`(adapter_id, session_id)` adapter bridge token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopedTokenSpec {
@@ -99,6 +102,7 @@ pub(super) struct ScopedTokenRecord {
     allow_pid_descendants: bool,
     granted_capabilities: Vec<PluginCapability>,
     expires_at: Instant,
+    pending: bool,
     revoked: bool,
 }
 
@@ -110,6 +114,7 @@ pub(super) struct ScopedTokenRecord {
 #[derive(Debug, Default)]
 pub struct ScopedAdapterTokenRegistry {
     records: Mutex<HashMap<String, ScopedTokenRecord>>,
+    changed: std::sync::Condvar,
 }
 
 impl ScopedAdapterTokenRegistry {
@@ -121,6 +126,14 @@ impl ScopedAdapterTokenRegistry {
     pub fn issue_token(
         &self,
         spec: ScopedTokenSpec,
+    ) -> Result<IssuedAdapterToken, AdapterBridgeError> {
+        self.issue(spec, false)
+    }
+
+    fn issue(
+        &self,
+        spec: ScopedTokenSpec,
+        pending: bool,
     ) -> Result<IssuedAdapterToken, AdapterBridgeError> {
         if spec.adapter_id.trim().is_empty() {
             return Err(AdapterBridgeError::Unauthorized(
@@ -148,6 +161,7 @@ impl ScopedAdapterTokenRegistry {
             allow_pid_descendants: spec.allow_pid_descendants,
             granted_capabilities: spec.granted_capabilities,
             expires_at,
+            pending,
             revoked: false,
         };
 
@@ -204,13 +218,7 @@ impl ScopedAdapterTokenRegistry {
         }
 
         let digest = sha256_hex(raw_token.as_bytes());
-        let record = {
-            let guard = self
-                .records
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.get(&digest).cloned()
-        };
+        let (record, now) = self.ready_record(&digest, now)?;
         let Some(rec) = record else {
             return Err(RpcErrorObject::new(
                 ERR_CAPABILITY_DENIED,
@@ -304,18 +312,7 @@ impl ScopedAdapterTokenRegistry {
     }
 
     pub fn revoke_token_by_id(&self, token_id: &str) -> bool {
-        let mut guard = self
-            .records
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut revoked_any = false;
-        for rec in guard.values_mut() {
-            if rec.token_id == token_id && !rec.revoked {
-                rec.revoked = true;
-                revoked_any = true;
-            }
-        }
-        revoked_any
+        self.revoke_where(|record| record.token_id == token_id) != 0
     }
 
     pub fn revoke_session(
@@ -323,46 +320,35 @@ impl ScopedAdapterTokenRegistry {
         adapter_id: Option<&str>,
         session_id: &ExecutionSessionId,
     ) -> usize {
-        let mut guard = self
-            .records
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut count = 0usize;
-        for rec in guard.values_mut() {
-            if !rec.revoked
-                && &rec.session_id == session_id
-                && adapter_id.is_none_or(|aid| aid == rec.adapter_id)
-            {
-                rec.revoked = true;
-                count += 1;
-            }
-        }
-        count
+        self.revoke_where(|record| {
+            &record.session_id == session_id && adapter_id.is_none_or(|id| id == record.adapter_id)
+        })
     }
 
     pub fn revoke_adapter(&self, adapter_id: &str) -> usize {
-        let mut guard = self
-            .records
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut count = 0usize;
-        for rec in guard.values_mut() {
-            if !rec.revoked && rec.adapter_id == adapter_id {
-                rec.revoked = true;
-                count += 1;
-            }
-        }
-        count
+        self.revoke_where(|record| record.adapter_id == adapter_id)
     }
 
     pub fn revoke_all(&self) {
-        let mut guard = self
+        self.revoke_where(|_| true);
+    }
+
+    fn revoke_where(&self, matches: impl Fn(&ScopedTokenRecord) -> bool) -> usize {
+        let mut records = self
             .records
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for rec in guard.values_mut() {
-            rec.revoked = true;
+        let mut count = 0;
+        for record in records.values_mut() {
+            if !record.revoked && matches(record) {
+                record.revoked = true;
+                count += 1;
+            }
         }
+        if count > 0 {
+            self.changed.notify_all();
+        }
+        count
     }
 
     pub fn prune_expired(&self) -> usize {
@@ -373,6 +359,9 @@ impl ScopedAdapterTokenRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let before = guard.len();
         guard.retain(|_, rec| !rec.revoked && now <= rec.expires_at);
+        if guard.len() != before {
+            self.changed.notify_all();
+        }
         before.saturating_sub(guard.len())
     }
 
@@ -384,7 +373,7 @@ impl ScopedAdapterTokenRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard
             .values()
-            .filter(|rec| !rec.revoked && now <= rec.expires_at)
+            .filter(|rec| !rec.pending && !rec.revoked && now <= rec.expires_at)
             .count()
     }
 }

@@ -5,7 +5,7 @@ use std::thread;
 use edda_adapter_claude_code::{
     ADAPTER_ID, BridgeRpcCaller, ClaudeCodePlugin, ClaudeHookInput, HookOptions, InstallConsent,
     InstallError, honest_limitations, install_claude_settings, process_claude_hook,
-    uninstall_claude_settings,
+    process_claude_hook_with_env, uninstall_claude_settings,
 };
 use edda_plugin_sdk::protocol::{
     AgentAuthorizeParams, AgentAuthorizeResult, BridgeRequestFrame, ExecutionAction,
@@ -13,6 +13,7 @@ use edda_plugin_sdk::protocol::{
     ExecutionRequest, ExecutionVerdictResult, METHOD_AGENT_AUTHORIZE,
 };
 use edda_plugin_sdk::testing::{FakeHost, fixtures};
+use edda_plugin_sdk::turn::EddaSessionEnv;
 use edda_plugin_sdk::{AdapterClient, AdapterClientConfig, AdapterEndpoint, ClientError};
 
 fn fixture_str(name: &str) -> String {
@@ -537,3 +538,6 @@ fn atomic_consented_settings_install_and_uninstall_preserve_user_hooks() {
         ));
     }
 }
+
+#[path = "integration/session.rs"]
+mod session;

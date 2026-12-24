@@ -50,7 +50,9 @@ See [docs/platforms.md](docs/platforms.md) for Linux system dependencies and uni
 
 The Cargo package is `edda-terminal`. The command remains `edda`. Install from this checkout with `cargo install --locked --path .`. After the [registry release](docs/publishing.md), use `cargo install --locked edda-terminal`.
 
-Claude Code, Codex and Gemini CLI integrations are separate executables. Install only the ones you use. For example, from this checkout run
+Use `edda agents status` to see your client profiles. [Set up MCP and the bundled skill](docs/agents.md#configure-an-agent-client) with `edda agents setup codex --yes`, replacing `codex` with `agy`, `claude` or `opencode` as needed.
+
+Optional hooks for Antigravity, Claude Code, Codex and Gemini CLI use separate executables. Install only the ones you use. For example, from this checkout run
 
 ```sh
 cargo install --locked --path adapters/claude-code
@@ -69,6 +71,7 @@ edda daemon status            # Compare client and daemon builds and capabilitie
 edda daemon ls                # List hosted sessions and attachment status
 edda daemon stop              # Stop the daemon and terminate all hosted sessions
 edda coord help               # Tasks, handoffs, notifications and temporary access
+edda ctl id                   # Identify the instance, window and calling pane
 edda ctl list                 # Inspect open panes via tieline/1
 edda mcp                      # Run stdio MCP server for AI agents
 edda bench                    # Run built-in terminal performance benchmarks
@@ -82,6 +85,7 @@ Press **`Ctrl+,`** (`Cmd+,` on macOS) for Settings or **`Ctrl+Shift+P`** (`Cmd+S
 
 ## Documentation
 
+- [Workspace architecture](docs/architecture/workspace.md) — Package boundaries and focused test commands.
 - [Configuration & Workspaces](docs/configuration.md) — Settings UI, `config.toml` schema, themes, opacity, scrollback, and named workspaces.
 - [Shortcuts, Mission Control & SSH](docs/shortcuts.md) — Keybindings, mouse actions, Mission Control grid, and SSH / `tmux -CC` gateway.
 - [AI Agents (`edda ctl` & `edda mcp`)](docs/agents.md) — `tieline/1` IPC, MCP server setup, per-pane grants, and Secret Shield.

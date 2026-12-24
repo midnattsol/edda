@@ -3,8 +3,18 @@
 //! atomic config install/uninstall, and `AdapterRegistry`.
 
 pub mod bridge;
-pub mod install;
+pub use edda_adapter_install::formats as install;
 pub mod registry;
+
+/// Read-only view of an authenticated turn. Retaining a view never extends a grant.
+pub trait TurnObserver: Send + Sync {
+    fn adapter(&self) -> Option<&str>;
+    fn observation(&self) -> Option<(bridge::AgentTurnState, u64)>;
+    fn elapsed_secs(&self) -> u64;
+    fn current(&self) -> Option<bridge::AgentTurnState> {
+        self.observation().map(|(state, _)| state)
+    }
+}
 
 use std::fmt;
 
@@ -19,12 +29,15 @@ pub use bridge::{
     AgentCompleteResult, BridgeAuditEvent, BridgeConfirmResolution, BridgeEndpoint,
     BridgeHostBackend, BridgePeerIdentity, BridgeRequestFrame, DEFAULT_SCOPED_TOKEN_TTL,
     EDDA_ADAPTER_TOKEN_ENV, HostAdapterBridgeHandler, IssuedAdapterToken, MAX_BRIDGE_INFLIGHT,
-    METHOD_AGENT_CANCEL, METHOD_AGENT_COMPLETE, ScopedAdapterTokenRegistry, ScopedTokenGrant,
-    ScopedTokenSpec, classify_tool_call_hooks, constant_time_eq, generate_adapter_token,
+    METHOD_AGENT_CANCEL, METHOD_AGENT_COMPLETE, PendingAdapterToken, ScopedAdapterTokenRegistry,
+    ScopedTokenGrant, ScopedTokenSpec, classify_tool_call_hooks, constant_time_eq,
+    generate_adapter_token,
 };
 pub use install::{
-    AdapterTargetKind, AtomicInstallResult, InstallConsent, InstallError, install_json_hook_entry,
-    install_toml_section, uninstall_json_hook_entry, uninstall_toml_section,
+    AtomicInstallResult, EDDA_MANAGED_MARKER_KEY, FileError, InstallConsent, InstallError,
+    atomic_replace_with_backup, install_json_hook_entry, install_toml_section,
+    uninstall_json_hook_entry, uninstall_toml_section, validate_path_within_base,
+    validate_target_not_symlink,
 };
 pub use registry::{
     AdapterRecord, AdapterRegistry, AdapterRegistryConfig, AdapterRegistryError,

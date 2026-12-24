@@ -6,8 +6,8 @@ use edda_adapter_codex::{
     ADAPTER_ID, AppServerApprovalResponse, AppServerDecision, BridgeRpcCaller, CodexApprovalPolicy,
     CodexBridgeOptions, CodexHookInput, CodexPlugin, InstallConsent, InstallError,
     handle_app_server_line, honest_limitations, install_codex_config_toml_snippet,
-    install_codex_hooks_json, process_codex_hook, run_app_server_bridge_io,
-    uninstall_codex_config_toml_snippet, uninstall_codex_hooks_json,
+    install_codex_hooks_json, process_codex_hook, process_codex_hook_with_env,
+    run_app_server_bridge_io, uninstall_codex_config_toml_snippet, uninstall_codex_hooks_json,
 };
 use edda_plugin_sdk::protocol::{
     AgentAuthorizeParams, AgentAuthorizeResult, BridgeRequestFrame, ExecutionAction,
@@ -15,6 +15,7 @@ use edda_plugin_sdk::protocol::{
     ExecutionVerdictResult, METHOD_AGENT_AUTHORIZE,
 };
 use edda_plugin_sdk::testing::{FakeHost, fixtures};
+use edda_plugin_sdk::turn::EddaSessionEnv;
 use edda_plugin_sdk::{ClientError, RpcId};
 
 fn fixture_str(name: &str) -> String {
@@ -450,3 +451,6 @@ fn atomic_consented_hooks_json_and_config_toml_install_uninstall() {
     assert!(toml_uninstalled.contains("codex_hooks = true"));
     assert!(!toml_uninstalled.contains("[hooks.edda]"));
 }
+
+#[path = "integration/session.rs"]
+mod session;

@@ -4,7 +4,7 @@
 # to isolated ZED_HEADLESS=1 + CLI/UI smoke checks when Weston is absent (unless --require-weston).
 set -euo pipefail
 cd "$(dirname "$0")/.."
-bin="$PWD/target/release/edda"
+bin="${EDDA_UI_BIN:-$PWD/target/release/edda}"
 test -x "$bin"
 
 require_weston=0
@@ -22,7 +22,7 @@ for arg in "$@"; do
     esac
 done
 
-out=$(mktemp -d "${TMPDIR:-/tmp}/edda-ui-smoke.XXXXXXXX")
+out=$(mktemp -d "${TMPDIR:-/tmp}/ed-ui.XXXXXXXX")
 cleanup_root() {
     if [[ -n "${EDDA_UI_EVIDENCE_DIR:-}" && -d "${out:-}" ]]; then
         mkdir -p "$EDDA_UI_EVIDENCE_DIR"
@@ -37,7 +37,8 @@ trap cleanup_root EXIT
 # ---------------------------------------------------------------------------
 run_headless_cli_ui_smoke() {
     local profile
-    profile=$(mktemp -d "$out/headless-profile.XXXXXXXX")
+    # The per-run directory is already unique. Leave room for Unix socket names.
+    profile="$out/home"
     export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
     export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
     export HOME="$profile"
@@ -49,7 +50,11 @@ run_headless_cli_ui_smoke() {
     export LOCALAPPDATA="$profile/AppData/Local"
     export SHELL=/bin/bash TERM=xterm-256color EDDA_NO_UPDATE_CHECK=1
     unset WAYLAND_DISPLAY WAYLAND_SOCKET DISPLAY DBUS_SESSION_BUS_ADDRESS EDDA_SOCKET EDDA_PANE_ID
+    unset CODEX_HOME CLAUDE_CONFIG_DIR OPENCODE_CONFIG OPENCODE_CONFIG_DIR
     mkdir -m 700 -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME/edda" "$XDG_DATA_HOME" "$XDG_CACHE_HOME"
+
+    # The headless probe should not outlive this temporary profile.
+    printf '[window]\npersist_sessions = "never"\nrestore_session = false\n' >"$XDG_CONFIG_HOME/edda/config.toml"
 
     "$bin" --help >/dev/null
     "$bin" plugins list >"$out/plugins-list.txt"
@@ -64,12 +69,20 @@ run_headless_cli_ui_smoke() {
         echo "Expected adapters install without --yes to fail closed" >&2
         return 1
     fi
-    "$bin" adapters install claude --path "$claude_cfg" --yes >"$out/adapter-install.txt"
-    grep -q "edda-adapter-claude" "$claude_cfg"
-    "$bin" adapters uninstall claude --path "$claude_cfg" --yes >"$out/adapter-uninstall.txt"
-    if grep -q "edda-adapter-claude" "$claude_cfg"; then
-        echo "Expected adapters uninstall to remove edda-adapter-claude" >&2
-        return 1
+    if [[ -x "$(dirname "$bin")/edda-adapter-claude-code" ]] || command -v edda-adapter-claude-code >/dev/null; then
+        "$bin" adapters install claude --path "$claude_cfg" --yes >"$out/adapter-install.txt"
+        grep -q "edda-adapter-claude" "$claude_cfg"
+        "$bin" adapters uninstall claude --path "$claude_cfg" --yes >"$out/adapter-uninstall.txt"
+        if grep -q "edda-adapter-claude" "$claude_cfg"; then
+            echo "Expected adapters uninstall to remove edda-adapter-claude" >&2
+            return 1
+        fi
+    else
+        if "$bin" adapters install claude --path "$claude_cfg" --yes >"$out/adapter-install.txt" 2>&1; then
+            echo "Registered a missing optional adapter" >&2
+            return 1
+        fi
+        test ! -e "$claude_cfg"
     fi
 
     "$bin" sandbox probe --json >"$out/sandbox-probe.json"
@@ -78,16 +91,17 @@ run_headless_cli_ui_smoke() {
     "$bin" sandbox eval --level restricted --json >"$out/sandbox-eval-restricted.json"
 
     # Verify headless launch env gate allows ZED_HEADLESS=1 without crashing on missing Wayland.
-    ZED_HEADLESS=1 timeout 2 "$bin" --working-dir "$profile" >"$out/headless-bin.log" 2>&1 || true
+    local rc=0
+    ZED_HEADLESS=1 timeout -k 5 3 "$bin" --working-dir "$profile" >"$out/headless-bin.log" 2>&1 || rc=$?
+    if (( rc != 0 && rc != 124 )); then
+        cat "$out/headless-bin.log" >&2
+        return "$rc"
+    fi
 
-    # Exercise UI/Theme/i18n/Modal/Audit unit tests in isolated env if cargo is present.
     if command -v cargo >/dev/null 2>&1; then
-        cargo test --locked --offline --lib theme:: -- --test-threads=1 >/dev/null
-        cargo test --locked --offline --lib i18n:: -- --test-threads=1 >/dev/null
-        cargo test --locked --offline --lib ui::ds::badge:: -- --test-threads=1 >/dev/null
-        cargo test --locked --offline --lib ui::modals::protection_confirm:: -- --test-threads=1 >/dev/null
-        cargo test --locked --offline --lib ui::audit_history:: -- --test-threads=1 >/dev/null
-        cargo test --locked --offline --lib ui::palette:: -- --test-threads=1 >/dev/null
+        cargo test --locked --offline -p edda-ui --lib -- --test-threads=1 \
+            theme:: i18n:: ui::ds::badge:: ui::modals::protection_confirm:: \
+            ui::audit_history:: ui::palette:: ui::terminal_view::images::
     fi
 }
 
@@ -136,7 +150,7 @@ cleanup() {
 trap cleanup EXIT
 mkdir -m 700 -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME/edda"
 config="$XDG_CONFIG_HOME/edda/config.toml"
-printf 'theme = "catppuccin-mocha"\nlanguage = "es"\n[window]\npersist_sessions = false\nconfirm_close_running = true\n' >"$config"
+printf 'theme = "catppuccin-mocha"\nlanguage = "es"\n[window]\npersist_sessions = "never"\nconfirm_close_running = true\n' >"$config"
 printf '[core]\nshell=kiosk-shell.so\nidle-time=0\n' >weston.ini
 weston --config="$HOME/weston.ini" --backend=x11 --renderer=pixman --width=480 --height=320 \
     --socket=edda-test >"$out/weston.log" 2>&1 &
@@ -259,7 +273,7 @@ theme = "catppuccin-mocha"
 language = "en"
 
 [window]
-persist_sessions = false
+persist_sessions = "never"
 confirm_close_running = true
 
 [control]

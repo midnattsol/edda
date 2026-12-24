@@ -1,0 +1,185 @@
+# Trusted, bundled client profiles. Setup, recognition and bridge access are
+# separate capabilities. Recognizing a process never authorizes an adapter.
+
+[[agent]]
+key = "agy"
+label = "Antigravity"
+aliases = ["antigravity"]
+programs = ["antigravity", "agy"]
+banner = "antigravity cli"
+
+[agent.mcp]
+id = "com.edda.mcp.antigravity"
+file = ".gemini/config/mcp_config.json"
+skills = ".gemini/config/skills"
+detect = [".gemini/config", ".gemini/antigravity"]
+format = "json_stdio"
+servers = ["mcpServers"]
+
+[agent.bridge]
+id = "com.edda.adapter.antigravity"
+aliases = ["agy", "antigravity"]
+binary = "edda-adapter-antigravity"
+launch = "agy"
+access = "turns_only"
+
+[agent.hooks]
+key = "antigravity"
+label = "Antigravity CLI"
+id = "com.edda.adapter.antigravity"
+file = ".gemini/config/hooks.json"
+event = "PreInvocation"
+turn_events = ["SessionStart", "Stop"]
+layout = { type = "named_group", timeout = 5 }
+
+[[agent]]
+key = "claude"
+label = "Claude Code"
+aliases = ["claude-code"]
+programs = ["claude"]
+banner = "claude code"
+
+[agent.mcp]
+id = "com.edda.mcp.claude-code"
+file = ".claude.json"
+skills = ".claude/skills"
+detect = [".claude"]
+format = "json_stdio"
+servers = ["mcpServers"]
+
+[agent.bridge]
+id = "com.edda.adapter.claude-code"
+aliases = ["claude", "claude-code"]
+binary = "edda-adapter-claude-code"
+launch = "claude"
+access = "managed_guard"
+
+[agent.hooks]
+key = "claude"
+label = "Claude Code"
+id = "edda-adapter-claude"
+file = ".claude/settings.json"
+event = "PreToolUse"
+turn_events = ["SessionStart", "UserPromptSubmit", "PermissionRequest", "Notification", "PostToolUse", "Stop", "SessionEnd"]
+layout = { type = "entries" }
+proxy = "claude-hook"
+
+[[agent]]
+key = "codex"
+label = "Codex CLI"
+aliases = ["openai-codex"]
+programs = ["codex"]
+banner = "openai codex"
+root = { env = "CODEX_HOME", flag = "--codex-home", default = ".codex" }
+
+[agent.mcp]
+id = "com.edda.mcp.codex"
+file = "config.toml"
+skills = "skills"
+detect = ["."]
+format = "toml_stdio"
+servers = ["mcp_servers"]
+incompatible = [
+    "url", "bearer_token", "bearer_token_env_var", "http_headers", "env_http_headers",
+    "http_headers_helper", "http_headers_helper_env_vars", "oauth_resource", "scopes",
+]
+
+[agent.bridge]
+id = "com.edda.adapter.codex"
+aliases = ["codex"]
+binary = "edda-adapter-codex"
+launch = "codex"
+access = "tools"
+
+[agent.hooks]
+key = "codex"
+label = "OpenAI Codex CLI"
+id = "edda-adapter-codex"
+file = "hooks.json"
+event = "PreToolUse"
+turn_events = ["SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"]
+layout = { type = "entries" }
+
+[[agent]]
+key = "opencode"
+label = "OpenCode"
+aliases = ["open-code"]
+programs = ["opencode"]
+banner = "opencode"
+root = { env = "XDG_CONFIG_HOME", flag = "--xdg-config-home", default = ".config" }
+
+[agent.mcp]
+id = "com.edda.mcp.opencode"
+file = "opencode/opencode.json"
+skills = "opencode/skills"
+detect = ["opencode"]
+format = "json_local"
+servers = ["mcp", "servers"]
+
+[[agent]]
+key = "gemini"
+label = "Gemini CLI"
+aliases = ["gemini-cli"]
+programs = ["gemini"]
+banner = "gemini cli"
+
+[agent.bridge]
+id = "com.edda.adapter.gemini-cli"
+aliases = ["gemini", "gemini-cli"]
+binary = "edda-adapter-gemini-cli"
+launch = "gemini"
+access = "tools"
+
+[agent.hooks]
+key = "gemini"
+label = "Gemini CLI"
+id = "edda-adapter-gemini"
+file = ".gemini/settings.json"
+event = "BeforeTool"
+turn_events = ["SessionStart", "BeforeAgent", "Notification", "AfterTool", "AfterAgent", "SessionEnd"]
+layout = { type = "entries" }
+
+[[agent]]
+key = "reference-harness"
+label = "Reference Harness"
+
+[agent.bridge]
+id = "com.edda.adapter.reference-harness"
+aliases = ["reference-harness", "edda-adapter-reference-harness"]
+binary = "edda-adapter-harness"
+access = "tools"
+
+# Recognition only. No configuration edits, credentials or bridge permissions.
+[[agent]]
+key = "aider"
+label = "Aider"
+programs = ["aider"]
+banner = "aider v"
+
+[[agent]]
+key = "goose"
+label = "Goose"
+programs = ["goose"]
+banner = "goose session"
+
+[[agent]]
+key = "copilot"
+label = "GitHub Copilot"
+programs = ["copilot"]
+banner = "github copilot cli"
+
+[[agent]]
+key = "cursor-agent"
+label = "Cursor Agent"
+programs = ["cursor-agent"]
+banner = "cursor agent"
+
+[[agent]]
+key = "hermes"
+label = "Hermes"
+programs = ["hermes"]
+
+[[agent]]
+key = "amp"
+label = "Amp"
+programs = ["amp"]

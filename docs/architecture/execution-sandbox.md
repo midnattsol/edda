@@ -1,7 +1,7 @@
 # Multiplatform Execution Sandbox, Mediation & Credential Broker
 
 **Status:** Approved Pre-Implementation Specification (Milestone M0 — Fase 0)\
-**Target Crates & Modules:** `crates/edda-exec-runtime/src/{sandbox/*,fs_mediation,credential_broker,process_supervision}.rs`, `src/{sandbox,fs_mediation,credential_broker,process_supervision,platform}.rs`
+**Target Crates & Modules:** `crates/edda-exec-runtime/src/{sandbox/*,fs_mediation,credential_broker,process_supervision}.rs`, `crates/edda-platform/src/lib.rs`
 
 ---
 
@@ -112,7 +112,7 @@ flowchart LR
 
 - **`SecretStoreBackend` Trait**:
   - `InMemorySecretStore`: Deterministic 100% offline backend for unit/integration tests and headless hosts.
-  - `KeyringSecretStore` (`src/credential_broker.rs`, Milestone M5): Wraps Edda's existing keyring backend (`crate::profiles::credential`) without modifying `src/profiles.rs` credential semantics.
+  - `KeyringSecretStore` (`crates/edda-ui/src/credential_broker.rs`, Milestone M5): Wraps Edda's existing keyring backend (`crate::profiles::credential`) without modifying `crates/edda-ui/src/profiles.rs` credential semantics.
 - **Reference-Only Leases (`SecretRefId` -> `SecretLease`)**:
   - Agents and tools reference secrets strictly by opaque `SecretRefId` (e.g., `"sec:prod-db-token"`), never raw values.
   - Acquiring a lease triggers `ExecutionHookKind::BeforeSecretAccess` (`Confirm` or `Deny` by default, requiring a valid `HumanAuthorizationToken` bound to `SecretRefId`, session, actor, scope, and TTL).

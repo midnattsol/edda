@@ -26,19 +26,6 @@ impl AdapterBridgeHandler for EchoHandler {
     }
 }
 
-#[cfg(unix)]
-fn fresh_temp_dir(label: &str) -> PathBuf {
-    static SEQ: AtomicU64 = AtomicU64::new(1);
-    let id = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "edda-bridge-test-{label}-{}-{id}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
 #[test]
 fn csprng_token_and_constant_time_eq_behave_correctly() {
     let t1 = generate_adapter_token().unwrap();
@@ -56,9 +43,9 @@ fn csprng_token_and_constant_time_eq_behave_correctly() {
 fn unix_bridge_enforces_0700_0600_peer_creds_and_bearer_token() {
     use std::os::unix::fs::PermissionsExt;
 
-    let root = fresh_temp_dir("uds");
+    let root = tempfile::Builder::new().prefix("b").tempdir().unwrap();
     let cfg = HostAppConfig::isolated_in(
-        &root,
+        root.path(),
         "headless-workspace-host",
         "Headless",
         vec![HostCapability::WORKSPACE.to_owned()],
@@ -120,7 +107,6 @@ fn unix_bridge_enforces_0700_0600_peer_creds_and_bearer_token() {
     let sock_path_copy = sock_path.clone();
     bridge.shutdown();
     assert!(!sock_path_copy.exists());
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[cfg(unix)]

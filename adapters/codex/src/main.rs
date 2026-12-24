@@ -5,7 +5,8 @@ use edda_adapter_codex::{
     CodexApprovalPolicy, CodexBridgeOptions, CodexHookInput, CodexPlugin, InstallConsent,
     client_from_env, honest_limitations, install_codex_config_toml_snippet,
     install_codex_hooks_json, process_codex_hook, run_app_server_bridge_io,
-    uninstall_codex_config_toml_snippet, uninstall_codex_hooks_json,
+    unbridged_session_start_output, uninstall_codex_config_toml_snippet,
+    uninstall_codex_hooks_json,
 };
 use edda_plugin_sdk::PluginClient;
 
@@ -63,6 +64,20 @@ fn main() {
             let mut client = match client_from_env() {
                 Ok(c) => c,
                 Err(err) => {
+                    let bridge_env_absent = [
+                        "EDDA_ADAPTER_BRIDGE",
+                        "EDDA_ADAPTER_ENDPOINT",
+                        "EDDA_ADAPTER_SOCKET",
+                        "EDDA_ADAPTER_TOKEN",
+                    ]
+                    .iter()
+                    .all(|key| std::env::var_os(key).is_none_or(|v| v.is_empty()));
+                    if bridge_env_absent && let Some(out) = unbridged_session_start_output(&input) {
+                        if let Ok(json_line) = serde_json::to_string(&out) {
+                            println!("{json_line}");
+                        }
+                        std::process::exit(0);
+                    }
                     eprintln!("[edda-adapter-codex] bridge unavailable (failing closed): {err}");
                     std::process::exit(2);
                 }
