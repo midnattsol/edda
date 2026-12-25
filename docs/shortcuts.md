@@ -49,13 +49,35 @@ All shortcuts below can be customized under `[keybindings]` in `config.toml`.
 | `Alt+1`–`Alt+9` (`Cmd+1`–`Cmd+9` on macOS) | Jump directly to tab 1–9 |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` (`Cmd+=/-/0` on macOS) | Increase / decrease / reset font size |
 | `Shift+PageUp` / `Shift+PageDown` / Wheel | Scroll terminal history |
+| Drag with the left button | Select text. Keep holding the button and scroll the wheel to extend the selection. Hold near the top or bottom edge to scroll through terminal history automatically. |
+| `Shift` + drag | Select text in an application that handles mouse input, such as Neovim. Edda also handles plain drags in recognized agent terminals such as Antigravity. |
+| Double-click / Triple-click | Select a word / a row |
+| `Alt` + drag | Select a rectangular block. Add `Shift` if the application handles the mouse. |
 | `Shift+Insert` | Paste from primary selection on Linux (falling back to clipboard), or from clipboard on Windows and macOS |
 | `Ctrl+Hover` / `Ctrl+Click` (`Cmd+Hover/Click` on macOS) | Highlight and open HTTP(S), `file:///`, or OSC 8 links, or open `file:line(:col)` in `$EDITOR`. Right-click a link to open it or copy its URL. Use Shift + right-click when the TUI captures the mouse. |
 | Hover over a tab title | Show the foreground program and full working directory when available |
 | Double-click tab | Rename the tab inline. Clear the name and press `Enter` to restore the automatic title. |
 | Drag split divider | Resize split ratio |
 
+Use **Copy** in the pane menu or command palette, or press `Ctrl+Shift+C` (`Cmd+C` on macOS), for plain text. With no selection, **Copy visible text** copies the current view of that pane. `Ctrl+C` still goes to the running program. **Copy for LLM** applies Markdown formatting and Secret Shield redaction separately.
+
+Full-screen applications can keep their own history. While you select, the wheel scrolls the application and Edda tracks the text across overlapping views. If the application jumps to a completely different page, Edda cannot recover the skipped text.
+
 Tabs show the focused pane’s working directory. When names match, Edda adds enough of the path to tell them apart, such as `edda/src` and `portfolio/src`. Tabs in the same directory get numbers like `edda #1` and `edda #2`. Custom names take priority. If the directory is unavailable, Edda uses the program name.
+
+### Find a pane or share it
+
+Right-click a pane to see its number next to **Copy pane ID**. Click to copy the number. Hold `Shift` while right-clicking if an application takes the mouse.
+
+Open the command palette with `Ctrl+Shift+P` (`Cmd+Shift+P` on macOS).
+
+| Type | Result |
+|---|---|
+| `id` | Press `Enter` to copy the active pane ID, or select a pane by its tab and split position. |
+| `#12` | Jump to pane 12 across tabs. |
+| `permissions` | With local control enabled, open [AI Access](configuration.md#right-click-and-pane-access) for this pane. |
+
+In **AI Access**, filter clients by app, tab, PID or source pane ID. Use `↑` and `↓` to choose a result, `Enter` to review and `Esc` to go back. Use `Tab` and `Shift+Tab` to move between controls, `Ctrl+Enter` to apply and `Ctrl+R` to refresh the client list.
 
 ---
 
@@ -78,6 +100,8 @@ Closing the last tab or pane leaves the window open in Mission Control. This als
 
 On smaller windows, open **More** to reach the secondary controls. The grid adjusts to the available space.
 
+Each live card shows an **ID** badge. Click it to copy the pane ID, or filter by an exact ID such as `#12`. The shortcut number on the left follows the card’s position in the grid. The pane ID stays with the pane as you sort and filter.
+
 Before sending with `Ctrl+B`, check the recipient count and hover over it for a list of panes. Scrolling leaves the recipients unchanged. If the matching panes change while you type, the first `Enter` displays a warning. Review the new recipients before pressing `Enter` again. Press `Esc` to cancel.
 
 In **Detached**, bulk actions apply only to the current search results. Termination requires confirmation. A session that has since been reattached is skipped.
@@ -99,9 +123,10 @@ In **Detached**, bulk actions apply only to the current search results. Terminat
 | `Space` / `F` | Pin/unpin card / toggle Focus Mode (pinned cards only) |
 | `Ctrl+S` | Toggle sort order (Tab Order vs. Urgency) |
 | `Ctrl+G` | Toggle grid density (up to `3×2` Normal or `4×3` Compact) |
-| `Ctrl+M` | Cycle MCP grant on card (`None` → `ReadOnly` → `ReadWrite` → `None`) |
+| `Ctrl+M` | Open **AI Access** for the selected pane to choose a client, review permissions or revoke access |
 | `Ctrl+Y` / `Ctrl+X` | Approve pending proposal (or send `y ↵`) / Discard proposal |
 | `Ctrl+K` / `^C` | Send `Ctrl+C` (`\x03`) to selected pane (or all active panes from toolbar) |
+| `Ctrl+Shift+C` (`Cmd+C` on macOS) | Copy the preview as plain text, including when browsing a card’s history |
 | `Ctrl+L` / `Ctrl+D` | Copy pane output for LLM / Toggle Before-After Diff baseline |
 | `Ctrl+N` / `Ctrl+W` | Create new pane (in active group filter) / Close selected pane |
 | `?` | Toggle shortcuts drawer |

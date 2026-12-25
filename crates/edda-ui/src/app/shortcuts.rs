@@ -4,8 +4,8 @@ use std::ops::Range;
 use std::time::Duration;
 
 use gpui::{
-    Bounds, ClipboardItem, Context, EntityInputHandler, KeyDownEvent, KeyUpEvent, Pixels, Point,
-    Size, UTF16Selection, Window, px,
+    Bounds, Context, EntityInputHandler, KeyDownEvent, KeyUpEvent, Pixels, Point, Size,
+    UTF16Selection, Window, px,
 };
 
 use crate::config::matches_shortcut;
@@ -258,15 +258,8 @@ impl EddaApp {
             ShortcutAction::NextTab => self.select_tab_relative(1, window, cx),
             ShortcutAction::PrevTab => self.select_tab_relative(-1, window, cx),
             ShortcutAction::Copy => {
-                if self.copy_selection_to_clipboard(cx) {
-                    cx.notify();
-                } else if let Some(id) = self.active_pane_id()
-                    && let Some(session) = self.panes.get(&id)
-                {
-                    let text = session.visible_plain_text();
-                    if !text.is_empty() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    }
+                if let Some(id) = self.active_pane_id() {
+                    self.copy_plain_text(id, cx);
                 }
             }
             ShortcutAction::Paste => {

@@ -18,11 +18,13 @@ const KEYBOARD: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0
 fn shortcut_popover(
     state: &MissionControlState,
     overflow: bool,
-    daemon: crate::daemon::DaemonStatus,
-    lang: Language,
+    app: &EddaApp,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> Div {
+    let daemon = app.daemon_status;
+    let lang = app.language();
+    let copy = crate::ui::format_shortcut(&app.config.keybindings.copy);
     let s = strings(lang);
     let en = lang == Language::En;
     let detached = state.status_filter == StatusFilter::Detached;
@@ -73,7 +75,8 @@ fn shortcut_popover(
             (if en { "Space" } else { "Espacio" }, s.mc_sc_pin),
             ("Ctrl+R", if en { "Reply" } else { "Responder" }),
             ("Ctrl+B", if en { "Broadcast" } else { "Enviar a varios" }),
-            ("Ctrl+M", if en { "MCP access" } else { "Acceso MCP" }),
+            ("Ctrl+M", s.ctx_ai_access),
+            (copy.as_str(), s.ctx_copy_visible),
             ("Ctrl+L", s.mc_sc_copy_llm),
             ("Ctrl+D", if en { "Toggle diff" } else { "Alternar diff" }),
             ("Ctrl+Y", s.mc_sc_approve),
@@ -137,17 +140,17 @@ fn shortcut_popover(
 pub(super) fn render_footer_and_drawer(
     state: &MissionControlState,
     overflow: bool,
-    daemon: crate::daemon::DaemonStatus,
+    app: &EddaApp,
     is_live_any: bool,
-    lang: Language,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> (Option<Div>, Div) {
+    let daemon = app.daemon_status;
+    let lang = app.language();
     let s = strings(lang);
     let en = lang == Language::En;
     let shortcuts_open = state.show_shortcuts;
-    let shortcuts_drawer =
-        shortcuts_open.then(|| shortcut_popover(state, overflow, daemon, lang, t, cx));
+    let shortcuts_drawer = shortcuts_open.then(|| shortcut_popover(state, overflow, app, t, cx));
     let mut hints = div().flex().items_center().gap(ds::space::xxl());
     let items: &[(&str, &str)] = if is_live_any {
         hints = hints.child(ds::status_dot(t.success_hsla(), 6.));

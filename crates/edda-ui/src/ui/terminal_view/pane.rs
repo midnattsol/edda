@@ -18,7 +18,6 @@ use crate::pane::PaneId;
 use crate::pty::{SearchMatch, TermSnapshot};
 use crate::selection::{TextSelection, word_bounds_at};
 use crate::theme::Theme;
-use crate::ui::context_menu::ContextMenuTarget;
 use crate::ui::ds;
 
 use super::canvas::{
@@ -46,7 +45,7 @@ pub(super) fn render_terminal_pane(
     let font_family = app.font_family.clone();
     let snap = app.snapshots.get(&pane_id);
     let terminal_theme = snap.map_or(t, |s| t.for_terminal(s.colors));
-    let active_sel = app.selection.filter(|sel| sel.pane_id == pane_id);
+    let active_sel = app.visible_selection(pane_id);
 
     let search_matches: &[SearchMatch] = if is_focused {
         app.search
@@ -68,10 +67,7 @@ pub(super) fn render_terminal_pane(
     let painted_layouts = app.painted_layouts.clone();
     let render_caches = app.render_caches.clone();
 
-    let active_live_filter = app
-        .live_filter
-        .as_ref()
-        .filter(|f| f.pane_id == pane_id && !f.input.text.trim().is_empty());
+    let active_live_filter = app.active_filter(pane_id);
     let hover_link = app
         .hovered_link
         .as_ref()
@@ -380,17 +376,10 @@ pub(super) fn render_terminal_pane(
                     ))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
                             this.focus_pane(pane_id, window, cx);
-                            this.open_context_menu(
-                                ContextMenuTarget::Pane(pane_id),
-                                event.position,
-                                cx,
-                            );
-                            if let Some(menu) = this.context_menu.as_mut() {
-                                menu.access_only = true;
-                            }
+                            this.open_pane_access(pane_id, window, cx);
                         }),
                     ),
             );

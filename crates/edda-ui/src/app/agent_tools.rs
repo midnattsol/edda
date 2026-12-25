@@ -124,7 +124,7 @@ pub(crate) fn resolve_caller_pane_in_tree(
 impl EddaApp {
     /// Resolves which live Edda pane owns `peer_pid` by walking its parent process chain until
     /// matching an active `PtySession::shell_pid`.
-    pub(in crate::app) fn resolve_caller_pane(
+    pub(crate) fn resolve_caller_pane(
         &self,
         peer_pid: Option<u32>,
         tree: &crate::platform::ProcessTreeSnapshot,
@@ -161,23 +161,30 @@ impl EddaApp {
         }
     }
 
+    pub(crate) fn is_agent_pane(&self, id: PaneId) -> bool {
+        self.tabs
+            .iter()
+            .find(|t| t.focused_pane == id)
+            .and_then(|t| t.active_process.as_deref())
+            .and_then(looks_like_agent_label)
+            .is_some()
+            || self
+                .panes
+                .get(&id)
+                .and_then(|p| looks_like_agent_label(p.launch_title()))
+                .is_some()
+            || self.snapshots.get(&id).is_some_and(|snap| {
+                looks_like_agent_label(&snap.title).is_some()
+                    || detect_agent_from_lines(&snap.lines).is_some()
+            })
+    }
+
     pub(crate) fn prefer_pane_menu(&self, id: PaneId) -> bool {
         use crate::config::RightClick;
         match self.config.terminal.right_click {
             RightClick::Menu => true,
             RightClick::Application => false,
-            RightClick::Auto => {
-                self.tabs
-                    .iter()
-                    .find(|t| t.focused_pane == id)
-                    .and_then(|t| t.active_process.as_deref())
-                    .and_then(looks_like_agent_label)
-                    .is_some()
-                    || self.snapshots.get(&id).is_some_and(|snap| {
-                        looks_like_agent_label(&snap.title).is_some()
-                            || detect_agent_from_lines(&snap.lines).is_some()
-                    })
-            }
+            RightClick::Auto => self.has_selection(id) || self.is_agent_pane(id),
         }
     }
 
@@ -314,9 +321,7 @@ impl EddaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let raw = if let Some(sel) = self.selected_text()
-            && self.selection.is_some_and(|s| s.pane_id == source_pane)
-        {
+        let raw = if let Some(sel) = self.selected_text(source_pane) {
             self.selection = None;
             sel
         } else if let Some(session) = self.panes.get(&source_pane) {

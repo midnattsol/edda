@@ -1,13 +1,48 @@
 use super::*;
 
+/// Copy the rendered view. A filter may hide most of the PTY, and a newer
+/// synchronized update may still be waiting for its first paint.
+fn visible_text(snap: &TermSnapshot, filter: Option<&LiveFilterState>) -> String {
+    let lines = if let Some(filter) = filter {
+        &filter.matched_lines[filter.visible_range(snap.lines.len())]
+    } else {
+        &snap.lines
+    };
+    plain_lines(lines, filter.is_none())
+}
+
+fn plain_lines(lines: &[crate::pty::TermLine], join_wraps: bool) -> String {
+    let mut text = String::new();
+    for line in lines {
+        if line.wrapped && join_wraps {
+            text.push_str(&line.plain_text());
+        } else {
+            text.push_str(line.plain_text().trim_end_matches(' '));
+            text.push('\n');
+        }
+    }
+    text.truncate(text.trim_end_matches('\n').len());
+    text
+}
+
 impl EddaApp {
+    pub(crate) fn copy_pane_id(&mut self, pane: PaneId, cx: &mut Context<Self>) {
+        if self.panes.contains_key(&pane) {
+            cx.write_to_clipboard(ClipboardItem::new_string(pane.0.to_string()));
+            self.show_toast(
+                format!("{} · #{}", self.ui_strings().copied_pane_id, pane.0),
+                cx,
+            );
+        }
+    }
+
     /// Copies the active selection (or the last command + output block) formatted as Markdown
     /// with Secret Shield redaction, ready to paste into an LLM.
     pub fn copy_for_llm(&mut self, cx: &mut Context<Self>) {
         let Some(pane_id) = self.active_pane_id() else {
             return;
         };
-        if let Some(sel) = self.selected_text() {
+        if let Some(sel) = self.selected_text(pane_id) {
             self.selection = None;
             self.write_llm_clipboard(pane_id, &sel, cx);
             return;
@@ -118,32 +153,43 @@ impl EddaApp {
         );
     }
 
-    pub fn selected_text(&self) -> Option<String> {
-        let sel = self.selection?;
-        let snap = self.snapshots.get(&sel.pane_id)?;
-        sel.extract_text(snap)
+    pub(super) fn set_primary(&mut self, text: Arc<str>, cx: &mut Context<Self>) {
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        cx.write_to_primary(ClipboardItem::new_string(text.to_string()));
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+        let _ = cx;
+        self.last_primary = Some(text);
     }
 
-    pub fn commit_primary_selection(&mut self, cx: &mut Context<Self>) {
-        if let Some(text) = self.selected_text() {
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-            cx.write_to_primary(ClipboardItem::new_string(text.clone()));
-            #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
-            let _ = cx;
-            self.last_primary = Some(text);
-        }
-    }
-
-    pub fn copy_selection_to_clipboard(&mut self, cx: &mut Context<Self>) -> bool {
-        if let Some(text) = self.selected_text() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-            cx.write_to_primary(ClipboardItem::new_string(text.clone()));
-            self.last_primary = Some(text);
+    /// Menu, palette and keyboard all copy plain text from the requested pane.
+    pub(crate) fn copy_plain_text(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
+        let selected = self.mission_control.is_none() && self.has_selection(pane_id);
+        let text = if let Some(mc) = &self.mission_control {
+            self.snapshots
+                .get(&pane_id)
+                .map(|snap| plain_lines(mc.preview_for_copy(pane_id, snap), true))
+        } else if selected {
+            // Never replace a blank or unavailable selection with the whole screen.
+            self.selected_text(pane_id)
+        } else {
+            self.snapshots
+                .get(&pane_id)
+                .map(|snap| visible_text(snap, self.active_filter(pane_id)))
+        };
+        let Some(text) = text.filter(|s| !s.is_empty()) else {
+            self.show_toast(self.ui_strings().toast_nothing_to_copy.to_owned(), cx);
+            return;
+        };
+        if selected {
+            // Mouse-up already set the primary selection. A shortcut can also
+            // copy an in-progress drag before the button is released.
+            if self.selection.as_ref().is_some_and(|s| s.is_dragging()) {
+                self.set_primary(Arc::from(text.as_str()), cx);
+            }
             self.selection = None;
-            return true;
+            cx.notify();
         }
-        false
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
 
     pub(super) fn paste_text_to_pane(
@@ -176,7 +222,7 @@ impl EddaApp {
         let primary: Option<String> = None;
 
         let text = primary
-            .or_else(|| self.last_primary.clone())
+            .or_else(|| self.last_primary.as_ref().map(ToString::to_string))
             .or_else(|| cx.read_from_clipboard().and_then(|item| item.text()));
         if let Some(text) = text {
             self.paste_text_to_pane(pane_id, &text, cx);
@@ -231,5 +277,43 @@ impl EddaApp {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::tests::dummy_snapshot;
+    use crate::pty::{TermCursorShape, TermLine, TermSpan};
+
+    fn line(text: &str, wrapped: bool) -> TermLine {
+        TermLine {
+            spans: [TermSpan {
+                text: text.into(),
+                ..Default::default()
+            }]
+            .into(),
+            wrapped,
+        }
+    }
+
+    #[test]
+    fn plain_copy_uses_the_rendered_view_and_respects_the_filter_scroll_position() {
+        let mut snap = dummy_snapshot(false, TermCursorShape::Block, false);
+        snap.lines = vec![
+            line("long ", true),
+            line("command   ", false),
+            TermLine::default(),
+        ];
+        assert_eq!(visible_text(&snap, None), "long command");
+        let mut filter = LiveFilterState::new(PaneId(1));
+        assert!(visible_text(&snap, Some(&filter)).is_empty());
+        filter.matched_lines = (0..5)
+            .map(|i| line(&i.to_string(), false))
+            .collect::<Vec<_>>()
+            .into();
+        assert_eq!(visible_text(&snap, Some(&filter)), "2\n3\n4");
+        assert!(filter.scroll(1, snap.lines.len()));
+        assert_eq!(visible_text(&snap, Some(&filter)), "1\n2\n3");
     }
 }

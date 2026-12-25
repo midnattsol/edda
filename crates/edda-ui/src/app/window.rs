@@ -32,6 +32,7 @@ impl EddaApp {
         cx.observe_window_activation(window, |app, window, cx| {
             app.window_active = window.is_window_active();
             if !window.is_window_active() {
+                app.finish_selection(false, cx);
                 app.terminal_keys.clear();
                 app.clicked_tab_id = None;
             }

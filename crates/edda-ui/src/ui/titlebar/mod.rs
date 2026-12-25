@@ -4,6 +4,7 @@ mod actions;
 mod activity;
 pub(crate) mod icons;
 mod labels;
+pub(crate) use labels::pane_locations;
 mod progress;
 mod tab_strip;
 
@@ -329,33 +330,7 @@ impl TitlebarSnapshot {
             })
             .collect();
 
-        let labels = labels::tab_labels(app.tabs.iter().map(|tab| {
-            let group_profile = tab
-                .group_id
-                .and_then(|id| app.tab_group(id))
-                .and_then(|g| g.profile.as_deref());
-            let profile = match app.profile_of(tab.focused_pane) {
-                Some(id) if group_profile != Some(id) => Some(app.profile_label(id)),
-                None if group_profile.is_some() => {
-                    Some(crate::i18n::strings(lang).ctx_no_profile.to_owned())
-                }
-                _ => None,
-            };
-            let snap = app.snapshots.get(&tab.focused_pane);
-            let program = tab
-                .active_process
-                .as_deref()
-                .or_else(|| snap.map(|s| s.title.as_str()))
-                .filter(|s| !s.is_empty())
-                .unwrap_or("shell");
-            labels::LabelSource {
-                id: tab.id,
-                profile,
-                custom: tab.custom_title.as_deref(),
-                cwd: snap.and_then(|s| s.cwd.as_ref()),
-                program,
-            }
-        }));
+        let labels = labels::window_labels(app);
         let tabs = app
             .tabs
             .iter()

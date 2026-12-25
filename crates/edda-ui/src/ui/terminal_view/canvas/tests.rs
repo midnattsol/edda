@@ -4,6 +4,7 @@ use crate::theme::TermColor;
 
 fn make_line(parts: &[(&str, bool, bool)]) -> TermLine {
     TermLine {
+        wrapped: false,
         spans: parts
             .iter()
             .map(|&(text, bold, italic)| TermSpan {

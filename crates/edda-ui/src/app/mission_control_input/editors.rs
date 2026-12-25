@@ -40,6 +40,12 @@ impl EddaApp {
                 cx.notify();
                 return true;
             }
+            if matches_shortcut(event, &self.config.keybindings.copy) {
+                if !event.is_held {
+                    self.copy_plain_text(pane_id, cx);
+                }
+                return true;
+            }
             if let Some(mc) = self.mission_control.as_mut()
                 && mc.history.remove(&pane_id).is_some()
             {

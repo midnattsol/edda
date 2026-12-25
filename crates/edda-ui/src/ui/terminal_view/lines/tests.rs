@@ -4,6 +4,7 @@ use crate::theme::TermColor;
 
 fn line_from_parts(parts: &[&str]) -> TermLine {
     TermLine {
+        wrapped: false,
         spans: parts
             .iter()
             .map(|s| TermSpan {
@@ -91,6 +92,7 @@ fn curly_underline_uses_wavy_true_and_sgr58_color() {
     let theme = crate::theme::THEMES[0];
     let ul_rgb = TermColor::Rgb(255, 80, 90);
     let line = TermLine {
+        wrapped: false,
         spans: vec![TermSpan {
             text: "err".to_owned(),
             fg: TermColor::DefaultFg,
@@ -116,6 +118,7 @@ fn dotted_dashed_double_extract_underline_decors_and_skip_text_run() {
     let theme = crate::theme::THEMES[0];
     let ul_rgb = TermColor::Rgb(240, 190, 70);
     let line = TermLine {
+        wrapped: false,
         spans: vec![
             TermSpan {
                 text: "ab".to_owned(),

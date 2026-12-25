@@ -214,7 +214,7 @@ impl EddaApp {
         let cfg = self.config.clone();
         let lang = self.language();
         cx.spawn(async move |this, cx| {
-            let state = cx
+            let mut state = cx
                 .background_executor()
                 .spawn(async move {
                     let snippets = cfg.load_all_snippets();
@@ -231,6 +231,9 @@ impl EddaApp {
             let _ = this.update(cx, |app, cx| {
                 if app.palette_load_gen != req_gen {
                     return;
+                }
+                if !snippets_only {
+                    state.add_panes(app);
                 }
                 app.palette = Some(state);
                 cx.notify();

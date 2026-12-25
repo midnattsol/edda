@@ -223,6 +223,7 @@ pub fn collect_mission_cards_with_counts(
 ) -> (Vec<MissionCard>, MissionCounts) {
     let s = crate::i18n::strings(app.language());
     let q = state.filter.text.trim().to_ascii_lowercase();
+    let match_id = q.strip_prefix('#').and_then(|id| id.parse::<u64>().ok());
     let active_pins = state
         .pinned_panes
         .iter()
@@ -300,7 +301,11 @@ pub fn collect_mission_cards_with_counts(
                 .cloned()
                 .unwrap_or((None, 0));
 
-            if !q.is_empty() {
+            if let Some(id) = match_id {
+                if id != pane_id.0 {
+                    continue;
+                }
+            } else if !q.is_empty() {
                 let title_match = title.to_ascii_lowercase().contains(&q);
                 let proc_match = process_badge
                     .as_ref()

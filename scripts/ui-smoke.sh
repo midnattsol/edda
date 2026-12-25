@@ -101,7 +101,8 @@ run_headless_cli_ui_smoke() {
     if command -v cargo >/dev/null 2>&1; then
         cargo test --locked --offline -p edda-ui --lib -- --test-threads=1 \
             theme:: i18n:: ui::ds::badge:: ui::modals::protection_confirm:: \
-            ui::audit_history:: ui::palette:: ui::terminal_view::images::
+            ui::audit_history:: ui::palette:: ui::terminal_view::images:: \
+            ui::context_menu:: ui::titlebar::labels:: app::pane_access::
     fi
 }
 
@@ -176,6 +177,28 @@ test ! -e checked
 keys Escape Return
 for _ in {1..20}; do [[ -e checked ]] && break; sleep .1; done
 test -e checked
+
+# The wheel moves the pointer end of the range, even if the pointer stays
+# still. Compare both drags so the assertion is independent of font metrics.
+if command -v wl-paste >/dev/null 2>&1; then
+    xdotool type --delay 30 'seq 1 200'
+    keys Return
+    for gesture in drag scroll; do
+        xdotool mousemove --window "$win" 94 204 mousedown 1 sleep .15 \
+            mousemove --window "$win" 5 105 sleep .15
+        if [[ "$gesture" == scroll ]]; then
+            xdotool keydown shift click 4 sleep .3 keyup shift
+        fi
+        xdotool mouseup 1
+        keys ctrl+shift+c
+        WAYLAND_DISPLAY=edda-test timeout 5 wl-paste > "$out/$gesture.txt"
+    done
+    first=$(head -n 1 "$out/scroll.txt")
+    last=$(tail -n 1 "$out/drag.txt")
+    test "$first" -lt "$(head -n 1 "$out/drag.txt")"
+    seq "$first" "$last" | cmp - "$out/scroll.txt"
+    keys shift+Page_Down
+fi
 
 xdotool type --delay 25 'echo $$ > before-settings'
 keys Return
@@ -321,6 +344,38 @@ grep -q '"migrated_profile"' "$out/ctl-list.json"
 ! grep -q 'PROD · ' "$out/ctl-list.json"
 ! grep -q 'PROD · ' "$out/protected.log"
 capture protected-migrated
+
+# The command palette and the control API must agree on the active pane ID.
+xdotool mousemove --window "$win" 700 120
+keys ctrl+shift+p
+sleep .4
+xdotool type --delay 35 'id'
+capture pane-ids
+keys Return
+if command -v wl-paste >/dev/null 2>&1; then
+    expected=$(awk '/"pane_id":/ {print $2+0; exit}' "$out/ctl-list.json")
+    copied=$(WAYLAND_DISPLAY=edda-test timeout 5 wl-paste --no-newline)
+    test -n "$expected"
+    test "$copied" = "$expected"
+fi
+
+# The ctl commands above register this shell. Pick it, review and go back.
+# Neither entering review nor dismissing the dialog may install a grant.
+keys ctrl+shift+p
+sleep .4
+xdotool type --delay 35 'permissions'
+keys Return
+sleep .4
+xdotool type --delay 35 "$$"
+capture access-clients
+keys Return
+capture access-review
+keys Escape
+capture access-back
+keys Escape
+"$bin" ctl list >"$out/ctl-after-cancel.json"
+grep -q '"access": null' "$out/ctl-after-cancel.json"
+grep -q '"scope": "read_only"' "$out/ctl-after-cancel.json"
 
 # Hover the shield on the first tab in both languages.
 xdotool mousemove --window "$win" 700 120

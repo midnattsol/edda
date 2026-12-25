@@ -9,8 +9,7 @@ use crate::app::EddaApp;
 use crate::theme::Theme;
 use crate::ui::ds;
 
-use super::state::{MissionCardMenu, MissionControlState, next_grant_scope};
-use crate::ui::ds::toolbar::kbd_chip;
+use super::state::{MissionCardMenu, MissionControlState};
 
 pub(super) fn render_card_context_menu(
     app: &EddaApp,
@@ -26,18 +25,13 @@ pub(super) fn render_card_context_menu(
     let tab_idx = menu.tab_idx;
     let is_pinned = state.is_pinned(pane_id);
     let has_diff = app.pane_diff_baselines.contains_key(&pane_id);
-    let grant_scope = app.pane_grant_scope(pane_id);
     let has_groups = !app.tab_groups.is_empty();
-    let mcp_label = match grant_scope {
-        tieline::CapabilityScope::None => s.mc_cm_mcp_enable,
-        tieline::CapabilityScope::ReadOnly => s.mc_cm_mcp_rw,
-        tieline::CapabilityScope::ReadWrite => s.mc_cm_mcp_disable,
-    };
 
     let vp = window.viewport_size();
     let is_protected = app.pane_protection(pane_id).protected;
-    let menu_w = 256.0f32;
-    let menu_h = if has_groups { 386.0f32 } else { 354.0f32 };
+    let menu_w = 286.0f32;
+    let menu_h = if has_groups { 418.0f32 } else { 386.0f32 }
+        + if app.config.control.enabled { 29. } else { 0. };
     let max_x = (f32::from(vp.width) - menu_w - 12.0).max(12.0);
     let max_y = (f32::from(vp.height) - menu_h - 12.0).max(8.0);
     let x = f32::from(menu.position.x).clamp(12.0, max_x);
@@ -50,7 +44,7 @@ pub(super) fn render_card_context_menu(
 
     let row_item = |id: &'static str,
                     label: SharedString,
-                    key: &'static str,
+                    key: &str,
                     danger: bool,
                     on_click: CardMenuAction| {
         let mut r = ds::menu_row(rows.next(), id, true, danger, t)
@@ -65,7 +59,12 @@ pub(super) fn render_card_context_menu(
             }))
             .child(div().flex_1().min_w_0().truncate().child(label));
         if !key.is_empty() {
-            r = r.child(kbd_chip(key, mono_font.clone(), t));
+            r = r.child(ds::shortcut_badge(
+                key.to_owned(),
+                mono_font.clone(),
+                true,
+                t,
+            ));
         }
         r
     };
@@ -119,6 +118,15 @@ pub(super) fn render_card_context_menu(
         ))
         .child(divider())
         .child(row_item(
+            "mc-cm-copy",
+            s.ctx_copy_visible.into(),
+            &crate::ui::format_shortcut(&app.config.keybindings.copy),
+            false,
+            Box::new(move |this, _, cx| {
+                this.copy_plain_text(pane_id, cx);
+            }),
+        ))
+        .child(row_item(
             "mc-cm-llm",
             s.ctx_copy_llm.into(),
             "Ctrl+L",
@@ -126,6 +134,13 @@ pub(super) fn render_card_context_menu(
             Box::new(move |this, _, cx| {
                 this.copy_pane_for_llm(pane_id, cx);
             }),
+        ))
+        .child(row_item(
+            "mc-cm-copy-pane-id",
+            s.copy_pane_id.into(),
+            &format!("#{}", pane_id.0),
+            false,
+            Box::new(move |this, _, cx| this.copy_pane_id(pane_id, cx)),
         ))
         .child(row_item(
             "mc-cm-diff",
@@ -139,16 +154,16 @@ pub(super) fn render_card_context_menu(
             Box::new(move |this, _, cx| {
                 this.toggle_pane_diff_baseline(pane_id, cx);
             }),
-        ))
-        .child(row_item(
+        ));
+    if app.config.control.enabled {
+        panel = panel.child(row_item(
             "mc-cm-mcp",
-            mcp_label.into(),
+            format!("{}…", s.ctx_ai_access).into(),
             "Ctrl+M",
             false,
-            Box::new(move |this, _, cx| {
-                this.set_pane_grant(pane_id, next_grant_scope(grant_scope), None, cx);
-            }),
+            Box::new(move |this, window, cx| this.open_pane_access(pane_id, window, cx)),
         ));
+    }
 
     panel = panel.child(row_item(
         "mc-coord",

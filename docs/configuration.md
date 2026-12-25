@@ -116,15 +116,19 @@ allow_send = "shared"           # "none" | "shared" | "all"
 
 ## Right-click and pane access
 
-In **Settings → Terminal → Right-click**, Auto opens the Edda menu for recognized agent terminals such as Codex. Other mouse-aware applications receive the click. Menu always opens Edda’s menu. Application gives mouse-aware programs priority. Shift + right-click always opens Edda’s menu.
+In **Settings → Terminal → Right-click**, Auto opens the Edda menu when the clicked pane has a text selection or Edda recognizes an agent such as Codex or Antigravity. Other mouse-aware applications receive the click. Menu always opens Edda’s menu. Application gives mouse-aware programs priority. Shift + right-click always opens Edda’s menu.
 
-With local control enabled, open **AI Access** from the pane menu. Choose a preset or adjust the permissions and select **Apply access**. Click the eye or pencil in a shared pane to review or revoke access. Closing the menu discards unapplied changes.
+With local control enabled, right-click the pane you want to share and choose **AI Access**. You can also search for `permissions` in the command palette or press `Ctrl+M` on a Mission Control card. The heading identifies the target pane. Click its ID to copy the number.
 
-- Click Read to cycle between off, the live screen and the screen with scrollback. Screen-only access excludes earlier rows from reads and status previews. You can enable input independently.
+1. Type the app name, tab name, process ID (PID) or source pane ID such as `#7`. Each result shows where the client runs when Edda can identify its pane. Use the arrows and `Enter` to choose a client. If the program is missing, have it contact local control and refresh with `Ctrl+R`. For a shell, run `edda ctl id` from that shell.
+2. Check the recipient, permissions and duration. A new grant starts with **Read only** for 15 minutes when reading is enabled. Choose **Customize** for finer control. **Change client** or `Esc` returns to the same search and keeps your draft.
+3. Select **Apply access** or press `Ctrl+Enter`. Applying replaces the previous grant and starts a fresh interval of 5, 15 or 60 minutes, or you can choose no expiry. Closing the dialog discards unapplied changes. Click the eye or pencil in a shared pane to review or revoke access.
+
+The list includes recently seen local control clients whose PID and process start time still match. **Edda MCP** identifies Edda’s own MCP bridge when the OS can verify it. A separate Tieline program appears as **Tieline**. A shared bridge counts as one client. Selecting **All clients** also covers future connections. Tab names and process labels help identify a client but cannot authenticate it.
+
+- Reading can be off, limited to the live screen, or include scrollback. Screen-only access excludes earlier rows from reads and status previews. You can enable input independently.
 - Sending text permits printable input. Control keys also permit Enter, escape sequences and other control characters. Even printable input can trigger actions in interactive applications. Enable confirmation to review each direct write or split. Explicit command proposals still require approval.
 - Split permission covers creating a new pane from this pane, including a launch command. New tabs remain subject to the global `allow_spawn` setting. Disable it to prevent all remote launches.
-- Click Duration to cycle through 15 minutes, 60 minutes, no expiry and 5 minutes. Applying starts a fresh interval. Mission Control quick grants last 15 minutes.
-- Client cycles through all clients and recently observed local control processes with verified PID and start time. A shared MCP bridge counts as one client. Coordinator names and terminal titles cannot authenticate a client.
 - Explicit pane choices restrict even `all` for the lifetime of that pane. Global `none` still blocks the corresponding operation. Untouched panes follow the global configuration.
 
 For explicit pane settings, `edda ctl list` returns the detailed `access` object alongside the legacy Tieline `scope`. Check `access.read`, `access.input`, `access.split`, `access.confirm` and `access.expires_at_unix` before acting. A coarse `read_write` scope can represent text input with reading disabled.

@@ -3,6 +3,25 @@ use gpui::{ScrollDelta, point, px};
 use super::{accumulate_scroll_lines, clip_image_rect};
 
 #[test]
+fn shift_wheel_recovers_linux_axis_swap_for_terminal_selection() {
+    use super::input::terminal_scroll_delta;
+
+    let lines = ScrollDelta::Lines(point(-2., 0.));
+    let pixels = ScrollDelta::Pixels(point(px(35.), px(0.)));
+    let mixed = ScrollDelta::Lines(point(9., 1.));
+    let mut accum = 0.;
+    let mut steps = |delta, shift| {
+        accumulate_scroll_lines(&mut accum, terminal_scroll_delta(delta, shift), 16.)
+    };
+    assert_eq!(steps(lines, false), 0);
+    assert_eq!(steps(lines, true), -6);
+    assert_eq!(steps(mixed, true), 3);
+    assert_eq!(steps(pixels, false), 0);
+    assert_eq!(steps(pixels, true), 2);
+    assert_eq!(accum, 3.);
+}
+
+#[test]
 fn clip_image_rect_in_bounds() {
     let res = clip_image_rect(
         20.0,
@@ -362,12 +381,16 @@ fn snap_wide_col_start_includes_wide_char_from_second_cell() {
         display_offset: 0,
         history_size: 0,
         viewport_top_abs: 0,
+        columns: 80,
+        alternate_screen: false,
+        history_epoch: 0,
         exited: false,
         progress: None,
         last_exit_code: None,
         cwd: None,
         lines: vec![
             TermLine {
+                wrapped: false,
                 spans: vec![TermSpan {
                     text: "a中x".to_owned(),
                     fg: TermColor::DefaultFg,
@@ -376,6 +399,7 @@ fn snap_wide_col_start_includes_wide_char_from_second_cell() {
                 .into(),
             },
             TermLine {
+                wrapped: false,
                 spans: vec![TermSpan {
                     text: "👨‍💻 ok".to_owned(),
                     fg: TermColor::DefaultFg,

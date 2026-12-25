@@ -237,9 +237,6 @@ pub(super) fn populate_submenu(
                 )));
             }
         }
-        Page::Access if app.config.control.enabled => {
-            return super::access::render(popup, app, pane_id, first_focus, t, cx);
-        }
         _ => {}
     }
     popup
@@ -267,7 +264,6 @@ pub(super) fn populate_pane_menu(
 ) -> Stateful<Div> {
     let rows = ds::surface::MenuRows::default();
     let parent_tab_stop = parent_row_tab_stop(menu.has_submenu());
-    let has_sel = app.selection.is_some_and(|s| s.is_non_empty());
     let is_broadcast = app.broadcast != BroadcastMode::Off;
     let active_tab = app.tabs.get(app.active_tab);
     let is_zoomed = active_tab.is_some_and(|tb| tb.zoomed);
@@ -312,13 +308,13 @@ pub(super) fn populate_pane_menu(
     popup = popup
         .child(parent_item!(rows, parent_tab_stop, cx, mono_font, t;
             "ctx-copy",
-            s.ctx_copy,
+            if app.has_selection(pane_id) { s.ctx_copy } else { s.ctx_copy_visible },
             format_shortcut(&kb.copy),
-            has_sel,
+            true,
             false,
             true,
-            Box::new(|this, _, cx| {
-                this.copy_selection_to_clipboard(cx);
+            Box::new(move |this, _, cx| {
+                this.copy_plain_text(pane_id, cx);
             }),
         ))
         .child(parent_item!(rows, parent_tab_stop, cx, mono_font, t;
@@ -353,6 +349,11 @@ pub(super) fn populate_pane_menu(
             Box::new(|this, _, cx| {
                 this.copy_for_llm(cx);
             }),
+        ))
+        .child(parent_item!(rows, parent_tab_stop, cx, mono_font, t;
+            "ctx-copy-pane-id",
+            s.copy_pane_id, format!("#{}", pane_id.0), true, false, true,
+            Box::new(move |this, _, cx| this.copy_pane_id(pane_id, cx)),
         ));
 
     if app.panes.len() > 1 {
@@ -486,14 +487,11 @@ pub(super) fn populate_pane_menu(
     }
 
     if app.config.control.enabled {
-        popup = popup.child(navigation_row(
-            rows.next(),
-            s.ctx_ai_access,
+        popup = popup.child(parent_item!(rows, parent_tab_stop, cx, mono_font, t;
+            "ctx-access", format!("{}…", s.ctx_ai_access),
             super::access::label(app, pane_id, s).to_owned(),
-            Page::Access,
-            menu,
-            t,
-            cx,
+            true, false, true,
+            Box::new(move |this, window, cx| this.open_pane_access(pane_id, window, cx)),
         ));
     }
 

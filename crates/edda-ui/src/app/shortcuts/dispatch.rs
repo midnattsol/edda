@@ -87,7 +87,38 @@ impl EddaApp {
             return true;
         }
 
+        if self.handle_access_key(event, window, cx) {
+            return true;
+        }
+
         // An open menu owns the keyboard even before its first item gets focus.
+        let copy_target = if let Some(menu) = &self.context_menu {
+            match menu.target {
+                crate::ui::context_menu::ContextMenuTarget::Pane(id) if !menu.has_submenu() => {
+                    Some(id)
+                }
+                _ => None,
+            }
+        } else {
+            self.mission_control
+                .as_ref()
+                .and_then(|mc| mc.card_menu.as_ref())
+                .map(|m| m.pane_id)
+        };
+        if let Some(id) = copy_target
+            && matches_shortcut(event, &self.config.keybindings.copy)
+        {
+            self.context_menu = None;
+            if let Some(mc) = self.mission_control.as_mut() {
+                mc.card_menu = None;
+            }
+            window.focus(&self.focus, cx);
+            if !event.is_held {
+                self.copy_plain_text(id, cx);
+            }
+            cx.notify();
+            return true;
+        }
         if self.context_menu.is_some()
             || self
                 .mission_control
@@ -252,6 +283,25 @@ impl EddaApp {
             return true;
         }
 
+        // A selected search query keeps its normal copy shortcut. Otherwise
+        // copy the terminal selection or the currently visible filter results.
+        if (self.live_filter.is_some() || self.search.is_some())
+            && matches_shortcut(event, &self.config.keybindings.copy)
+            && self
+                .live_filter
+                .as_ref()
+                .is_none_or(|f| f.input.selected_str().is_none())
+            && self
+                .search
+                .as_ref()
+                .is_none_or(|s| s.input.selected_str().is_none())
+        {
+            if !event.is_held {
+                self.perform_shortcut(ShortcutAction::Copy, window, cx);
+            }
+            return true;
+        }
+
         if self.handle_live_filter_key(event, cx) {
             return true;
         }
@@ -276,7 +326,14 @@ impl EddaApp {
         }
 
         if let Some(action) = resolve_shortcut(event, &self.config.keybindings) {
-            if event.is_held && matches!(action, ShortcutAction::ToggleBroadcast) {
+            if event.is_held
+                && matches!(
+                    action,
+                    ShortcutAction::ToggleBroadcast
+                        | ShortcutAction::Copy
+                        | ShortcutAction::CopyForLlm
+                )
+            {
                 return true;
             }
             self.perform_shortcut(action, window, cx);

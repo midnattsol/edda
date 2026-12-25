@@ -12,7 +12,7 @@ use crate::theme::Theme;
 use crate::ui::ds;
 use crate::ui::ds::{backdrop, tooltip};
 
-use super::state::{MissionCard, next_grant_scope};
+use super::state::MissionCard;
 use crate::ui::ds::toolbar::status_badge;
 
 pub(super) fn progress_badge_label(progress: ProgressStatus) -> String {
@@ -254,7 +254,6 @@ pub(super) fn render_card_header(
         tieline::CapabilityScope::ReadOnly => Some(icons::EYE),
         tieline::CapabilityScope::ReadWrite => Some(icons::PENCIL),
     };
-    let current_scope = card.grant_scope;
 
     let (pin_tip, expand_tip, live_tip, current_tip, grant_tip) = match lang {
         Language::En => (
@@ -266,7 +265,7 @@ pub(super) fn render_card_header(
             "Open pane full screen (Enter)",
             "Interactive mode: type directly in pane (Esc to exit)",
             "Currently focused pane in the main window",
-            "AI access · Click to change (15 min)",
+            "Manage AI access",
         ),
         Language::Es => (
             if is_pinned {
@@ -277,7 +276,7 @@ pub(super) fn render_card_header(
             "Abrir panel a pantalla completa (Enter)",
             "Modo interactivo: escribe directo en el panel (Esc salir)",
             "Panel activo en la ventana principal",
-            "Acceso IA · Clic para cambiar (15 min)",
+            "Gestionar acceso IA",
         ),
     };
 
@@ -425,9 +424,9 @@ pub(super) fn render_card_header(
                 .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
+                    cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        this.set_pane_grant(pane_id, next_grant_scope(current_scope), None, cx);
+                        this.open_pane_access(pane_id, window, cx);
                     }),
                 ),
         );
@@ -447,6 +446,28 @@ pub(super) fn render_card_header(
                 ),
         );
     }
+    right_header = right_header.child(
+        div()
+            .id(("mc-pane-id", pane_id.0))
+            .flex_shrink_0()
+            .px(ds::space::sm())
+            .py(ds::space::xxs())
+            .bg(t.fg_hsla().opacity(0.06))
+            .rounded(ds::radius::sm())
+            .text_size(ds::text::xs())
+            .text_color(t.muted_hsla())
+            .hover(move |style| style.bg(t.row_hover_hsla()).text_color(t.fg_hsla()))
+            .cursor_pointer()
+            .tooltip(tooltip(s.copy_pane_id, t))
+            .child(format!("ID {}", pane_id.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.copy_pane_id(pane_id, cx);
+                }),
+            ),
+    );
     right_header = right_header.child(pin_btn).child(expand_btn);
 
     div()

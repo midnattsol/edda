@@ -181,6 +181,8 @@ pub struct TermSpan {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TermLine {
     pub spans: Arc<[TermSpan]>,
+    /// The terminal continued this logical line on the next display row.
+    pub wrapped: bool,
 }
 
 impl TermLine {
@@ -222,6 +224,9 @@ pub(super) fn next_snapshot_generation() -> u64 {
 #[derive(Clone)]
 pub struct TermSnapshot {
     pub generation: u64,
+    pub columns: usize,
+    pub alternate_screen: bool,
+    pub history_epoch: u64,
     pub colors: TerminalDefaults,
     pub title: String,
     pub cursor_col: usize,
@@ -239,6 +244,14 @@ pub struct TermSnapshot {
     pub cwd: Option<CwdLocation>,
     pub lines: Vec<TermLine>,
     pub images: Vec<TermImagePlacement>,
+}
+
+impl TermSnapshot {
+    /// Absolute rows displayed by this frame, including any scrolled-back lines.
+    pub fn viewport_rows(&self) -> std::ops::Range<usize> {
+        let top = self.viewport_top_abs.max(0) as usize;
+        top..top + self.lines.len()
+    }
 }
 
 /// The action a terminal is waiting for. Display text belongs to the caller.

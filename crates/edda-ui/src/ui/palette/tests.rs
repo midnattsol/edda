@@ -1,6 +1,26 @@
 use super::*;
 
 #[test]
+fn plain_copy_precedes_the_separate_llm_action_in_both_languages() {
+    let kb = KeybindingsConfig {
+        copy: "alt+c".into(),
+        ..Default::default()
+    };
+    for (lang, query) in [(Language::En, "copy"), (Language::Es, "copiar")] {
+        let mut st = PaletteState::new_for_lang(&kb, lang);
+        st.input.insert_str(query);
+        st.refilter();
+        assert!(matches!(st.selected_action(), Some(PaletteAction::Copy)));
+        assert_eq!(st.entries[st.filtered[0]].hint.as_ref(), "Alt+C");
+        assert!(st.move_selection(1, false));
+        assert!(matches!(
+            st.selected_action(),
+            Some(PaletteAction::CopyForLlm)
+        ));
+    }
+}
+
+#[test]
 fn palette_uses_dynamic_keybindings_and_caches_filter() {
     let kb = KeybindingsConfig {
         new_tab: "alt+t".to_owned(),

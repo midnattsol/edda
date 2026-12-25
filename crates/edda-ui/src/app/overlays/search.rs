@@ -1,6 +1,13 @@
 use super::*;
+use crate::pane::PaneId;
 
 impl EddaApp {
+    pub(crate) fn active_filter(&self, id: PaneId) -> Option<&LiveFilterState> {
+        self.live_filter
+            .as_ref()
+            .filter(|f| f.pane_id == id && !f.input.text.trim().is_empty())
+    }
+
     pub(in crate::app) fn retarget_live_filter(&mut self, cx: &mut Context<Self>) {
         let old = self.live_filter.take();
         self.clear_live_filter();

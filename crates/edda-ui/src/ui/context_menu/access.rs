@@ -1,7 +1,12 @@
+//! A searchable recipient list and a separate review step. No grants are
+//! installed while searching, moving back or changing options.
 use super::*;
 use crate::app::pane_access::{InputAccess, PaneAccess, ReadAccess};
+use crate::config::{ControlConfig, ControlScope};
 use crate::i18n::{UiStrings, strings};
+use crate::ui::text_input::{TextInput, TextInputOutcome};
 use edda::identity::ProcessFingerprint;
+use gpui::KeyDownEvent;
 use tieline::CapabilityScope;
 
 pub(super) fn label(app: &EddaApp, id: PaneId, s: &UiStrings) -> &'static str {
@@ -15,12 +20,11 @@ pub(super) fn label(app: &EddaApp, id: PaneId, s: &UiStrings) -> &'static str {
     {
         return s.access_custom;
     }
-    if app.pane_policies.get(&id).is_some_and(|p| {
-        p.access.read != ReadAccess::History
-            || p.access.input == InputAccess::Text
-            || p.access.split
-            || p.access.confirm
-    }) {
+    if app
+        .pane_policies
+        .get(&id)
+        .is_some_and(|p| is_custom(p.access))
+    {
         return s.access_custom;
     }
     if scope.allows_write() {
@@ -37,6 +41,16 @@ fn read_label(read: ReadAccess, s: &UiStrings) -> &'static str {
         ReadAccess::History => s.access_history,
     }
 }
+
+fn time_left(expires: Option<u64>, s: &UiStrings) -> String {
+    let now = tieline::unix_now_secs();
+    match expires {
+        Some(end) if end <= now => s.access_expired.into(),
+        Some(end) => format!("{} min", (end - now).div_ceil(60)),
+        None => s.access_unlimited.to_owned(),
+    }
+}
+
 fn client_name(app: &EddaApp, fp: Option<ProcessFingerprint>, s: &UiStrings) -> String {
     match fp {
         None => s.access_all.to_owned(),
@@ -46,15 +60,24 @@ fn client_name(app: &EddaApp, fp: Option<ProcessFingerprint>, s: &UiStrings) -> 
                 .iter()
                 .find(|(peer, _)| *peer == fp)
                 .map(|(_, name)| name.as_str())
-                .unwrap_or("PID");
-            format!("{} · {}", name.chars().take(16).collect::<String>(), fp.pid)
+                .unwrap_or("");
+            if name.is_empty() {
+                format!("PID {}", fp.pid)
+            } else {
+                format!("{name} · PID {}", fp.pid)
+            }
         }
     }
 }
 
 pub(crate) fn tooltip(app: &EddaApp, id: PaneId) -> String {
     let s = strings(app.language());
-    let mut lines = vec![format!("{} · {}", s.ctx_ai_access, label(app, id, s))];
+    let mut lines = vec![format!(
+        "{} #{} · {}",
+        s.pane_label,
+        id.0,
+        label(app, id, s)
+    )];
     if let Some(policy) = app.pane_policies.get(&id) {
         let options = policy.access;
         lines.push(client_name(app, options.agent, s));
@@ -74,14 +97,7 @@ pub(crate) fn tooltip(app: &EddaApp, id: PaneId) -> String {
         if options.confirm {
             lines.push(s.access_confirm.to_owned());
         }
-        lines.push(match policy.expires {
-            Some(end) if end <= tieline::unix_now_secs() => s.access_expired.into(),
-            Some(end) => format!(
-                "{} min",
-                end.saturating_sub(tieline::unix_now_secs()).div_ceil(60)
-            ),
-            None => s.access_unlimited.to_owned(),
-        });
+        lines.push(time_left(policy.expires, s));
     } else {
         lines.push(app.pane_owner_name(id).unwrap_or(s.access_all).to_owned());
 
@@ -90,246 +106,208 @@ pub(crate) fn tooltip(app: &EddaApp, id: PaneId) -> String {
     lines.join("\n")
 }
 
-fn next_duration(ttl: Option<u64>) -> Option<u64> {
-    match ttl {
-        Some(300) => Some(900),
-        Some(900) => Some(3600),
-        Some(3600) => None,
-        _ => Some(300),
-    }
-}
+mod clients;
+mod render;
+mod review;
+use clients::Client;
+pub(super) use render::render;
 
-pub(super) fn render(
-    mut popup: Stateful<Div>,
-    app: &EddaApp,
+pub(super) struct AccessEditor {
     id: PaneId,
-    focus: Option<&FocusHandle>,
-    t: Theme,
-    cx: &mut Context<EddaApp>,
-) -> Stateful<Div> {
-    let s = strings(app.language());
-    let rows = ds::surface::MenuRows::default();
-    let mut draft = app
-        .context_menu
-        .as_ref()
-        .and_then(|m| m.access_draft)
-        .unwrap_or_else(|| app.access_options(id));
-    let active = app.pane_grant_scope(id) != CapabilityScope::None;
-    let control = &app.config.control;
-    let read = control.allow_read != crate::config::ControlScope::None;
-    let write = control.allow_send != crate::config::ControlScope::None;
-    let checked = |on| if on { "✓" } else { "" };
-    let mut first = true;
-    let mut option =
-        |key: &'static str, title: &'static str, value: String, enabled: bool, next: PaneAccess| {
-            let mut row = ds::menu_row(rows.next(), key, enabled, false, t)
-                .child(div().flex_shrink_0().child(title))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(t.muted_hsla())
-                        .child(value),
-                );
-            if enabled {
-                if first && let Some(handle) = focus {
-                    row = row.track_focus(handle);
-                }
-                first = false;
-                row = row.on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    if let Some(menu) = this.context_menu.as_mut() {
-                        menu.access_draft = Some(next);
-                    }
-                    cx.notify();
-                }));
-            }
-            row
-        };
-    let selected = active
-        || app
-            .context_menu
-            .as_ref()
-            .is_some_and(|m| m.access_draft.is_some());
-    if !selected || !read {
-        draft.read = ReadAccess::None;
-    }
-    let preset = selected && draft.read == ReadAccess::History && !draft.split && !draft.confirm;
-    let ro = PaneAccess {
-        ttl: draft.ttl,
-        agent: draft.agent,
-        ..Default::default()
-    };
-    let rw = PaneAccess {
-        input: InputAccess::Full,
-        ..ro
-    };
-    let writable = draft.input != InputAccess::None;
-    let input = if writable {
-        InputAccess::None
-    } else {
-        InputAccess::Text
-    };
-    let keys = if draft.input == InputAccess::Full {
-        InputAccess::Text
-    } else {
-        InputAccess::Full
-    };
-    let duration = draft.ttl.map_or_else(
-        || s.access_unlimited.to_owned(),
-        |ttl| format!("{} min", ttl / 60),
-    );
-    let mut peers = app.control_peers.iter().map(|(fp, _)| *fp);
-    let agent = match draft.agent {
-        None => peers.next(),
-        Some(current) => peers.find(|fp| *fp == current).and_then(|_| peers.next()),
-    };
-    popup = popup
-        .child(option(
-            "ctx-ai-ro",
-            s.ctx_access_ro,
-            checked(preset && !writable).into(),
-            read,
-            ro,
-        ))
-        .child(option(
-            "ctx-ai-rw",
-            s.ctx_access_rw,
-            checked(preset && draft.input == InputAccess::Full).into(),
-            read && write,
-            rw,
-        ))
-        .child(rows.separator(t))
-        .child(option(
-            "access-history",
-            s.access_read,
-            format!("{}  ↻", read_label(draft.read, s)),
-            read,
-            PaneAccess {
-                read: draft.read.next(),
-                ..draft
-            },
-        ))
-        .child(option(
-            "access-text",
-            s.access_text,
-            checked(writable).into(),
-            write,
-            PaneAccess {
-                input,
-                confirm: draft.confirm && draft.split,
-                ..draft
-            },
-        ))
-        .child(option(
-            "access-keys",
-            s.access_commands,
-            checked(draft.input == InputAccess::Full).into(),
-            write && writable,
-            PaneAccess {
-                input: keys,
-                ..draft
-            },
-        ))
-        .child(option(
-            "access-split",
-            s.access_split,
-            checked(draft.split).into(),
-            write && control.allow_spawn,
-            PaneAccess {
-                split: !draft.split,
-                confirm: draft.confirm && writable,
-                ..draft
-            },
-        ))
-        .child(option(
-            "access-confirm",
-            s.access_confirm,
-            checked(draft.confirm).into(),
-            draft.scope().allows_write(),
-            PaneAccess {
-                confirm: !draft.confirm,
-                ..draft
-            },
-        ))
-        .child(rows.separator(t))
-        .child(option(
-            "access-duration",
-            s.access_duration,
-            format!("{duration}  ↻"),
-            true,
-            PaneAccess {
-                ttl: next_duration(draft.ttl),
-                ..draft
-            },
-        ))
-        .child(option(
-            "access-agent",
-            s.access_agent,
-            if agent == draft.agent {
-                client_name(app, draft.agent, s)
-            } else {
-                format!("{}  ↻", client_name(app, draft.agent, s))
-            },
-            agent != draft.agent,
-            PaneAccess { agent, ..draft },
-        ))
-        .child(rows.separator(t));
-    let enabled = draft.scope() != CapabilityScope::None
-        && (!draft.scope().allows_write() || write)
-        && (!draft.split || control.allow_spawn);
-    for (key, title, danger, allowed, scope) in [
-        (
-            "access-apply",
-            if enabled || draft.scope() == CapabilityScope::None {
-                s.access_apply
-            } else {
-                s.access_blocked
-            },
-            false,
-            enabled,
-            draft.scope(),
-        ),
-        (
-            "ctx-ai-off",
-            if active {
-                s.access_revoke
-            } else {
-                s.ctx_access_off
-            },
-            active,
-            active,
-            CapabilityScope::None,
-        ),
-    ] {
-        popup = popup.child(menu_item(
-            rows.next(),
-            MenuEntry {
-                id: key,
-                label: title.into(),
-                shortcut: if !selected && key == "ctx-ai-off" {
-                    "✓".to_owned()
-                } else {
-                    String::new()
-                },
-                enabled: allowed,
-                danger,
-                auto_notify: true,
-            },
-            app.font_family.clone(),
-            t,
-            cx,
-            Box::new(move |this, _, cx| this.set_pane_access(id, scope, draft, cx)),
-        ));
-    }
-    popup
+    target: String,
+    current: Option<PaneAccess>,
+    draft: PaneAccess,
+    custom: bool,
+    input: TextInput,
+    clients: Vec<Client>,
+    filtered: Vec<usize>,
+    selected: Option<usize>,
+    review: Option<Client>,
+    loading: Option<gpui::Task<()>>,
+    scroll: ds::scrollbar::ScrollArea,
+    review_scroll: gpui::ScrollHandle,
 }
 
-#[test]
-fn duration_defaults_to_fifteen_and_cycles_through_explicit_unlimited() {
-    let mut ttl = PaneAccess::default().ttl;
-    for expected in [Some(3600), None, Some(300), Some(900)] {
-        ttl = next_duration(ttl);
-        assert_eq!(ttl, expected);
+fn is_custom(access: PaneAccess) -> bool {
+    access.read != ReadAccess::History
+        || access.input == InputAccess::Text
+        || access.split
+        || access.confirm
+}
+
+fn allowed(access: PaneAccess, control: &ControlConfig) -> bool {
+    control.enabled
+        && access.scope() != CapabilityScope::None
+        && (access.read == ReadAccess::None || control.allow_read != ControlScope::None)
+        && (!access.scope().allows_write() || control.allow_send != ControlScope::None)
+        && (!access.split || control.allow_spawn)
+}
+
+impl AccessEditor {
+    fn new(id: PaneId, current: Option<PaneAccess>, control: &ControlConfig) -> Self {
+        let mut draft = current.unwrap_or_default();
+        if control.allow_read == ControlScope::None {
+            draft.read = ReadAccess::None;
+        }
+        if control.allow_send == ControlScope::None {
+            draft.input = InputAccess::None;
+        }
+        draft.split &= control.allow_spawn && control.allow_send != ControlScope::None;
+        draft.confirm &= draft.scope().allows_write();
+        Self {
+            id,
+            target: String::new(),
+            current,
+            draft,
+            custom: is_custom(draft),
+            input: TextInput::default(),
+            clients: Vec::new(),
+            filtered: Vec::new(),
+            selected: None,
+            review: None,
+            loading: None,
+            scroll: Default::default(),
+            review_scroll: gpui::ScrollHandle::new(),
+        }
+    }
+
+    fn choose(&mut self, index: usize) {
+        let Some(client) = self.clients.get(index) else {
+            return;
+        };
+        self.draft.agent = client.fp;
+        self.review = Some(client.clone());
+        self.review_scroll = gpui::ScrollHandle::new();
+        self.selected = self.filtered.iter().position(|&i| i == index);
+    }
+
+    fn back(&mut self) -> bool {
+        self.review.take().is_some()
+    }
+}
+
+impl EddaApp {
+    fn editor_mut(&mut self) -> Option<&mut AccessEditor> {
+        self.context_menu.as_mut()?.access.as_mut()
+    }
+
+    pub(crate) fn open_pane_access(
+        &mut self,
+        id: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.panes.contains_key(&id) {
+            return;
+        }
+        if !self.config.control.enabled {
+            self.show_toast(strings(self.language()).access_disabled.to_owned(), cx);
+            return;
+        }
+        let current =
+            (self.pane_grant_scope(id) != CapabilityScope::None).then(|| self.access_options(id));
+        let mut menu = ContextMenuState::new(ContextMenuTarget::Pane(id), Point::default());
+        menu.access = Some(AccessEditor::new(id, current, &self.config.control));
+        self.context_menu = Some(menu);
+        window.focus(&self.focus, cx);
+        self.load_access_clients(cx);
+    }
+
+    fn close_access(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn back_from_access(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editor_mut().is_some_and(AccessEditor::back) {
+            window.focus(&self.focus, cx);
+            cx.notify();
+        } else {
+            self.close_access(window, cx);
+        }
+    }
+
+    fn apply_access(&mut self, revoke: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor_mut() else {
+            return;
+        };
+        let (id, draft) = (editor.id, editor.draft);
+        let scope = if revoke {
+            CapabilityScope::None
+        } else {
+            if editor.review.is_none() || !allowed(draft, &self.config.control) {
+                return;
+            }
+            if !draft.matches(draft.agent.map(|fp| fp.pid)) {
+                self.back_from_access(window, cx);
+                self.load_access_clients(cx);
+                self.show_toast(strings(self.language()).access_lost.to_owned(), cx);
+                return;
+            }
+            draft.scope()
+        };
+        self.close_access(window, cx);
+        self.set_pane_access(id, scope, draft, cx);
+    }
+
+    pub(crate) fn handle_access_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(editor) = self.editor_mut() else {
+            return false;
+        };
+        let key = &event.keystroke;
+        let mods = key.modifiers;
+        let primary = mods.control || mods.platform;
+        let review = editor.review.is_some();
+        match key.key.as_str() {
+            "escape" if !event.is_held => self.back_from_access(window, cx),
+            "enter" if review && primary && !event.is_held => self.apply_access(false, window, cx),
+            "r" if !review && primary && !event.is_held => self.load_access_clients(cx),
+            "tab" | "left" | "up" | "right" | "down" if review => {
+                if mods.shift || matches!(key.key.as_str(), "left" | "up") {
+                    window.focus_prev(cx);
+                } else {
+                    window.focus_next(cx);
+                }
+                ds::surface::follow_focus(&editor.review_scroll, window, cx);
+            }
+            _ if review => {}
+            "enter" if !event.is_held => {
+                if let Some(index) = editor
+                    .selected
+                    .and_then(|i| editor.filtered.get(i))
+                    .copied()
+                {
+                    editor.choose(index);
+                    cx.notify();
+                }
+            }
+            "up" | "down" | "tab" | "pageup" | "pagedown" => {
+                let delta = match key.key.as_str() {
+                    "pageup" => -5,
+                    "pagedown" => 5,
+                    "up" => -1,
+                    "tab" if mods.shift => -1,
+                    _ => 1,
+                };
+                editor.navigate(delta);
+                cx.notify();
+            }
+            _ => {
+                let result = editor.input.handle_key(event, cx);
+                if result == TextInputOutcome::TextChanged {
+                    editor.refilter();
+                }
+                if result.is_handled() {
+                    cx.notify();
+                }
+            }
+        }
+        true
     }
 }

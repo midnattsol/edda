@@ -312,3 +312,136 @@ fn current_cwd_ignores_shell_pid_after_exit() {
         .store(true, std::sync::atomic::Ordering::Release);
     assert_eq!(session.current_cwd(), None);
 }
+
+#[test]
+fn selection_spans_history_and_screen_in_both_directions_without_scrolling() {
+    use crate::{pane::PaneId, selection::TextSelection};
+
+    let session = small_terminal();
+    session.feed_output(
+        "one\r\ntwo\r\n中e\u{301}!!\r\nfour\r\nfive\r\nsix\r\nseven\r\neight".as_bytes(),
+    );
+    let bottom = after_write(&session, 10).unwrap();
+    let mut sel = TextSelection {
+        pane_id: PaneId(1),
+        anchor: (6, 3),
+        head: (1, 1),
+        dragging: true,
+        rectangular: false,
+    };
+    let expected = "wo\n中e\u{301}!!\nfour\nfive\nsix\nsev";
+    assert_eq!(
+        session.selection_text(sel, &bottom).as_deref(),
+        Some(expected)
+    );
+    assert_eq!(session.snapshot().display_offset, 0);
+    let top = session.scroll_lines(20).unwrap();
+    assert_eq!(top.viewport_top_abs, 0);
+    std::mem::swap(&mut sel.anchor, &mut sel.head);
+    assert_eq!(session.selection_text(sel, &top).as_deref(), Some(expected));
+    assert_eq!(session.snapshot().display_offset, 4);
+    sel.rectangular = true;
+    assert_eq!(
+        session.selection_text(sel, &top).as_deref(),
+        Some("wo\n中e\u{301}\nou\niv\nix\nev")
+    );
+    assert_eq!(
+        session.selection_text(sel, &bottom),
+        session.selection_text(sel, &top)
+    );
+}
+
+#[test]
+fn selection_crosses_multiple_extraction_batches_without_skips_or_duplicates() {
+    use crate::{pane::PaneId, selection::TextSelection};
+
+    let session = small_terminal();
+    session.set_scrollback_lines(200);
+    let rows = (0..160)
+        .map(|row| format!("row{row:03}"))
+        .collect::<Vec<_>>();
+    session.feed_output(rows.join("\r\n").as_bytes());
+    let snap = session.scroll_lines(72).unwrap();
+    let sel = TextSelection {
+        pane_id: PaneId(1),
+        anchor: (157, 6),
+        head: (3, 0),
+        dragging: false,
+        rectangular: false,
+    };
+    assert_eq!(
+        session.selection_text(sel, &snap).unwrap(),
+        rows[3..=157].join("\n")
+    );
+    assert_eq!(session.snapshot().display_offset, 72);
+}
+
+#[test]
+fn selection_joins_only_soft_wraps_across_the_scrollback_boundary() {
+    use crate::{pane::PaneId, selection::TextSelection};
+
+    let session = small_terminal();
+    let line = format!("{} 中end", "x".repeat(39));
+    session.feed_output(format!("{line}\r\ntwo\r\nthree\r\nfour").as_bytes());
+    let bottom = after_write(&session, 10).unwrap();
+    assert_eq!(bottom.viewport_top_abs, 1);
+    let full = TextSelection {
+        pane_id: PaneId(1),
+        anchor: (0, 0),
+        head: (2, usize::MAX),
+        dragging: false,
+        rectangular: false,
+    };
+    let expected = format!("{line}\ntwo");
+    let top = session.scroll_lines(1).unwrap();
+    assert!(top.lines[0].wrapped);
+    assert!(!top.lines[1].wrapped);
+    for snap in [&bottom, &top] {
+        assert_eq!(session.selection_text(full, snap).unwrap(), expected);
+        let block = TextSelection {
+            head: (1, 2),
+            rectangular: true,
+            ..full
+        };
+        assert_eq!(
+            session.selection_text(block, snap).as_deref(),
+            Some("xx\n中")
+        );
+    }
+}
+
+#[test]
+fn selection_uses_absolute_rows_after_eviction_and_never_reads_a_different_buffer() {
+    use crate::{pane::PaneId, selection::TextSelection};
+    let session = small_terminal();
+    for row in 0..24 {
+        session.feed_output(format!("{row:02}\x1b[8msecret\x1b[28m\r\n").as_bytes());
+    }
+    let snap = after_write(&session, 10).unwrap();
+    assert!(snap.viewport_top_abs > snap.history_size as i64);
+    let sel = TextSelection {
+        pane_id: PaneId(1),
+        anchor: (18, 0),
+        head: (23, usize::MAX),
+        dragging: false,
+        rectangular: false,
+    };
+    assert_eq!(
+        session.selection_text(sel, &snap).as_deref(),
+        Some("18\n19\n20\n21\n22\n23")
+    );
+    assert_eq!(
+        session.selection_text(
+            TextSelection {
+                anchor: (1, 0),
+                ..sel
+            },
+            &snap
+        ),
+        None
+    );
+    session.feed_output(b"\x1b[?1049hOTHER");
+    assert_eq!(session.selection_text(sel, &snap), None);
+    session.feed_output(b"\x1b[?1049l\x1b[3J");
+    assert_eq!(session.selection_text(sel, &snap), None);
+}

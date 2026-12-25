@@ -285,6 +285,9 @@ impl PtySession {
 
         TermSnapshot {
             generation: super::next_snapshot_generation(),
+            columns: guard.columns(),
+            alternate_screen: guard.mode().contains(Mode::ALT_SCREEN),
+            history_epoch: self.history_epoch.load(Ordering::Acquire),
             colors: super::TerminalDefaults::from_colors(guard.colors()),
             title: String::new(),
             cursor_col: cursor.col.0,

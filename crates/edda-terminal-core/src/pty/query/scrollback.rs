@@ -1,5 +1,57 @@
 //! Incremental filters and text extraction in absolute row space.
 use super::*;
+use crate::selection::TextSelection;
+
+impl PtySession {
+    /// Read absolute selection rows without moving the viewport or consuming damage.
+    /// Use the painted frame wherever possible, even during a synchronized redraw.
+    pub fn selection_text(&self, selection: TextSelection, snap: &TermSnapshot) -> Option<String> {
+        let ((first, _), (last, _)) = selection.ordered();
+        let visible = snap.viewport_rows();
+        if visible.contains(&first) && visible.contains(&last) {
+            return selection.in_rows(visible)?.extract_text(snap);
+        }
+        let screen = visible.start + snap.display_offset;
+        if snap.alternate_screen
+            || !selection.is_non_empty()
+            || first < screen.saturating_sub(snap.history_size)
+            || last >= screen + snap.lines.len()
+        {
+            return None;
+        }
+
+        let mut out = String::new();
+        let mut batch = Vec::with_capacity(EXTRACT_BATCH);
+        for start in (first..=last).step_by(EXTRACT_BATCH) {
+            let end = (start + EXTRACT_BATCH).min(last + 1);
+            {
+                let grid = self.lock_term();
+                let oldest = grid.lines_evicted() as usize;
+                let base = oldest + grid.history_size();
+                if self.history_epoch.load(Ordering::Acquire) != snap.history_epoch
+                    || grid.mode().contains(Mode::ALT_SCREEN)
+                    || grid.columns() != snap.columns
+                    || start < oldest
+                    || end > base + grid.screen_lines()
+                {
+                    return None;
+                }
+                for row in start..end {
+                    if visible.contains(&row) {
+                        batch.push(snap.lines[row - visible.start].clone());
+                    } else {
+                        let idx = Line((row as i64 - base as i64) as i32);
+                        batch.push(extract_line(&grid, idx, snap.columns));
+                    }
+                }
+            }
+            for (row, line) in (start..end).zip(batch.drain(..)) {
+                selection.append_row(row, &line, &mut out);
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+}
 
 /// Absolute row numbers only. The mutable screen is rescanned on each update.
 /// Each filter edit starts a new cache, even when the previous scan is in flight.

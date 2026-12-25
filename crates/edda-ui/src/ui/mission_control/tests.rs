@@ -44,25 +44,12 @@ fn urgency_rank_prioritizes_needs_input_then_failed_then_working() {
 }
 
 #[test]
-fn status_filter_and_grant_scope_cycle_cleanly() {
+fn status_filter_toggles_back_to_all() {
     let mut f = StatusFilter::All;
     f.toggle(StatusFilter::Failed);
     assert_eq!(f, StatusFilter::Failed);
     f.toggle(StatusFilter::Failed);
     assert_eq!(f, StatusFilter::All);
-
-    assert_eq!(
-        next_grant_scope(tieline::CapabilityScope::None),
-        tieline::CapabilityScope::ReadOnly
-    );
-    assert_eq!(
-        next_grant_scope(tieline::CapabilityScope::ReadOnly),
-        tieline::CapabilityScope::ReadWrite
-    );
-    assert_eq!(
-        next_grant_scope(tieline::CapabilityScope::ReadWrite),
-        tieline::CapabilityScope::None
-    );
 }
 
 #[test]
@@ -134,6 +121,7 @@ fn enter_live_clears_transient_modes() {
 fn preview_cursor_includes_blank_prompt_line() {
     let lines = vec![
         TermLine {
+            wrapped: false,
             spans: vec![crate::pty::TermSpan {
                 text: "hello".to_owned(),
                 fg: crate::theme::TermColor::DefaultFg,
@@ -178,6 +166,9 @@ fn dummy_snapshot(progress: Option<ProgressStatus>, exited: bool) -> TermSnapsho
         display_offset: 0,
         history_size: 0,
         viewport_top_abs: 0,
+        columns: 80,
+        alternate_screen: false,
+        history_epoch: 0,
         exited,
         progress,
         last_exit_code: None,

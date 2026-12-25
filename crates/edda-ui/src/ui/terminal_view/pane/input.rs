@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::context_menu::ContextMenuTarget;
 
 pub(crate) struct TerminalInputHandler {
     inner: ElementInputHandler<EddaApp>,
@@ -202,11 +203,7 @@ pub(super) fn surface(
             cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                 this.context_menu = None;
                 this.focus_pane(pane_id, window, cx);
-                if this
-                    .live_filter
-                    .as_ref()
-                    .is_some_and(|f| f.pane_id == pane_id && !f.input.text.trim().is_empty())
-                {
+                if this.active_filter(pane_id).is_some() {
                     cx.notify();
                     return;
                 }
@@ -220,51 +217,62 @@ pub(super) fn surface(
                         return;
                     }
 
-                    // Forward mouse clicks to TUI apps (nvim, btop, yazi) unless Shift is held to select text
-                    if try_forward_tui_mouse_down(this, pane_id, 0, row, col, event) {
-                        this.selection = None;
+                    // Agent TUIs often request mouse reporting just to scroll. Delay
+                    // a plain click until release so a drag stays entirely local.
+                    let agent_click = !event.modifiers.modified()
+                        && this
+                            .panes
+                            .get(&pane_id)
+                            .is_some_and(|p| p.mouse_reporting_active())
+                        && this.is_agent_pane(pane_id)
+                        && this
+                            .snapshots
+                            .get(&pane_id)
+                            .is_some_and(|s| s.display_offset == 0);
+                    if !agent_click && try_forward_tui_mouse_down(this, pane_id, 0, row, col, event)
+                    {
+                        this.clear_selection(cx);
                         return;
                     }
 
-                    if event.click_count == 2 {
-                        if let Some(snap) = this.snapshots.get(&pane_id)
-                            && let Some(line) = snap.lines.get(row)
-                            && let Some((sc, ec)) = word_bounds_at(&line.plain_text(), col)
-                        {
-                            this.selection = Some(TextSelection {
-                                pane_id,
-                                anchor: (row, sc),
-                                head: (row, ec),
-                                dragging: false,
-                                rectangular: false,
-                            });
-                            this.commit_primary_selection(cx);
-                        }
+                    let (anchor, head, dragging) = if event.click_count == 2 {
+                        let Some((sc, ec)) = this
+                            .snapshots
+                            .get(&pane_id)
+                            .and_then(|snap| snap.lines.get(row))
+                            .and_then(|line| word_bounds_at(&line.plain_text(), col))
+                        else {
+                            this.clear_selection(cx);
+                            return;
+                        };
+                        ((row, sc), (row, ec), false)
                     } else if event.click_count >= 3 {
-                        this.selection = Some(TextSelection {
-                            pane_id,
-                            anchor: (row, 0),
-                            head: (row, usize::MAX),
-                            dragging: false,
-                            rectangular: false,
-                        });
-                        this.commit_primary_selection(cx);
-                    } else if let Some((drag_row, drag_col)) =
-                        this.point_to_cell(pane_id, event.position)
-                    {
+                        ((row, 0), (row, usize::MAX), false)
+                    } else {
+                        let Some((drag_row, drag_col)) =
+                            this.point_to_cell(pane_id, event.position)
+                        else {
+                            return;
+                        };
                         let snapped_col = snap_wide_col_start(
                             this.snapshots.get(&pane_id).map(|s| s.as_ref()),
                             drag_row,
                             drag_col,
                         );
-                        this.selection = Some(TextSelection {
+                        let start = (drag_row, snapped_col);
+                        (start, start, true)
+                    };
+                    this.begin_selection(
+                        TextSelection {
                             pane_id,
-                            anchor: (drag_row, snapped_col),
-                            head: (drag_row, snapped_col),
-                            dragging: true,
-                            rectangular: event.modifiers.alt,
-                        });
-                    }
+                            anchor,
+                            head,
+                            dragging,
+                            rectangular: dragging && event.modifiers.alt,
+                        },
+                        (agent_click && dragging).then_some((row, col)),
+                        cx,
+                    );
                 }
                 cx.notify();
             }),
@@ -302,6 +310,10 @@ pub(super) fn surface(
                 || mods.shift
                 || this.has_active_overlay()
                 || this.tui_mouse_down.is_some()
+                || this
+                    .snapshots
+                    .get(&pane_id)
+                    .is_some_and(|s| s.display_offset > 0)
             {
                 this.last_tui_hover = None;
                 return;
@@ -338,20 +350,18 @@ pub(super) fn surface(
         }))
         .on_scroll(cx.listener(move |this, event: &ScrollEvent, window, cx| {
             let accum = this.pane_scroll_accum.entry(pane_id).or_default();
-            let delta_lines = accumulate_scroll_lines(accum, event.delta, line_h);
+            let zoom = crate::app::is_primary_cmd_modifier(&event.modifiers);
+            let delta = terminal_scroll_delta(event.delta, event.modifiers.shift && !zoom);
+            let delta_lines = accumulate_scroll_lines(accum, delta, line_h);
             if delta_lines == 0 {
                 return;
             }
-            if crate::app::is_primary_cmd_modifier(&event.modifiers) {
+            if zoom {
                 let step = if delta_lines > 0 { 1.0 } else { -1.0 };
                 this.adjust_font_size(step, window, cx);
                 return;
             }
-            if this
-                .live_filter
-                .as_ref()
-                .is_some_and(|f| f.pane_id == pane_id && !f.input.text.trim().is_empty())
-            {
+            if this.active_filter(pane_id).is_some() {
                 let viewport_rows = this
                     .snapshots
                     .get(&pane_id)
@@ -363,43 +373,7 @@ pub(super) fn surface(
                 }
                 return;
             }
-            if let Some(session) = this.panes.get(&pane_id) {
-                if !event.modifiers.shift && session.mouse_reporting_active() {
-                    if let Some((row, col)) = this.point_to_cell_click(pane_id, event.position) {
-                        let btn = if delta_lines > 0 { 64 } else { 65 };
-                        let steps = delta_lines.unsigned_abs().clamp(1, 5);
-                        for _ in 0..steps {
-                            session.send_mouse_event(
-                                btn,
-                                col,
-                                row,
-                                true,
-                                false,
-                                crate::pty::MouseModifiers {
-                                    shift: event.modifiers.shift,
-                                    alt: event.modifiers.alt,
-                                    ctrl: event.modifiers.control,
-                                },
-                            );
-                        }
-                    }
-                    return;
-                }
-                if session.alt_screen_active() {
-                    let seq: &[u8] = match (session.app_cursor_mode(), delta_lines > 0) {
-                        (true, true) => b"\x1bOA",
-                        (true, false) => b"\x1bOB",
-                        (false, true) => b"\x1b[A",
-                        (false, false) => b"\x1b[B",
-                    };
-                    let steps = delta_lines.unsigned_abs().clamp(1, 5);
-                    for _ in 0..steps {
-                        session.write_input(seq);
-                    }
-                    return;
-                }
-            }
-            this.scroll_pane_lines(pane_id, delta_lines, cx);
+            this.scroll_terminal(pane_id, delta_lines, event.position, event.modifiers, cx);
         }))
 }
 
@@ -411,7 +385,12 @@ fn try_forward_tui_mouse_down(
     col: usize,
     event: &MouseDownEvent,
 ) -> bool {
-    if event.modifiers.shift {
+    if event.modifiers.shift
+        || app
+            .snapshots
+            .get(&pane_id)
+            .is_some_and(|s| s.display_offset > 0)
+    {
         return false;
     }
     let Some(session) = app.panes.get(&pane_id) else {
@@ -436,6 +415,18 @@ fn try_forward_tui_mouse_down(
         },
     );
     true
+}
+
+/// GPUI maps Shift+wheel to the horizontal axis on Linux. In the terminal
+/// Shift overrides TUI mouse capture, so recover that wheel movement here.
+pub(super) fn terminal_scroll_delta(delta: ScrollDelta, shift: bool) -> ScrollDelta {
+    match delta {
+        ScrollDelta::Lines(p) if shift && p.y == 0.0 => ScrollDelta::Lines(gpui::point(0.0, p.x)),
+        ScrollDelta::Pixels(p) if shift && p.y == px(0.) => {
+            ScrollDelta::Pixels(gpui::point(px(0.), p.x))
+        }
+        _ => delta,
+    }
 }
 
 /// Converts discrete or pixel-precision scroll deltas into integer line steps,

@@ -10,7 +10,11 @@ impl EddaApp {
     }
 
     pub(in crate::app) fn cleanup_pane(&mut self, pane_id: PaneId) {
-        if self.selection.is_some_and(|s| s.pane_id == pane_id) {
+        if self
+            .selection
+            .as_ref()
+            .is_some_and(|s| s.pane_id() == pane_id)
+        {
             self.selection = None;
         }
         if self.tui_mouse_down.is_some_and(|(id, _)| id == pane_id) {

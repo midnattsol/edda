@@ -374,6 +374,7 @@ fn render_agent_audit_section(app: &EddaApp, is_en: bool, t: Theme) -> Div {
 
 pub(super) fn render_shortcuts(app: &EddaApp, lang: Language, t: Theme) -> Div {
     let kb = &app.config.keybindings;
+    let s = crate::i18n::strings(lang);
     let is_en = lang == Language::En;
     let rows: &[(&str, &str)] = &[
         (
@@ -451,14 +452,9 @@ pub(super) fn render_shortcuts(app: &EddaApp, lang: Language, t: Theme) -> Div {
             },
             &kb.ssh_connect,
         ),
-        (
-            if is_en {
-                "Copy for LLM"
-            } else {
-                "Copiar para LLM"
-            },
-            &kb.copy_for_llm,
-        ),
+        (s.ctx_copy, &kb.copy),
+        (s.ctx_paste, &kb.paste),
+        (s.ctx_copy_llm, &kb.copy_for_llm),
         (
             if is_en {
                 "Paste redacted"
@@ -490,6 +486,14 @@ pub(super) fn render_shortcuts(app: &EddaApp, lang: Language, t: Theme) -> Div {
                 "Redimensionar split"
             },
             "alt+shift+arrows",
+        ),
+        (
+            if is_en {
+                "Select text in a TUI"
+            } else {
+                "Seleccionar texto en una TUI"
+            },
+            "shift+drag",
         ),
         (
             if is_en {

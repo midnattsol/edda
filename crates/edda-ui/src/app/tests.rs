@@ -221,7 +221,7 @@ fn painted_layout_row_at_y_handles_fractional_hidpi_rows() {
     assert_eq!(layout.row_at_y(5000.0), Some(39));
 }
 
-fn dummy_snapshot(
+pub(super) fn dummy_snapshot(
     cursor_visible: bool,
     cursor_shape: TermCursorShape,
     cursor_blinking: bool,
@@ -238,6 +238,9 @@ fn dummy_snapshot(
         display_offset: 0,
         history_size: 0,
         viewport_top_abs: 0,
+        columns: 80,
+        alternate_screen: false,
+        history_epoch: 0,
         exited: false,
         progress: None,
         last_exit_code: None,

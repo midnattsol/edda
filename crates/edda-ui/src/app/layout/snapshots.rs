@@ -383,6 +383,13 @@ impl EddaApp {
                         } else {
                             published = true;
                         }
+                        if let Some(sel) = self.selection.as_mut().filter(|s| s.pane_id() == id) {
+                            if !sel.matches(&snap) {
+                                self.selection = None;
+                            } else if let Some(old) = snapshots.get(&id) {
+                                sel.frame_changed(old, &snap);
+                            }
+                        }
                         snapshots.insert(id, std::sync::Arc::new(snap));
                     } else if session.is_dirty() {
                         schedule(session);

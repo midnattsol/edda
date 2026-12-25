@@ -6,6 +6,8 @@ use gpui::{AnyView, App, SharedString, WeakEntity, Window};
 use smallvec::SmallVec;
 
 use crate::app::EddaApp;
+use crate::i18n::Language;
+use crate::pane::{PaneId, PaneNode, SplitAxis};
 use crate::pty::CwdLocation;
 use crate::theme::Theme;
 use crate::ui::ds;
@@ -102,6 +104,78 @@ pub(super) fn tab_labels<'a>(sources: impl Iterator<Item = LabelSource<'a>>) -> 
     labels
 }
 
+pub(super) fn window_labels(app: &EddaApp) -> Vec<TabLabel> {
+    tab_labels(app.tabs.iter().map(|tab| {
+        let group_profile = tab
+            .group_id
+            .and_then(|id| app.tab_group(id))
+            .and_then(|g| g.profile.as_deref());
+        let profile = match app.profile_of(tab.focused_pane) {
+            Some(id) if group_profile != Some(id) => Some(app.profile_label(id)),
+            None if group_profile.is_some() => Some(
+                crate::i18n::strings(app.language())
+                    .ctx_no_profile
+                    .to_owned(),
+            ),
+            _ => None,
+        };
+        let snap = app.snapshots.get(&tab.focused_pane);
+        let program = tab
+            .active_process
+            .as_deref()
+            .or_else(|| snap.map(|s| s.title.as_str()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or("shell");
+        LabelSource {
+            id: tab.id,
+            profile,
+            custom: tab.custom_title.as_deref(),
+            cwd: snap.and_then(|s| s.cwd.as_ref()),
+            program,
+        }
+    }))
+}
+
+/// Use the same disambiguated projects as the tab strip. Include the whole
+/// route to a split, since several nested panels can be "on the right".
+pub(crate) fn pane_locations(app: &EddaApp) -> Vec<(PaneId, String)> {
+    let mut panes = Vec::with_capacity(app.panes.len());
+    for (tab, label) in app.tabs.iter().zip(window_labels(app)) {
+        let mut path = label.title.to_string();
+        if let Some(instance) = label.instance {
+            path.push_str(&format!(" #{instance}"));
+        }
+        collect_locations(&tab.root, &path, app.language(), &mut panes);
+    }
+    panes
+}
+
+fn collect_locations(
+    node: &PaneNode,
+    path: &str,
+    lang: Language,
+    panes: &mut Vec<(PaneId, String)>,
+) {
+    match node {
+        PaneNode::Leaf(id) => panes.push((*id, path.to_owned())),
+        PaneNode::Split {
+            axis,
+            first,
+            second,
+            ..
+        } => {
+            let (a, b) = match (axis, lang) {
+                (SplitAxis::Horizontal, Language::En) => ("left", "right"),
+                (SplitAxis::Vertical, Language::En) => ("top", "bottom"),
+                (SplitAxis::Horizontal, Language::Es) => ("izquierda", "derecha"),
+                (SplitAxis::Vertical, Language::Es) => ("arriba", "abajo"),
+            };
+            collect_locations(first, &format!("{path} · {a}"), lang, panes);
+            collect_locations(second, &format!("{path} · {b}"), lang, panes);
+        }
+    }
+}
+
 fn tooltip_text(program: &str, cwd: Option<&str>) -> SharedString {
     match cwd {
         Some(path) => format!("{program}\n{path}"),
@@ -147,6 +221,24 @@ pub(super) fn tab_tooltip(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_split_names_retain_the_whole_path_and_the_real_id() {
+        use crate::pane::SplitId;
+        let mut root = PaneNode::Leaf(PaneId(44));
+        root.split(PaneId(44), SplitAxis::Horizontal, SplitId(10), PaneId(60));
+        root.split(PaneId(60), SplitAxis::Vertical, SplitId(9), PaneId(32));
+        let mut out = Vec::new();
+        collect_locations(&root, "edda", Language::Es, &mut out);
+        assert_eq!(
+            out,
+            vec![
+                (PaneId(44), "edda · izquierda".into()),
+                (PaneId(60), "edda · derecha · arriba".into()),
+                (PaneId(32), "edda · derecha · abajo".into()),
+            ]
+        );
+    }
 
     fn local(path: &str) -> CwdLocation {
         CwdLocation {

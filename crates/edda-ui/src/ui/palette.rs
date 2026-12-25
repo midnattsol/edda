@@ -8,7 +8,7 @@ use gpui::{
 use crate::app::EddaApp;
 use crate::config::{KeybindingsConfig, SnippetConfig};
 use crate::i18n::{Language, strings};
-use crate::pane::SplitAxis;
+use crate::pane::{PaneId, SplitAxis};
 use crate::theme::{THEMES, Theme};
 use crate::ui::ds;
 use crate::ui::ds::{picker, space, text};
@@ -39,7 +39,11 @@ pub enum PaletteAction {
     ToggleBroadcast,
     ToggleBroadcastAll,
     JumpAttention,
+    Copy,
     CopyForLlm,
+    CopyPaneId(PaneId),
+    OpenPaneAccess(PaneId),
+    GoToPane(PaneId),
     PasteRedacted,
     OpenSearch,
     OpenLiveFilter,
@@ -198,6 +202,7 @@ impl PaletteState {
                 "",
                 PaletteAction::ToggleBroadcastAll,
             ),
+            PaletteEntry::new(s.ctx_copy, format_shortcut(&kb.copy), PaletteAction::Copy),
             PaletteEntry::new(
                 s.pal_copy_llm,
                 format_shortcut(&kb.copy_for_llm),
@@ -491,6 +496,10 @@ impl PaletteState {
     pub fn refilter(&mut self) {
         self.filtered.clear();
         let q = self.input.text.trim().to_lowercase();
+        if self.filter_pane_ids(&q) {
+            self.selected = 0;
+            return;
+        }
         if q.is_empty() {
             self.filtered.extend(0..self.entries.len());
         } else {
@@ -530,6 +539,7 @@ impl PaletteState {
 }
 
 mod actions;
+mod panes;
 mod render;
 pub use actions::execute_action;
 pub use render::render;

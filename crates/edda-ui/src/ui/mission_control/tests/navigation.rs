@@ -62,11 +62,19 @@ fn preview_history_is_independent_and_returns_to_live_output() {
     let latest = session.snapshot();
     assert_eq!(latest.display_offset, snap.display_offset);
     assert_eq!(mc.history[&pane].lines.last().unwrap().plain_text(), end);
+    let copied = mc.preview_for_copy(pane, &latest);
+    assert_eq!(copied.len(), 4);
+    assert_eq!(copied.last().unwrap().plain_text(), "line 27");
     assert!(mc.scroll_preview(pane, &session, &latest, 4, 1000));
     assert_eq!(mc.history[&pane].lines[0].plain_text(), "line 0");
     assert!(!mc.scroll_preview(pane, &session, &latest, 4, 1));
     assert!(mc.scroll_preview(pane, &session, &latest, 4, -1000));
     assert!(!mc.history.contains_key(&pane));
+    assert!(
+        mc.preview_for_copy(pane, &latest)
+            .iter()
+            .any(|line| line.plain_text() == "line 30")
+    );
     assert_eq!(session.snapshot().display_offset, snap.display_offset);
 }
 

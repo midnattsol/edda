@@ -128,6 +128,7 @@ impl Render for EddaApp {
             root = root.border_1().border_color(t.border_hsla().opacity(0.7));
         }
 
+        let selecting = self.selection.as_ref().is_some_and(|s| s.is_dragging());
         let mut root = root
             .capture_any_mouse_down(cx.listener(|this, _, _, _| {
                 this.clicked_tab_id = None;
@@ -158,7 +159,7 @@ impl Render for EddaApp {
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 this.handle_external_drop(paths.paths(), cx);
             }))
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, win, cx| {
                 if let Some((pane_id, btn)) = this.tui_mouse_down {
                     if event.pressed_button != Some(tui_drag_button(btn)) {
                         this.tui_mouse_down = None;
@@ -223,7 +224,7 @@ impl Render for EddaApp {
                         || (f32::from(event.position.y - origin.y)).abs() >= TITLEBAR_DRAG_SLOP
                     {
                         this.titlebar_drag_origin = None;
-                        window.start_window_move();
+                        win.start_window_move();
                     }
                 }
                 if let Some(drag) = this.split_drag {
@@ -244,22 +245,9 @@ impl Render for EddaApp {
                         }
                     }
                 }
-                if let Some(sel) = this.selection
-                    && sel.dragging
-                {
-                    if event.pressed_button != Some(MouseButton::Left) {
-                        if let Some(s) = this.selection.as_mut() {
-                            s.dragging = false;
-                        }
-                        this.commit_primary_selection(cx);
-                    } else if let Some(cell) = this.point_to_cell(sel.pane_id, event.position)
-                        && cell != sel.head
-                    {
-                        if let Some(s) = this.selection.as_mut() {
-                            s.head = cell;
-                        }
-                        cx.notify();
-                    }
+                // A quick drag can finish before the first frame with capture.
+                if !selecting {
+                    this.move_selection(event, cx);
                 }
                 this.update_hovered_link(
                     event.position,
@@ -274,19 +262,17 @@ impl Render for EddaApp {
                     this.titlebar_drag_origin = None;
                     this.split_drag = None;
                     let sb_ended = this.scrollbar_drag.take().is_some();
-                    if let Some(sel) = this.selection.as_mut()
-                        && sel.dragging
-                    {
-                        sel.dragging = false;
-                        if sel.is_non_empty() {
-                            this.commit_primary_selection(cx);
-                        } else {
-                            this.selection = None;
-                        }
-                        cx.notify();
-                    } else if sb_ended {
+                    this.finish_selection(true, cx);
+                    if sb_ended {
                         cx.notify();
                     }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                    this.finish_tui_mouse_up(event);
+                    this.finish_selection(false, cx);
                 }),
             )
             .on_mouse_up(
@@ -356,10 +342,6 @@ impl Render for EddaApp {
             root = root.child(crate::ui::audit_history::render(self, audit, height, t, cx));
         }
 
-        if let Some(menu) = &self.context_menu {
-            root = root.child(crate::ui::context_menu::render(self, menu, t, window, cx));
-        }
-
         if let Some(diff) = &mut self.diff_modal {
             diff.visible_rows =
                 ds::surface::visible_rows(height, 145., 23., super::DIFF_MODAL_VISIBLE_ROWS);
@@ -374,6 +356,9 @@ impl Render for EddaApp {
         }
 
         root = root.children(render_mission_control(self, t, window, cx));
+        if let Some(menu) = &self.context_menu {
+            root = root.child(crate::ui::context_menu::render(self, menu, t, window, cx));
+        }
 
         if let Some(settings) = &self.settings_overlay {
             root = root.child(render_settings_overlay(
@@ -441,7 +426,10 @@ impl Render for EddaApp {
             ));
         }
 
-        if let Some(sb) = self.scrollbar_drag {
+        // Keep tracking an active drag over the frame, other panes and outside
+        // the root hitbox while the platform still owns the button grab.
+        if selecting || self.scrollbar_drag.is_some() {
+            let scrollbar = self.scrollbar_drag;
             let entity = cx.entity().downgrade();
             root = root.child(
                 canvas(
@@ -449,6 +437,11 @@ impl Render for EddaApp {
                     move |_, _, window, _| {
                         let entity_move = entity.clone();
                         window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                            if selecting && phase == DispatchPhase::Capture {
+                                let _ = entity_move
+                                    .update(cx, |this, cx| this.move_selection(event, cx));
+                            }
+                            let Some(sb) = scrollbar else { return };
                             if phase != DispatchPhase::Bubble {
                                 return;
                             }
@@ -466,6 +459,9 @@ impl Render for EddaApp {
                                 }
                             });
                         });
+                        if scrollbar.is_none() {
+                            return;
+                        }
                         let entity_up = entity.clone();
                         window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
                             if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {

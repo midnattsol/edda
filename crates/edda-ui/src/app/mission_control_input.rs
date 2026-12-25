@@ -6,9 +6,7 @@ use crate::config::matches_shortcut;
 use crate::keys::{KittyKeyboardFlags, key_event_to_bytes_for_mode};
 use crate::pane::PaneId;
 use crate::pty::PtySession;
-use crate::ui::mission_control::{
-    StatusFilter, collect_mission_cards_with_counts, next_grant_scope,
-};
+use crate::ui::mission_control::{StatusFilter, collect_mission_cards_with_counts};
 use crate::ui::text_input::TextInputOutcome;
 
 use super::EddaApp;
@@ -148,6 +146,18 @@ impl EddaApp {
             .mission_control
             .as_ref()
             .is_some_and(|mc| mc.status_filter == StatusFilter::Detached);
+        if !is_detached_view
+            && !filter_focused
+            && matches_shortcut(event, &self.config.keybindings.copy)
+        {
+            if !event.is_held
+                && let Some(mc) = &self.mission_control
+                && let Some(card) = cards.get(mc.selected)
+            {
+                self.copy_plain_text(card.pane_id, cx);
+            }
+            return true;
+        }
         if is_detached_view
             && !event.keystroke.modifiers.alt
             && !event.keystroke.modifiers.control
@@ -512,8 +522,7 @@ impl EddaApp {
                 }
                 "m" => {
                     if !is_detached_view && let Some(card) = cards.get(sel) {
-                        let next = next_grant_scope(card.grant_scope);
-                        self.set_pane_grant(card.pane_id, next, None, cx);
+                        self.open_pane_access(card.pane_id, window, cx);
                     }
                     return true;
                 }

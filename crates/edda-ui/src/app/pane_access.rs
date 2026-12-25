@@ -31,15 +31,6 @@ pub(crate) enum ReadAccess {
     Screen,
     History,
 }
-impl ReadAccess {
-    pub fn next(self) -> Self {
-        match self {
-            Self::None => Self::Screen,
-            Self::Screen => Self::History,
-            Self::History => Self::None,
-        }
-    }
-}
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PaneAccess {
     pub read: ReadAccess,
@@ -96,7 +87,37 @@ pub(crate) struct PanePolicy {
     pub expires: Option<u64>,
 }
 
+// Names are display hints only. In particular, "tieline" can be the
+// executable of a separate client, as well as the channel used by Edda.
+fn peer_label(name: Option<&str>, edda_mcp: bool) -> String {
+    if edda_mcp {
+        return "Edda MCP".into();
+    }
+    let raw = name.unwrap_or_default().trim();
+    if raw.eq_ignore_ascii_case("edda") || raw.eq_ignore_ascii_case("edda.exe") {
+        return "Edda".into();
+    }
+    if raw.eq_ignore_ascii_case("tieline") || raw.eq_ignore_ascii_case("tieline.exe") {
+        return "Tieline".into();
+    }
+    raw.chars().filter(|ch| !ch.is_control()).take(96).collect()
+}
+
 impl EddaApp {
+    pub(super) fn remember_control_peer(
+        &mut self,
+        fp: ProcessFingerprint,
+        name: Option<&str>,
+        edda_mcp: bool,
+    ) {
+        // Keep active clients near the front even if many short-lived peers
+        // arrive. The chooser takes its own stable snapshot before rendering.
+        self.control_peers.retain(|(old, _)| old.pid != fp.pid);
+        self.control_peers
+            .insert(0, (fp, peer_label(name, edda_mcp)));
+        self.control_peers.truncate(128);
+    }
+
     pub(crate) fn access_options(&self, id: PaneId) -> PaneAccess {
         if let Some(policy) = self.pane_policies.get(&id) {
             if policy
@@ -183,6 +204,14 @@ impl EddaApp {
 mod tests {
     use super::*;
     #[test]
+    fn names_distinguish_the_edda_bridge_from_independent_clients() {
+        assert_eq!(peer_label(Some("tieline"), true), "Edda MCP");
+        assert_eq!(peer_label(Some("edda"), false), "Edda");
+        assert_eq!(peer_label(Some("tieline"), false), "Tieline");
+        assert_eq!(peer_label(Some("cynamon"), false), "cynamon");
+    }
+
+    #[test]
     fn read_and_write_are_independent() {
         let mut options = PaneAccess {
             read: ReadAccess::None,
@@ -193,7 +222,7 @@ mod tests {
         assert!(options.scope().allows_write());
         assert_eq!(options.read, ReadAccess::None);
         options.input = InputAccess::None;
-        options.read = options.read.next();
+        options.read = ReadAccess::Screen;
         assert_eq!(options.scope(), CapabilityScope::ReadOnly);
         assert_eq!(options.read, ReadAccess::Screen);
         options.split = true;

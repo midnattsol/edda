@@ -341,6 +341,7 @@ mod tests {
 
     fn make_line(s: &str) -> TermLine {
         TermLine {
+            wrapped: false,
             spans: vec![TermSpan {
                 text: s.to_owned(),
                 fg: TermColor::DefaultFg,

@@ -32,11 +32,7 @@ pub fn shortcut_hint(key: &'static str, label: &'static str, t: Theme) -> gpui::
 }
 
 /// Aligned label and shortcut columns in a keyboard reference.
-pub fn shortcut_group(
-    title: &'static str,
-    items: &[(&'static str, &'static str)],
-    t: Theme,
-) -> gpui::Div {
+pub fn shortcut_group(title: &'static str, items: &[(&str, &'static str)], t: Theme) -> gpui::Div {
     let mut group = div().flex().flex_col().flex_shrink_0().min_w_0().child(
         div()
             .pb(ds::space::sm())
@@ -67,7 +63,7 @@ pub fn shortcut_group(
                         .text_size(ds::text::xs())
                         .text_color(t.muted_hsla())
                         .font_weight(FontWeight::MEDIUM)
-                        .child(key),
+                        .child(key.to_owned()),
                 ),
         );
     }

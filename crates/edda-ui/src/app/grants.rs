@@ -5,7 +5,7 @@ use gpui::Context;
 use crate::control::ControlServer;
 use crate::pane::PaneId;
 
-use super::pane_access::{InputAccess, PaneAccess};
+use super::pane_access::PaneAccess;
 use super::{BroadcastMode, EddaApp};
 
 #[derive(Default)]
@@ -95,26 +95,6 @@ impl EddaApp {
             .map_or(0, ControlServer::subscriber_count)
     }
 
-    pub fn set_pane_grant(
-        &mut self,
-        pane_id: PaneId,
-        scope: tieline::CapabilityScope,
-        ttl_secs: Option<u64>,
-        cx: &mut Context<Self>,
-    ) {
-        let mut access = self.access_options(pane_id);
-        access.ttl = ttl_secs.or(Some(900));
-        access.read = super::pane_access::ReadAccess::History;
-        access.input = if scope.allows_write() {
-            InputAccess::Full
-        } else {
-            InputAccess::None
-        };
-        access.split = false;
-        access.confirm &= scope.allows_write();
-        self.set_pane_access(pane_id, scope, access, cx);
-    }
-
     pub(crate) fn set_pane_access(
         &mut self,
         pane_id: PaneId,
@@ -128,9 +108,7 @@ impl EddaApp {
         if scope != tieline::CapabilityScope::None && !access.matches(access.agent.map(|fp| fp.pid))
         {
             self.show_toast(
-                crate::i18n::strings(self.language())
-                    .access_expired
-                    .to_owned(),
+                crate::i18n::strings(self.language()).access_lost.to_owned(),
                 cx,
             );
             return;
@@ -279,6 +257,11 @@ impl EddaApp {
     ) {
         let s = crate::i18n::strings(self.language());
         if self.access_revisions.get(&pane_id) != Some(&revision) {
+            return;
+        }
+        // The permission prompt or policy hook can outlive the selected process.
+        if !access.matches(access.agent.map(|fp| fp.pid)) {
+            self.show_toast(s.access_lost.to_owned(), cx);
             return;
         }
         let grant = access.grant(scope);

@@ -32,6 +32,7 @@ mod profiles;
 mod protection;
 mod protection_changes;
 mod render;
+mod selection;
 mod session_io;
 mod settings;
 mod shortcuts;
@@ -146,7 +147,7 @@ pub struct EddaApp {
     pub tui_mouse_down: Option<(PaneId, u8)>,
     pub last_tui_drag: Option<(PaneId, usize, usize, u8, u8)>,
     pub pane_scroll_accum: HashMap<PaneId, f32>,
-    pub selection: Option<TextSelection>,
+    selection: Option<selection::PaneSelection>,
     pub hovered_link: Option<HoveredLink>,
     last_hover_cell: Option<(PaneId, usize, usize, u64)>,
     cursor_blink_on: bool,
@@ -244,7 +245,7 @@ pub struct EddaApp {
     pub toast: Option<(String, Instant)>,
     pub renaming: Option<(RenameTarget, TextInput)>,
     pub(crate) ime_marked_text: Option<String>,
-    last_primary: Option<String>,
+    last_primary: Option<Arc<str>>,
     wake_tx: async_channel::Sender<()>,
     next_id: u64,
     pub focus: FocusHandle,

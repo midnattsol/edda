@@ -78,7 +78,12 @@ pub fn extract_line<T: EventListener>(
     let row = &grid[line_idx];
     let styles = grid.styles();
     let mut cells = &row.inner[..cols.min(row.len())];
+    let wrapped = cells.last().is_some_and(|sq| sq.wrapline());
     while let Some(&sq) = cells.last() {
+        // Spaces at a soft wrap are part of the text, not right padding.
+        if wrapped {
+            break;
+        }
         if !sq.is_default() && !sq.is_spacer() && !sq.is_leading_spacer() {
             let Some(id) = sq.style_id_checked() else {
                 break;
@@ -162,12 +167,14 @@ pub fn extract_line<T: EventListener>(
         if cells.is_empty() && spans.is_empty() {
             return TermLine {
                 spans: [span].into(),
+                wrapped,
             };
         }
         spans.push(span);
     }
     TermLine {
         spans: spans.into(),
+        wrapped,
     }
 }
 

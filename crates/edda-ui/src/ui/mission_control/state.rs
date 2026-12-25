@@ -98,15 +98,6 @@ pub fn adaptive_grid_cols(total: usize, density: GridDensity) -> usize {
     }
 }
 
-/// Cycles MCP/control capability grants for a pane: `None` -> `ReadOnly` -> `ReadWrite` -> `None`.
-pub fn next_grant_scope(current: tieline::CapabilityScope) -> tieline::CapabilityScope {
-    match current {
-        tieline::CapabilityScope::None => tieline::CapabilityScope::ReadOnly,
-        tieline::CapabilityScope::ReadOnly => tieline::CapabilityScope::ReadWrite,
-        tieline::CapabilityScope::ReadWrite => tieline::CapabilityScope::None,
-    }
-}
-
 /// Returns urgency priority rank (lower = more urgent).
 pub fn urgency_rank(status: &PaneLiveStatus) -> u8 {
     match status {
@@ -378,6 +369,27 @@ impl MissionControlState {
         self.selected = next;
         self.clamp_selection(total);
         changed
+    }
+
+    pub(crate) fn preview_for_copy<'a>(
+        &'a self,
+        id: PaneId,
+        snap: &'a TermSnapshot,
+    ) -> &'a [TermLine] {
+        let rows = self.shape_cache.borrow().get(&id).map_or_else(
+            || self.density.preview_lines(),
+            |cache| cache.key.rows.min(cache.shaped.len()),
+        );
+        // A scrolled card has its own view, independent of the live terminal.
+        if let Some(history) = self.history.get(&id) {
+            return &history.lines[history.lines.len().saturating_sub(rows)..];
+        }
+        let cursor = snap
+            .cursor_visible
+            .then_some((snap.cursor_row, snap.cursor_col));
+        let end = preview_end(&snap.lines, cursor);
+        let start = preview_start(end, rows, cursor);
+        &snap.lines[start..end.min(start + rows)]
     }
 
     pub(super) fn scroll_preview(

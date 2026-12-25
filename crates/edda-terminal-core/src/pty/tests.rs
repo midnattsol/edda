@@ -237,6 +237,7 @@ fn osc133_scanner_tracks_command_lifecycle_and_exit_code() {
 #[test]
 fn detects_interactive_approval_and_password_prompts() {
     let make_line = |text: &str| TermLine {
+        wrapped: false,
         spans: vec![TermSpan {
             text: text.to_owned(),
             fg: TermColor::DefaultFg,

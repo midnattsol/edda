@@ -11,6 +11,7 @@ macro_rules! outline {
     };
 }
 
+pub const COPY: &[u8] = outline!("M7 6.5h9.5V17H7zM3.5 13.5V3H13");
 pub const KEEP_ALIVE: &[u8] = outline!(
     "M10 10C7.5 6.5 6.5 5.5 4.8 5.5a4.5 4.5 0 0 0 0 9C8.5 14.5 11.5 5.5 15.2 5.5a4.5 4.5 0 0 1 0 9C13.5 14.5 12.5 13.5 10 10Z"
 );

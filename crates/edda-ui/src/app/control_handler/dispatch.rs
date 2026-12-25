@@ -29,16 +29,18 @@ impl EddaApp {
             }
         }
 
-        if let Some(fp) = peer_identity.as_ref().and_then(|i| i.process_fingerprint())
-            && !self.control_peers.iter().any(|(peer, _)| *peer == fp)
+        if let Some(identity) = &peer_identity
+            && let Some(fp) = identity.process_fingerprint()
+            && self
+                .control_peers
+                .first()
+                .is_none_or(|(peer, _)| *peer != fp)
         {
-            let name = peer_identity
-                .as_ref()
-                .and_then(|i| i.executable_path.clone())
-                .unwrap_or_else(|| "PID".into());
-            self.control_peers.retain(|(old, _)| old.pid != fp.pid);
-            self.control_peers.insert(0, (fp, name));
-            self.control_peers.truncate(32);
+            self.remember_control_peer(
+                fp,
+                identity.executable_path.as_deref(),
+                origin == edda::execution::ExecutionOrigin::McpStdio,
+            );
         }
 
         let mut resolved_identity = peer_identity.unwrap_or_else(|| {

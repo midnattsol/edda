@@ -28,7 +28,6 @@ use crate::ui::ds;
 pub use state::sort_detached_sessions;
 pub use state::{
     MissionControlState, StatusFilter, collect_mission_cards_with_counts, filter_detached_sessions,
-    next_grant_scope,
 };
 
 use bars::render_secondary_bars;
@@ -295,15 +294,8 @@ pub fn render_mission_control(
 
     let total_rows = total.div_ceil(cols);
 
-    let (shortcuts_drawer, footer_bar) = render_footer_and_drawer(
-        state,
-        total_rows > vis_rows,
-        app.daemon_status,
-        is_live_any,
-        lang,
-        t,
-        cx,
-    );
+    let (shortcuts_drawer, footer_bar) =
+        render_footer_and_drawer(state, total_rows > vis_rows, app, is_live_any, t, cx);
     let mut container = div()
         .id("edda-mission-control-backdrop")
         .occlude()
