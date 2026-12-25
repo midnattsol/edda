@@ -52,28 +52,15 @@ impl AccessEditor {
     }
 }
 
-fn caption(title: &'static str, t: Theme) -> Div {
-    div()
-        .flex_shrink_0()
-        .pt(space::xs())
-        .text_size(text::base())
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(t.muted_hsla())
-        .child(title)
-}
-
-fn options() -> Div {
-    div().flex_shrink_0().flex().flex_wrap().gap(space::xs())
-}
-
 pub(super) fn permissions(
     app: &EddaApp,
     editor: &AccessEditor,
-    compact: bool,
+    layout: Layout,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> Div {
     let s = strings(app.language());
+    let compact = layout.compact;
     let draft = editor.draft;
     let control = &app.config.control;
     let read = control.allow_read != ControlScope::None;
@@ -83,49 +70,66 @@ pub(super) fn permissions(
     let group = |title: Option<&'static str>,
                  choices: &[(&'static str, &'static str, bool, bool, Change)]| {
         let index = rows.next();
-        let mut buttons = options();
-        for &(id, title, selected, enabled, change) in choices {
-            let toggle = matches!(
+        let toggles = choices.iter().all(|(.., change)| {
+            matches!(
                 change,
                 Change::Text | Change::ControlKeys | Change::Split | Change::Confirm
-            );
-            let fg = if selected {
-                t.fg_hsla()
-            } else {
-                t.muted_hsla()
-            };
-            let mut row = ds::button::quiet_action(id, t)
-                .h(px(if compact { 28. } else { 32. }))
-                .gap(space::xs())
-                .flex_grow(1.)
-                .justify_center()
-                .text_color(fg)
-                .bg(t.bg_hsla().opacity(0.35))
+            )
+        });
+        let mut buttons = if toggles {
+            div().flex().flex_wrap().gap(layout.label_gap())
+        } else {
+            ds::controls::seg_group(t)
+                .rounded(radius::md())
+                .bg(t.bg_hsla().opacity(0.4))
                 .border_color(t.border_hsla())
-                .when(selected, |row| {
-                    row.border_color(t.accent_hsla().opacity(0.55))
-                        .bg(t.accent_hsla().opacity(0.15))
+        };
+        for &(id, title, selected, enabled, change) in choices {
+            // Start every column at zero so label length and selection weight
+            // cannot shift the boundaries between options.
+            let mut row = ds::button::quiet_action(id, t)
+                .flex_1()
+                .text_size(if layout.roomy {
+                    text::lg()
+                } else {
+                    text::base()
                 })
-                .when(toggle, |row| {
-                    row.child(
-                        div()
-                            .size(px(14.))
-                            .rounded(radius::xs())
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .border_1()
-                            .border_color(if selected {
-                                t.accent_hsla()
-                            } else {
-                                t.muted_hsla()
-                            })
-                            .when(selected, |mark| {
-                                mark.child(ds::controls::check_mark(t.accent_hsla()))
-                            }),
-                    )
-                })
-                .child(title);
+                .text_color(if enabled && (selected || toggles) {
+                    t.fg_hsla()
+                } else {
+                    t.muted_hsla()
+                });
+            if toggles {
+                row = row.min_w(px(162.)).px(space::xxs()).gap(space::md()).child(
+                    div()
+                        .size(if layout.roomy { space::xl() } else { px(14.) })
+                        .flex_shrink_0()
+                        .rounded(radius::xs())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .border_1()
+                        .border_color(t.muted_hsla().opacity(0.65))
+                        .when(selected, |mark| {
+                            mark.bg(t.accent_hsla().opacity(0.2))
+                                .border_color(t.accent_hsla())
+                                .child(ds::controls::check_mark(t.accent_hsla()))
+                        }),
+                );
+            } else {
+                row = row
+                    .h(layout.control_height() - space::sm())
+                    .min_w_0()
+                    .px(space::xxs())
+                    .justify_center()
+                    .rounded(radius::sm())
+                    .when(selected, |row| {
+                        row.border_color(t.accent_hsla().opacity(0.55))
+                            .bg(t.accent_hsla().opacity(0.18))
+                            .font_weight(FontWeight::SEMIBOLD)
+                    });
+            }
+            row = row.child(title);
             if enabled {
                 row = row
                     .tab_index(index)
@@ -153,53 +157,49 @@ pub(super) fn permissions(
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap(space::xs())
-            .when_some(title, |section, title| section.child(caption(title, t)))
+            .gap(layout.label_gap())
+            .when_some(title, |section, title| {
+                section
+                    .when(index > 0, |row| {
+                        row.pt(layout.section_gap() - layout.label_gap())
+                    })
+                    .child(super::section_title(title, t))
+            })
             .child(buttons)
     };
 
     // A scroll child and its controls share one tab index, so Tab/arrow
     // navigation can bring a whole row back into view.
-    let mut body = div()
-        .flex()
-        .flex_col()
-        .gap(if compact {
-            space::xs()
-        } else if editor.custom {
-            space::sm()
-        } else {
-            space::md()
-        })
-        .child(group(
-            (!compact).then_some(s.access_permissions),
-            &[
-                (
-                    "ctx-ai-ro",
-                    s.ctx_access_ro,
-                    !editor.custom && !writable,
-                    read,
-                    Change::Preset(InputAccess::None),
-                ),
-                (
-                    "ctx-ai-rw",
-                    s.ctx_access_rw,
-                    !editor.custom && writable,
-                    read && write,
-                    Change::Preset(InputAccess::Full),
-                ),
-                (
-                    "access-custom",
-                    s.access_edit,
-                    editor.custom,
-                    true,
-                    Change::Custom,
-                ),
-            ],
-        ));
+    let mut body = div().flex().flex_col().gap(layout.label_gap()).child(group(
+        (!compact).then_some(s.access_permissions),
+        &[
+            (
+                "ctx-ai-ro",
+                s.ctx_access_ro,
+                !editor.custom && !writable,
+                read,
+                Change::Preset(InputAccess::None),
+            ),
+            (
+                "ctx-ai-rw",
+                s.ctx_access_rw,
+                !editor.custom && writable,
+                read && write,
+                Change::Preset(InputAccess::Full),
+            ),
+            (
+                "access-custom",
+                s.access_edit,
+                editor.custom,
+                true,
+                Change::Custom,
+            ),
+        ],
+    ));
     if editor.custom {
         body = body
             .child(group(
-                Some(s.access_read),
+                (!compact).then_some(s.access_read),
                 &[
                     (
                         "access-no-read",
@@ -225,7 +225,7 @@ pub(super) fn permissions(
                 ],
             ))
             .child(group(
-                None,
+                (!compact).then_some(s.access_actions),
                 &[
                     ("access-text", s.access_text, writable, write, Change::Text),
                     (
@@ -261,7 +261,7 @@ pub(super) fn permissions(
         body = body.child(
             div()
                 .flex_shrink_0()
-                .text_size(text::md())
+                .text_size(if layout.roomy { text::lg() } else { text::md() })
                 .text_color(if writable {
                     t.warning_hsla()
                 } else {
@@ -285,8 +285,6 @@ pub(super) fn permissions(
     if let Some(client) = editor.chosen() {
         let hint = if client.terminal {
             Some(s.access_local_hint)
-        } else if client.fp.is_none() {
-            Some(s.access_all_hint)
         } else if compact && !editor.custom {
             Some(if writable {
                 s.access_write_hint
@@ -301,11 +299,7 @@ pub(super) fn permissions(
                 div()
                     .flex_shrink_0()
                     .text_size(text::base())
-                    .text_color(if client.fp.is_none() {
-                        t.warning_hsla()
-                    } else {
-                        t.muted_hsla()
-                    })
+                    .text_color(t.muted_hsla())
                     .child(hint),
             );
         }
@@ -320,16 +314,26 @@ pub(super) fn footer(
     panel: Stateful<Div>,
     app: &EddaApp,
     editor: &AccessEditor,
-    compact: bool,
+    layout: Layout,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> Stateful<Div> {
     let s = strings(app.language());
     let draft = editor.draft;
+    let compact = layout.compact;
     let valid = editor.chosen().is_some() && allowed(draft, &app.config.control);
     let all = editor.chosen().is_some_and(|c| c.fp.is_none());
     let writable = draft.input != InputAccess::None;
-    let note = if editor.chosen().is_none() {
+    let replacing = editor
+        .current
+        .filter(|old| valid && old.agent != draft.agent);
+    let mut detail = if valid {
+        s.access_shortcut
+    } else {
+        s.access_keys_hint
+    }
+    .to_owned();
+    let headline = if editor.chosen().is_none() {
         s.access_select_hint.to_owned()
     } else if draft.scope() == CapabilityScope::None {
         s.access_custom_hint.to_owned()
@@ -347,54 +351,61 @@ pub(super) fn footer(
             || s.access_unlimited.to_owned(),
             |ttl| format!("{} min", ttl / 60),
         );
-        let target = format!("{} #{}", s.pane_label, editor.id.0);
         let recipient = editor.recipient(draft.agent, s).unwrap_or_default();
-        format!(
-            "{target} · {} {recipient} · {scope} · {ttl}",
-            s.access_share_with
-        )
+        let summary = format!("{} #{} · {scope} · {ttl}", s.pane_label, editor.id.0);
+        if compact || !layout.columns || replacing.is_some() {
+            format!("{recipient} · {summary}")
+        } else {
+            detail = summary;
+            if all {
+                recipient
+            } else {
+                format!("{} {recipient}", s.access_share_with)
+            }
+        }
     };
-    let note = div()
-        .flex_shrink_0()
-        .when(editor.current.is_some() && !compact, |row| {
-            row.min_h(px(38.))
-        })
-        .text_size(if compact { text::sm() } else { text::base() })
+    if let Some(old) = replacing {
+        let previous = editor
+            .recipient(old.agent, s)
+            .unwrap_or_else(|| client_name(app, old.agent, s));
+        detail = format!("{} {previous}", s.access_replaces);
+    }
+    let side_by_side = layout.columns && !compact;
+    let message = div()
+        .id("access-summary")
+        .truncate()
+        .text_size(if compact { text::sm() } else { text::lg() })
+        .font_weight(FontWeight::MEDIUM)
         .text_color(if all || (!valid && editor.chosen().is_some()) {
             t.warning_hsla()
         } else {
             t.fg_hsla()
         })
-        .child(
-            div()
-                .id("access-summary")
-                .truncate()
-                .tooltip(ds::tooltip(note.clone(), t))
-                .child(note),
-        )
-        .when_some(
-            editor
-                .current
-                .filter(|old| valid && old.agent != draft.agent),
-            |row, old| {
-                let warning = format!(
-                    "{} {}",
-                    s.access_replaces,
-                    editor
-                        .recipient(old.agent, s)
-                        .unwrap_or_else(|| client_name(app, old.agent, s))
-                );
-                row.child(
-                    div()
-                        .id("access-replace")
-                        .truncate()
-                        .tooltip(ds::tooltip(warning.clone(), t))
-                        .text_color(t.warning_hsla())
-                        .child(warning),
-                )
-            },
-        );
+        .tooltip(ds::tooltip(headline.clone(), t))
+        .child(headline);
+    let hint = div()
+        .id("access-detail")
+        .truncate()
+        .text_size(if compact { text::xs() } else { text::base() })
+        .text_color(if replacing.is_some() {
+            t.warning_hsla()
+        } else {
+            t.muted_hsla()
+        })
+        .tooltip(ds::tooltip(detail.clone(), t))
+        .child(detail);
+    let note = div()
+        .flex()
+        .flex_col()
+        .gap(space::xxs())
+        .min_w_0()
+        .when(side_by_side, |row| row.flex_1())
+        .child(message)
+        .when(side_by_side || replacing.is_some(), |row| row.child(hint));
     let cancel = ds::action_button("access-cancel", s.btn_cancel, ButtonTone::Neutral, t)
+        .when(layout.roomy, |btn| {
+            btn.h(px(38.)).px(space::xl()).text_size(text::lg())
+        })
         .tab_index(101)
         .focus(move |st| st.border_color(t.fg_hsla()))
         .on_click(cx.listener(|app, _, window, cx| app.close_access(window, cx)));
@@ -412,34 +423,43 @@ pub(super) fn footer(
         },
         t,
     )
-    .min_w(px(136.))
+    .min_w(if layout.roomy { px(152.) } else { px(136.) })
+    .when(layout.roomy, |btn| {
+        btn.h(px(38.)).px(space::xl()).text_size(text::lg())
+    })
     .justify_center();
     if valid {
         apply = apply
+            .tooltip(ds::tooltip(s.access_shortcut, t))
             .tab_index(102)
             .focus(move |st| st.border_color(t.fg_hsla()))
             .on_click(cx.listener(|app, _, window, cx| app.apply_access(false, window, cx)));
     } else {
         apply = apply.cursor_default().opacity(0.4);
     }
-    panel.child(ds::surface::divider(t)).child(note).child(
-        div()
-            .flex_shrink_0()
-            .flex()
-            .gap(space::md())
-            .items_center()
-            .justify_end()
-            .when(editor.current.is_some(), |row| {
-                row.child(
-                    ds::compact_button("access-revoke", s.access_revoke, ButtonTone::Danger, t)
-                        .tab_index(100)
-                        .focus(move |st| st.border_color(t.fg_hsla()))
-                        .on_click(
-                            cx.listener(|app, _, window, cx| app.apply_access(true, window, cx)),
-                        ),
-                )
-            })
-            .child(
+    let actions = div()
+        .flex_shrink_0()
+        .flex()
+        .gap(if layout.roomy {
+            space::lg()
+        } else {
+            space::md()
+        })
+        .items_center()
+        .justify_end()
+        .when(editor.current.is_some(), |row| {
+            row.child(
+                ds::compact_button("access-revoke", s.access_revoke, ButtonTone::Danger, t)
+                    .when(layout.roomy, |btn| {
+                        btn.h(px(38.)).px(space::lg()).text_size(text::lg())
+                    })
+                    .tab_index(100)
+                    .focus(move |st| st.border_color(t.fg_hsla()))
+                    .on_click(cx.listener(|app, _, window, cx| app.apply_access(true, window, cx))),
+            )
+        })
+        .when(!side_by_side, |row| {
+            row.child(
                 div()
                     .flex_1()
                     .min_w_0()
@@ -452,8 +472,18 @@ pub(super) fn footer(
                         s.access_keys_hint
                     }),
             )
-            .child(cancel)
-            .child(apply),
+        })
+        .child(cancel)
+        .child(apply);
+    panel.child(ds::surface::divider(t).my_0()).child(
+        div()
+            .flex()
+            .flex_shrink_0()
+            .gap(layout.label_gap())
+            .when(side_by_side, |row| row.items_center())
+            .when(!side_by_side, |row| row.flex_col())
+            .child(note)
+            .child(actions),
     )
 }
 

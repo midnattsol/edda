@@ -13,49 +13,53 @@ pub(in crate::ui::context_menu) fn render(
     cx: &mut Context<EddaApp>,
 ) -> Stateful<Div> {
     let viewport = window.viewport_size();
-    let height = f32::from(viewport.height);
-    let width = f32::from(viewport.width);
-    let wide = width >= 735.;
-    let compact = height < if wide { 500. } else { 580. };
-    let top = if height < 400. { 0. } else { TITLEBAR_HEIGHT };
-    let available = (height - top - if compact { 12. } else { 24. }).max(180.);
-    let height = available.min(if wide { 484. } else { 645. });
-    let gap = if compact { space::xs() } else { space::md() };
-    let mut body = div().flex().flex_1().min_h_0().gap(gap);
-    let mut recipients = div().flex().flex_col().min_h_0().min_w_0().gap(gap);
-    if wide {
+    let layout = Layout::new(viewport.width.into(), viewport.height.into());
+    let gap = layout.section_gap();
+    // ScrollArea reserves a trailing gutter for its scrollbar. Line the
+    // controls up with the header and footer, even when it is hidden.
+    let scroll_gutter = space::lg();
+    let mut body = div()
+        .flex()
+        .flex_1()
+        .min_h_0()
+        .gap(gap)
+        .when(!layout.compact, |body| body.mr(-scroll_gutter));
+    let mut recipients = div()
+        .flex()
+        .flex_col()
+        .min_h_0()
+        .min_w_0()
+        .gap(layout.label_gap());
+    if layout.columns {
+        let gutter = if layout.roomy { px(24.) } else { space::xl() };
+        body = body.gap(gutter);
         recipients = recipients
-            .w(px(310.))
+            .w(gpui::relative(0.39))
             .flex_shrink_0()
-            .pr(space::md())
+            .pr(gutter - scroll_gutter)
             .border_r_1()
             .border_color(t.border_hsla());
     } else {
         body = body.flex_col();
-        let limit = if compact {
-            (height - 216.).clamp(84., 201.)
-        } else {
-            230.
-        };
-        recipients = recipients.h(px(limit)).flex_shrink_0();
+        recipients = recipients.h(layout.recipients_height()).flex_shrink_0();
     }
     let search = app.focus.is_focused(window);
     body = body
-        .child(chooser(recipients, app, editor, compact, search, t, cx))
-        .child(review::permissions(app, editor, compact, t, cx));
-    let panel = ds::modal_shell("access-editor", px(if wide { 780. } else { 590. }), t)
-        .h(px(height))
-        .p(if compact { space::md() } else { space::lg() })
-        .gap(gap)
+        .child(chooser(recipients, app, editor, layout, search, t, cx))
+        .child(review::permissions(app, editor, layout, t, cx));
+    let panel = ds::modal_shell("access-editor", px(layout.width), t)
+        .h(px(layout.height))
+        .p(layout.padding())
+        .gap(if layout.roomy { space::xl() } else { gap })
         .text_size(text::lg())
         .text_color(t.fg_hsla())
-        .child(header(app, editor, compact, t, cx))
-        .child(ds::surface::divider(t))
+        .child(header(app, editor, layout, t, cx))
+        .child(ds::surface::divider(t).my_0())
         .child(body);
-    let panel = review::footer(panel, app, editor, compact, t, cx);
+    let panel = review::footer(panel, app, editor, layout, t, cx);
     ds::modal_backdrop("access-backdrop", false)
         .occlude()
-        .pt(px(top))
+        .pt(px(layout.top))
         .items_center()
         .justify_center()
         .on_mouse_down(
@@ -72,19 +76,18 @@ pub(in crate::ui::context_menu) fn render(
 fn header(
     app: &EddaApp,
     editor: &AccessEditor,
-    compact: bool,
+    layout: Layout,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> Div {
     let s = strings(app.language());
     let id = editor.id;
     let service = crate::control::service_id(std::process::id());
-    let title = format!("{} · {}", s.ctx_ai_access, app.window_label());
-    let target = editor.target.clone();
+    let target = format!("{} · {}", editor.target, app.window_label());
     div()
         .flex()
         .items_center()
-        .gap(space::xs())
+        .gap(layout.label_gap())
         .flex_shrink_0()
         .child(
             div()
@@ -93,18 +96,32 @@ fn header(
                 .flex_1()
                 .min_w_0()
                 .gap(space::xxs())
+                .when(layout.inline_header(), |row| {
+                    row.flex_row().items_center().gap(space::lg())
+                })
                 .child(
                     div()
+                        .flex_shrink_0()
                         .truncate()
-                        .text_size(text::sm())
-                        .text_color(t.muted_hsla())
-                        .child(title),
+                        .text_size(if layout.compact {
+                            text::xl()
+                        } else {
+                            text::heading()
+                        })
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(s.ctx_ai_access),
                 )
                 .child(
                     div()
+                        .id("access-target")
                         .truncate()
-                        .text_size(if compact { text::xl() } else { text::heading() })
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(if layout.compact {
+                            text::sm()
+                        } else {
+                            text::lg()
+                        })
+                        .text_color(t.muted_hsla())
+                        .tooltip(ds::tooltip(target.clone(), t))
                         .child(target),
                 ),
         )
@@ -120,7 +137,8 @@ fn header(
         .child(
             ds::button::quiet_action("access-copy-id", t)
                 .flex_shrink_0()
-                .gap(space::sm())
+                .gap(space::md())
+                .when(layout.roomy, |btn| btn.px(space::lg()).h(px(34.)))
                 .bg(t.bg_hsla().opacity(0.35))
                 .child(format!("{} #{}", s.pane_label, id.0))
                 .child(icons::icon(icons::COPY, 14., t.muted_hsla()))
@@ -145,13 +163,16 @@ fn chooser(
     panel: Div,
     app: &EddaApp,
     editor: &AccessEditor,
-    compact: bool,
+    layout: Layout,
     focused: bool,
     t: Theme,
     cx: &mut Context<EddaApp>,
 ) -> Div {
     let s = strings(app.language());
+    let compact = layout.compact;
     let search = picker::search(t)
+        .h(layout.control_height())
+        .mr(space::lg())
         .flex_shrink_0()
         .rounded(radius::md())
         .border_1()
@@ -188,13 +209,11 @@ fn chooser(
                     app.load_access_clients(cx);
                 })),
         );
-    let mut list = div().flex().flex_col().gap(space::xs());
+    let mut list = div().flex().flex_col().gap(layout.label_gap());
     let help = if editor.loading.is_some() {
         Some(s.access_loading)
     } else if editor.filtered.is_empty() {
         Some(s.access_no_results)
-    } else if !compact && editor.clients.len() == 1 && editor.input.text.trim().is_empty() {
-        Some(s.access_empty)
     } else {
         None
     };
@@ -217,7 +236,16 @@ fn chooser(
             details.push_str(&format!("\nPID {}", fp.pid));
         }
         let row = picker::row(("access-client", index))
-            .h(px(if compact { 44. } else { 52. }))
+            .h(px(if compact {
+                44.
+            } else if layout.roomy {
+                64.
+            } else {
+                56.
+            }))
+            .when(layout.roomy, |row| {
+                row.px(space::lg()).rounded(radius::lg())
+            })
             .flex_shrink_0()
             .border_1()
             .border_color(gpui::transparent_black())
@@ -232,7 +260,7 @@ fn chooser(
                 row.hover(move |st| st.bg(t.row_hover_hsla()))
             })
             .tooltip(ds::tooltip(details, t))
-            .child(client_details(client, t))
+            .child(client_details(client, layout, t))
             .child(
                 div()
                     .flex_shrink_0()
@@ -260,24 +288,33 @@ fn chooser(
             }));
         list = list.child(row);
     }
+    // Keep the first result at scroll index zero, even when it is the
+    // only available choice. Don't count "All clients" as a connected app.
+    if !compact && editor.clients.len() == 1 && editor.input.text.is_empty() {
+        list = list.child(
+            div()
+                .flex_shrink_0()
+                .pt(layout.label_gap())
+                .text_size(text::md())
+                .text_color(t.muted_hsla())
+                .child(s.access_empty),
+        );
+    }
     let mut panel = panel
         .when(!compact, |p| {
             p.child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(s.access_choose)
-                    .child(
-                        div()
-                            .text_size(text::sm())
-                            .text_color(t.muted_hsla())
-                            .child(editor.selected.map_or_else(String::new, |i| {
-                                format!("{} / {}", i + 1, editor.filtered.len())
-                            })),
-                    ),
+                super::section_title(s.access_choose, t)
+                    .mr(space::lg())
+                    .when(editor.filtered.len() > 1, |title| {
+                        title.child(
+                            div()
+                                .text_size(text::sm())
+                                .text_color(t.muted_hsla())
+                                .child(editor.selected.map_or_else(String::new, |i| {
+                                    format!("{} / {}", i + 1, editor.filtered.len())
+                                })),
+                        )
+                    }),
             )
         })
         .child(search)
@@ -300,37 +337,46 @@ fn chooser(
             && !editor.clients.iter().any(|c| c.fp == current.agent);
         let expires = app.pane_policies.get(&editor.id).and_then(|p| p.expires);
         let status = if offline {
-            format!("{} · {name}", s.access_offline)
+            s.access_offline.to_owned()
         } else {
-            format!(
-                "{name} · {} · {}",
-                label(app, editor.id, s),
-                time_left(expires, s)
-            )
+            format!("{} · {}", label(app, editor.id, s), time_left(expires, s))
         };
         panel = panel.child(
             div()
                 .flex_shrink_0()
+                .mr(space::lg())
                 .border_t_1()
                 .border_color(t.border_hsla())
-                .pt(space::xs())
+                .pt(layout.label_gap())
                 .text_size(text::sm())
                 .text_color(t.muted_hsla())
-                .child(s.access_current)
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .gap(space::md())
+                        .child(s.access_current)
+                        .child(
+                            div()
+                                .truncate()
+                                .when(offline, |row| row.text_color(t.warning_hsla()))
+                                .child(status.clone()),
+                        ),
+                )
                 .child(
                     div()
                         .id("access-status")
                         .truncate()
                         .text_color(t.fg_hsla())
-                        .tooltip(ds::tooltip(status.clone(), t))
-                        .child(status),
+                        .tooltip(ds::tooltip(format!("{name}\n{status}"), t))
+                        .child(name),
                 ),
         );
     }
     panel
 }
 
-fn client_details(client: &Client, t: Theme) -> Div {
+fn client_details(client: &Client, layout: Layout, t: Theme) -> Div {
     let source = if let Some(fp) = client.fp
         && client.source.is_empty()
     {
@@ -343,7 +389,11 @@ fn client_details(client: &Client, t: Theme) -> Div {
         .flex_1()
         .min_w_0()
         .flex_col()
-        .gap(space::xxs())
+        .gap(if layout.roomy {
+            space::xs()
+        } else {
+            space::xxs()
+        })
         .child(
             div()
                 .flex()

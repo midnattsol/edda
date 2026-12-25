@@ -186,6 +186,7 @@ define_ui_strings!(
     // Context menus
     ctx_copy,
     ctx_copy_visible,
+    access_actions,
     access_terminal,
     access_unavailable,
     access_share_with,

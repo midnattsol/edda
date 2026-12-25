@@ -107,10 +107,25 @@ pub(crate) fn tooltip(app: &EddaApp, id: PaneId) -> String {
 }
 
 mod clients;
+mod layout;
 mod render;
 mod review;
 use clients::Client;
+use layout::Layout;
 pub(super) use render::render;
+
+fn section_title(label: &'static str, t: Theme) -> Div {
+    div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_between()
+        .text_size(ds::text::xl())
+        .line_height(space::xxl())
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(t.fg_hsla())
+        .child(label)
+}
 
 pub(super) struct AccessEditor {
     id: PaneId,
