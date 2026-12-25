@@ -9,6 +9,8 @@ impl EddaApp {
         cx: &mut Context<Self>,
     ) -> Self {
         let theme_idx = Theme::index_by_name(&config.theme);
+        let terminal_palette = crate::pty::TerminalPalette::default();
+        THEMES[theme_idx].sync_terminal_palette(&terminal_palette);
         let language = config.language;
         let font_family = layout::terminal_font(&config.font.family, cx);
         let available_fonts = Vec::new();
@@ -92,11 +94,13 @@ impl EddaApp {
             font_family,
             available_fonts,
             theme_idx,
+            terminal_palette,
             language,
             font_size,
             cell_width,
             tabs: Vec::new(),
             session_meta: session_io::window_session_meta(),
+            checkpoint: session_io::WorkspaceCheckpoint::new(cx),
             restored_session: None,
             tab_groups: Vec::new(),
             active_tab: 0,
@@ -299,14 +303,15 @@ impl EddaApp {
 
         let (radar_tx, radar_rx) = async_channel::bounded::<()>(1);
 
-        // Task 1: Instant event-driven PTY + supervision wakeup (NEVER blocks on slow timers -> 0ms typing latency).
+        // A newly ready pane must not wait behind another pane's redraw deadline.
         let radar_kick = radar_tx.clone();
         cx.spawn(async move |this, cx| {
             while wake_rx.recv().await.is_ok() {
+                let mut refresh = true;
                 loop {
                     let res = this.update(cx, |app, cx| {
                         let (published, still_pending, radar_active) =
-                            app.publish_ready_snapshots(cx);
+                            app.publish_ready_snapshots(cx, refresh);
                         let pruned = app.prune_exited_panes_headless(cx);
                         let seq = current_supervision_seq();
                         let sup_changed = seq != app.last_supervision_seq;
@@ -323,12 +328,14 @@ impl EddaApp {
                         still_pending
                     });
                     match res {
-                        Ok(true) => {
-                            cx.background_executor()
-                                .timer(Duration::from_millis(COALESCE_TICK_MS))
-                                .await
+                        Ok(Some(delay)) => {
+                            let timer = cx.background_executor().timer(delay);
+                            match wake_before(&wake_rx, timer).await {
+                                Some(event) => refresh = event,
+                                None => return,
+                            }
                         }
-                        Ok(false) => break,
+                        Ok(None) => break,
                         Err(_) => return,
                     }
                 }
@@ -396,7 +403,7 @@ impl EddaApp {
                         .timer(Duration::from_millis(750))
                         .await;
                     let res = this.update(cx, |app, cx| {
-                        let (published, _, radar_active) = app.publish_ready_snapshots(cx);
+                        let (published, _, radar_active) = app.publish_ready_snapshots(cx, true);
                         if published {
                             cx.notify();
                         }
@@ -415,4 +422,20 @@ impl EddaApp {
         app.maybe_spawn_update_check(cx);
         app
     }
+}
+
+async fn wake_before(
+    rx: &async_channel::Receiver<()>,
+    timer: impl std::future::Future,
+) -> Option<bool> {
+    use std::task::Poll;
+    let mut event = std::pin::pin!(rx.recv());
+    let mut timer = std::pin::pin!(timer);
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(result) = event.as_mut().poll(cx) {
+            return Poll::Ready(result.ok().map(|()| true));
+        }
+        timer.as_mut().poll(cx).map(|_| Some(false))
+    })
+    .await
 }

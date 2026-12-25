@@ -229,8 +229,9 @@ impl PtySession {
             wsl_cwd,
         }: crate::pty::ShellOptions<'_>,
         launch_plan: &edda_exec_runtime::sandbox::SandboxLaunchPlan,
-        wake_tx: async_channel::Sender<()>,
+        events: impl Into<crate::pty::PtyEvents>,
     ) -> Result<Self, String> {
+        let crate::pty::PtyEvents { wake_tx, palette } = events.into();
         let (cols, rows, cell_w, cell_h, width_px, height_px) =
             normalize_size(cols, rows, cell_w, cell_h);
 
@@ -362,6 +363,7 @@ impl PtySession {
             let history_epoch = Arc::new(AtomicU64::new(0));
 
             let listener = EddaEventListener {
+                device: crate::pty::device::Device::new(palette, cols, rows, width_px, height_px),
                 writer: writer.clone(),
                 textures: Arc::clone(&textures),
                 retired_textures: Arc::clone(&retired_textures),

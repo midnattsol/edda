@@ -138,9 +138,10 @@ fn preview_cursor_includes_blank_prompt_line() {
                 text: "hello".to_owned(),
                 fg: crate::theme::TermColor::DefaultFg,
                 ..Default::default()
-            }],
+            }]
+            .into(),
         },
-        TermLine { spans: Vec::new() },
+        TermLine::default(),
     ];
     let (preview, cursor) = extract_preview_lines_with_cursor(&lines, Some((1, 4)), 10);
     assert_eq!(preview.len(), 2);
@@ -167,6 +168,7 @@ fn spawn_test_virtual() -> PtySession {
 fn dummy_snapshot(progress: Option<ProgressStatus>, exited: bool) -> TermSnapshot {
     TermSnapshot {
         generation: 0,
+        colors: Default::default(),
         title: String::new(),
         cursor_col: 0,
         cursor_row: 0,

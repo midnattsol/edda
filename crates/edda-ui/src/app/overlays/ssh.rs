@@ -74,8 +74,8 @@ impl EddaApp {
                             exec_req,
                             verdict,
                             (
-                                format!("Confirm SSH connection ({target_owned})"),
-                                "SSH network connection requires confirmation by policy".to_owned(),
+                                format!("{} ({target_owned})", app.ui_strings().ssh_confirm),
+                                app.ui_strings().ssh_confirm_reason.to_owned(),
                                 target_owned.clone(),
                                 active_pane.into_iter().collect(),
                             ),
@@ -89,7 +89,7 @@ impl EddaApp {
                         );
                     }
                     edda::execution::ExecutionDecision::Deny => {
-                        app.show_toast("SSH network connection blocked by policy".to_owned(), cx);
+                        app.show_toast(app.ui_strings().ssh_denied.to_owned(), cx);
                     }
                 },
             );
@@ -111,8 +111,8 @@ impl EddaApp {
                     exec_req,
                     verdict,
                     (
-                        format!("Confirm SSH connection ({target})"),
-                        "SSH network connection requires confirmation by policy".to_owned(),
+                        format!("{} ({target})", self.ui_strings().ssh_confirm),
+                        self.ui_strings().ssh_confirm_reason.to_owned(),
                         target.to_owned(),
                         active_pane.into_iter().collect(),
                     ),
@@ -127,7 +127,7 @@ impl EddaApp {
                 return;
             }
             edda::execution::ExecutionDecision::Deny => {
-                self.show_toast("SSH network connection blocked by policy".to_owned(), cx);
+                self.show_toast(self.ui_strings().ssh_denied.to_owned(), cx);
                 return;
             }
         }

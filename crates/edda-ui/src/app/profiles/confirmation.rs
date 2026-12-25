@@ -44,7 +44,8 @@ impl EddaApp {
             };
             let target_panes = input.target_pane_id.into_iter().collect();
             let title = format!(
-                "Confirm secret access ({})",
+                "{} ({})",
+                self.ui_strings().secret_confirm,
                 ch.launch.profile_ids.join(", ")
             );
             let preview = ch.ref_id.to_string();
@@ -74,14 +75,7 @@ impl EddaApp {
                 Some(format!("profiles={}", pending.profile_ids.join(","))),
                 Some("Secret access requires confirmation by policy".to_owned()),
             );
-            self.show_toast(
-                match self.language() {
-                    Language::Es => "El acceso a secretos requiere confirmación de política.",
-                    Language::En => "Secret access requires confirmation by policy.",
-                }
-                .to_owned(),
-                cx,
-            );
+            self.show_toast(self.ui_strings().secret_confirm_reason.to_owned(), cx);
         }
     }
 

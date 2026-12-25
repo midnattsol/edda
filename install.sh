@@ -45,6 +45,11 @@ fi
 
 cd "$here"
 prefix=${PREFIX:-$HOME/.local}
+case $prefix in
+    *[[:cntrl:]]*) echo 'Installation path contains a control character.' >&2; exit 1 ;;
+    /*) ;;
+    *) prefix=$PWD/$prefix ;;
+esac
 share=$prefix/share
 
 if [ "${1:-}" != --no-build ]; then
@@ -64,8 +69,24 @@ fi
 install -Dm755 "$bin_src" "$prefix/bin/edda"
 
 mkdir -p "$share/applications"
-sed "s|^Exec=edda|TryExec=$prefix/bin/edda\nExec=$prefix/bin/edda|" \
-    assets/edda.desktop > "$share/applications/edda.desktop"
+# Exec has two escaping layers (command quoting, then desktop string
+# escapes). TryExec is a literal path. Never interpolate a path into sed code.
+executable=$prefix/bin/edda
+try_exec=$(printf '%s\n' "$executable" | sed 's/\\/\\\\/g')
+quoted_exec=$(printf '%s\n' "$executable" | sed 's/["\\`$]/\\&/g; s/\\/\\\\/g; s/%/%%/g')
+# GLib checks the first token before expanding %%, and desktop executables
+# cannot contain "=". In those cases pass the path as $0 to a fixed command.
+# The path is never part of the shell program.
+case $executable in
+    *[%=]*) launcher='/bin/sh -c "exec \\"\\$0\\"" ' ;;
+    *) launcher='' ;;
+esac
+while IFS= read -r line; do
+    case $line in
+        Exec=edda) printf 'TryExec=%s\nExec=%s"%s"\n' "$try_exec" "$launcher" "$quoted_exec" ;;
+        *) printf '%s\n' "$line" ;;
+    esac
+done < assets/edda.desktop > "$share/applications/edda.desktop"
 chmod 644 "$share/applications/edda.desktop"
 
 if [ -f assets/edda.png ]; then

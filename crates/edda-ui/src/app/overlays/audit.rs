@@ -68,7 +68,7 @@ impl EddaApp {
         let log = self
             .audit_log
             .as_ref()
-            .ok_or_else(|| "audit log is not available".to_owned())?;
+            .ok_or_else(|| self.ui_strings().audit_unavailable.to_owned())?;
         let mut filter = self
             .audit_history
             .as_ref()
@@ -132,8 +132,8 @@ impl EddaApp {
                             exec_req,
                             verdict,
                             (
-                                "Confirm audit log export".to_owned(),
-                                "Audit export requires confirmation by policy".to_owned(),
+                                app.ui_strings().audit_export_confirm.to_owned(),
+                                app.ui_strings().audit_export_reason.to_owned(),
                                 path_str_cb,
                                 Vec::new(),
                             ),
@@ -145,7 +145,7 @@ impl EddaApp {
                         );
                     }
                     edda::execution::ExecutionDecision::Deny => {
-                        app.show_toast("Audit export blocked by policy".to_owned(), cx);
+                        app.show_toast(app.ui_strings().audit_export_denied.to_owned(), cx);
                     }
                 },
             );
@@ -167,8 +167,8 @@ impl EddaApp {
                     exec_req,
                     verdict,
                     (
-                        "Confirm audit log export".to_owned(),
-                        "Audit export requires confirmation by policy".to_owned(),
+                        self.ui_strings().audit_export_confirm.to_owned(),
+                        self.ui_strings().audit_export_reason.to_owned(),
                         path_str,
                         Vec::new(),
                     ),
@@ -181,7 +181,7 @@ impl EddaApp {
                 return Ok(export_path);
             }
             edda::execution::ExecutionDecision::Deny => {
-                return Err("Audit export blocked by policy".to_owned());
+                return Err(self.ui_strings().audit_export_denied.to_owned());
             }
         }
         let _ = log;
@@ -209,7 +209,7 @@ impl EddaApp {
         let log = self
             .audit_log
             .as_ref()
-            .ok_or_else(|| "audit log is not available".to_owned())?;
+            .ok_or_else(|| self.ui_strings().audit_unavailable.to_owned())?;
         // Export to user-accessible folder outside `host_data_dir` while enforcing HostMandatory
         // protections (.ssh/.aws/host_config_dir/host_data_dir/symlinks) through `FsMediator`.
         let mut export_fs_cfg = self.fs_mediator.config().clone();
@@ -225,10 +225,13 @@ impl EddaApp {
             | Ok(edda::fs_mediation::FsMediationDecision::RequiresConfirmation {
                 reason, ..
             }) => {
-                return Err(format!("Audit export path rejected: {reason}"));
+                return Err(format!(
+                    "{} · {reason}",
+                    self.ui_strings().audit_path_denied
+                ));
             }
             Err(err) => {
-                return Err(format!("Audit export path rejected: {err}"));
+                return Err(format!("{} · {err}", self.ui_strings().audit_path_denied));
             }
         }
         let count = log
@@ -241,7 +244,8 @@ impl EddaApp {
         );
         self.show_toast(
             format!(
-                "Exported {count} redacted audit record(s) to {}",
+                "{} · {count} · {}",
+                self.ui_strings().audit_exported,
                 export_path.display()
             ),
             cx,
@@ -253,7 +257,7 @@ impl EddaApp {
         let log = self
             .audit_log
             .as_ref()
-            .ok_or_else(|| "audit log is not available".to_owned())?;
+            .ok_or_else(|| self.ui_strings().audit_unavailable.to_owned())?;
         let actor = (
             edda::identity::ExecutionIdentity::human_user(),
             edda::execution::ExecutionOrigin::InteractiveUi,
@@ -286,8 +290,8 @@ impl EddaApp {
                             exec_req,
                             verdict,
                             (
-                                "Confirm clearing audit history".to_owned(),
-                                "Clearing audit history requires confirmation by policy".to_owned(),
+                                app.ui_strings().audit_clear_confirm.to_owned(),
+                                app.ui_strings().audit_clear_reason.to_owned(),
                                 "audit-log-clear".to_owned(),
                                 Vec::new(),
                             ),
@@ -296,7 +300,7 @@ impl EddaApp {
                         );
                     }
                     edda::execution::ExecutionDecision::Deny => {
-                        app.show_toast("Clearing audit history blocked by policy".to_owned(), cx);
+                        app.show_toast(app.ui_strings().audit_clear_denied.to_owned(), cx);
                     }
                 },
             );
@@ -318,8 +322,8 @@ impl EddaApp {
                     exec_req,
                     verdict,
                     (
-                        "Confirm clearing audit history".to_owned(),
-                        "Clearing audit history requires confirmation by policy".to_owned(),
+                        self.ui_strings().audit_clear_confirm.to_owned(),
+                        self.ui_strings().audit_clear_reason.to_owned(),
                         "audit-log-clear".to_owned(),
                         Vec::new(),
                     ),
@@ -329,7 +333,7 @@ impl EddaApp {
                 return Ok(());
             }
             edda::execution::ExecutionDecision::Deny => {
-                return Err("Clearing audit history blocked by policy".to_owned());
+                return Err(self.ui_strings().audit_clear_denied.to_owned());
             }
         }
         let _ = log;
@@ -349,7 +353,7 @@ impl EddaApp {
         let log = self
             .audit_log
             .as_ref()
-            .ok_or_else(|| "audit log is not available".to_owned())?;
+            .ok_or_else(|| self.ui_strings().audit_unavailable.to_owned())?;
         let removed = log.clear().map_err(|e| e.to_string())?;
         if let Some(st) = self.audit_history.as_mut() {
             st.records.clear();
@@ -362,7 +366,10 @@ impl EddaApp {
             None,
             &format!("cleared {removed} audit segments"),
         );
-        self.show_toast(format!("Cleared {removed} audit segment(s)"), cx);
+        self.show_toast(
+            format!("{} · {removed}", self.ui_strings().audit_cleared),
+            cx,
+        );
         cx.notify();
         Ok(())
     }

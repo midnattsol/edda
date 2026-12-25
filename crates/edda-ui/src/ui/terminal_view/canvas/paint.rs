@@ -71,7 +71,7 @@ pub(in crate::ui::terminal_view) fn render_live_filter_canvas(
             let font_size_bits = font_size_px.to_bits();
             let mut caches = render_caches.borrow_mut();
             let cache = caches.entry(pane_id).or_default();
-            cache.sync_style(font_size_bits, t.id, &font_family, ligatures);
+            cache.sync_style(font_size_bits, &t, &font_family, ligatures);
 
             let filter_key = FilterFrameKey::new(
                 &lines,
@@ -214,7 +214,7 @@ pub(in crate::ui::terminal_view) fn render_terminal_canvas(
             let font_size_bits = font_size_px.to_bits();
             let mut caches = render_caches.borrow_mut();
             let cache = caches.entry(pane_id).or_default();
-            cache.sync_style(font_size_bits, t.id, &font_family, ligatures);
+            cache.sync_style(font_size_bits, &t, &font_family, ligatures);
 
             let origin_x = f32::from(bounds.origin.x);
             let origin_y = f32::from(bounds.origin.y);
@@ -290,7 +290,14 @@ pub(in crate::ui::terminal_view) fn render_terminal_canvas(
             let mut prepared: Vec<PreparedRow> = Vec::with_capacity(row_count);
             let mut match_cursor = 0usize;
 
+            let plain =
+                active_sel.is_none() && visible_matches.is_empty() && active_match.is_none();
+            let shift = cache.align_rows(viewport_top_abs, row_count, plain);
             for (row_idx, line) in snap.lines.iter().enumerate() {
+                if plain && let Some(hit) = cache.reuse_row(row_idx, line, shift) {
+                    prepared.push(hit);
+                    continue;
+                }
                 let sel_range = active_sel.and_then(|s| s.row_range(row_idx));
                 let abs_row = viewport_top_abs + row_idx as i64;
                 while match_cursor < visible_matches.len()

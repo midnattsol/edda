@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use super::protocol::{
     CAP_CONFIRM_DEDUP, CAP_COVERAGE_TRACKING, CAP_PROTECTION_METADATA, ClientReq, DaemonInfo,
-    DaemonPaneInfo, DaemonResp, Frame, KILL_DETACHED, PROTOCOL_VERSION, RETIRE_WHEN_IDLE,
-    read_frame, write_data, write_json, write_resize,
+    DaemonPaneInfo, DaemonResp, Frame, KILL_DETACHED, KILL_PANES, PROTOCOL_VERSION,
+    RETIRE_WHEN_IDLE, read_frame, write_data, write_json, write_resize,
 };
 use super::{DaemonStatus, daemon_socket_path};
 use edda_exec_runtime::process_supervision::ProcessRegistration;
@@ -103,6 +103,35 @@ pub fn kill_pane_on_socket(sock: &Path, id: u64, timeout: Duration) -> Result<()
     let _ = stream.set_read_timeout(t);
     let _ = stream.set_write_timeout(t);
     expect_ok(&mut stream, &ClientReq::Kill { id })
+}
+
+/// Synchronous window close. Existing single-pane daemons still accept Kill.
+pub fn kill_panes_sync(targets: &[(u64, Option<u32>)]) -> Result<(), String> {
+    kill_panes_on_socket(&daemon_socket_path(), targets)
+}
+
+pub(crate) fn kill_panes_on_socket(
+    sock: &Path,
+    targets: &[(u64, Option<u32>)],
+) -> Result<(), String> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let mut stream = UnixStream::connect(sock).map_err(|e| e.to_string())?;
+    let info = handshake(&mut stream).map_err(|e| format!("daemon unavailable ({e:?})"))?;
+    if info.is_some_and(|info| info.supports(KILL_PANES)) {
+        return expect_ok(
+            &mut stream,
+            &ClientReq::KillPanes {
+                targets: targets.to_vec(),
+            },
+        );
+    }
+    drop(stream);
+    for &(id, _) in targets {
+        kill_pane_on_socket(sock, id, Duration::from_millis(200))?;
+    }
+    Ok(())
 }
 
 /// Detaches from a daemon PTY (leaving the shell/agent alive in the background).

@@ -339,7 +339,10 @@ impl EddaApp {
                     Some("pending_close".to_owned()),
                     Some(err_msg.clone()),
                 );
-                self.show_toast(format!("Close confirmation invalidated: {err_msg}"), cx);
+                self.show_toast(
+                    format!("{} · {err_msg}", self.ui_strings().close_invalid),
+                    cx,
+                );
                 cx.notify();
                 return;
             }
@@ -364,7 +367,10 @@ impl EddaApp {
                         Some("pending_close".to_owned()),
                         Some(err.to_string()),
                     );
-                    self.show_toast(format!("Close authorization failed: {err}"), cx);
+                    self.show_toast(
+                        format!("{} · {err}", self.ui_strings().close_auth_failed),
+                        cx,
+                    );
                     cx.notify();
                     return;
                 }
@@ -394,7 +400,7 @@ impl EddaApp {
                     Some("pending_close".to_owned()),
                     Some(err.to_string()),
                 );
-                self.show_toast(format!("Close confirmation invalidated: {err}"), cx);
+                self.show_toast(format!("{} · {err}", self.ui_strings().close_invalid), cx);
                 cx.notify();
                 return;
             }

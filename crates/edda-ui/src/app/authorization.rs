@@ -263,7 +263,7 @@ impl EddaApp {
                     );
                 }
                 edda::execution::ExecutionDecision::Confirm => {
-                    let title = "Confirm security policy change".to_owned();
+                    let title = app.ui_strings().policy_change_confirm.to_owned();
                     app.enqueue_pending_operation(
                         req,
                         verdict,
@@ -280,7 +280,7 @@ impl EddaApp {
                         .reasons
                         .first()
                         .map(|r| r.reason.clone())
-                        .unwrap_or_else(|| "Security policy change blocked by policy".to_owned());
+                        .unwrap_or_else(|| app.ui_strings().policy_change_denied.to_owned());
                     app.show_toast(msg, cx);
                 }
             },

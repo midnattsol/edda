@@ -1,7 +1,7 @@
 //! One FIFO per PTY. Only the worker touches the potentially blocking OS writer.
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, LazyLock, mpsc};
 
 type Master = std::sync::Mutex<Box<dyn portable_pty::MasterPty + Send>>;
 #[cfg(unix)]
@@ -69,8 +69,12 @@ enum Request {
     Close,
 }
 
+type StartWorker = Box<dyn FnOnce() -> Result<(), String> + Send>;
+type DeferredWorker = LazyLock<Result<(), String>, StartWorker>;
+
 #[derive(Clone)]
 pub struct PtyWriter {
+    deferred: Option<Arc<DeferredWorker>>,
     tx: mpsc::Sender<Request>,
     pending: Arc<AtomicUsize>,
     failed: Arc<AtomicBool>,
@@ -131,7 +135,11 @@ impl PtyWriter {
         let remote_closed = is_remote.then(|| Arc::new(AtomicBool::new(false)));
         #[cfg(not(unix))]
         let _ = is_remote;
-        let writer = Self {
+        // Only the daemon's socket reader (no UI notifier) may start its
+        // writer on first input. Keep thread creation off the GUI key path.
+        let defer = wake.is_none();
+        let mut writer = Self {
+            deferred: None,
             tx,
             pending: Arc::default(),
             failed: Arc::default(),
@@ -142,45 +150,58 @@ impl PtyWriter {
         let pending = writer.pending.clone();
         let failed = writer.failed.clone();
         let notify = writer.wake.clone();
-        std::thread::Builder::new()
-            .name("edda-pty-writer".into())
-            .spawn(move || {
-                while let Ok(request) = rx.recv() {
-                    match request {
-                        Request::Input(bytes, reply) => {
-                            // The in-flight write no longer occupies queue capacity.
-                            pending.fetch_sub(queue_cost(&bytes), Ordering::Relaxed);
-                            let result = if reply {
-                                replies.send(&mut sink, &bytes)
-                            } else {
-                                sink.write_all(&bytes)
-                            }
-                            .and_then(|_| sink.flush());
-                            if result.is_err() {
-                                failed.store(true, Ordering::Release);
-                                if let Some(notify) = &notify {
-                                    let _ = notify.try_send(());
+        let start = move || {
+            std::thread::Builder::new()
+                .name("edda-pty-writer".into())
+                .spawn(move || {
+                    while let Ok(request) = rx.recv() {
+                        match request {
+                            Request::Input(bytes, reply) => {
+                                // The in-flight write no longer occupies queue capacity.
+                                pending.fetch_sub(queue_cost(&bytes), Ordering::Relaxed);
+                                let result = if reply {
+                                    replies.send(&mut sink, &bytes)
+                                } else {
+                                    sink.write_all(&bytes)
                                 }
-                                #[cfg(unix)]
-                                if is_remote
-                                    && remote_closed
-                                        .as_ref()
-                                        .is_some_and(|c| !c.load(Ordering::Acquire))
-                                {
-                                    continue;
+                                .and_then(|_| sink.flush());
+                                if result.is_err() {
+                                    failed.store(true, Ordering::Release);
+                                    if let Some(notify) = &notify {
+                                        let _ = notify.try_send(());
+                                    }
+                                    #[cfg(unix)]
+                                    if is_remote
+                                        && remote_closed
+                                            .as_ref()
+                                            .is_some_and(|c| !c.load(Ordering::Acquire))
+                                    {
+                                        continue;
+                                    }
+                                    break;
                                 }
-                                break;
                             }
+                            #[cfg(unix)]
+                            Request::Control(run) => run(),
+                            #[cfg(unix)]
+                            Request::Close => break,
                         }
-                        #[cfg(unix)]
-                        Request::Control(run) => run(),
-                        #[cfg(unix)]
-                        Request::Close => break,
                     }
-                }
-            })
-            .map_err(|e| format!("spawn PTY writer failed: {e}"))?;
+                })
+                .map(|_| ())
+                .map_err(|e| format!("spawn PTY writer failed: {e}"))
+        };
+        if defer {
+            writer.deferred = Some(Arc::new(DeferredWorker::new(Box::new(start))));
+        } else {
+            start()?;
+        }
         Ok(writer)
+    }
+
+    fn send(&self, request: Request) -> bool {
+        self.deferred.as_deref().is_none_or(|worker| worker.is_ok())
+            && self.tx.send(request).is_ok()
     }
 
     pub fn input(&self, bytes: Arc<[u8]>) -> io::Result<()> {
@@ -198,7 +219,7 @@ impl PtyWriter {
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 (n + cost <= QUEUE_BYTES).then_some(n + cost)
             });
-        if reserved.is_ok() && self.tx.send(Request::Input(bytes, reply)).is_ok() {
+        if reserved.is_ok() && self.send(Request::Input(bytes, reply)) {
             return Ok(());
         }
         if reserved.is_ok() {
@@ -233,7 +254,7 @@ impl PtyWriter {
         if self.failed.load(Ordering::Acquire) {
             return false;
         }
-        self.tx.send(Request::Control(Box::new(run))).is_ok()
+        self.send(Request::Control(Box::new(run)))
     }
 }
 
@@ -254,10 +275,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn idle_daemon_writer_starts_once_and_preserves_input_order() {
+        let (tx, rx) = mpsc::channel();
+        struct Sink(mpsc::Sender<Vec<u8>>);
+        impl Write for Sink {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.0.send(data.to_vec()).unwrap();
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let writer =
+            PtyWriter::start_worker(Box::new(Sink(tx)), None, ReplyRoute::Direct, false).unwrap();
+        assert!(writer.deferred.is_some());
+        let other = writer.clone();
+        writer.input(Arc::from(&b"first"[..])).unwrap();
+        other.input(Arc::from(&b"second"[..])).unwrap();
+        let timeout = std::time::Duration::from_secs(2);
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), b"first");
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), b"second");
+    }
+
+    #[test]
     fn queue_rejects_whole_requests_and_reports_failure() {
         let (tx, rx) = mpsc::channel();
         let (wake, events) = async_channel::bounded(1);
         let writer = PtyWriter {
+            deferred: None,
             tx,
             pending: Arc::new(AtomicUsize::new(QUEUE_BYTES - 256)),
             failed: Arc::default(),

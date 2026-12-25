@@ -8,6 +8,7 @@ impl EddaApp {
             return;
         }
         self.titlebar_sync_pending = true;
+        self.request_workspace_checkpoint();
         let app = cx.weak_entity();
         cx.defer(move |cx| {
             let _ = app.update(cx, |app, cx| {
@@ -44,6 +45,13 @@ impl EddaApp {
         self.focus.clone()
     }
 
+    pub(super) fn pty_events(&self) -> crate::pty::PtyEvents {
+        crate::pty::PtyEvents {
+            wake_tx: self.wake_tx.clone(),
+            palette: self.terminal_palette.clone(),
+        }
+    }
+
     pub fn theme(&self) -> Theme {
         THEMES[self.theme_idx]
     }
@@ -76,6 +84,7 @@ impl EddaApp {
 
     pub(super) fn bump_layout_version(&mut self) {
         self.layout_version = self.layout_version.wrapping_add(1);
+        self.request_workspace_checkpoint();
         if self.broadcast != BroadcastMode::Off {
             self.terminal_keys.clear();
         }
@@ -92,11 +101,16 @@ impl EddaApp {
     pub fn set_theme_index(&mut self, idx: usize, cx: &mut Context<Self>) {
         if let Some(theme) = THEMES.get(idx) {
             self.theme_idx = idx;
+            self.theme().sync_terminal_palette(&self.terminal_palette);
             self.config.theme = theme.id.to_owned();
             self.save_config_debounced(cx);
             self.sync_titlebar(cx);
             cx.notify();
         }
+    }
+
+    pub(super) fn ui_strings(&self) -> &'static crate::i18n::UiStrings {
+        crate::i18n::strings(self.language())
     }
 
     pub fn show_toast(&mut self, message: String, cx: &mut Context<Self>) {
@@ -130,19 +144,23 @@ impl EddaApp {
     }
 
     /// Writes `bytes` to the active pane, or to all broadcast targets when Broadcast is active.
-    pub(super) fn write_to_active_targets(&self, bytes: &[u8]) {
+    pub(super) fn write_to_active_targets(&self, bytes: &[u8], key_at: Option<std::time::Instant>) {
+        let write = |session: &PtySession| match key_at {
+            Some(at) => session.write_keyboard_input(bytes, at),
+            None => session.write_input(bytes),
+        };
         match self.broadcast {
             BroadcastMode::Off => {
                 if let Some(id) = self.active_pane_id()
                     && let Some(session) = self.panes.get(&id)
                 {
-                    session.write_input(bytes);
+                    write(session);
                 }
             }
             BroadcastMode::Tab | BroadcastMode::Group(_) | BroadcastMode::All => {
                 for (&id, session) in &self.panes {
                     if self.is_pane_broadcast_target(id) {
-                        session.write_input(bytes);
+                        write(session);
                     }
                 }
             }

@@ -45,6 +45,7 @@ pub(super) fn render_terminal_pane(
     let line_h = app.line_height_px();
     let font_family = app.font_family.clone();
     let snap = app.snapshots.get(&pane_id);
+    let terminal_theme = snap.map_or(t, |s| t.for_terminal(s.colors));
     let active_sel = app.selection.filter(|sel| sel.pane_id == pane_id);
 
     let search_matches: &[SearchMatch] = if is_focused {
@@ -122,7 +123,7 @@ pub(super) fn render_terminal_pane(
                     ligatures: app.config.font.ligatures,
                     line_h,
                 },
-                t,
+                terminal_theme,
                 app.render_caches.clone(),
             )
         }
@@ -152,7 +153,7 @@ pub(super) fn render_terminal_pane(
                 ligatures: app.config.font.ligatures,
                 line_h,
             },
-            t,
+            terminal_theme,
             painted_layouts,
             render_caches,
         )
@@ -169,7 +170,8 @@ pub(super) fn render_terminal_pane(
     let is_broadcast_target = app.is_pane_broadcast_target(pane_id);
     let is_dimmed = multiple_panes && !is_focused && !is_broadcast_target;
 
-    let mut pane = input::surface(app, pane_id, hover_link.is_some(), t, cx).child(lines_col);
+    let mut pane =
+        input::surface(app, pane_id, hover_link.is_some(), terminal_theme, cx).child(lines_col);
 
     if active_live_filter.is_none()
         && let Some(snap) = snap

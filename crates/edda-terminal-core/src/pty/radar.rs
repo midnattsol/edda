@@ -116,6 +116,9 @@ fn prompt_hint(lower: &str, last: bool) -> Option<InputHint> {
 #[derive(Default)]
 pub(super) struct SyncTiming {
     pub(super) frame: super::frame::FrameGate,
+    pub(super) viewport: super::viewport::Viewport,
+    pub(super) pending_key: Option<Instant>,
+    pub(super) retry_at: Option<Instant>,
     pub(super) work_started_at: Option<Instant>,
     pub(super) last_activity_at: Option<Instant>,
     pub(super) substantial_work: bool,
@@ -126,10 +129,20 @@ pub(super) struct SyncTiming {
 
 impl SyncTiming {
     /// Small cursor moves and clears can arrive separately from the replacement text.
-    pub(super) fn record_frame_chunk(&mut self, bytes: &[u8]) -> bool {
+    pub(super) fn record_frame_chunk(&mut self, bytes: &[u8], synchronized: bool) -> bool {
         let now = Instant::now();
         self.frame.write(now, bytes);
-        self.record_output(now)
+        // Limit attribution to nearby output. Once the first byte arrived, a
+        // long synchronized redraw still contributes its full delay to the trace.
+        if let Some(at) = self.pending_key.take()
+            && now.saturating_duration_since(at) < Duration::from_millis(250)
+        {
+            self.frame.keyboard_at = Some(at);
+        }
+        // While synchronized, the watchdog or ESU will wake the UI. Waking
+        // for every chunk in a large redraw wastes a round trip per read.
+        let parked = !synchronized && self.retry_at.take().is_some();
+        self.record_output(now) || parked
     }
 
     /// Records incoming PTY bytes and returns `true` when this output starts a new activity burst

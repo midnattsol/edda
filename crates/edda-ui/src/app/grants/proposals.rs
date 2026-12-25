@@ -157,7 +157,7 @@ impl EddaApp {
                             exec_req,
                             exec_verdict,
                             (
-                                "Confirm agent proposal execution".to_owned(),
+                                self.ui_strings().agent_confirm.to_owned(),
                                 reason,
                                 proposal.text.trim().to_owned(),
                                 vec![pane_id],
@@ -215,8 +215,8 @@ impl EddaApp {
                                 exec_req,
                                 verdict,
                                 (
-                                    "Confirm agent proposal execution".to_owned(),
-                                    "Agent action requires confirmation by policy".to_owned(),
+                                    app.ui_strings().agent_confirm.to_owned(),
+                                    app.ui_strings().agent_confirm_reason.to_owned(),
                                     preview_str,
                                     vec![pane_id],
                                 ),
@@ -231,7 +231,7 @@ impl EddaApp {
                             );
                         }
                         edda::execution::ExecutionDecision::Deny => {
-                            app.show_toast("Agent action blocked by policy".to_owned(), cx);
+                            app.show_toast(app.ui_strings().agent_denied.to_owned(), cx);
                         }
                     },
                 );
@@ -252,8 +252,8 @@ impl EddaApp {
                         exec_req,
                         verdict,
                         (
-                            "Confirm agent proposal execution".to_owned(),
-                            "Agent action requires confirmation by policy".to_owned(),
+                            self.ui_strings().agent_confirm.to_owned(),
+                            self.ui_strings().agent_confirm_reason.to_owned(),
                             preview_str,
                             vec![pane_id],
                         ),
@@ -269,7 +269,7 @@ impl EddaApp {
                     return;
                 }
                 edda::execution::ExecutionDecision::Deny => {
-                    self.show_toast("Agent action blocked by policy".to_owned(), cx);
+                    self.show_toast(self.ui_strings().agent_denied.to_owned(), cx);
                     return;
                 }
             }

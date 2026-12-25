@@ -35,7 +35,7 @@ use crate::writer::PtyWriter;
 
 use super::protocol::{
     ClientReq, DaemonInfo, DaemonPaneInfo, DaemonResp, Frame, PROTOCOL_VERSION, TAG_DATA, TAG_JSON,
-    read_frame, write_data, write_json,
+    read_frame,
 };
 
 mod connection;
@@ -264,6 +264,21 @@ impl DaemonSecurityRuntime {
         pty.kill();
     }
 
+    fn terminate_panes(&self, panes: &[Arc<DaemonPty>]) {
+        if panes.is_empty() {
+            return;
+        }
+        if let Some(sup) = &self.process_supervisor {
+            sup.terminate_trees(
+                panes.iter().filter_map(|pty| pty.session_id.as_ref()),
+                Duration::from_millis(150),
+            );
+        }
+        for pane in panes {
+            pane.kill();
+        }
+    }
+
     fn shutdown(&self) {
         if let Some(ref sup) = self.process_supervisor {
             sup.shutdown();
@@ -459,9 +474,7 @@ impl ServerState {
             });
             reaped = map.len() < before;
         }
-        for pty in &to_kill {
-            self.security.terminate_pane(pty);
-        }
+        self.security.terminate_panes(&to_kill);
         drop(to_kill);
         if reaped {
             trim_allocator();
@@ -485,9 +498,8 @@ impl ServerState {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             std::mem::take(&mut *panes)
         };
-        for pty in all.into_values() {
-            self.security.terminate_pane(&pty);
-        }
+        self.security
+            .terminate_panes(&all.into_values().collect::<Vec<_>>());
     }
 }
 

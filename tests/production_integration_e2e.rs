@@ -239,6 +239,9 @@ mod daemon;
 #[cfg(unix)]
 #[path = "production_integration_e2e/headless.rs"]
 mod headless;
+#[cfg(target_os = "linux")]
+#[path = "production_integration_e2e/recovery.rs"]
+mod recovery;
 
 #[cfg(unix)]
 fn runtime_with_shield(

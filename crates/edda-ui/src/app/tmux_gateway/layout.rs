@@ -53,7 +53,7 @@ impl EddaApp {
                     },
                     scrollback,
                     writer,
-                    self.wake_tx.clone(),
+                    self.pty_events(),
                 ) {
                     Ok(session) => session,
                     Err(error) => {

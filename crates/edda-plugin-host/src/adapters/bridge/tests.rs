@@ -44,12 +44,14 @@ fn unix_bridge_enforces_0700_0600_peer_creds_and_bearer_token() {
     use std::os::unix::fs::PermissionsExt;
 
     let root = tempfile::Builder::new().prefix("b").tempdir().unwrap();
-    let cfg = HostAppConfig::isolated_in(
+    let mut cfg = HostAppConfig::isolated_in(
         root.path(),
         "headless-workspace-host",
         "Headless",
         vec![HostCapability::WORKSPACE.to_owned()],
     );
+    // Leave room for the socket filename when TMPDIR is inside the checkout.
+    cfg.runtime_dir = root.path().join("run");
     let bridge = AdapterBridge::start(&cfg, Arc::new(EchoHandler)).unwrap();
 
     let BridgeEndpoint::UnixSocket(sock_path) = bridge.endpoint() else {

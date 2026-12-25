@@ -171,13 +171,14 @@ impl EntityInputHandler for EddaApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let key_at = std::time::Instant::now();
         let had_marked = self.ime_marked_text.is_some();
         let committed = apply_ime_replace_text(&mut self.ime_marked_text, range_utf16, text);
         if let Some(committed) = committed
             && self.active_ime_pane().is_some()
         {
             self.selection.take();
-            self.write_to_active_targets(committed.as_bytes());
+            self.write_to_active_targets(committed.as_bytes(), Some(key_at));
             self.reset_cursor_blink(cx);
             cx.notify();
         } else if had_marked {

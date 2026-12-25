@@ -345,7 +345,8 @@ mod tests {
                 text: s.to_owned(),
                 fg: TermColor::DefaultFg,
                 ..Default::default()
-            }],
+            }]
+            .into(),
         }
     }
 

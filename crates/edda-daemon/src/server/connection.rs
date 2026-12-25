@@ -127,9 +127,6 @@ pub(super) fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                         let Ok(mut s) = write_stream.lock() else {
                             break;
                         };
-                        if s.start().is_err() {
-                            break;
-                        }
                         let initial = Subscriber {
                             sub_id,
                             stream: Arc::clone(&write_stream),
@@ -258,9 +255,6 @@ pub(super) fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                         // Hold write_stream across replay snapshot + subscriber registration so no live
                         // bytes are dropped or reordered between Attached, replay, and live stream.
                         if let Ok(mut s) = write_stream.lock() {
-                            if s.start().is_err() {
-                                break;
-                            }
                             let (replay, end, alive) =
                                 pty.snapshot_and_attach(sub_id, Arc::clone(&write_stream));
                             drop(panes);
@@ -337,6 +331,33 @@ pub(super) fn handle_client(state: &ServerState, mut read_stream: UnixStream) {
                             }
                         };
                         let _ = send_resp(&write_stream, &reply);
+                        break;
+                    }
+                    ClientReq::KillPanes { targets } => {
+                        // Only remove the listed original sessions. Do not hold the map
+                        // lock while process groups are signalled or children reaped.
+                        let panes = {
+                            let mut map = state
+                                .panes
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            targets
+                                .into_iter()
+                                .filter_map(|(id, pid)| {
+                                    if map.get(&id)?.shell_pid != pid {
+                                        return None;
+                                    }
+                                    map.remove(&id)
+                                })
+                                .collect::<Vec<_>>()
+                        };
+                        for pane in &panes {
+                            state.release_confirm_prompts_for_pane(pane.id);
+                        }
+                        state.security.terminate_panes(&panes);
+                        drop(panes);
+                        trim_allocator();
+                        let _ = send_resp(&write_stream, &DaemonResp::Ok);
                         break;
                     }
                     ClientReq::Kill { id } => {

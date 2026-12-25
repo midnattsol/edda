@@ -54,9 +54,8 @@ impl EddaApp {
                             req,
                             verdict,
                             (
-                                "Confirm workspace session restore".to_owned(),
-                                "Restoring saved session requires confirmation by policy"
-                                    .to_owned(),
+                                app.ui_strings().restore_confirm.to_owned(),
+                                app.ui_strings().restore_confirm_reason.to_owned(),
                                 fallback_buf.display().to_string(),
                                 Vec::new(),
                             ),
@@ -104,8 +103,8 @@ impl EddaApp {
                     req,
                     verdict,
                     (
-                        "Confirm workspace session restore".to_owned(),
-                        "Restoring saved session requires confirmation by policy".to_owned(),
+                        self.ui_strings().restore_confirm.to_owned(),
+                        self.ui_strings().restore_confirm_reason.to_owned(),
                         fallback.display().to_string(),
                         Vec::new(),
                     ),
@@ -142,7 +141,7 @@ impl EddaApp {
         let Some(saved) = crate::session::load_session() else {
             return;
         };
-        let Some(win) = saved.effective_windows().into_iter().next() else {
+        let Some(win) = saved.into_windows().into_iter().next() else {
             return;
         };
         let mut ids = Vec::new();
@@ -194,7 +193,8 @@ impl EddaApp {
                     if let Some(ch) = challenge {
                         let target_panes = input.target_pane_id.into_iter().collect();
                         let title = format!(
-                            "Confirm secret access ({})",
+                            "{} ({})",
+                            app.ui_strings().secret_confirm,
                             ch.launch.profile_ids.join(", ")
                         );
                         let preview = ch.ref_id.to_string();
@@ -213,10 +213,7 @@ impl EddaApp {
                         );
                     } else {
                         let _ = pending;
-                        app.show_toast(
-                            "Secret access requires confirmation by policy.".to_owned(),
-                            cx,
-                        );
+                        app.show_toast(app.ui_strings().secret_confirm_reason.to_owned(), cx);
                     }
                     None
                 }
@@ -357,7 +354,7 @@ impl EddaApp {
         }
         self.launch_planned_tabs(tabs, launches, cx, move |app, _| {
             app.active_tab = win.active_tab.min(app.tabs.len() - 1);
-            app.restored_session = Some(win);
+            app.restored_session = Some(std::sync::Arc::new(win));
         })
     }
 }

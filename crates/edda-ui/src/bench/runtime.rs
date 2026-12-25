@@ -14,7 +14,9 @@ pub(super) struct RuntimeBench {
     cred_req: SecretLeaseRequest,
     cred_allow_rules: Vec<ScopedPolicyRule>,
     self_pid: u32,
-    _bridge_dir: TempDirGuard,
+    #[cfg(target_os = "linux")]
+    _runtime_fd: Option<std::fs::File>,
+    _bridge_dir: tempfile::TempDir,
 }
 
 pub(super) struct Sample {
@@ -27,10 +29,13 @@ pub(super) struct Sample {
 impl RuntimeBench {
     pub(super) fn new() -> Result<Self, String> {
         // Scenario 13a setup: authenticated AdapterBridge UDS server + scoped session token.
-        let bridge_dir = TempDirGuard::create("edda-bench-bridge")
-            .map_err(|err| format!("edda bench failed: {err}"))?;
-        let bridge_host_cfg =
-            HostAppConfig::isolated_in(&bridge_dir.0, "edda", "Edda", vec!["terminal".into()]);
+        let bridge_dir = tempfile::tempdir().map_err(|err| format!("edda bench failed: {err}"))?;
+        let mut bridge_host_cfg =
+            HostAppConfig::isolated_in(bridge_dir.path(), "edda", "Edda", vec!["terminal".into()]);
+        // Avoid adding an app/runtime prefix to the socket path.
+        bridge_host_cfg.runtime_dir = bridge_dir.path().to_owned();
+        #[cfg(target_os = "linux")]
+        let runtime_fd = short_socket_dir(&mut bridge_host_cfg)?;
         bridge_host_cfg
             .ensure_dirs()
             .map_err(|err| format!("edda bench failed to prepare bridge dirs: {err}"))?;
@@ -112,7 +117,8 @@ impl RuntimeBench {
         // Scenario 13b setup: ExecutionSandbox probe + plan evaluation.
         let sandbox = ExecutionSandbox::new("edda");
         let sandbox_session = ExecutionSessionId::new("ses-bench-sandbox");
-        let mut sandbox_policy = SandboxPolicy::strict_offline_workspace(bridge_dir.0.clone());
+        let mut sandbox_policy =
+            SandboxPolicy::strict_offline_workspace(bridge_dir.path().to_owned());
         sandbox_policy.level = SandboxLevel::Restricted;
 
         // Scenario 14a setup: CredentialBroker request_secret_lease.
@@ -186,6 +192,8 @@ impl RuntimeBench {
             cred_req,
             cred_allow_rules,
             self_pid,
+            #[cfg(target_os = "linux")]
+            _runtime_fd: runtime_fd,
             _bridge_dir: bridge_dir,
         })
     }
@@ -262,4 +270,47 @@ impl RuntimeBench {
             sup_us,
         })
     }
+}
+
+// Only the in-process benchmark client uses this address. Keeping an open
+// directory handle lets Linux bind through a short name even on deeply nested
+// TMPDIRs without changing cwd, environment, or the choice of filesystem.
+#[cfg(target_os = "linux")]
+fn short_socket_dir(cfg: &mut HostAppConfig) -> Result<Option<std::fs::File>, String> {
+    use std::os::fd::AsRawFd;
+    if cfg
+        .adapter_socket_path(std::process::id(), u64::MAX)
+        .as_os_str()
+        .len()
+        < 108
+    {
+        return Ok(None);
+    }
+    let dir = std::fs::File::open(&cfg.runtime_dir)
+        .map_err(|e| format!("open benchmark directory: {e}"))?;
+    cfg.runtime_dir = std::path::PathBuf::from(format!("/proc/self/fd/{}/run", dir.as_raw_fd()));
+    Ok(Some(dir))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn adapter_socket_works_under_deep_temp_directories() {
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let dir = tempfile::tempdir().unwrap();
+    let deep = dir.path().join("d".repeat(116));
+    std::fs::create_dir(&deep).unwrap();
+    let mut cfg = HostAppConfig::isolated_in(&deep, "edda", "Edda", vec!["terminal".into()]);
+    cfg.runtime_dir = deep.clone();
+    let _handle = short_socket_dir(&mut cfg).unwrap().unwrap();
+    cfg.ensure_dirs().unwrap();
+    let socket = cfg.adapter_socket_path(std::process::id(), u64::MAX);
+    let listener = UnixListener::bind(&socket).unwrap();
+    let _client = UnixStream::connect(&socket).unwrap();
+    assert!(listener.accept().is_ok());
+    assert!(
+        socket
+            .canonicalize()
+            .unwrap()
+            .starts_with(deep.canonicalize().unwrap())
+    );
 }

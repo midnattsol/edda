@@ -1,6 +1,11 @@
 //! Workspace session persistence (tabs, Chrome-style tab groups, split trees, and per-pane CWDs).
 
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use edda::identity::ProcessFingerprint;
+use edda::process_supervision::ProcessSupervisor;
 
 use serde::{Deserialize, Serialize};
 
@@ -104,6 +109,9 @@ pub struct SavedWindow {
     pub window_id: u64,
     pub epoch: u64,
     pub closed_at_ms: u64,
+    /// Set only on a recovery snapshot. Another instance must leave a live window alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_owner: Option<ProcessFingerprint>,
     #[serde(default)]
     pub active_tab: usize,
     #[serde(default)]
@@ -127,9 +135,9 @@ pub struct SavedSession {
 impl SavedSession {
     /// Returns the list of saved windows, migrating legacy v1 top-level `tabs`
     /// into a single `SavedWindow` when `windows` is empty.
-    pub fn effective_windows(&self) -> Vec<SavedWindow> {
+    pub fn into_windows(self) -> Vec<SavedWindow> {
         if !self.windows.is_empty() {
-            return self.windows.clone();
+            return self.windows;
         }
         if self.tabs.is_empty() {
             return Vec::new();
@@ -138,9 +146,10 @@ impl SavedSession {
             window_id: 0,
             epoch: 0,
             closed_at_ms: 0,
+            checkpoint_owner: None,
             active_tab: self.active_tab,
-            tab_groups: self.tab_groups.clone(),
-            tabs: self.tabs.clone(),
+            tab_groups: self.tab_groups,
+            tabs: self.tabs,
         }]
     }
 }
@@ -152,9 +161,21 @@ pub fn session_file_path() -> Option<PathBuf> {
 
 /// Atomically writes `session` to `path` via a sibling temp file + rename.
 pub fn save_session_to(path: &Path, session: &SavedSession) -> Result<(), String> {
-    let json =
-        serde_json::to_string_pretty(session).map_err(|e| format!("serialize session: {e}"))?;
-    crate::platform::atomic_write(path, json.as_bytes())
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    // Session metadata contains paths, remote targets and user-assigned titles.
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    {
+        let mut writer = BufWriter::new(&mut tmp);
+        serde_json::to_writer_pretty(&mut writer, session)
+            .map_err(|e| format!("serialize session: {e}"))?;
+        writer.flush().map_err(|e| e.to_string())?;
+    }
+    tmp.persist(path).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Loads and validates a saved session from `path`.
@@ -169,361 +190,141 @@ pub fn load_session_from(path: &Path) -> Option<SavedSession> {
     Some(session)
 }
 
-#[cfg(unix)]
-struct SessionFileLock {
-    file: std::fs::File,
-}
-
-#[cfg(unix)]
-impl SessionFileLock {
-    fn acquire(session_path: &Path) -> Option<Self> {
-        use std::os::unix::io::AsRawFd;
-        let lock_path = session_path.with_extension("json.lock");
-        if let Some(parent) = lock_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)
-            .ok()?;
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-        if rc == 0 { Some(Self { file }) } else { None }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for SessionFileLock {
-    fn drop(&mut self) {
-        use std::os::unix::io::AsRawFd;
-        unsafe {
-            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
-        }
-    }
-}
-
-static SAVE_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// Saves or updates a single window's workspace snapshot in `path`, preserving sibling
-/// windows from the active `session_epoch` (and any concurrently running sibling that closed
-/// after `started_at_ms`), while resetting stale entries from an earlier consumed epoch.
-pub fn save_window_session_to(
+// Serialize read/modify/write across windows and independent Edda processes.
+// The sibling lock stays valid when the session file is atomically replaced.
+fn update_windows(
     path: &Path,
-    mut window: SavedWindow,
-    started_at_ms: u64,
-    restored_epoch: Option<u64>,
+    edit: impl FnOnce(&mut Vec<SavedWindow>) -> bool,
 ) -> Result<(), String> {
-    let _proc_guard = SAVE_MUTEX
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    #[cfg(unix)]
-    let _file_lock = SessionFileLock::acquire(path);
-
-    let mut merged_windows = Vec::new();
-    if let Some(existing) = load_session_from(path) {
-        for w in existing.effective_windows() {
-            if w.window_id == window.window_id {
-                continue;
-            }
-            let same_epoch =
-                w.epoch != 0 && w.epoch == window.epoch && Some(w.epoch) != restored_epoch;
-            let concurrent_sibling = Some(w.epoch) != restored_epoch
-                && w.closed_at_ms >= started_at_ms
-                && w.closed_at_ms > 0;
-            if same_epoch || concurrent_sibling {
-                merged_windows.push(w);
-            }
-        }
-    }
-    if let Some(first_epoch) = merged_windows.first().map(|w| w.epoch).filter(|&e| e != 0) {
-        window.epoch = first_epoch;
-    }
-    let active_tab = window.active_tab;
-    let tab_groups = window.tab_groups.clone();
-    let tabs = window.tabs.clone();
-    merged_windows.push(window);
-
-    let session = SavedSession {
-        version: SESSION_SCHEMA_VERSION,
-        active_tab,
-        tab_groups,
-        tabs,
-        windows: merged_windows,
-    };
-    save_session_to(path, &session)
-}
-
-pub fn save_window_session(window: SavedWindow, started_at_ms: u64, restored_epoch: Option<u64>) {
-    if let Some(path) = session_file_path() {
-        let _ = save_window_session_to(&path, window, started_at_ms, restored_epoch);
-    }
-}
-
-// Another window may have saved a different workspace since startup.
-fn clear_restored_session_at(path: &Path, restored: &SavedWindow) -> Result<(), String> {
+    static SAVE_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = SAVE_MUTEX
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    #[cfg(unix)]
-    let _file_lock = SessionFileLock::acquire(path);
-    let Some(saved) = load_session_from(path) else {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path.with_extension("json.lock"))
+        .map_err(|e| e.to_string())?;
+    file.lock().map_err(|e| e.to_string())?;
+    let mut windows = load_session_from(path)
+        .map(SavedSession::into_windows)
+        .unwrap_or_default();
+    if !edit(&mut windows) {
         return Ok(());
-    };
-    let mut windows = saved.effective_windows();
-    let Some(index) = windows.iter().position(|w| w == restored) else {
-        return Ok(());
-    };
-    windows.remove(index);
-    if let Some(primary) = windows.last() {
-        save_session_to(
-            path,
-            &SavedSession {
-                version: SESSION_SCHEMA_VERSION,
-                active_tab: primary.active_tab,
-                tab_groups: primary.tab_groups.clone(),
-                tabs: primary.tabs.clone(),
-                windows,
-            },
-        )
+    }
+    if let Some(session) = from_windows(windows) {
+        save_session_to(path, &session)
     } else {
         std::fs::remove_file(path).map_err(|e| e.to_string())
     }
 }
 
-pub fn clear_restored_session(restored: &SavedWindow) {
+fn from_windows(windows: Vec<SavedWindow>) -> Option<SavedSession> {
+    let primary = windows.last()?;
+    Some(SavedSession {
+        version: SESSION_SCHEMA_VERSION,
+        active_tab: primary.active_tab,
+        tab_groups: primary.tab_groups.clone(),
+        tabs: primary.tabs.clone(),
+        windows,
+    })
+}
+
+fn save_window_session_to(
+    path: &Path,
+    mut window: SavedWindow,
+    started_at_ms: u64,
+    restored: Option<&SavedWindow>,
+) -> Result<(), String> {
+    update_windows(path, |windows| {
+        windows.retain(|w| {
+            if w.window_id == window.window_id || Some(w) == restored {
+                return false;
+            }
+            // Never consume a sibling's recovery point on clean shutdown.
+            if w.checkpoint_owner.is_some() {
+                return true;
+            }
+            let same_epoch = w.epoch != 0 && w.epoch == window.epoch;
+            let concurrent = w.closed_at_ms >= started_at_ms && w.closed_at_ms > 0;
+            restored.is_none_or(|old| old.epoch == 0 || old.epoch != w.epoch)
+                && (same_epoch || concurrent)
+        });
+        if let Some(first) = windows
+            .iter()
+            .find(|w| w.checkpoint_owner.is_none() && w.epoch != 0)
+        {
+            window.epoch = first.epoch;
+        }
+        windows.push(window);
+        true
+    })
+}
+
+pub fn save_window_session(
+    window: SavedWindow,
+    started_at_ms: u64,
+    restored: Option<&SavedWindow>,
+) {
     if let Some(path) = session_file_path()
-        && let Err(err) = clear_restored_session_at(&path, restored)
+        && let Err(err) = save_window_session_to(&path, window, started_at_ms, restored)
     {
-        eprintln!("edda: failed to clear restored session: {err}");
+        eprintln!("edda: failed to save workspace: {err}");
     }
+}
+
+pub(super) fn save_checkpoint_to(
+    path: &Path,
+    window: &SavedWindow,
+    restored: Option<&SavedWindow>,
+    valid: &AtomicBool,
+) -> Result<(), String> {
+    update_windows(path, |windows| {
+        // Recheck after locking so delayed work cannot undo a close or an opt-out.
+        if !valid.load(Ordering::Acquire) {
+            return false;
+        }
+        windows.retain(|w| w.window_id != window.window_id && Some(w) != restored);
+        windows.push(window.clone());
+        true
+    })
+}
+
+fn clear_window_at(path: &Path, id: u64, restored: Option<&SavedWindow>) -> Result<(), String> {
+    update_windows(path, |windows| {
+        let before = windows.len();
+        windows.retain(|w| {
+            !(w.window_id == id && w.checkpoint_owner.is_some()) && Some(w) != restored
+        });
+        windows.len() != before
+    })
+}
+
+pub fn clear_window(id: u64, restored: Option<&SavedWindow>) {
+    if let Some(path) = session_file_path()
+        && let Err(err) = clear_window_at(&path, id, restored)
+    {
+        eprintln!("edda: failed to clear workspace: {err}");
+    }
+}
+
+fn restorable_session_from(path: &Path) -> Option<SavedSession> {
+    let mut windows = load_session_from(path)?.into_windows();
+    windows.retain(|w| {
+        !w.checkpoint_owner
+            .is_some_and(ProcessSupervisor::is_process_alive)
+    });
+    from_windows(windows)
 }
 
 pub fn load_session() -> Option<SavedSession> {
-    session_file_path().and_then(|p| load_session_from(&p))
+    session_file_path().and_then(|p| restorable_session_from(&p))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sample_tab(cwd: &str, daemon_pane_id: Option<u64>) -> SavedTab {
-        SavedTab {
-            keep_alive: daemon_pane_id.is_some(),
-            custom_title: None,
-            group_id: None,
-            zoomed: false,
-            protection_override: ProtectionOverride::Inherit,
-            protection_origin: None,
-            root: SavedPaneNode::Leaf {
-                profile: None,
-                cwd: PathBuf::from(cwd),
-                focused: true,
-                daemon_pane_id,
-                ssh_target: None,
-            },
-        }
-    }
-
-    #[test]
-    fn session_round_trips_nested_splits_and_groups() {
-        let dir = std::env::temp_dir().join(format!("edda-session-test-{}", std::process::id()));
-        let path = dir.join("session.json");
-        let session = SavedSession {
-            version: SESSION_SCHEMA_VERSION,
-            active_tab: 1,
-            tab_groups: vec![SavedTabGroup {
-                profile: None,
-                id: 10,
-                name: "Backend".to_owned(),
-                color_idx: 2,
-                collapsed: false,
-                default_protected: true,
-            }],
-            tabs: vec![
-                SavedTab {
-                    keep_alive: true,
-                    custom_title: Some("API".to_owned()),
-                    group_id: Some(10),
-                    zoomed: false,
-                    protection_override: ProtectionOverride::Protected,
-                    protection_origin: Some(ProtectionOrigin::WorkspaceRule),
-                    root: SavedPaneNode::Split {
-                        axis: SavedSplitAxis::Horizontal,
-                        ratio: 0.45,
-                        first: Box::new(SavedPaneNode::Leaf {
-                            profile: None,
-                            cwd: PathBuf::from("/tmp"),
-                            focused: false,
-                            daemon_pane_id: Some(7),
-                            ssh_target: Some(("dev@prod".to_owned(), true)),
-                        }),
-                        second: Box::new(SavedPaneNode::Leaf {
-                            profile: None,
-                            cwd: PathBuf::from("/var"),
-                            focused: true,
-                            daemon_pane_id: None,
-                            ssh_target: None,
-                        }),
-                    },
-                },
-                SavedTab {
-                    keep_alive: false,
-                    custom_title: None,
-                    group_id: None,
-                    zoomed: true,
-                    protection_override: ProtectionOverride::Unprotected,
-                    protection_origin: None,
-                    root: SavedPaneNode::Leaf {
-                        profile: None,
-                        cwd: PathBuf::from("/"),
-                        focused: true,
-                        daemon_pane_id: Some(9),
-                        ssh_target: None,
-                    },
-                },
-            ],
-            windows: Vec::new(),
-        };
-
-        save_session_to(&path, &session).expect("save session");
-        let loaded = load_session_from(&path).expect("load session");
-        assert_eq!(loaded, session);
-
-        let mut newer = loaded.clone();
-        newer.tabs[0].custom_title = Some("new workspace".into());
-        save_session_to(&path, &newer).unwrap();
-        clear_restored_session_at(&path, &loaded.effective_windows()[0]).unwrap();
-        assert_eq!(load_session_from(&path).as_ref(), Some(&newer));
-        clear_restored_session_at(&path, &newer.effective_windows()[0]).unwrap();
-        assert!(!path.exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn loads_v1_json_without_windows_field_and_migrates_effective_windows() {
-        let dir = std::env::temp_dir().join(format!("edda-session-v1-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("session.json");
-        let v1_json = r#"{
-            "version": 1,
-            "active_tab": 0,
-            "tab_groups": [
-                {
-                    "id": 5,
-                    "name": "Legacy",
-                    "color_idx": 1,
-                    "collapsed": false
-                }
-            ],
-            "tabs": [
-                {
-                    "keep_alive": false,
-                    "group_id": 5,
-                    "root": { "type": "leaf", "cwd": "/tmp", "focused": true }
-                }
-            ]
-        }"#;
-        std::fs::write(&path, v1_json).unwrap();
-
-        let loaded = load_session_from(&path).expect("v1 session should load");
-        assert!(loaded.windows.is_empty());
-        let wins = loaded.effective_windows();
-        assert_eq!(wins.len(), 1);
-        assert_eq!(wins[0].tabs.len(), 1);
-        assert!(!wins[0].tab_groups[0].default_protected);
-        assert_eq!(
-            wins[0].tabs[0].protection_override,
-            ProtectionOverride::Inherit
-        );
-        assert_eq!(wins[0].tabs[0].protection_origin, None);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn multi_window_sequential_close_preserves_siblings_and_resets_consumed_epoch() {
-        let dir = std::env::temp_dir().join(format!("edda-session-multi-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("session.json");
-
-        // W1 and W2 open in epoch 100 (W2 started at t=1001, W1 closes at t=1002, W2 closes at t=1005).
-        let w1 = SavedWindow {
-            window_id: 101,
-            epoch: 100,
-            closed_at_ms: 1002,
-            active_tab: 0,
-            tab_groups: vec![SavedTabGroup {
-                profile: None,
-                id: 1,
-                name: "W1Group".into(),
-                color_idx: 1,
-                collapsed: false,
-                default_protected: false,
-            }],
-            tabs: vec![sample_tab("/tmp", Some(11))],
-        };
-        let w2 = SavedWindow {
-            window_id: 202,
-            epoch: 100,
-            closed_at_ms: 1005,
-            active_tab: 0,
-            tab_groups: vec![SavedTabGroup {
-                profile: None,
-                id: 1,
-                name: "W2Group".into(),
-                color_idx: 2,
-                collapsed: false,
-                default_protected: false,
-            }],
-            tabs: vec![sample_tab("/var", Some(22))],
-        };
-
-        save_window_session_to(&path, w1.clone(), 1000, None).unwrap();
-        save_window_session_to(&path, w2.clone(), 1001, None).unwrap();
-
-        let loaded = load_session_from(&path).expect("multi-window session");
-        assert_eq!(loaded.windows.len(), 2);
-        assert_eq!(loaded.windows[0].window_id, 101);
-        assert_eq!(loaded.windows[1].window_id, 202);
-        assert_eq!(loaded.effective_windows().len(), 2);
-        let partial = dir.join("partial.json");
-        save_session_to(&partial, &loaded).unwrap();
-        clear_restored_session_at(&partial, &w1).unwrap();
-        assert_eq!(
-            load_session_from(&partial).unwrap().windows,
-            vec![w2.clone()]
-        );
-
-        // Inter-process sibling with a different initial epoch whose closed_at_ms >= started_at_ms is also preserved.
-        let w3_other_proc = SavedWindow {
-            window_id: 303,
-            epoch: 999,
-            closed_at_ms: 1010,
-            active_tab: 0,
-            tab_groups: vec![],
-            tabs: vec![sample_tab("/", Some(33))],
-        };
-        save_window_session_to(&path, w3_other_proc, 1001, None).unwrap();
-        let loaded_3 = load_session_from(&path).unwrap();
-        assert_eq!(loaded_3.windows.len(), 3);
-
-        // After relaunch (restored_epoch = Some(100)) at t=2000, closing W4 replaces stale consumed epoch 100.
-        let w4 = SavedWindow {
-            window_id: 404,
-            epoch: 2000,
-            closed_at_ms: 2010,
-            active_tab: 0,
-            tab_groups: vec![],
-            tabs: vec![sample_tab("/home", Some(44))],
-        };
-        save_window_session_to(&path, w4, 2000, Some(100)).unwrap();
-        let loaded_new = load_session_from(&path).unwrap();
-        assert_eq!(loaded_new.windows.len(), 1);
-        assert_eq!(loaded_new.windows[0].window_id, 404);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+mod tests;

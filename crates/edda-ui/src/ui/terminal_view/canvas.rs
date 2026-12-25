@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, Bounds, Font, FontFeatures, FontStyle, FontWeight, IntoElement, Pixels, ShapedLine,
-    SharedString, Styled, TextAlign, TextRun, UnderlineStyle, canvas, font, point, px,
+    SharedString, Styled, TextAlign, TextRun, canvas, font, point, px,
 };
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -28,7 +28,7 @@ use crate::selection::TextSelection;
 use crate::theme::Theme;
 
 use super::decor::{self, CursorPaintKind, CursorPaintSpec, DecorKind, LineDecor};
-use super::lines::build_line_text_and_highlights_with_decors;
+use super::lines::visit_line_styles;
 
 mod paint;
 pub(super) use paint::{
@@ -114,11 +114,14 @@ impl FilterFrameKey {
 /// Cached shaped rows for a single terminal pane.
 pub struct PaneLineCache {
     font_size_bits: u32,
-    theme_id: &'static str,
+    colors: (&'static str, u32, u32, u32),
     font_family: SharedString,
     ligatures: bool,
     base_font: Font,
     last_snap_gen: u64,
+    // Keep immutable rows (never image textures) for direct identity hits on edits.
+    last_lines: Vec<TermLine>,
+    last_viewport_top: i64,
     last_overlay_hash: u64,
     /// Prepared rows for the last rendered frame (shared via `Rc` for O(1) fast-path hits).
     last_prepared: Rc<Vec<PreparedRow>>,
@@ -144,11 +147,13 @@ impl Default for PaneLineCache {
     fn default() -> Self {
         Self {
             font_size_bits: 0,
-            theme_id: "",
+            colors: ("", 0, 0, 0),
             font_family: SharedString::default(),
             ligatures: false,
             base_font: font("monospace"),
             last_snap_gen: 0,
+            last_lines: Vec::new(),
+            last_viewport_top: 0,
             last_overlay_hash: 0,
             last_prepared: Rc::new(Vec::new()),
             row_pool: HashMap::new(),
@@ -167,17 +172,18 @@ impl PaneLineCache {
     fn sync_style(
         &mut self,
         font_size_bits: u32,
-        theme_id: &'static str,
+        theme: &Theme,
         font_family: &SharedString,
         ligatures: bool,
     ) {
+        let colors = (theme.id, theme.fg, theme.bg, theme.cursor);
         if self.font_size_bits != font_size_bits
-            || self.theme_id != theme_id
+            || self.colors != colors
             || self.font_family != *font_family
             || self.ligatures != ligatures
         {
             self.font_size_bits = font_size_bits;
-            self.theme_id = theme_id;
+            self.colors = colors;
             self.font_family = font_family.clone();
             self.ligatures = ligatures;
             let mut f = font(font_family.clone());
@@ -186,6 +192,7 @@ impl PaneLineCache {
             }
             self.base_font = f;
             self.last_snap_gen = 0;
+            self.last_lines.clear();
             self.last_overlay_hash = 0;
             self.last_prepared = Rc::new(Vec::new());
             self.row_pool.clear();
@@ -197,6 +204,38 @@ impl PaneLineCache {
             self.cursor_glyph = None;
             self.cursor_cell = None;
         }
+    }
+
+    /// Keep row identity hits when the viewport scrolls. A shift only predicts
+    /// the previous position. The immutable spans must still match exactly.
+    fn align_rows(&mut self, top: i64, rows: usize, plain: bool) -> isize {
+        let shift = top.saturating_sub(self.last_viewport_top);
+        self.last_viewport_top = top;
+        if !plain {
+            self.last_lines.clear();
+        }
+        if self.last_lines.len() == rows && shift != 0 && shift.unsigned_abs() < rows as u64 {
+            self.last_lines
+                .rotate_left(shift.rem_euclid(rows as i64) as usize);
+            shift as isize
+        } else {
+            self.last_lines.truncate(rows);
+            0
+        }
+    }
+
+    fn reuse_row(&mut self, row: usize, line: &TermLine, shift: isize) -> Option<PreparedRow> {
+        let Some(old) = self.last_lines.get_mut(row) else {
+            self.last_lines.push(line.clone());
+            return None;
+        };
+        if !Arc::ptr_eq(&old.spans, &line.spans) {
+            *old = line.clone();
+            return None;
+        }
+        self.last_prepared
+            .get(row.checked_add_signed(shift)?)
+            .cloned()
     }
 
     fn get_filter_prepared(
@@ -308,7 +347,20 @@ fn hash_overlays(
 
 fn cell_char_at(line: &TermLine, target_col: usize) -> Option<(String, usize, bool, bool)> {
     let mut col = 0;
-    for span in &line.spans {
+    for span in line.spans.iter() {
+        if span.text.is_ascii() {
+            let offset = target_col - col;
+            if offset < span.text.len() {
+                return Some((
+                    span.text[offset..offset + 1].to_owned(),
+                    1,
+                    span.bold,
+                    span.italic,
+                ));
+            }
+            col += span.text.len();
+            continue;
+        }
         for cluster in span.text.graphemes(true) {
             let width = cluster.width();
             if col == target_col && width > 0 {
@@ -382,50 +434,7 @@ fn hash_row(
     row_active_match: Option<(usize, usize)>,
 ) -> u64 {
     let mut h = DefaultHasher::new();
-    line.spans.len().hash(&mut h);
-    for s in &line.spans {
-        s.text.hash(&mut h);
-        // Hash color discriminant & values without requiring Hash derive on TermColor
-        match s.fg {
-            crate::theme::TermColor::DefaultFg => 0u8.hash(&mut h),
-            crate::theme::TermColor::DefaultBg => 1u8.hash(&mut h),
-            crate::theme::TermColor::Ansi(c) => {
-                2u8.hash(&mut h);
-                c.hash(&mut h);
-            }
-            crate::theme::TermColor::Rgb(r, g, b) => {
-                3u8.hash(&mut h);
-                (r, g, b).hash(&mut h);
-            }
-        }
-        match s.bg {
-            None => 0u8.hash(&mut h),
-            Some(crate::theme::TermColor::DefaultFg) => 1u8.hash(&mut h),
-            Some(crate::theme::TermColor::DefaultBg) => 2u8.hash(&mut h),
-            Some(crate::theme::TermColor::Ansi(c)) => {
-                3u8.hash(&mut h);
-                c.hash(&mut h);
-            }
-            Some(crate::theme::TermColor::Rgb(r, g, b)) => {
-                4u8.hash(&mut h);
-                (r, g, b).hash(&mut h);
-            }
-        }
-        (s.bold, s.italic, s.underline).hash(&mut h);
-        match s.underline_color {
-            None => 0u8.hash(&mut h),
-            Some(crate::theme::TermColor::DefaultFg) => 1u8.hash(&mut h),
-            Some(crate::theme::TermColor::DefaultBg) => 2u8.hash(&mut h),
-            Some(crate::theme::TermColor::Ansi(c)) => {
-                3u8.hash(&mut h);
-                c.hash(&mut h);
-            }
-            Some(crate::theme::TermColor::Rgb(r, g, b)) => {
-                4u8.hash(&mut h);
-                (r, g, b).hash(&mut h);
-            }
-        }
-    }
+    line.spans.hash(&mut h);
     cursor_col.hash(&mut h);
     sel_range.hash(&mut h);
     row_active_match.hash(&mut h);
@@ -446,68 +455,33 @@ pub(super) fn build_line_text_runs_and_decors(
     base_font: &Font,
     t: Theme,
 ) -> (String, Vec<TextRun>, Vec<LineDecor>) {
-    let (text, highlights, decors) = build_line_text_and_highlights_with_decors(
+    let default_fg = t.fg_hsla();
+    let mut runs = Vec::with_capacity(line.spans.len());
+    let (text, decors) = visit_line_styles(
         line,
         cursor_col,
         sel_range,
         row_matches,
         row_active_match,
         t,
-    );
-    if text.is_empty() {
-        return (text, Vec::new(), decors);
-    }
-
-    let default_fg = t.fg_hsla();
-    let mut runs = Vec::with_capacity(highlights.len() * 2 + 1);
-    let mut pos = 0usize;
-
-    for (range, style) in highlights {
-        if range.start > pos {
+        |range, style| {
+            let mut font = base_font.clone();
+            if let Some(weight) = style.font_weight {
+                font.weight = weight;
+            }
+            if let Some(slant) = style.font_style {
+                font.style = slant;
+            }
             runs.push(TextRun {
-                len: range.start - pos,
-                font: base_font.clone(),
-                color: default_fg,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
+                len: range.len(),
+                font,
+                color: style.color.unwrap_or(default_fg),
+                background_color: style.background_color,
+                underline: style.underline,
+                strikethrough: style.strikethrough,
             });
-        }
-        let mut run_font = base_font.clone();
-        if let Some(w) = style.font_weight {
-            run_font.weight = w;
-        }
-        if let Some(st) = style.font_style {
-            run_font.style = st;
-        }
-        runs.push(TextRun {
-            len: range.end - range.start,
-            font: run_font,
-            color: style.color.unwrap_or(default_fg),
-            background_color: style.background_color,
-            underline: style.underline.map(|u| UnderlineStyle {
-                thickness: u.thickness,
-                color: u.color,
-                wavy: u.wavy,
-            }),
-            strikethrough: None,
-        });
-        pos = range.end;
-    }
-
-    if pos < text.len() {
-        runs.push(TextRun {
-            len: text.len() - pos,
-            font: base_font.clone(),
-            color: default_fg,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        });
-    }
-
-    // Silence unused imports when FontWeight/FontStyle are inferred from HighlightStyle
-    let _ = (FontWeight::NORMAL, FontStyle::Normal);
+        },
+    );
     (text, runs, decors)
 }
 

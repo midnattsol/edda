@@ -15,6 +15,7 @@ use edda_security_core::protection::{ProtectionOrigin, ProtectionOverride};
 use serde::{Deserialize, Serialize};
 
 // Only bump for incompatible wire changes. Additive features are negotiated by name.
+pub const KILL_PANES: &str = "kill_panes";
 pub const KILL_DETACHED: &str = "kill_detached";
 pub const RETIRE_WHEN_IDLE: &str = "retire_when_idle";
 pub const CAP_PROTECTION_METADATA: &str = "protection_metadata";
@@ -38,6 +39,7 @@ impl DaemonInfo {
             build_id: edda_platform::AppBuild::current().build_id.into(),
             capabilities: vec![
                 KILL_DETACHED.into(),
+                KILL_PANES.into(),
                 RETIRE_WHEN_IDLE.into(),
                 CAP_PROTECTION_METADATA.into(),
                 CAP_COVERAGE_TRACKING.into(),
@@ -145,6 +147,10 @@ pub enum ClientReq {
     Kill {
         id: u64,
     },
+    /// One window close, listing only non-kept panes and their original shell PIDs.
+    KillPanes {
+        targets: Vec<(u64, Option<u32>)>,
+    },
     Shutdown,
 }
 
@@ -242,12 +248,17 @@ pub enum Frame {
     },
 }
 
-pub fn write_frame<W: Write>(w: &mut W, tag: u8, payload: &[u8]) -> io::Result<()> {
-    let len = u32::try_from(payload.len())
+pub(crate) fn frame_header(tag: u8, size: usize) -> io::Result<[u8; 5]> {
+    let len = u32::try_from(size)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "frame too large"))?;
     let mut hdr = [0u8; 5];
     hdr[..4].copy_from_slice(&len.to_le_bytes());
     hdr[4] = tag;
+    Ok(hdr)
+}
+
+pub fn write_frame<W: Write>(w: &mut W, tag: u8, payload: &[u8]) -> io::Result<()> {
+    let hdr = frame_header(tag, payload.len())?;
     if payload.is_empty() {
         return w.write_all(&hdr);
     }

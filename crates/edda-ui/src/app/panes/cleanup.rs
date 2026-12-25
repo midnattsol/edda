@@ -113,12 +113,13 @@ impl EddaApp {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        // A window containing only tmux gateway tabs has no restorable layout.
+        if self.config.window.restore_session
+            && (self.tabs.is_empty() || self.panes.values().all(PtySession::is_virtual))
+        {
+            self.clear_workspace_checkpoint();
+        }
         if self.tabs.is_empty() {
-            if self.config.window.restore_session
-                && let Some(restored) = self.restored_session.take()
-            {
-                crate::session::clear_restored_session(&restored);
-            }
             self.flush_pending_config_save();
 
             // The empty Mission Control view is the window body until a new

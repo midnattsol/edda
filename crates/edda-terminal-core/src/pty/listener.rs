@@ -9,12 +9,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 pub(super) type TextureMap = Arc<Mutex<HashMap<u64, (Arc<TerminalImage>, bool)>>>;
 
+pub(super) struct PendingWrite {
+    text: String,
+    device_reply: bool,
+}
+
 /// Bridges `rio-vt` protocol events (`PtyWrite`, `UpdateGraphics`, `Bell`, `ClipboardStore`) to Edda.
 /// Heavy graphics pixel conversion and blocking `PtyWrite` I/O are staged during `parser.advance()`
 /// and executed via `flush_deferred()` immediately after releasing the `term` mutex.
 #[derive(Clone)]
 pub(super) struct EddaEventListener {
     pub(super) writer: super::writer::PtyWriter,
+    pub(super) device: super::device::Device,
     /// Maps graphic key -> `(image, exposed_to_ui)`. Unexposed replaced images are dropped
     /// immediately on the reader thread instead of accumulating in `retired_textures`.
     pub(super) textures: TextureMap,
@@ -25,7 +31,7 @@ pub(super) struct EddaEventListener {
     pub(super) replaying: Arc<AtomicBool>,
     pub(super) osc52_clipboard: Arc<Mutex<Option<String>>>,
     pub(super) wake_tx: async_channel::Sender<()>,
-    pub(super) pending_pty_writes: Arc<Mutex<Vec<String>>>,
+    pub(super) pending_pty_writes: Arc<Mutex<Vec<PendingWrite>>>,
     pub(super) pending_graphics: Arc<Mutex<Vec<UpdateQueues>>>,
 }
 
@@ -53,10 +59,10 @@ impl EddaEventListener {
                 }
             })
             .unwrap_or_default();
-        for text in writes {
+        for PendingWrite { text, device_reply } in writes {
             // Keep device query replies distinct from keyboard/paste data until PTY delivery
             // so stale replies are suppressed if a TUI exited and restored shell ECHO.
-            if is_device_reply(&text) {
+            if device_reply {
                 let _ = self.writer.device_reply(text.as_bytes().into());
             } else {
                 let _ = self.writer.input(text.as_bytes().into());
@@ -125,12 +131,34 @@ impl EddaEventListener {
 impl EventListener for EddaEventListener {
     fn send_event(&self, event: RioEvent, _window: WindowId) {
         match event {
-            RioEvent::PtyWrite(_route, text) => {
-                if self.replaying.load(Ordering::Acquire) {
-                    return;
+            RioEvent::ColorChange(_, index, color) => self.device.set_color(index, color),
+            RioEvent::ColorRequest(_, index, reply) => {
+                if !self.replaying.load(Ordering::Acquire)
+                    && let Some(color) = self.device.color(index)
+                    && let Ok(mut q) = self.pending_pty_writes.lock()
+                {
+                    q.push(PendingWrite {
+                        text: reply(color),
+                        device_reply: true,
+                    });
                 }
-                if let Ok(mut q) = self.pending_pty_writes.lock() {
-                    q.push(text);
+            }
+            RioEvent::TextAreaSizeRequest(_, reply) => {
+                if !self.replaying.load(Ordering::Acquire)
+                    && let Ok(mut q) = self.pending_pty_writes.lock()
+                {
+                    q.push(PendingWrite {
+                        text: reply(self.device.size()),
+                        device_reply: true,
+                    });
+                }
+            }
+            RioEvent::PtyWrite(_, text) => {
+                if !self.replaying.load(Ordering::Acquire)
+                    && let Ok(mut q) = self.pending_pty_writes.lock()
+                {
+                    let device_reply = is_device_reply(&text);
+                    q.push(PendingWrite { text, device_reply });
                 }
             }
             RioEvent::Bell(_) => {

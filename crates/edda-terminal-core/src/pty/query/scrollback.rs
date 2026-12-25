@@ -223,15 +223,28 @@ pub(in crate::pty) fn extract_plain_line<T: EventListener>(
     }
     let grid = &term.grid;
     let row = &grid[line_idx];
-    for col in 0..limit {
-        let sq: Square = row[Column(col)];
+    let mut previous_style = None;
+    let mut hidden = false;
+    for &sq in &row.inner[..limit] {
         if sq.is_spacer() || sq.is_leading_spacer() {
             continue;
         }
-        if matches!(sq.content_tag(), ContentTag::Codepoint) {
+        if let Some(style) = sq.style_id_checked() {
+            if row.has_styles && previous_style != Some(style) {
+                hidden = grid.style_of(&sq).flags.contains(StyleFlags::HIDDEN);
+                previous_style = Some(style);
+            }
+            if hidden {
+                out.push(' ');
+                if sq.is_wide() {
+                    out.push(' ');
+                }
+                continue;
+            }
             let c = sq.c();
             out.push(if c == '\0' { ' ' } else { c });
-            if let Some(eid) = sq.extras_id_checked()
+            if row.has_extras
+                && let Some(eid) = sq.extras_id()
                 && let Some(ex) = grid.extras_table.get(eid)
             {
                 out.extend(ex.zerowidth.iter().copied());

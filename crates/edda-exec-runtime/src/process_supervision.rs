@@ -11,6 +11,7 @@
 #[cfg(target_os = "linux")]
 mod procfs;
 mod registration;
+mod termination;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -384,46 +385,10 @@ impl ProcessSupervisor {
         session_id: &ExecutionSessionId,
         grace_period: Duration,
     ) -> Result<usize, SupervisionError> {
-        let (reg, already_exited) = {
-            let guard = self
-                .shared
-                .entries
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let entry = guard
-                .get(session_id)
-                .ok_or_else(|| SupervisionError::SessionNotFound(session_id.clone()))?;
-            (entry.reg.clone(), entry.exited)
+        let Some(tree) = self.termination_target(session_id)? else {
+            return Ok(0);
         };
-
-        if already_exited {
-            return Ok(0);
-        }
-
-        // Verify root fingerprint before signaling so we never signal a reused PID.
-        let observed = platform::read_fingerprint(reg.fingerprint.pid);
-        if !reg.fingerprint.verify_against(observed).is_verified() {
-            self.shared.mark_exited(session_id, None);
-            return Ok(0);
-        }
-
-        let descendants = self.discover_descendants(None, reg.fingerprint.pid);
-        let terminated_count = self.backend.terminate_tree(
-            session_id,
-            reg.fingerprint,
-            reg.pgid,
-            &descendants,
-            grace_period,
-            &self.shared,
-        )?;
-
-        self.shared
-            .push_event(SupervisionEvent::ProcessTreeTerminated {
-                session_id: session_id.clone(),
-                root_pid: reg.fingerprint.pid,
-                terminated_count,
-            });
-        Ok(terminated_count)
+        self.finish_termination(vec![tree], grace_period)
     }
 
     pub fn is_exited(&self, session_id: &ExecutionSessionId) -> Option<bool> {
@@ -500,13 +465,7 @@ impl ProcessSupervisor {
             .filter(|reg| reg.transport != ProcessTransport::DaemonPty)
             .map(|reg| reg.session_id)
             .collect();
-        let mut total = 0usize;
-        for session_id in local_sessions {
-            if let Ok(count) = self.terminate_tree(&session_id, grace_period) {
-                total = total.saturating_add(count);
-            }
-        }
-        total
+        self.terminate_trees(&local_sessions, grace_period)
     }
 
     /// Event-driven wait for the next [`SupervisionEvent`] up to `timeout` (zero busy polling).

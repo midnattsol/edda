@@ -261,8 +261,8 @@ impl EddaApp {
                             req,
                             verdict,
                             (
-                                format!("Confirm SSH reconnect ({target_str})"),
-                                "SSH reconnect requires confirmation by policy".to_owned(),
+                                format!("{} ({target_str})", app.ui_strings().ssh_retry_confirm),
+                                app.ui_strings().ssh_retry_reason.to_owned(),
                                 target_str.clone(),
                                 vec![pane_id],
                             ),
@@ -277,7 +277,7 @@ impl EddaApp {
                         );
                     }
                     edda::execution::ExecutionDecision::Deny => {
-                        app.show_toast("SSH reconnect blocked by policy".to_owned(), cx);
+                        app.show_toast(app.ui_strings().ssh_retry_denied.to_owned(), cx);
                     }
                 },
             );
@@ -298,8 +298,8 @@ impl EddaApp {
                     req,
                     verdict,
                     (
-                        format!("Confirm SSH reconnect ({})", info.target),
-                        "SSH reconnect requires confirmation by policy".to_owned(),
+                        format!("{} ({})", self.ui_strings().ssh_retry_confirm, info.target),
+                        self.ui_strings().ssh_retry_reason.to_owned(),
                         info.target.clone(),
                         vec![pane_id],
                     ),
@@ -315,7 +315,7 @@ impl EddaApp {
                 return;
             }
             edda::execution::ExecutionDecision::Deny => {
-                self.show_toast("SSH reconnect blocked by policy".to_owned(), cx);
+                self.show_toast(self.ui_strings().ssh_retry_denied.to_owned(), cx);
                 return;
             }
         }

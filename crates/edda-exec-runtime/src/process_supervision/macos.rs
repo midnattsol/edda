@@ -45,132 +45,18 @@ impl BackendHandle {
         Ok(SupervisionBackendKind::MacosKqueue)
     }
 
-    pub(super) fn terminate_tree(
-        &self,
-        session_id: &ExecutionSessionId,
-        root: ProcessFingerprint,
-        pgid: Option<u32>,
-        descendants: &[ProcessFingerprint],
-        grace_period: Duration,
-        shared: &Arc<SupervisorShared>,
-    ) -> Result<usize, SupervisionError> {
-        // SAFETY: `getpgrp()` takes no arguments and always succeeds for the calling process.
-        let self_pgid = unsafe { libc::getpgrp() };
-        let mut count = 0usize;
-
-        for child in descendants.iter().rev() {
-            if child
-                .verify_against(read_fingerprint(child.pid))
-                .is_verified()
-                && let Some(pid_t) = safe_pid_t(child.pid)
-                // SAFETY: `pid_t > 0` was just verified against live `ProcessFingerprint`.
-                && unsafe { libc::kill(pid_t, libc::SIGTERM) } == 0
-            {
-                count += 1;
-            }
-        }
-
-        let can_kill_pgid =
-            pgid.is_some_and(|g| g > 1 && (g as libc::pid_t) != self_pgid && g == root.pid);
-        if can_kill_pgid
-            && let Some(g) = pgid.and_then(safe_pid_t)
-            // SAFETY: `g > 1` and `g != self_pgid`, targeting only the child's process group.
-            && unsafe { libc::killpg(g, libc::SIGTERM) } == 0
-        {
-            count += 1;
-        }
-        if root
-            .verify_against(read_fingerprint(root.pid))
-            .is_verified()
-            && let Some(root_pid_t) = safe_pid_t(root.pid)
-            // SAFETY: `root_pid_t > 0` was just verified against live `ProcessFingerprint`.
-            && unsafe { libc::kill(root_pid_t, libc::SIGTERM) } == 0
-        {
-            count += 1;
-        }
-
-        let deadline = Instant::now() + grace_period;
-        {
-            let mut entries = shared
-                .entries
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            while entries.get(session_id).is_some_and(|e| !e.exited) {
-                let now = Instant::now();
-                if now >= deadline {
-                    break;
-                }
-                let (guard, wait_res) = shared
-                    .state_cv
-                    .wait_timeout(entries, deadline.saturating_duration_since(now))
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                entries = guard;
-                if wait_res.timed_out() {
-                    break;
-                }
-            }
-        }
-
-        let still_running = {
-            let entries = shared
-                .entries
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            entries.get(session_id).is_some_and(|e| !e.exited)
-        };
-
-        if still_running {
-            for child in descendants.iter().rev() {
-                if child
-                    .verify_against(read_fingerprint(child.pid))
-                    .is_verified()
-                    && let Some(pid_t) = safe_pid_t(child.pid)
-                {
-                    // SAFETY: `pid_t > 0` was just verified against live `ProcessFingerprint`.
-                    let _ = unsafe { libc::kill(pid_t, libc::SIGKILL) };
-                }
-            }
-            if can_kill_pgid && let Some(g) = pgid.and_then(safe_pid_t) {
-                // SAFETY: `g > 1` and `g != self_pgid`, targeting only the child's process group.
-                let _ = unsafe { libc::killpg(g, libc::SIGKILL) };
-            }
-            if root
-                .verify_against(read_fingerprint(root.pid))
-                .is_verified()
-                && let Some(root_pid_t) = safe_pid_t(root.pid)
-            {
-                // SAFETY: `root_pid_t > 0` was just verified against live `ProcessFingerprint`.
-                let _ = unsafe { libc::kill(root_pid_t, libc::SIGKILL) };
-            }
-        }
-
-        let mut status = 0i32;
-        let waited = if let Some(root_pid_t) = safe_pid_t(root.pid) {
-            // SAFETY: `root_pid_t > 0` and `&mut status` points to a valid stack `i32`.
-            unsafe { libc::waitpid(root_pid_t, &mut status, libc::WNOHANG) }
-        } else {
-            0
-        };
-        if waited > 0 {
-            shared.mark_exited(session_id, decode_wait_status(status));
-            self.cmd_queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(WatcherCmd::Remove {
-                    session_id: session_id.clone(),
-                });
-            self.wake();
-        }
-
-        // Event-driven macOS kqueue wait for any still-living verified descendants,
-        // escalating to SIGKILL if they survived SIGTERM.
-        wait_or_kill_descendants_macos(descendants, Duration::from_millis(250));
-
-        Ok(count)
+    pub(super) fn unwatch(&self, session_id: &ExecutionSessionId) {
+        self.cmd_queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(WatcherCmd::Remove {
+                session_id: session_id.clone(),
+            });
+        self.wake();
     }
 }
 
-fn wait_or_kill_descendants_macos(descendants: &[ProcessFingerprint], timeout: Duration) {
+pub(super) fn wait_or_kill_descendants(descendants: &[ProcessFingerprint], timeout: Duration) {
     let mut live: Vec<ProcessFingerprint> = descendants
         .iter()
         .copied()

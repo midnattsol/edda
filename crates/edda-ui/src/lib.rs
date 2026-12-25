@@ -86,7 +86,7 @@ fn open_window_with_args(cx: &mut App, origin: WindowLaunch, config: EddaConfig)
         WindowLaunch::NewWindow => LaunchArgs::default(),
     };
     if restore_on_open && let Some(saved) = session::load_session() {
-        let windows = saved.effective_windows();
+        let windows = saved.into_windows();
         if !windows.is_empty() {
             for win in windows {
                 open_workspace_window(cx, config.clone(), LaunchArgs::default(), Some(win));

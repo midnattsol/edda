@@ -1,6 +1,10 @@
 //! Outbound queues and backpressure for attached clients.
 use super::*;
 
+mod direct;
+#[cfg(test)]
+mod tests;
+
 /// Maximum queued outbound bytes per attached subscriber before applying backpressure.
 const OUTBOX_CAP_BYTES: usize = 2 * 1024 * 1024;
 /// Coalesce adjacent PTY output chunks up to 256 KiB per wire frame.
@@ -18,13 +22,6 @@ pub(super) enum Outgoing {
 }
 
 impl Outgoing {
-    fn write_to(&self, stream: &mut UnixStream) -> std::io::Result<()> {
-        match self {
-            Self::Response(response) => write_json(stream, response.as_ref()),
-            Self::Data(bytes) => write_data(stream, bytes),
-        }
-    }
-
     fn into_frame(self) -> std::io::Result<OutgoingFrame> {
         match self {
             Self::Response(response) => {
@@ -40,12 +37,14 @@ impl Outgoing {
 enum OutgoingFrame {
     Json(Vec<u8>),
     Data(Vec<u8>),
+    // A prior nonblocking send already wrote the prefix (possibly part of the header).
+    Tail(Vec<u8>),
 }
 
 impl OutgoingFrame {
     fn byte_len(&self) -> usize {
         match self {
-            Self::Json(bytes) | Self::Data(bytes) => bytes.len(),
+            Self::Json(bytes) | Self::Data(bytes) | Self::Tail(bytes) => bytes.len(),
         }
     }
 
@@ -53,13 +52,15 @@ impl OutgoingFrame {
         let (tag, payload) = match self {
             Self::Json(bytes) => (TAG_JSON, bytes.as_slice()),
             Self::Data(bytes) => (TAG_DATA, bytes.as_slice()),
+            Self::Tail(bytes) => {
+                buf.clear();
+                buf.extend_from_slice(bytes);
+                return Ok(());
+            }
         };
-        let len = u32::try_from(payload.len())
-            .map_err(|_| std::io::Error::new(ErrorKind::InvalidInput, "frame too large"))?;
         buf.clear();
         buf.reserve(5 + payload.len());
-        buf.extend_from_slice(&len.to_le_bytes());
-        buf.push(tag);
+        buf.extend_from_slice(&crate::protocol::frame_header(tag, payload.len())?);
         buf.extend_from_slice(payload);
         Ok(())
     }
@@ -109,9 +110,9 @@ impl OutboxQueue {
                 self.pending_bytes += bytes.len();
                 self.frames.push_back(OutgoingFrame::Data(bytes));
             }
-            OutgoingFrame::Json(bytes) => {
-                self.pending_bytes += bytes.len();
-                self.frames.push_back(OutgoingFrame::Json(bytes));
+            other => {
+                self.pending_bytes += other.byte_len();
+                self.frames.push_back(other);
             }
         }
     }
@@ -119,9 +120,8 @@ impl OutboxQueue {
 
 type OutboxShared = Arc<(Mutex<OutboxQueue>, Condvar)>;
 
-// One FIFO per attached connection, including replay, live data and exit.
-// The PTY reader never waits on healthy sockets. Short-lived list/ping clients
-// don't need a worker.
+// All writes for a subscriber share the same lock. Healthy sockets accept
+// complete frames inline. Once a send stalls, the FIFO owns the socket.
 pub(super) struct Outbox {
     socket: UnixStream,
     shared: Option<OutboxShared>,
@@ -143,13 +143,24 @@ impl Outbox {
         }
     }
 
-    pub(super) fn start(&mut self) -> std::io::Result<()> {
-        if self.shared.is_some() {
-            return Ok(());
+    fn write_or_queue(&mut self, tag: u8, payload: &[u8]) -> std::io::Result<()> {
+        let result = direct::send_frame(&self.socket, tag, payload).and_then(|tail| match tail {
+            None => Ok(()),
+            Some(bytes) => self.start_worker(bytes),
+        });
+        if result.is_err() {
+            // A partial frame cannot be followed by another header.
+            let _ = self.socket.shutdown(Shutdown::Both);
         }
+        result
+    }
+
+    fn start_worker(&mut self, tail: Vec<u8>) -> std::io::Result<()> {
         let mut socket = self.socket.try_clone()?;
-        let _ = socket.set_write_timeout(Some(OUTBOX_WRITE_TIMEOUT));
-        let shared = Arc::new((Mutex::new(OutboxQueue::new()), Condvar::new()));
+        socket.set_write_timeout(Some(OUTBOX_WRITE_TIMEOUT))?;
+        let mut queue = OutboxQueue::new();
+        queue.push(OutgoingFrame::Tail(tail));
+        let shared = Arc::new((Mutex::new(queue), Condvar::new()));
         let worker_shared = Arc::clone(&shared);
         let worker = thread::Builder::new()
             .name("edda-daemon-output".into())
@@ -262,7 +273,7 @@ impl Outbox {
 
     fn try_send_data(&mut self, bytes: &[u8]) -> TrySendData {
         let Some(shared) = &self.shared else {
-            return if write_data(&mut self.socket, bytes).is_ok() {
+            return if self.write_or_queue(TAG_DATA, bytes).is_ok() {
                 TrySendData::Sent
             } else {
                 let _ = self.socket.shutdown(Shutdown::Both);
@@ -296,7 +307,14 @@ impl Outbox {
 
     pub(super) fn send(&mut self, frame: Outgoing) -> std::io::Result<()> {
         let Some(shared) = &self.shared else {
-            return frame.write_to(&mut self.socket);
+            return match frame {
+                Outgoing::Data(bytes) => self.write_or_queue(TAG_DATA, &bytes),
+                Outgoing::Response(response) => {
+                    let bytes = serde_json::to_vec(&response)
+                        .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
+                    self.write_or_queue(TAG_JSON, &bytes)
+                }
+            };
         };
         let frame = frame.into_frame()?;
         let frame_bytes = frame.byte_len();

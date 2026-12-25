@@ -181,6 +181,7 @@ impl PtySession {
             }
             // rio-vt ends synchronized output on resize. Keep the last complete
             // frame until the application finishes, without extending its deadline.
+            self.listener.device.resize(cols, rows, width_px, height_px);
             let sync_start = guard.sync_update_started;
             guard.resize(make_crosswords_size(
                 cols, rows, width_px, height_px, cell_w, cell_h,

@@ -56,22 +56,18 @@ struct Content {
 }
 
 impl Content {
-    fn measure(snap: &TermSnapshot) -> Self {
-        let mut content = Self {
+    fn measure(snap: &TermSnapshot, counts: &[u16]) -> Self {
+        Self {
             viewport_top: snap.viewport_top_abs,
-            ..Self::default()
-        };
-        for line in &snap.lines {
-            content.painted += usize::from(!line.spans.is_empty());
-            let before = content.glyphs;
-            for span in &line.spans {
-                content.glyphs += span.text.chars().filter(|c| !c.is_whitespace()).count();
-            }
-            let count = content.glyphs - before;
-            content.row_glyphs.push(count.min(u16::MAX as usize) as u16);
-            content.rows += usize::from(count != 0);
+            row_glyphs: smallvec::SmallVec::from_slice(counts),
+            glyphs: counts.iter().map(|&n| usize::from(n)).sum(),
+            rows: counts.iter().filter(|&&n| n != 0).count(),
+            painted: snap
+                .lines
+                .iter()
+                .filter(|line| !line.spans.is_empty())
+                .count(),
         }
-        content
     }
 
     // A small prompt or menu can vanish without affecting the viewport totals
@@ -127,6 +123,8 @@ impl Content {
 pub(super) struct FrameGate {
     pub(super) first_dirty_at: Option<Instant>,
     pub(super) last_write_at: Option<Instant>,
+    /// First input followed by PTY output, retained across synchronized redraws.
+    pub(super) keyboard_at: Option<Instant>,
     pub(super) last_publish_at: Option<Instant>,
     resize_until: Option<Instant>,
     bytes: usize,
@@ -173,6 +171,11 @@ impl FrameGate {
         if let Some(until) = self.resize_until {
             return now < until && !settled && age < Duration::from_millis(REDRAW_GRACE_MS * 2);
         }
+        // Small literal echoes don't need the timer used to gather a TUI redraw.
+        // The erase guard and synchronized-output barrier still apply.
+        if self.keyboard_at.is_some() && !self.burst && self.bytes <= 32 {
+            return false;
+        }
         let cap = Duration::from_millis(MAX_COALESCE_MS);
         let recent = self
             .last_publish_at
@@ -180,9 +183,7 @@ impl FrameGate {
         (self.burst || self.bytes >= 512 || recent) && !settled && age < cap
     }
 
-    fn accept(&mut self, snap: &TermSnapshot, now: Instant, force: bool) -> bool {
-        let content =
-            (snap.display_offset == 0 && snap.images.is_empty()).then(|| Content::measure(snap));
+    fn accept(&mut self, content: Option<Content>, now: Instant, force: bool) -> bool {
         if !force
             && let (Some(previous), Some(next), Some(write)) =
                 (&self.published, &content, self.last_write_at)
@@ -211,6 +212,16 @@ impl PtySession {
         self.take_ready_snapshot_at(Instant::now())
     }
 
+    /// Time left on the renderer's explicit hold. A write before then wakes
+    /// the UI via record_frame_chunk. A busy grid has no explicit deadline.
+    pub fn pending_frame_delay(&self) -> Option<Duration> {
+        self.timing
+            .try_lock()
+            .ok()?
+            .retry_at
+            .map(|until| until.saturating_duration_since(Instant::now()))
+    }
+
     pub(super) fn take_ready_snapshot_at(&self, now: Instant) -> Option<TermSnapshot> {
         if !self.is_dirty() {
             return None;
@@ -224,6 +235,9 @@ impl PtySession {
         let mut force = exited;
         if !exited && guard.synchronized_output() {
             if !guard.sync_update_expired(now) {
+                if let Ok(mut t) = self.timing.lock() {
+                    t.retry_at = guard.sync_update_deadline();
+                }
                 return None;
             }
             guard.end_sync_update();
@@ -236,27 +250,54 @@ impl PtySession {
             .timing
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let frame = &mut timing.frame;
+        let super::radar::SyncTiming {
+            frame,
+            viewport,
+            retry_at,
+            ..
+        } = &mut *timing;
+        *retry_at = None;
+        let key = frame.keyboard_at;
         let scrolling = guard.display_offset() != 0;
         if !force && !scrolling && frame.waiting(now) {
+            if frame.checked {
+                *retry_at = frame.erase_until;
+            }
             return None;
         }
-        let snap = self.snapshot_locked(&guard);
+        if self.listener.device.take_indexed_damage() {
+            // OSC 4/104 and a scroll can arrive in the same parser batch.
+            viewport.invalidate();
+        }
+        let lines = viewport.snapshot(&mut guard);
+        let snap = self.snapshot_locked(&guard, lines);
         let bytes = frame.bytes;
-        let accepted = frame.accept(&snap, now, force);
+        let content = Content::measure(&snap, &viewport.glyphs);
+        let (rows, glyphs) = (content.rows, content.glyphs);
+        let guard_content = !scrolling && snap.images.is_empty();
+        let accepted = frame.accept(guard_content.then_some(content), now, force);
         if accepted {
             self.dirty.store(false, Ordering::Release);
+        } else {
+            *retry_at = frame.erase_until;
         }
         drop(timing);
         drop(guard);
+        let snap = if accepted {
+            self.finish_snapshot(snap)
+        } else {
+            snap
+        };
         trace_frame(|| {
             let action = if accepted { "publish" } else { "hold" };
-            let content = Content::measure(&snap);
+            let latency = key.filter(|_| accepted).map_or_else(String::new, |start| {
+                format!(" key_us={}", start.elapsed().as_micros())
+            });
             format!(
-                "{action} gen={} bytes={bytes} rows={} glyphs={} forced={force}",
-                snap.generation, content.rows, content.glyphs
+                "{action} gen={} bytes={bytes} rows={rows} glyphs={glyphs} forced={force}{latency}",
+                snap.generation,
             )
         });
-        accepted.then(|| self.finish_snapshot(snap))
+        accepted.then_some(snap)
     }
 }

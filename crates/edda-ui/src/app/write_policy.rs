@@ -384,7 +384,7 @@ impl EddaApp {
                     });
                 }
                 let Ok(daemon_confirm_key) = self.try_claim_daemon_confirm(&panes) else {
-                    self.show_toast("Confirmation already open in another window".to_owned(), cx);
+                    self.show_toast(self.ui_strings().confirmation_open.to_owned(), cx);
                     return;
                 };
                 let now = Instant::now();

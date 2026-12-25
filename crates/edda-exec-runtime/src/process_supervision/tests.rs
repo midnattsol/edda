@@ -203,7 +203,33 @@ fn linux_attach_existing_and_pgid_escape_trigger_honest_supervision_loss() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn linux_fast_exiting_process_never_drops_exit_and_rejects_duplicate_session() {
+fn linux_rejects_duplicate_registration_while_the_process_is_alive() {
+    use std::process::{Command, Stdio};
+
+    let supervisor = ProcessSupervisor::new("edda").unwrap();
+    // Keep stdin open through both registrations. An already reaped process
+    // has no fingerprint and its session can legitimately be reused.
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "read -r line"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let id = ExecutionSessionId::new("ses-duplicate");
+    let register =
+        || supervisor.register_process(id.clone(), pid, "sh", ProcessTransport::DirectChild, false);
+    register().unwrap();
+    let duplicate = register().unwrap_err();
+    drop(child.stdin.take());
+    let _ = child.wait();
+    assert_eq!(duplicate, SupervisionError::DuplicateSession(id));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_fast_exiting_process_never_drops_exit() {
     use std::process::{Command, Stdio};
 
     let supervisor = ProcessSupervisor::new("edda").unwrap();
@@ -222,12 +248,6 @@ fn linux_fast_exiting_process_never_drops_exit_and_rejects_duplicate_session() {
     let reg = supervisor
         .register_process(ses.clone(), pid, "sh", ProcessTransport::DirectChild, false)
         .expect("register fast-exiting process");
-
-    // Duplicate session_id must be rejected cleanly before backend registration.
-    let dup_err = supervisor
-        .register_process(ses.clone(), pid, "sh", ProcessTransport::DirectChild, false)
-        .unwrap_err();
-    assert_eq!(dup_err, SupervisionError::DuplicateSession(ses.clone()));
 
     // Wait for watcher thread to observe exit (even if child already exited right at spawn).
     let deadline = Instant::now() + Duration::from_secs(2);

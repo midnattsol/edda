@@ -109,16 +109,21 @@ on Windows. These checks require the host window manager.
 
 ## Benchmarks (`edda bench`)
 
-Run the built-in release micro-benchmarks:
+Use an optimized build. Run the same command on each revision with the same CPU allocation, alternating the order of the runs.
 
 ```sh
-edda bench
-# or from source:
-cargo run --release -- bench
+cargo run --release -- bench --warmup 2 --runs 15 --json > bench.json
 ```
 
-Measures 4 hot paths:
-1. **VT ANSI parse (`160×50` colored burst)** — `rio-vt` throughput (`MB/s`).
-2. **Snapshot extract (`50×160` colored grid)** — frame extraction latency (`µs/frame`).
-3. **Canvas `TextRuns` (`50×160` frame)** — shaped run & highlight coalescing (`µs/frame`).
-4. **Kitty `CSI u` key encode** — key encoding latency (`ns/key`).
+Omit `--json` for a table. Compare medians and check the spread before drawing conclusions.
+
+| Measurement | What it covers |
+| --- | --- |
+| VT ANSI parse | Parser throughput in MiB/s on colored output bursts |
+| Snapshot extract | Extracting all 50 rows of a 160-column grid |
+| Single-row edit + snapshot | Parsing a cursor move and character, then updating the visible rows |
+| Scroll one line + snapshot | Parsing a line of output and updating the scrolled viewport |
+| Canvas TextRuns | Building text runs and coalescing highlights for a complete frame |
+| Kitty CSI u | Encoding a key event in nanoseconds |
+
+The suite also reports costs for policy checks, plugin dispatch, audit logging, IPC and process supervision. These microbenchmarks exclude the compositor and display. For keyboard dispatch through the GPUI draw call, see the [frame trace instructions](configuration.md#diagnosing-terminal-redraws).

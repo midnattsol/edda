@@ -196,6 +196,13 @@ pub const THEMES: &[Theme] = &[
 ];
 
 impl Theme {
+    pub(crate) fn for_terminal(mut self, colors: crate::pty::TerminalDefaults) -> Self {
+        self.fg = colors.fg.unwrap_or(self.fg);
+        self.bg = colors.bg.unwrap_or(self.bg);
+        self.cursor = colors.cursor.unwrap_or(self.cursor);
+        self
+    }
+
     pub fn index_by_name(name: &str) -> usize {
         THEMES
             .iter()
@@ -329,6 +336,12 @@ impl Theme {
         rgb(self.ansi[ansi_idx]).into()
     }
 
+    pub(crate) fn sync_terminal_palette(&self, palette: &crate::pty::TerminalPalette) {
+        palette.update(self.fg, self.bg, self.cursor, |idx| {
+            self.resolve_rgb(TermColor::Ansi(idx))
+        });
+    }
+
     fn resolve_rgb(&self, color: TermColor) -> u32 {
         match color {
             TermColor::DefaultFg => self.fg,
@@ -379,7 +392,7 @@ impl Theme {
         // iterations and RGB->HSLA float math for ~95% of styled terminal spans).
         if let TermColor::Ansi(idx) = fg
             && bg.is_none()
-            && let Some(lut) = ansi_default_bg_lut(self.id)
+            && let Some(lut) = ansi_default_bg_lut(self)
         {
             return (lut[usize::from(idx)], None);
         }
@@ -394,9 +407,9 @@ impl Theme {
     }
 }
 
-type ThemeAnsiLut = Vec<(&'static str, Box<[Hsla; 256]>)>;
+type ThemeAnsiLut = Vec<(&'static str, u32, u32, Box<[Hsla; 256]>)>;
 
-fn ansi_default_bg_lut(theme_id: &str) -> Option<&'static [Hsla; 256]> {
+fn ansi_default_bg_lut(theme: &Theme) -> Option<&'static [Hsla; 256]> {
     static LUTS: OnceLock<ThemeAnsiLut> = OnceLock::new();
     let table = LUTS.get_or_init(|| {
         THEMES
@@ -408,14 +421,14 @@ fn ansi_default_bg_lut(theme_id: &str) -> Option<&'static [Hsla; 256]> {
                     let safe = ensure_contrast_rgb(fg_rgb, t.bg, MIN_CONTRAST_RATIO_DEFAULT_BG);
                     *slot = rgb(safe).into();
                 }
-                (t.id, arr)
+                (t.id, t.fg, t.bg, arr)
             })
             .collect()
     });
     table
         .iter()
-        .find(|(id, _)| *id == theme_id)
-        .map(|(_, arr)| arr.as_ref())
+        .find(|(id, fg, bg, _)| *id == theme.id && *fg == theme.fg && *bg == theme.bg)
+        .map(|(_, _, _, arr)| arr.as_ref())
 }
 
 const MIN_CONTRAST_RATIO_EXPLICIT_BG: f32 = 4.5;

@@ -221,8 +221,8 @@ impl EddaApp {
             request,
             verdict,
             (
-                format!("Confirm process launch ({program})"),
-                format!("Launching '{program}' requires confirmation by policy"),
+                format!("{} ({program})", self.ui_strings().launch_confirm),
+                format!("{} «{program}»", self.ui_strings().launch_confirm_reason),
                 program,
                 panes,
             ),
@@ -298,7 +298,8 @@ impl EddaApp {
                             };
                             let target_panes = input.target_pane_id.into_iter().collect();
                             let title = format!(
-                                "Confirm secret access ({})",
+                                "{} ({})",
+                                app.ui_strings().secret_confirm,
                                 ch.launch.profile_ids.join(", ")
                             );
                             let preview = ch.ref_id.to_string();
@@ -315,10 +316,7 @@ impl EddaApp {
                             );
                         } else {
                             let _ = pending;
-                            app.show_toast(
-                                "Secret access requires confirmation by policy.".to_owned(),
-                                cx,
-                            );
+                            app.show_toast(app.ui_strings().secret_confirm_reason.to_owned(), cx);
                         }
                         None
                     }
@@ -391,7 +389,7 @@ impl EddaApp {
             || std::time::Instant::now() >= token.expires_at
             || token.policy_hash != self.resolved_config_policy_hash()
         {
-            self.show_toast("Launch authorization expired".into(), cx);
+            self.show_toast(self.ui_strings().launch_expired.into(), cx);
             return;
         }
         let allow_daemon = !matches!(placement, SpawnPlacement::Plugin { .. });
@@ -426,10 +424,7 @@ impl EddaApp {
         if req.target != spawn.target
             && (req.target.allows_adapter_bridge_env() || spawn.target.allows_adapter_bridge_env())
         {
-            self.show_toast(
-                "Adapter launch changed. Please open the profile again.".to_owned(),
-                cx,
-            );
+            self.show_toast(self.ui_strings().adapter_launch_changed.to_owned(), cx);
             return;
         }
         req.target = spawn.target.clone();

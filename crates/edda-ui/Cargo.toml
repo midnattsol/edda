@@ -28,6 +28,7 @@ serde_json.workspace = true
 tieline = { workspace = true, features = ["mcp-bridge"] }
 smallvec.workspace = true
 sysinfo.workspace = true
+tempfile.workspace = true
 toml.workspace = true
 unicode-segmentation.workspace = true
 unicode-width.workspace = true

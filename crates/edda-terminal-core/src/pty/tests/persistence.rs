@@ -160,6 +160,7 @@ fn make_test_daemon_session(
     let retired_textures = Arc::new(Mutex::new(Vec::new()));
     let has_retired_textures = Arc::new(AtomicBool::new(false));
     let listener = crate::pty::listener::EddaEventListener {
+        device: crate::pty::device::Device::new(Default::default(), 80, 24, 640, 384),
         writer: writer.clone(),
         textures: Arc::clone(&textures),
         retired_textures: Arc::clone(&retired_textures),

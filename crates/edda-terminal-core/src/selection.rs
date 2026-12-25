@@ -85,7 +85,7 @@ impl TextSelection {
             let row_start = out.len();
             let mut col = 0usize;
             let mut prev_included = false;
-            for span in &line.spans {
+            for span in line.spans.iter() {
                 for cluster in span.text.graphemes(true) {
                     let w = cluster.width();
                     if w == 0 {
@@ -152,6 +152,7 @@ mod tests {
     fn snap_with_lines(rows: &[&str]) -> TermSnapshot {
         TermSnapshot {
             generation: 0,
+            colors: Default::default(),
             title: String::new(),
             cursor_col: 0,
             cursor_row: 0,
@@ -172,7 +173,8 @@ mod tests {
                         text: (*s).to_owned(),
                         fg: TermColor::DefaultFg,
                         ..Default::default()
-                    }],
+                    }]
+                    .into(),
                 })
                 .collect(),
             images: Vec::new(),

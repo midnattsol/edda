@@ -35,7 +35,7 @@ pub(super) fn advance_terminal(
     timing
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .record_frame_chunk(bytes)
+        .record_frame_chunk(bytes, guard.synchronized_output())
 }
 
 #[derive(Default)]

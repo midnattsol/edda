@@ -155,7 +155,7 @@ impl EddaApp {
         let (rec_opt, skipped) = pop_reopenable_tab(&mut self.closed_tabs, &self.config.profiles);
         let Some(rec) = rec_opt else {
             if let Some(id) = skipped {
-                self.show_toast(format!("Unknown profile: {id}"), cx);
+                self.show_toast(format!("{} · {id}", self.ui_strings().profile_unknown), cx);
             }
             return;
         };

@@ -226,6 +226,12 @@ run = false
 
 ---
 
+## Workspace recovery
+
+With `[window] restore_session = true`, Edda saves a recovery snapshot after layout changes, grouping events over 300 ms. It writes the layout only when it changes. Starting Edda without a command, working directory, profile or workspace restores saved windows, including windows left behind by a crashed process. Windows still open in another process are skipped. Closing the last tab clears that window's recovery snapshot.
+
+Recovery uses the same session settings as a normal close. It records layout, working directories and session identifiers for kept panes. Reconnecting to a running process requires a surviving daemon session. Other panes open fresh shells. The layout file contains no terminal output or command history.
+
 ## Persistent Session Daemon & External Plugins
 
 - **Session Daemon (Linux/macOS):** By default, right-click a tab and choose **Keep alive on window close** to mark it with ∞. Closing the window keeps all panes of marked tabs running and ends the rest. Explicitly closing a tab or pane ends its processes even when marked. Reopening starts with a clean tab by default.
@@ -243,6 +249,10 @@ run = false
 
 Start a new Edda process with `EDDA_TRACE_FRAMES=1 edda 2>frames.log` to trace redraws on Linux or macOS. Leave the variable unset for normal use. Reproduce the issue in that window, then close it.
 
-Each `edda-frame` line includes a monotonic timestamp and a snapshot generation (`gen`). A `hold` means Edda kept the previous frame during a suspected erase. A `publish` records a snapshot available to the UI. A `paint` records GPUI drawing calls for a pane, including the number of rows that reported errors. Several snapshots can arrive between paints. A successful paint does not guarantee that the display presented the frame.
+Each `edda-frame` line includes a monotonic timestamp. A `key_batch` marks the first key in a batch. Snapshot events carry a generation number (`gen`) so you can match publications to paints. A `hold` means Edda kept the previous frame during a suspected erase. A `publish` records a snapshot available to the UI. A `paint` records GPUI drawing calls for a pane, including the number of rows that reported errors. Several snapshots can arrive between paints. A successful paint does not guarantee that the display presented the frame.
+
+For an input latency sample, run a single Edda process with tracing enabled and type in a quiet, echoing shell. Run `python3 scripts/input_latency.py frames.log` (or add `--json`). It measures keyboard or IME dispatch to the first successful GPUI row paint of the same published generation. It reports both stages of the delay and the number of matched samples. This excludes the compositor and physical display.
+
+A batch starts with the first key for a pane. An output chunk arriving within 250 ms associates that batch with the next publication, including any subsequent synchronized redraw delay. Multiple keys can share a batch. Unrelated output can also arrive first, so use a quiet shell for comparisons. A generation superseded before paint is counted separately and excluded from percentiles.
 
 The trace records counts and identifiers without terminal text or keystrokes. The diagnostic queue drops samples if the reader falls behind. Other messages on standard error may contain sensitive information, so review the file before sharing it.

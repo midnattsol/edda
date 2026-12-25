@@ -22,7 +22,7 @@ impl PtySession {
             wsl_cwd,
         }: crate::pty::ShellOptions<'_>,
         launch_plan: &edda_exec_runtime::sandbox::SandboxLaunchPlan,
-        wake_tx: async_channel::Sender<()>,
+        events: impl Into<crate::pty::PtyEvents>,
         detached_ttl_days: u64,
     ) -> Result<Self, String> {
         if launch_plan.policy.level == edda_exec_runtime::sandbox::SandboxLevel::Strict
@@ -57,7 +57,7 @@ impl PtySession {
                     wsl_cwd,
                 },
                 launch_plan,
-                wake_tx,
+                events,
             );
         };
         let (cols, rows, cell_w, cell_h, width_px, height_px) =
@@ -180,7 +180,7 @@ impl PtySession {
                 height_px,
             },
             scrollback_lines,
-            wake_tx,
+            events,
         )?;
         session.set_shell_capability_matrix(shell_capability);
         Ok(session)

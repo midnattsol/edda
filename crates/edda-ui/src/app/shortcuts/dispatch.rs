@@ -7,6 +7,7 @@ impl EddaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let key_at = std::time::Instant::now();
         // Check the window at dispatch time, before any overlay can forward
         // a key to a live PTY. The last painted frame may predate a focus change.
         if !window.is_window_active() {
@@ -469,7 +470,7 @@ impl EddaApp {
                     .terminal_keys
                     .press_event(event, (id, self.broadcast, false), &bytes)
                 {
-                    self.write_to_active_targets(&bytes);
+                    self.write_to_active_targets(&bytes, Some(key_at));
                     self.reset_cursor_blink(cx);
                 }
                 return true;

@@ -155,7 +155,7 @@ pub(crate) fn snap_wide_col_start(snap: Option<&TermSnapshot>, row: usize, col: 
         return col;
     };
     let mut cur = 0usize;
-    for span in &line.spans {
+    for span in line.spans.iter() {
         for cluster in span.text.graphemes(true) {
             let w = cluster.width();
             if w == 0 {

@@ -17,36 +17,3 @@ fn closing_rejects_spawns_and_never_acknowledges_unconfirmed_shutdown() {
         "unlink failed"
     );
 }
-
-#[test]
-fn outbox_drop_closes_worker_thread_and_socket_fd() {
-    use std::io::Read;
-
-    let (srv, mut peer) = UnixStream::pair().unwrap();
-    peer.set_read_timeout(Some(Duration::from_millis(500)))
-        .unwrap();
-
-    let mut outbox = Outbox::new(srv);
-    outbox.start().unwrap();
-    outbox
-        .send(Outgoing::Response(Box::new(DaemonResp::Ok)))
-        .unwrap();
-
-    // Dropping Outbox without explicit flush_and_close must wake and join
-    // `edda-daemon-output` and close its cloned UnixStream FD so peer sees EOF.
-    drop(outbox);
-
-    let Frame::Json(raw) = read_frame(&mut peer).unwrap() else {
-        panic!("expected Ok frame");
-    };
-    assert!(matches!(
-        serde_json::from_slice::<DaemonResp>(&raw),
-        Ok(DaemonResp::Ok)
-    ));
-    let mut buf = [0u8; 8];
-    assert_eq!(
-        peer.read(&mut buf).unwrap(),
-        0,
-        "expected EOF after Outbox drop"
-    );
-}

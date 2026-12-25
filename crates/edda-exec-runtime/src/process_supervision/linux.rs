@@ -53,153 +53,18 @@ impl BackendHandle {
         Ok(self.kind)
     }
 
-    pub(super) fn terminate_tree(
-        &self,
-        session_id: &ExecutionSessionId,
-        root: ProcessFingerprint,
-        pgid: Option<u32>,
-        descendants: &[ProcessFingerprint],
-        grace_period: Duration,
-        shared: &Arc<SupervisorShared>,
-    ) -> Result<usize, SupervisionError> {
-        // SAFETY: `getpgrp()` takes no arguments and always succeeds for the calling process.
-        let self_pgid = unsafe { libc::getpgrp() };
-        let mut count = 0usize;
-
-        for child in descendants.iter().rev() {
-            if child
-                .verify_against(read_fingerprint(child.pid))
-                .is_verified()
-                && let Some(pid_t) = safe_pid_t(child.pid)
-                // SAFETY: `pid_t > 0` was just verified against live `ProcessFingerprint`.
-                && unsafe { libc::kill(pid_t, libc::SIGTERM) } == 0
-            {
-                count += 1;
-            }
-        }
-
-        let can_kill_pgid =
-            pgid.is_some_and(|g| g > 1 && (g as libc::pid_t) != self_pgid && g == root.pid);
-        if can_kill_pgid
-            && let Some(g) = pgid.and_then(safe_pid_t)
-            // SAFETY: `g > 1` and `g != self_pgid`, so `-g` targets only the child's own process group.
-            && unsafe { libc::kill(-g, libc::SIGTERM) } == 0
-        {
-            count += 1;
-        }
-        if root
-            .verify_against(read_fingerprint(root.pid))
-            .is_verified()
-            && let Some(root_pid_t) = safe_pid_t(root.pid)
-            // SAFETY: `root_pid_t > 0` was just verified against live `ProcessFingerprint`.
-            && unsafe { libc::kill(root_pid_t, libc::SIGTERM) } == 0
-        {
-            count += 1;
-        }
-
-        let deadline = Instant::now() + grace_period;
-        {
-            let mut entries = shared
-                .entries
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            while entries.get(session_id).is_some_and(|e| !e.exited) {
-                let now = Instant::now();
-                if now >= deadline {
-                    break;
-                }
-                let (guard, wait_res) = shared
-                    .state_cv
-                    .wait_timeout(entries, deadline.saturating_duration_since(now))
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                entries = guard;
-                if wait_res.timed_out() {
-                    break;
-                }
-            }
-        }
-
-        let still_running = {
-            let entries = shared
-                .entries
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            entries.get(session_id).is_some_and(|e| !e.exited)
-        };
-
-        if still_running {
-            for child in descendants.iter().rev() {
-                if child
-                    .verify_against(read_fingerprint(child.pid))
-                    .is_verified()
-                    && let Some(pid_t) = safe_pid_t(child.pid)
-                {
-                    // SAFETY: `pid_t > 0` was just verified against live `ProcessFingerprint`.
-                    let _ = unsafe { libc::kill(pid_t, libc::SIGKILL) };
-                }
-            }
-            if can_kill_pgid && let Some(g) = pgid.and_then(safe_pid_t) {
-                // SAFETY: `g > 1` and `g != self_pgid`, targeting only the child's process group.
-                let _ = unsafe { libc::kill(-g, libc::SIGKILL) };
-            }
-            if root
-                .verify_against(read_fingerprint(root.pid))
-                .is_verified()
-                && let Some(root_pid_t) = safe_pid_t(root.pid)
-            {
-                // SAFETY: `root_pid_t > 0` was just verified against live `ProcessFingerprint`.
-                let _ = unsafe { libc::kill(root_pid_t, libc::SIGKILL) };
-            }
-
-            // Wait briefly for kernel pidfd wakeup after SIGKILL.
-            let kill_deadline = Instant::now() + Duration::from_millis(500);
-            let mut entries = shared
-                .entries
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            while entries.get(session_id).is_some_and(|e| !e.exited) {
-                let now = Instant::now();
-                if now >= kill_deadline {
-                    break;
-                }
-                let (guard, wait_res) = shared
-                    .state_cv
-                    .wait_timeout(entries, kill_deadline.saturating_duration_since(now))
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                entries = guard;
-                if wait_res.timed_out() {
-                    break;
-                }
-            }
-        }
-
-        let mut status = 0i32;
-        let waited = if let Some(root_pid_t) = safe_pid_t(root.pid) {
-            // SAFETY: `root_pid_t > 0` and `&mut status` points to a valid `i32` on the stack.
-            unsafe { libc::waitpid(root_pid_t, &mut status, libc::WNOHANG) }
-        } else {
-            0
-        };
-        if waited > 0 {
-            shared.mark_exited(session_id, decode_wait_status(status));
-            self.cmd_queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(WatcherCmd::Remove {
-                    session_id: session_id.clone(),
-                });
-            self.wake();
-        }
-
-        // Event-driven wait for any still-living verified descendants via pidfd_open + poll,
-        // escalating to SIGKILL if they survived SIGTERM.
-        wait_or_kill_descendants(descendants, Duration::from_millis(250));
-
-        Ok(count)
+    pub(super) fn unwatch(&self, session_id: &ExecutionSessionId) {
+        self.cmd_queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(WatcherCmd::Remove {
+                session_id: session_id.clone(),
+            });
+        self.wake();
     }
 }
 
-fn wait_or_kill_descendants(descendants: &[ProcessFingerprint], timeout: Duration) {
+pub(super) fn wait_or_kill_descendants(descendants: &[ProcessFingerprint], timeout: Duration) {
     let mut fds: Vec<(ProcessFingerprint, i32)> = Vec::new();
     for &child in descendants {
         if !is_process_alive(child) {
@@ -230,33 +95,47 @@ fn wait_or_kill_descendants(descendants: &[ProcessFingerprint], timeout: Duratio
             revents: 0,
         })
         .collect();
-    let timeout_ms = i32::try_from(timeout.as_millis()).unwrap_or(250);
-    // SAFETY: `pollfds` is a valid mutable slice of `pollfd` structs with length `pollfds.len()`.
-    let _ = unsafe {
-        libc::poll(
-            pollfds.as_mut_ptr(),
-            pollfds.len() as libc::nfds_t,
-            timeout_ms,
-        )
-    };
-    for (idx, &(child, fd)) in fds.iter().enumerate() {
-        if pollfds[idx].revents == 0
-            && is_process_alive(child)
+    wait_for_pidfds(&mut pollfds, timeout);
+    for ((child, _), pollfd) in fds.iter().zip(&mut pollfds) {
+        if pollfd.fd >= 0
+            && is_process_alive(*child)
             && let Some(pid_t) = safe_pid_t(child.pid)
         {
-            // SAFETY: `pid_t > 0` was just verified alive with matching `ProcessFingerprint`.
+            // SAFETY: positive PID just reverified against the original fingerprint.
             let _ = unsafe { libc::kill(pid_t, libc::SIGKILL) };
-            let mut single = [libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            }];
-            // SAFETY: `single` is a valid 1-element `pollfd` array and `fd` is open.
-            let _ = unsafe { libc::poll(single.as_mut_ptr(), 1, 200) };
         }
-        // SAFETY: `fd` is an open `pidfd` owned exclusively by this function and closed once.
-        unsafe {
-            libc::close(fd);
+    }
+    wait_for_pidfds(&mut pollfds, Duration::from_millis(200));
+    for (_, fd) in fds {
+        // SAFETY: each pidfd is owned exclusively here and closed once.
+        unsafe { libc::close(fd) };
+    }
+}
+
+// poll returns after the first event. Disable completed handles and wait on
+// the rest under one deadline, including after escalation to SIGKILL.
+fn wait_for_pidfds(fds: &mut [libc::pollfd], timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while fds.iter().any(|entry| entry.fd >= 0) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let millis = i32::try_from(remaining.as_millis())
+            .unwrap_or(i32::MAX)
+            .max(1);
+        // SAFETY: fds is a valid, writable slice. Negative descriptors are ignored.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, millis) };
+        if ready < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        if ready <= 0 {
+            break;
+        }
+        for entry in &mut *fds {
+            if entry.revents != 0 {
+                entry.fd = -1;
+            }
         }
     }
 }

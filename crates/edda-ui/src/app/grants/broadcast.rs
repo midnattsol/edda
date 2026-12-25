@@ -232,7 +232,7 @@ impl EddaApp {
                 std::time::Duration::from_secs(120),
             );
             let Ok(daemon_confirm_key) = self.try_claim_daemon_confirm(&protected_panes) else {
-                self.show_toast("Confirmation already open in another window".to_owned(), cx);
+                self.show_toast(self.ui_strings().confirmation_open.to_owned(), cx);
                 return;
             };
             let now = std::time::Instant::now();
@@ -304,7 +304,7 @@ impl EddaApp {
                     move |app, exec_req, exec_verdict, cx| {
                         if exec_verdict.decision == edda::execution::ExecutionDecision::Deny {
                             app.release_daemon_confirm_key(daemon_confirm_key.as_deref());
-                            app.show_toast("Broadcast denied by execution policy".to_owned(), cx);
+                            app.show_toast(app.ui_strings().broadcast_denied.to_owned(), cx);
                             return;
                         }
                         let (exec_req, exec_verdict) = if exec_verdict.decision

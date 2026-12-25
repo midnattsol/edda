@@ -11,8 +11,9 @@ use crate::theme::Theme;
 
 use super::decor::{DecorKind, LineDecor};
 
-pub(super) type HighlightSpan = (Range<usize>, HighlightStyle);
-pub(super) type LineHighlightsWithDecors = (String, Vec<HighlightSpan>, Vec<LineDecor>);
+type HighlightSpan = (Range<usize>, HighlightStyle);
+#[cfg(test)]
+type LineHighlightsWithDecors = (String, Vec<HighlightSpan>, Vec<LineDecor>);
 
 fn span_display_width(text: &str) -> usize {
     if text.is_ascii() {
@@ -37,35 +38,32 @@ fn push_merged_decor(decors: &mut Vec<LineDecor>, decor: LineDecor) {
     decors.push(decor);
 }
 
-fn push_merged_highlight(
-    highlights: &mut Vec<(Range<usize>, HighlightStyle)>,
-    range: Range<usize>,
-    style: HighlightStyle,
-) {
-    if range.start >= range.end || style == HighlightStyle::default() {
-        return;
-    }
-    if let Some((last_range, last_style)) = highlights.last_mut()
-        && last_range.end == range.start
-        && *last_style == style
-    {
-        last_range.end = range.end;
-        return;
-    }
-    highlights.push((range, style));
-}
-
-pub(super) fn build_line_text_and_highlights_with_decors(
+/// Visit adjacent runs in byte order. The canvas emits final GPUI TextRuns
+/// directly, with no intermediate list of ranges and no gaps to reconstruct.
+pub(super) fn visit_line_styles(
     line: &TermLine,
     cursor_col: Option<usize>,
     sel_range: Option<(usize, usize)>,
     row_matches: &[SearchMatch],
     row_active_match: Option<(usize, usize)>,
     t: Theme,
-) -> LineHighlightsWithDecors {
+    mut emit: impl FnMut(Range<usize>, HighlightStyle),
+) -> (String, Vec<LineDecor>) {
     let text_cap: usize = line.spans.iter().map(|s| s.text.len()).sum();
     let mut text = String::with_capacity(text_cap);
-    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    let mut pending: Option<HighlightSpan> = None;
+    let mut push = |range: Range<usize>, style| {
+        if range.is_empty() {
+            return;
+        }
+        if let Some((last, prev)) = &mut pending
+            && *prev == style
+        {
+            last.end = range.end;
+        } else if let Some((last, prev)) = pending.replace((range, style)) {
+            emit(last, prev);
+        }
+    };
     let mut decors: Vec<LineDecor> = Vec::new();
     let mut current_col = 0usize;
     let mut prev_col = 0usize;
@@ -76,7 +74,8 @@ pub(super) fn build_line_text_and_highlights_with_decors(
             TermUnderline::Dotted | TermUnderline::Dashed | TermUnderline::Double
         )
     });
-    let needs_per_char = cursor_col.is_some() || sel_range.is_some() || has_row_match;
+    let needs_per_char =
+        cursor_col.is_some() || sel_range.is_some() || has_row_match || row_active_match.is_some();
     let mut row_match_idx = 0usize;
     let default_fg = t.fg_hsla();
     let bg_hsla = t.bg_hsla();
@@ -85,8 +84,13 @@ pub(super) fn build_line_text_and_highlights_with_decors(
     let accent_hsla = t.accent_hsla();
     let selection_bg_hsla = t.selection_bg_hsla();
 
-    for span in &line.spans {
-        let (fg, bg) = t.resolve_span_colors(span.fg, span.bg);
+    for span in line.spans.iter() {
+        let (fg, bg) = if span.fg == crate::pty::TermColor::DefaultFg && span.bg.is_none() {
+            (default_fg, None)
+        } else {
+            t.resolve_span_colors(span.fg, span.bg)
+        };
+        let fg = if span.dim { fg.opacity(0.6) } else { fg };
         let ul_col = span
             .underline_color
             .map_or(fg, |uc| t.resolve_span_colors(uc, span.bg).0);
@@ -112,22 +116,24 @@ pub(super) fn build_line_text_and_highlights_with_decors(
             font_weight: span.bold.then_some(FontWeight::BOLD),
             font_style: span.italic.then_some(FontStyle::Italic),
             underline: gpui_underline,
+            strikethrough: span.strikeout.then_some(gpui::StrikethroughStyle {
+                thickness: px(1.0),
+                color: None,
+            }),
             ..Default::default()
         };
         let span_start_col = current_col;
 
+        let start = text.len();
+        text.push_str(&span.text);
         if needs_per_char {
-            for ch in span.text.graphemes(true) {
-                let w = ch.width();
+            let mut glyph = |range, w: usize| {
                 let char_col = if w == 0 {
                     prev_col
                 } else {
                     prev_col = current_col;
                     current_col
                 };
-                let start = text.len();
-                text.push_str(ch);
-                let end = text.len();
                 let is_cursor = cursor_col == Some(char_col);
                 let is_selected = sel_range.is_some_and(|(sc, ec)| char_col >= sc && char_col < ec);
                 let is_active_match =
@@ -163,14 +169,21 @@ pub(super) fn build_line_text_and_highlights_with_decors(
                 } else {
                     base_style
                 };
-                push_merged_highlight(&mut highlights, start..end, style);
+                push(range, style);
                 current_col += w;
+            };
+            if span.text.is_ascii() {
+                for i in start..text.len() {
+                    glyph(i..i + 1, 1);
+                }
+            } else {
+                for (offset, cluster) in span.text.grapheme_indices(true) {
+                    let i = start + offset;
+                    glyph(i..i + cluster.len(), cluster.width());
+                }
             }
         } else {
-            let start = text.len();
-            text.push_str(&span.text);
-            let end = text.len();
-            push_merged_highlight(&mut highlights, start..end, base_style);
+            push(start..text.len(), base_style);
             if has_custom_underline {
                 current_col += span_display_width(&span.text);
             }
@@ -196,14 +209,13 @@ pub(super) fn build_line_text_and_highlights_with_decors(
         && c_col >= current_col
     {
         let pad = c_col - current_col;
-        for _ in 0..pad {
-            text.push(' ');
-        }
+        let padding_start = text.len();
+        text.extend(std::iter::repeat_n(' ', pad));
+        push(padding_start..text.len(), HighlightStyle::default());
         let start = text.len();
         text.push(' ');
         let end = text.len();
-        push_merged_highlight(
-            &mut highlights,
+        push(
             start..end,
             HighlightStyle {
                 color: Some(t.bg_hsla()),
@@ -213,6 +225,35 @@ pub(super) fn build_line_text_and_highlights_with_decors(
         );
     }
 
+    if let Some((range, style)) = pending {
+        emit(range, style);
+    }
+    (text, decors)
+}
+
+#[cfg(test)]
+fn build_line_text_and_highlights_with_decors(
+    line: &TermLine,
+    cursor_col: Option<usize>,
+    sel_range: Option<(usize, usize)>,
+    row_matches: &[SearchMatch],
+    row_active_match: Option<(usize, usize)>,
+    t: Theme,
+) -> LineHighlightsWithDecors {
+    let mut highlights = Vec::new();
+    let (text, decors) = visit_line_styles(
+        line,
+        cursor_col,
+        sel_range,
+        row_matches,
+        row_active_match,
+        t,
+        |range, style| {
+            if style != HighlightStyle::default() {
+                highlights.push((range, style));
+            }
+        },
+    );
     (text, highlights, decors)
 }
 
@@ -279,7 +320,7 @@ pub(super) fn find_line_query_matches(
     let mut byte_to_col: Vec<(usize, usize, usize)> = Vec::with_capacity(cap);
     let mut col = 0usize;
 
-    for span in &line.spans {
+    for span in line.spans.iter() {
         for ch in span.text.graphemes(true) {
             let w = ch.width();
             let start_b = text.len();
@@ -338,229 +379,4 @@ pub(super) fn find_line_query_matches(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::pty::TermSpan;
-    use crate::theme::TermColor;
-
-    fn line_from_parts(parts: &[&str]) -> TermLine {
-        TermLine {
-            spans: parts
-                .iter()
-                .map(|s| TermSpan {
-                    text: (*s).to_owned(),
-                    fg: TermColor::DefaultFg,
-                    ..Default::default()
-                })
-                .collect(),
-        }
-    }
-
-    #[test]
-    #[ignore = "microbenchmark for 1000 filtered viewports"]
-    fn filter_viewport_cost() {
-        let line = line_from_parts(&["ERROR", &" message".repeat(18), " error"]);
-        let mut matches = Vec::new();
-        let start = std::time::Instant::now();
-        for _ in 0..1000 {
-            for _ in 0..50 {
-                find_line_query_matches(std::hint::black_box(&line), "error", None, &mut matches);
-                assert_eq!(matches.len(), 2);
-            }
-        }
-        eprintln!("50 filtered rows: {:?} per frame", start.elapsed() / 1000);
-    }
-
-    #[test]
-    fn live_filter_query_matches_across_spans_and_unicode() {
-        let line = line_from_parts(&["ERR", "OR: failed ", "error"]);
-        let mut out = Vec::new();
-        find_line_query_matches(&line, "error", None, &mut out);
-        assert_eq!(out.len(), 2);
-        assert_eq!((out[0].start_col, out[0].end_col), (0, 5));
-        assert_eq!((out[1].start_col, out[1].end_col), (14, 19));
-
-        // CJK wide char (width 2) before match
-        let wide = line_from_parts(&["中", "Test"]);
-        find_line_query_matches(&wide, "test", None, &mut out);
-        assert_eq!(out.len(), 1);
-        assert_eq!((out[0].start_col, out[0].end_col), (2, 6));
-
-        // Multi-char lowercase expansion ('İ' -> "i\u{0307}") maps interior match start to base col.
-        let expanded = line_from_parts(&["İx"]);
-        find_line_query_matches(&expanded, "\u{0307}x", None, &mut out);
-        assert_eq!(out.len(), 1);
-        assert_eq!((out[0].start_col, out[0].end_col), (0, 2));
-
-        // Regex mode highlights pattern matches across spans.
-        let re = regex::RegexBuilder::new("err[a-z]+|failed")
-            .case_insensitive(true)
-            .build()
-            .unwrap();
-        find_line_query_matches(&line, "", Some(&re), &mut out);
-        assert_eq!(out.len(), 3);
-        assert_eq!((out[0].start_col, out[0].end_col), (0, 5));
-        assert_eq!((out[1].start_col, out[1].end_col), (7, 13));
-        assert_eq!((out[2].start_col, out[2].end_col), (14, 19));
-    }
-
-    #[test]
-    fn combining_marks_stay_attached_to_base_cell_and_plain_lines_skip_highlights() {
-        let theme = crate::theme::THEMES[0];
-
-        // Plain default-styled line without cursor/selection/search emits zero highlight runs.
-        let plain = line_from_parts(&["hello world"]);
-        let (text, highlights) =
-            build_line_text_and_highlights(&plain, None, None, &[], None, theme);
-        assert_eq!(text, "hello world");
-        assert!(highlights.is_empty());
-
-        // Combining acute on 'e' stays merged with col 0 for cursor and does not leak to col 1.
-        let combining = line_from_parts(&["e\u{0301}x"]);
-        let (text, hl_col0) =
-            build_line_text_and_highlights(&combining, Some(0), None, &[], None, theme);
-        assert_eq!(text, "e\u{0301}x");
-        assert_eq!(hl_col0.len(), 1);
-        assert_eq!(&text[hl_col0[0].0.clone()], "e\u{0301}");
-
-        let (_, hl_col1) =
-            build_line_text_and_highlights(&combining, Some(1), None, &[], None, theme);
-        assert_eq!(hl_col1.len(), 1);
-        assert_eq!(&text[hl_col1[0].0.clone()], "x");
-    }
-
-    #[test]
-    fn curly_underline_uses_wavy_true_and_sgr58_color() {
-        let theme = crate::theme::THEMES[0];
-        let ul_rgb = TermColor::Rgb(255, 80, 90);
-        let line = TermLine {
-            spans: vec![TermSpan {
-                text: "err".to_owned(),
-                fg: TermColor::DefaultFg,
-                underline: TermUnderline::Curly,
-                underline_color: Some(ul_rgb),
-                ..Default::default()
-            }],
-        };
-
-        let (text, highlights, decors) =
-            build_line_text_and_highlights_with_decors(&line, None, None, &[], None, theme);
-        assert_eq!(text, "err");
-        assert!(decors.is_empty());
-        assert_eq!(highlights.len(), 1);
-        let ul = highlights[0].1.underline.expect("curly underline style");
-        assert!(ul.wavy);
-        assert_eq!(ul.color, Some(theme.resolve_span_colors(ul_rgb, None).0));
-    }
-
-    #[test]
-    fn dotted_dashed_double_extract_underline_decors_and_skip_text_run() {
-        let theme = crate::theme::THEMES[0];
-        let ul_rgb = TermColor::Rgb(240, 190, 70);
-        let line = TermLine {
-            spans: vec![
-                TermSpan {
-                    text: "ab".to_owned(),
-                    fg: TermColor::DefaultFg,
-                    underline: TermUnderline::Dotted,
-                    underline_color: Some(ul_rgb),
-                    ..Default::default()
-                },
-                TermSpan {
-                    text: "c".to_owned(),
-                    fg: TermColor::Ansi(4),
-                    underline: TermUnderline::Dotted,
-                    underline_color: Some(ul_rgb),
-                    ..Default::default()
-                },
-                TermSpan {
-                    text: "中d".to_owned(),
-                    fg: TermColor::DefaultFg,
-                    underline: TermUnderline::Dashed,
-                    ..Default::default()
-                },
-            ],
-        };
-
-        let (_, highlights, decors) =
-            build_line_text_and_highlights_with_decors(&line, None, None, &[], None, theme);
-        for (_, style) in &highlights {
-            assert!(style.underline.is_none());
-        }
-        assert_eq!(decors.len(), 2);
-        assert_eq!(decors[0].start_col, 0);
-        assert_eq!(decors[0].end_col, 3);
-        assert_eq!(decors[0].kind, DecorKind::Underline(TermUnderline::Dotted));
-        assert_eq!(decors[0].color, theme.resolve_span_colors(ul_rgb, None).0);
-        assert_eq!(decors[1].start_col, 3);
-        assert_eq!(decors[1].end_col, 6);
-        assert_eq!(decors[1].kind, DecorKind::Underline(TermUnderline::Dashed));
-    }
-
-    #[test]
-    fn unfocused_cursor_uses_hollow_block_and_only_focused_blink_on_block_inverts() {
-        use super::super::decor::{CursorPaintKind, CursorPaintSpec, resolve_cursor_paint_spec};
-        use crate::pty::TermCursorShape;
-
-        assert_eq!(
-            resolve_cursor_paint_spec(true, false, TermCursorShape::Block, true, 2, 4),
-            Some(CursorPaintSpec {
-                row: 2,
-                col: 4,
-                kind: CursorPaintKind::HollowBlock,
-            })
-        );
-        assert_eq!(
-            resolve_cursor_paint_spec(true, false, TermCursorShape::Beam, false, 1, 3),
-            Some(CursorPaintSpec {
-                row: 1,
-                col: 3,
-                kind: CursorPaintKind::HollowBlock,
-            })
-        );
-        assert_eq!(
-            resolve_cursor_paint_spec(true, true, TermCursorShape::Block, false, 0, 0),
-            None
-        );
-        assert_eq!(
-            resolve_cursor_paint_spec(true, true, TermCursorShape::Beam, true, 0, 1),
-            Some(CursorPaintSpec {
-                row: 0,
-                col: 1,
-                kind: CursorPaintKind::Beam,
-            })
-        );
-        assert_eq!(
-            resolve_cursor_paint_spec(true, true, TermCursorShape::Underline, true, 0, 2),
-            Some(CursorPaintSpec {
-                row: 0,
-                col: 2,
-                kind: CursorPaintKind::Underline,
-            })
-        );
-        assert_eq!(
-            resolve_cursor_paint_spec(false, false, TermCursorShape::Block, true, 0, 0),
-            None
-        );
-
-        let theme = crate::theme::THEMES[0];
-        let line = line_from_parts(&["abc"]);
-        let unfocused_spec =
-            resolve_cursor_paint_spec(true, false, TermCursorShape::Block, true, 0, 1).unwrap();
-        let block_col =
-            (unfocused_spec.kind == CursorPaintKind::Block).then_some(unfocused_spec.col);
-        assert_eq!(block_col, None);
-        let (_, hl_unfocused, _) =
-            build_line_text_and_highlights_with_decors(&line, block_col, None, &[], None, theme);
-        assert!(hl_unfocused.is_empty());
-
-        let focused_spec =
-            resolve_cursor_paint_spec(true, true, TermCursorShape::Block, true, 0, 1).unwrap();
-        let block_col = (focused_spec.kind == CursorPaintKind::Block).then_some(focused_spec.col);
-        assert_eq!(block_col, Some(1));
-        let (_, hl_focused, _) =
-            build_line_text_and_highlights_with_decors(&line, block_col, None, &[], None, theme);
-        assert_eq!(hl_focused.len(), 1);
-        assert_eq!(hl_focused[0].1.background_color, Some(theme.cursor_hsla()));
-    }
-}
+mod tests;

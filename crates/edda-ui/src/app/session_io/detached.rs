@@ -163,7 +163,7 @@ impl EddaApp {
                 cell_h_f,
             );
             let history = self.config.terminal.effective_scrollback_lines();
-            let wake = self.wake_tx.clone();
+            let events = self.pty_events();
             let targets: Vec<_> = targets
                 .into_iter()
                 .filter(|(id, _)| {
@@ -182,9 +182,9 @@ impl EddaApp {
                 // Bound concurrent socket handshakes and preserve the selected order.
                 for batch in targets.chunks(4) {
                     let jobs: Vec<_> = batch.iter().map(|&(id, expected)| {
-                        let wake = wake.clone();
+                        let events = events.clone();
                         cx.background_executor().spawn(async move {
-                            let session = PtySession::attach_daemon(id, crate::pty::TerminalSize { cols, rows, cell_w, cell_h }, history, wake).ok()?;
+                            let session = PtySession::attach_daemon(id, crate::pty::TerminalSize { cols, rows, cell_w, cell_h }, history, events).ok()?;
                             // Dropping an unclaimed result (closed window, cancellation,
                             // stale listing) must leave the background process alive.
                             session.mark_detach_on_drop();

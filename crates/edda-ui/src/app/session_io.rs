@@ -113,18 +113,23 @@ pub(super) fn resolve_existing_profile<'a>(
 }
 
 mod attach;
+mod checkpoint;
+pub(super) use checkpoint::WorkspaceCheckpoint;
 mod detached;
 mod restore;
 
 impl EddaApp {
     /// Captures the current workspace (tabs, tab groups, split layouts, and live CWDs) to disk.
     pub fn save_workspace_session(&self) {
+        self.checkpoint.cancel();
         // Flush any pending debounced config write before window teardown drops `config_save_task`.
         if self.config_dirty {
             self.config.save();
         }
         // Layout restoration and process lifetime are independent: detach kept tabs and
         // synchronously kill ephemeral daemon panes before `cx.quit()` runs.
+        #[cfg(unix)]
+        let mut closing = Vec::new();
         for tab in &self.tabs {
             if self.config.window.persist_sessions.keeps(tab.keep_alive) {
                 tab.root.for_each_leaf(&mut |id| {
@@ -141,18 +146,34 @@ impl EddaApp {
                     if let Some(session) = self.panes.get(&id)
                         && let Some(daemon_id) = session.daemon_pane_id()
                     {
-                        crate::daemon::client::kill_pane_sync(
-                            daemon_id,
-                            std::time::Duration::from_millis(200),
-                        );
-                        session.mark_killed_on_drop();
+                        closing.push((session, (daemon_id, session.shell_pid())));
                     }
                 });
+            }
+        }
+        #[cfg(unix)]
+        if !closing.is_empty() {
+            let targets: Vec<_> = closing.iter().map(|(_, target)| *target).collect();
+            // Keep the original stream's drop handler as a fallback on transport failure.
+            if crate::daemon::client::kill_panes_sync(&targets).is_ok() {
+                for (session, _) in closing {
+                    session.mark_killed_on_drop();
+                }
             }
         }
         if !self.config.window.restore_session {
             return;
         }
+        if let Some(window) = self.capture_workspace(false) {
+            save_window_session(
+                window,
+                self.session_meta.started_at_ms,
+                self.restored_session.as_deref(),
+            );
+        }
+    }
+
+    fn capture_workspace(&self, checkpoint: bool) -> Option<SavedWindow> {
         let fallback = crate::platform::home_dir().unwrap_or_else(|| PathBuf::from("/"));
 
         let mut tabs = Vec::new();
@@ -177,6 +198,7 @@ impl EddaApp {
                 tab.focused_pane,
                 &fallback,
                 self.config.window.persist_sessions.keeps(tab.keep_alive),
+                checkpoint,
             );
             tabs.push(SavedTab {
                 keep_alive: tab.keep_alive,
@@ -192,7 +214,7 @@ impl EddaApp {
         }
 
         if tabs.is_empty() {
-            return;
+            return None;
         }
 
         let used_groups: std::collections::HashSet<u64> =
@@ -211,25 +233,15 @@ impl EddaApp {
             })
             .collect();
 
-        let meta = self.session_meta;
-        let restored_epoch = self
-            .restored_session
-            .as_ref()
-            .map(|w| w.epoch)
-            .filter(|&e| e != 0);
-
-        save_window_session(
-            SavedWindow {
-                window_id: meta.window_id,
-                epoch: meta.epoch,
-                closed_at_ms: unix_now_ms(),
-                active_tab: active_tab_out.min(tabs.len().saturating_sub(1)),
-                tab_groups,
-                tabs,
-            },
-            meta.started_at_ms,
-            restored_epoch,
-        );
+        Some(SavedWindow {
+            window_id: self.session_meta.window_id,
+            epoch: self.session_meta.epoch,
+            closed_at_ms: if checkpoint { 0 } else { unix_now_ms() },
+            checkpoint_owner: None,
+            active_tab: active_tab_out.min(tabs.len().saturating_sub(1)),
+            tab_groups,
+            tabs,
+        })
     }
 
     fn serialize_pane_node(
@@ -238,12 +250,21 @@ impl EddaApp {
         focused_pane: PaneId,
         fallback: &Path,
         keep_alive: bool,
+        checkpoint: bool,
     ) -> SavedPaneNode {
         match node {
             PaneNode::Leaf(pid) => {
                 let session = self.panes.get(pid);
-                let cwd = session
-                    .and_then(PtySession::current_cwd)
+                // Snapshots already carry the last observed local working directory.
+                // Avoid walking process tables again during live layout changes.
+                let cwd = self
+                    .snapshots
+                    .get(pid)
+                    .filter(|_| checkpoint)
+                    .and_then(|snap| snap.cwd.as_ref())
+                    .filter(|loc| !loc.is_remote)
+                    .map(|loc| PathBuf::from(&loc.path))
+                    .or_else(|| session.and_then(PtySession::current_cwd))
                     .unwrap_or_else(|| fallback.to_path_buf());
                 let daemon_pane_id = keep_alive
                     .then(|| session.and_then(PtySession::daemon_pane_id))
@@ -274,12 +295,14 @@ impl EddaApp {
                     focused_pane,
                     fallback,
                     keep_alive,
+                    checkpoint,
                 )),
                 second: Box::new(self.serialize_pane_node(
                     second,
                     focused_pane,
                     fallback,
                     keep_alive,
+                    checkpoint,
                 )),
             },
         }

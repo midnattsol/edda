@@ -349,7 +349,7 @@ impl EddaApp {
                     self.config.terminal.effective_scrollback_lines(),
                     shell_opts,
                     &launch_plan,
-                    self.wake_tx.clone(),
+                    self.pty_events(),
                     self.config.window.daemon_detached_ttl_days,
                 )
             }
@@ -364,7 +364,7 @@ impl EddaApp {
                 self.config.terminal.effective_scrollback_lines(),
                 shell_opts,
                 &launch_plan,
-                self.wake_tx.clone(),
+                self.pty_events(),
             )
         };
         let mut session = session_res.map_err(LaunchPtyError::Failed)?;

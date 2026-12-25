@@ -131,7 +131,7 @@ fn carbon_is_the_default_theme() {
 #[test]
 fn ansi_default_bg_lut_matches_uncached_resolution_for_all_themes() {
     for theme in THEMES {
-        let lut = ansi_default_bg_lut(theme.id).expect("LUT must exist for every theme");
+        let lut = ansi_default_bg_lut(theme).expect("LUT must exist for every theme");
         for idx in 0..=u8::MAX {
             let fg_rgb = theme.resolve_rgb(TermColor::Ansi(idx));
             let safe = ensure_contrast_rgb(fg_rgb, theme.bg, MIN_CONTRAST_RATIO_DEFAULT_BG);

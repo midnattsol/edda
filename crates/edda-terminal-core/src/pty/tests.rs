@@ -241,7 +241,8 @@ fn detects_interactive_approval_and_password_prompts() {
             text: text.to_owned(),
             fg: TermColor::DefaultFg,
             ..Default::default()
-        }],
+        }]
+        .into(),
     };
 
     assert_eq!(
@@ -556,6 +557,7 @@ fn explicit_resume_overrides_stale_footer_until_progress_clears() {
     }
 }
 
+mod device;
 mod input;
 mod jobs;
 #[cfg(unix)]
@@ -564,3 +566,4 @@ mod redraw;
 #[cfg(unix)]
 mod sandbox;
 mod scrollback;
+mod viewport;

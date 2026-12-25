@@ -199,7 +199,7 @@ impl EddaApp {
             if live {
                 session.write_input(&bytes);
             } else {
-                self.write_to_active_targets(&bytes);
+                self.write_to_active_targets(&bytes, None);
             }
         }
     }

@@ -188,6 +188,28 @@ impl PtySession {
         self.snapshot_after_scroll()
     }
 
+    /// Mark only real keyboard/IME input. No payload is retained. When several
+    /// keystrokes share a frame, measure from the oldest one in that batch.
+    pub fn write_keyboard_input(&self, bytes: &[u8], at: std::time::Instant) {
+        if bytes.is_empty() {
+            return;
+        }
+        if let Ok(mut t) = self.timing.lock()
+            && t.frame.keyboard_at.is_none()
+            && t.pending_key
+                .is_none_or(|old| at.saturating_duration_since(old).as_millis() >= 250)
+        {
+            t.pending_key = Some(at);
+            super::trace_frame(|| "key_batch".into());
+        }
+        if self.try_write_input(bytes).is_err()
+            && let Ok(mut t) = self.timing.lock()
+            && t.pending_key == Some(at)
+        {
+            t.pending_key = None;
+        }
+    }
+
     pub fn write_input(&self, bytes: &[u8]) {
         let _ = self.try_write_input(bytes);
     }

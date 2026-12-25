@@ -1790,6 +1790,7 @@ dependencies = [
  "serde_json",
  "smallvec",
  "sysinfo 0.35.2",
+ "tempfile",
  "tieline",
  "toml 0.8.23",
  "unicode-segmentation",

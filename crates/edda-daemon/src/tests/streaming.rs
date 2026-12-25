@@ -444,3 +444,46 @@ fn kill_does_not_block_other_requests_while_pty_kill_runs() {
     drop(c1);
     t1.join().unwrap();
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn shutdown_shares_the_grace_period_and_reaps_detached_shells_before_reply() {
+    use edda_exec_runtime::process_supervision::ProcessSupervisor;
+    let (_profile, sock) = start_test_daemon("shutdown-batch", None);
+    let mut shells = Vec::new();
+    // Every shell ignores TERM, so per-pane 150 ms waits exceed the protocol's
+    // 1.5 s response deadline. Check the real reply instead of a timing budget.
+    for _ in 0..12 {
+        let (mut attached, _, pid) = spawn_shell(&sock, "trap '' TERM; printf R; read line");
+        assert_eq!(read_frame(&mut attached).unwrap(), Frame::Data(vec![b'R']));
+        shells.push(ProcessSupervisor::read_fingerprint(pid).unwrap());
+    }
+    shutdown_daemon(&sock);
+    assert!(!sock.exists());
+    for fp in shells {
+        assert_ne!(ProcessSupervisor::read_fingerprint(fp.pid), Some(fp));
+    }
+}
+
+#[test]
+fn closing_a_window_kills_only_listed_panes_with_matching_shells() {
+    let (_profile, sock) = start_test_daemon("close-window", None);
+    let mut panes = Vec::new();
+    for _ in 0..4 {
+        let (mut attached, id, pid) = spawn_shell(&sock, "trap '' TERM; printf R; read line");
+        assert_eq!(read_frame(&mut attached).unwrap(), Frame::Data(vec![b'R']));
+        panes.push((id, Some(pid)));
+    }
+    let targets = [panes[0], panes[1], panes[0], (panes[2].0, panes[0].1)];
+    crate::client::kill_panes_on_socket(&sock, &targets).unwrap();
+    let mut remaining = crate::client::inventory(&sock)
+        .1
+        .into_iter()
+        .filter(|p| p.alive)
+        .map(|p| (p.id, p.shell_pid))
+        .collect::<Vec<_>>();
+    remaining.sort_unstable();
+    panes[2..].sort_unstable();
+    assert_eq!(remaining, &panes[2..]);
+    shutdown_daemon(&sock);
+}

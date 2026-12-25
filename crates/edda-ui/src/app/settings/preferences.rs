@@ -116,7 +116,11 @@ impl EddaApp {
     }
 
     pub fn apply_settings_restore_session(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.config.window.restore_session && !enabled {
+            self.clear_workspace_checkpoint();
+        }
         self.config.window.restore_session = enabled;
+        self.request_workspace_checkpoint();
         self.save_config_debounced(cx);
         cx.notify();
     }

@@ -1,8 +1,8 @@
 //! Built-in terminal throughput, latency, and execution-security micro-benchmark suite (`edda bench`).
 //!
 //! Measures the hot paths of Edda's terminal pipeline and execution-security core in release mode:
-//! 1. `rio-vt` ANSI/VT parser throughput (`MB/s` and `ms` on colored output bursts)
-//! 2. Full-frame snapshot extraction (`50x160` colored grid, `µs/frame`)
+//! 1. `rio-vt` ANSI/VT parser throughput (`MiB/s` and `ms` on colored output bursts)
+//! 2. Full-frame extraction, incremental edits and scrolling (`50x160` colored grid, `µs/frame`)
 //! 3. Canvas `TextRun` generation + highlight coalescing (`50x160` frame, `µs/frame`)
 //! 4. Kitty Keyboard Protocol encoding latency (`ns/key`)
 //! 5. Protection state resolution (`resolve_protection`, `ns/call`)
@@ -18,9 +18,7 @@
 
 use std::collections::BTreeMap;
 use std::hint::black_box;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use edda::audit::{AuditConfig, AuditEventKind, AuditLog, AuditRecord};
@@ -230,25 +228,6 @@ mod execution;
 mod runtime;
 mod suite;
 use execution::{SyntheticPluginEvaluator, build_execution_fixture};
-
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn create(prefix: &str) -> Result<Self, String> {
-        static SEQ: AtomicU64 = AtomicU64::new(1);
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| format!("create temp bench dir '{}': {e}", dir.display()))?;
-        Ok(Self(dir))
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 fn build_vt_chunk() -> Vec<u8> {
     let mut chunk = Vec::with_capacity(64 * 1024);

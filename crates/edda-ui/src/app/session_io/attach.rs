@@ -249,7 +249,7 @@ impl EddaApp {
                     cell_h,
                 },
                 self.config.terminal.effective_scrollback_lines(),
-                self.wake_tx.clone(),
+                self.pty_events(),
             ) {
                 Ok(session) => {
                     let pane_id = PaneId(self.alloc_id());

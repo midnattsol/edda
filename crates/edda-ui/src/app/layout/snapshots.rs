@@ -163,14 +163,11 @@ impl EddaApp {
         .detach();
     }
 
-    /// Publish only the visible terminal panes or Mission Control cards.
-    pub(in crate::app) fn publish_ready_snapshots(
-        &mut self,
-        cx: &mut Context<Self>,
-    ) -> (bool, bool, bool) {
+    /// Timers retry the viewport only. New events and radar transitions refresh
+    /// status for the whole window, including hidden tabs.
+    fn refresh_tab_activity(&mut self, cx: &mut Context<Self>) -> (bool, bool, bool) {
         let mut published = false;
         let mut titlebar_dirty = false;
-        let mut still_pending = false;
         let mut any_working = false;
 
         if self.process_tmux_events(cx) {
@@ -188,17 +185,6 @@ impl EddaApp {
         let notify_threshold = self.config.terminal.notify_long_command_secs;
         let mut pending_notifications: Vec<(String, u64)> = Vec::new();
         let mut osc52_payload: Option<String> = None;
-
-        let active_id = self.active_pane_id();
-        let prev_cursor = active_id.and_then(|id| self.snapshots.get(&id)).map(|s| {
-            (
-                s.cursor_visible,
-                s.cursor_shape,
-                s.cursor_blinking,
-                s.cursor_row,
-                s.cursor_col,
-            )
-        });
 
         let mut input_failed = false;
         let mut working_changed = false;
@@ -312,6 +298,37 @@ impl EddaApp {
             }
         }
 
+        (published, titlebar_dirty, any_working)
+    }
+
+    pub(in crate::app) fn publish_ready_snapshots(
+        &mut self,
+        cx: &mut Context<Self>,
+        refresh_activity: bool,
+    ) -> (bool, Option<std::time::Duration>, bool) {
+        let (mut published, mut titlebar_dirty, any_working) = if refresh_activity {
+            self.refresh_tab_activity(cx)
+        } else {
+            (false, false, false)
+        };
+        let mut retry = None;
+        let mut schedule = |session: &PtySession| {
+            let delay = session
+                .pending_frame_delay()
+                .unwrap_or_else(|| std::time::Duration::from_millis(crate::app::COALESCE_TICK_MS));
+            retry = Some(retry.map_or(delay, |prev| delay.min(prev)));
+        };
+        let active_id = self.active_pane_id();
+        let prev_cursor = active_id.and_then(|id| self.snapshots.get(&id)).map(|s| {
+            (
+                s.cursor_visible,
+                s.cursor_shape,
+                s.cursor_blinking,
+                s.cursor_row,
+                s.cursor_col,
+            )
+        });
+
         let filter_pane_id = self
             .live_filter
             .as_ref()
@@ -335,7 +352,7 @@ impl EddaApp {
                     self.snapshots.insert(id, std::sync::Arc::new(snap));
                     published = true;
                 } else if session.is_dirty() {
-                    still_pending = true;
+                    schedule(session);
                 }
             }
         } else if let Some(tab) = self.tabs.get(self.active_tab) {
@@ -360,6 +377,7 @@ impl EddaApp {
                             published |= snapshots.get(&id).is_none_or(|old| {
                                 old.title != snap.title
                                     || old.exited != snap.exited
+                                    || old.colors != snap.colors
                                     || old.lines.len() != snap.lines.len()
                             });
                         } else {
@@ -367,7 +385,7 @@ impl EddaApp {
                         }
                         snapshots.insert(id, std::sync::Arc::new(snap));
                     } else if session.is_dirty() {
-                        still_pending = true;
+                        schedule(session);
                     }
                 }
             };
@@ -426,6 +444,9 @@ impl EddaApp {
         if titlebar_dirty {
             self.sync_titlebar(cx);
         }
+        if !refresh_activity && !published && !filter_pane_updated {
+            return (false, retry, false);
+        }
         self.pump_plugin_telemetry_and_bridge(cx);
         self.observe_participants(cx);
 
@@ -439,11 +460,7 @@ impl EddaApp {
                 srv.notify_output_changed();
             }
         }
-        (
-            published,
-            still_pending,
-            any_working || self.toast.is_some(),
-        )
+        (published, retry, any_working || self.toast.is_some())
     }
 
     pub(in crate::app) fn publish_pane_status_events(&self) -> bool {

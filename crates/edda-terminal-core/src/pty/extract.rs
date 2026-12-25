@@ -1,10 +1,10 @@
 //! Low-level `rio-vt` cell/line extraction, color mapping, and terminal sizing helpers.
 
 use rio_vt::ansi::CursorShape;
-use rio_vt::config::colors::{AnsiColor, NamedColor};
-use rio_vt::crosswords::pos::{Column, Line};
-use rio_vt::crosswords::square::{ContentTag, Square};
-use rio_vt::crosswords::style::{StyleFlags, UnderlineKind};
+use rio_vt::config::colors::{AnsiColor, ColorRgb, NamedColor, term::TermColors};
+use rio_vt::crosswords::pos::Line;
+use rio_vt::crosswords::square::ContentTag;
+use rio_vt::crosswords::style::{Style, StyleFlags, UnderlineKind};
 use rio_vt::crosswords::{Crosswords, CrosswordsSize};
 use rio_vt::event::EventListener;
 use unicode_width::UnicodeWidthStr;
@@ -77,165 +77,143 @@ pub fn extract_line<T: EventListener>(
     let grid = &term.grid;
     let row = &grid[line_idx];
     let styles = grid.styles();
+    let mut cells = &row.inner[..cols.min(row.len())];
+    while let Some(&sq) = cells.last() {
+        if !sq.is_default() && !sq.is_spacer() && !sq.is_leading_spacer() {
+            let Some(id) = sq.style_id_checked() else {
+                break;
+            };
+            if !matches!(sq.c(), ' ' | '\0')
+                || sq.extras_id().is_some()
+                || styles
+                    .get(usize::from(id))
+                    .is_some_and(Style::renders_on_blank)
+            {
+                break;
+            }
+        }
+        cells = &cells[..cells.len() - 1];
+    }
+    if cells.is_empty() {
+        return TermLine::default();
+    }
 
-    // Trim trailing default-bg non-underlined blank cells up front so empty lines do zero allocations.
-    let mut effective_cols = cols.min(row.len());
-    while effective_cols > 0 {
-        let sq = row[Column(effective_cols - 1)];
-        if sq.is_spacer() || sq.is_leading_spacer() {
-            effective_cols -= 1;
+    // Decode the style once per run. A palette-only or RGB-only cell stores its
+    // background in the same bits as a codepoint's style and extras indices.
+    let mut spans = Vec::new();
+    while let Some(&first) = cells.first() {
+        if first.is_spacer() || first.is_leading_spacer() {
+            cells = &cells[1..];
             continue;
         }
-        if matches!(sq.content_tag(), ContentTag::Codepoint)
-            && matches!(sq.c(), ' ' | '\0')
-            && sq.extras_id_checked().is_none()
-        {
-            let has_visible_attr = styles.get(usize::from(sq.style_id())).is_some_and(|s| {
-                s.flags.contains(StyleFlags::INVERSE)
-                    || s.flags.underline_kind().is_some()
-                    || map_color(s.bg) != TermColor::DefaultBg
+        let Some(id) = first.style_id_checked() else {
+            let len = cells
+                .iter()
+                .take_while(|sq| sq.raw() == first.raw())
+                .count();
+            let bg = match first.content_tag() {
+                ContentTag::BgPalette => indexed_color(first.bg_palette_index(), term.colors()),
+                ContentTag::BgRgb => {
+                    let (r, g, b) = first.bg_rgb();
+                    TermColor::Rgb(r, g, b)
+                }
+                ContentTag::Codepoint => unreachable!(),
+            };
+            spans.push(TermSpan {
+                text: " ".repeat(len),
+                bg: Some(bg),
+                ..Default::default()
             });
-            if !has_visible_attr {
-                effective_cols -= 1;
+            cells = &cells[len..];
+            continue;
+        };
+        let style = styles.get(usize::from(id)).copied().unwrap_or_default();
+        let hidden = style.flags.contains(StyleFlags::HIDDEN);
+        let mut text = String::with_capacity(cells.len().min(64));
+        let mut consumed = 0;
+        for &sq in cells {
+            if sq.is_spacer() || sq.is_leading_spacer() {
+                consumed += 1;
                 continue;
             }
-        }
-        break;
-    }
-    if effective_cols == 0 {
-        return TermLine { spans: Vec::new() };
-    }
-
-    let mut spans: Vec<TermSpan> = Vec::with_capacity(4);
-    type CellStyle = (
-        u16,
-        TermColor,
-        Option<TermColor>,
-        bool,
-        bool,
-        TermUnderline,
-        Option<TermColor>,
-    );
-    let mut cached_style: Option<CellStyle> = None;
-
-    for col in 0..effective_cols {
-        let sq: Square = row[Column(col)];
-        if sq.is_spacer() || sq.is_leading_spacer() {
-            continue;
-        }
-
-        let (fg, bg, bold, italic, underline, underline_color, ch) = match sq.content_tag() {
-            ContentTag::BgPalette => (
-                TermColor::DefaultFg,
-                Some(TermColor::Ansi(sq.bg_palette_index())),
-                false,
-                false,
-                TermUnderline::None,
-                None,
-                ' ',
-            ),
-            ContentTag::BgRgb => {
-                let (r, g, b) = sq.bg_rgb();
-                (
-                    TermColor::DefaultFg,
-                    Some(TermColor::Rgb(r, g, b)),
-                    false,
-                    false,
-                    TermUnderline::None,
-                    None,
-                    ' ',
-                )
+            if sq.style_id_checked() != Some(id) {
+                break;
             }
-            ContentTag::Codepoint => {
-                let sid = sq.style_id();
-                let (fg, bg, bold, italic, underline, underline_color) = match cached_style {
-                    Some((prev_sid, fg, bg, bold, italic, underline, underline_color))
-                        if prev_sid == sid =>
-                    {
-                        (fg, bg, bold, italic, underline, underline_color)
-                    }
-                    _ => {
-                        let style = styles.get(usize::from(sid)).copied().unwrap_or_default();
-                        let inverse = style.flags.contains(StyleFlags::INVERSE);
-                        let raw_fg = map_color(style.fg);
-                        let raw_bg = map_color(style.bg);
-                        let (fg, bg) = if inverse {
-                            (raw_bg, Some(raw_fg))
-                        } else {
-                            (raw_fg, (raw_bg != TermColor::DefaultBg).then_some(raw_bg))
-                        };
-                        let bold = style.flags.contains(StyleFlags::BOLD);
-                        let italic = style.flags.contains(StyleFlags::ITALIC);
-                        let underline = style
-                            .flags
-                            .underline_kind()
-                            .map_or(TermUnderline::None, Into::into);
-                        let underline_color = style.underline_color.map(map_color);
-                        cached_style =
-                            Some((sid, fg, bg, bold, italic, underline, underline_color));
-                        (fg, bg, bold, italic, underline, underline_color)
-                    }
-                };
-                let c = sq.c();
-                (
-                    fg,
-                    bg,
-                    bold,
-                    italic,
-                    underline,
-                    underline_color,
-                    if c == '\0' { ' ' } else { c },
-                )
+            consumed += 1;
+            // Keep the grid intact for terminal operations, but never put a
+            // concealed glyph in a shaped run, even under a selection/cursor.
+            if hidden {
+                text.push(' ');
+                if sq.is_wide() {
+                    text.push(' ');
+                }
+                continue;
             }
-        };
-
-        let zerowidth = sq
-            .extras_id_checked()
-            .and_then(|eid| grid.extras_table.get(eid))
-            .map(|ex| ex.zerowidth.as_slice());
-
-        if let Some(last) = spans.last_mut()
-            && last.fg == fg
-            && last.bg == bg
-            && last.bold == bold
-            && last.italic == italic
-            && last.underline == underline
-            && last.underline_color == underline_color
-        {
-            last.text.push(ch);
-            if let Some(zw) = zerowidth {
-                last.text.extend(zw.iter().copied());
+            let ch = sq.c();
+            text.push(if ch == '\0' { ' ' } else { ch });
+            if row.has_extras
+                && let Some(ex) = sq.extras_id().and_then(|eid| grid.extras_table.get(eid))
+            {
+                text.extend(ex.zerowidth.iter().copied());
             }
-            continue;
         }
-
-        let mut text = String::new();
-        text.push(ch);
-        if let Some(zw) = zerowidth {
-            text.extend(zw.iter().copied());
+        let span = styled_span(style, text, term.colors());
+        cells = &cells[consumed..];
+        if cells.is_empty() && spans.is_empty() {
+            return TermLine {
+                spans: [span].into(),
+            };
         }
-        spans.push(TermSpan {
-            text,
-            fg,
-            bg,
-            bold,
-            italic,
-            underline,
-            underline_color,
-        });
+        spans.push(span);
     }
-
-    TermLine { spans }
+    TermLine {
+        spans: spans.into(),
+    }
 }
 
-fn map_color(color: AnsiColor) -> TermColor {
+#[inline]
+fn styled_span(style: Style, text: String, colors: &TermColors) -> TermSpan {
+    let fg = map_color(style.fg, colors);
+    let bg = map_color(style.bg, colors);
+    let (fg, bg) = if style.flags.contains(StyleFlags::INVERSE) {
+        (bg, Some(fg))
+    } else {
+        (fg, (bg != TermColor::DefaultBg).then_some(bg))
+    };
+    TermSpan {
+        text,
+        fg,
+        bg,
+        bold: style.flags.contains(StyleFlags::BOLD),
+        italic: style.flags.contains(StyleFlags::ITALIC),
+        dim: style.flags.contains(StyleFlags::DIM),
+        strikeout: style.flags.contains(StyleFlags::STRIKEOUT),
+        underline: style
+            .flags
+            .underline_kind()
+            .map_or(TermUnderline::None, Into::into),
+        underline_color: style.underline_color.map(|c| map_color(c, colors)),
+    }
+}
+
+fn indexed_color(index: u8, colors: &TermColors) -> TermColor {
+    match colors[usize::from(index)] {
+        Some(override_rgb) => {
+            let ColorRgb { r, g, b } = ColorRgb::from_color_arr(override_rgb);
+            TermColor::Rgb(r, g, b)
+        }
+        None => TermColor::Ansi(index),
+    }
+}
+
+fn map_color(color: AnsiColor, colors: &TermColors) -> TermColor {
     match color {
         AnsiColor::Named(NamedColor::Foreground | NamedColor::LightForeground) => {
             TermColor::DefaultFg
         }
         AnsiColor::Named(NamedColor::Background) => TermColor::DefaultBg,
-        AnsiColor::Named(named) => TermColor::Ansi(named as u8),
-        AnsiColor::Indexed(idx) => TermColor::Ansi(idx),
+        AnsiColor::Named(named) => indexed_color(named as u8, colors),
+        AnsiColor::Indexed(idx) => indexed_color(idx, colors),
         AnsiColor::Spec(rgb) => TermColor::Rgb(rgb.r, rgb.g, rgb.b),
     }
 }

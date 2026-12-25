@@ -111,9 +111,8 @@ pub(super) fn run(opts: BenchCliOptions) -> Result<(), String> {
     let eval_10 = SyntheticPluginEvaluator::new(10);
     let eval_50 = SyntheticPluginEvaluator::new(50);
 
-    let audit_dir = TempDirGuard::create("edda-bench-audit")
-        .map_err(|err| format!("edda bench failed: {err}"))?;
-    let mut audit_cfg = AuditConfig::new(audit_dir.0.clone(), "edda");
+    let audit_dir = tempfile::tempdir().map_err(|err| format!("edda bench failed: {err}"))?;
+    let mut audit_cfg = AuditConfig::new(audit_dir.path().to_owned(), "edda");
     audit_cfg.channel_capacity = 2048;
     audit_cfg.max_file_bytes = 32 * 1024 * 1024;
     let audit_log = AuditLog::open(audit_cfg)
@@ -128,11 +127,23 @@ pub(super) fn run(opts: BenchCliOptions) -> Result<(), String> {
 
     let runtime = runtime::RuntimeBench::new()?;
 
-    // Baseline 8 metrics (exact same workloads as pre-edit baseline)
-    let mut m_vt_mb = MetricSeries::new("1. VT ANSI parse (throughput)", "MB/s", true, opts.runs);
+    // Keep the full extraction workload alongside incremental frame costs.
+    let mut m_vt_mib = MetricSeries::new("1. VT ANSI parse (throughput)", "MiB/s", true, opts.runs);
     let mut m_vt_ms = MetricSeries::new("1b. VT ANSI parse (duration)", "ms", false, opts.runs);
     let mut m_snap = MetricSeries::new(
         "2. Snapshot extract (50x160 grid)",
+        "µs/frame",
+        false,
+        opts.runs,
+    );
+    let mut m_edit = MetricSeries::new(
+        "2b. Single-row edit + snapshot (50x160 grid)",
+        "µs/frame",
+        false,
+        opts.runs,
+    );
+    let mut m_scroll = MetricSeries::new(
+        "2c. Scroll one line + snapshot (50x160 grid)",
         "µs/frame",
         false,
         opts.runs,
@@ -263,7 +274,7 @@ pub(super) fn run(opts: BenchCliOptions) -> Result<(), String> {
         }
         let vt_dur = t0.elapsed();
         let vt_ms = vt_dur.as_secs_f64() * 1000.0;
-        let mb_per_sec = (total_bytes as f64 / (1024.0 * 1024.0)) / vt_dur.as_secs_f64();
+        let mib_per_sec = (total_bytes as f64 / (1024.0 * 1024.0)) / vt_dur.as_secs_f64();
 
         // 2. Snapshot extract (500 iters)
         let snap_iters = 500usize;
@@ -277,6 +288,35 @@ pub(super) fn run(opts: BenchCliOptions) -> Result<(), String> {
             black_box(&last_frame);
         }
         let snap_us = t1.elapsed().as_secs_f64() * 1_000_000.0 / snap_iters as f64;
+
+        // Keep the full extraction baseline. This second case measures a
+        // small interactive edit while every other row remains populated.
+        let mut viewport = crate::pty::BenchViewport::default();
+        black_box(viewport.snapshot(&mut term));
+        let edit_start = Instant::now();
+        for n in 0..snap_iters {
+            let edit = if n % 2 == 0 {
+                b"\x1b[20;10Ha"
+            } else {
+                b"\x1b[20;10Hb"
+            };
+            parser.advance(&mut term, edit);
+            black_box(viewport.snapshot(&mut term));
+        }
+        let edit_us = edit_start.elapsed().as_secs_f64() * 1_000_000.0 / snap_iters as f64;
+
+        parser.advance(&mut term, b"\x1b[50;1H");
+        let scroll_start = Instant::now();
+        for i in 0..snap_iters {
+            let line = if i % 2 == 0 {
+                b"\r\n\x1b[32mINFO\x1b[0m one"
+            } else {
+                b"\r\n\x1b[32mINFO\x1b[0m two"
+            };
+            parser.advance(&mut term, line);
+            black_box(viewport.snapshot(&mut term));
+        }
+        let scroll_us = scroll_start.elapsed().as_secs_f64() * 1_000_000.0 / snap_iters as f64;
 
         // 3. Canvas TextRuns (1000 iters)
         let run_iters = 1000usize;
@@ -436,9 +476,11 @@ pub(super) fn run(opts: BenchCliOptions) -> Result<(), String> {
         } = runtime.measure(step)?;
 
         if is_measured {
-            m_vt_mb.record(mb_per_sec);
+            m_vt_mib.record(mib_per_sec);
             m_vt_ms.record(vt_ms);
             m_snap.record(snap_us);
+            m_edit.record(edit_us);
+            m_scroll.record(scroll_us);
             m_runs.record(run_us);
             m_kitty.record(key_ns);
             m_prot.record(prot_ns);
@@ -467,7 +509,8 @@ pub(super) fn run(opts: BenchCliOptions) -> Result<(), String> {
     drop(audit_dir);
 
     let baseline_series = [
-        m_vt_mb, m_vt_ms, m_snap, m_runs, m_kitty, m_prot, m_policy, m_bus, m_lookup,
+        m_vt_mib, m_vt_ms, m_snap, m_edit, m_scroll, m_runs, m_kitty, m_prot, m_policy, m_bus,
+        m_lookup,
     ];
     let security_series = [
         m_fast,
@@ -524,10 +567,7 @@ pub(super) fn run(opts: BenchCliOptions) -> Result<(), String> {
         opts.warmup,
         opts.runs
     );
-    print_summary_table(
-        "Terminal Hot-Path Baseline (Pre-Edit Apples-to-Apples):",
-        &baseline_series,
-    );
+    print_summary_table("Terminal and workspace benchmarks", &baseline_series);
     print_summary_table("Execution-Security & Audit Scaling:", &security_series);
     println!("  AuditLog dropped events during bench: {dropped_audit}");
     Ok(())

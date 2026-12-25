@@ -195,9 +195,8 @@ impl EddaApp {
                                         exec_req,
                                         verdict,
                                         (
-                                            "Confirm privilege grant change".to_owned(),
-                                            "Privilege grant requires confirmation by policy"
-                                                .to_owned(),
+                                            app.ui_strings().grant_confirm.to_owned(),
+                                            app.ui_strings().grant_confirm_reason.to_owned(),
                                             format!("pane:{}:read_write", pane_id.0),
                                             vec![pane_id],
                                         ),
@@ -212,10 +211,7 @@ impl EddaApp {
                                     );
                                 }
                                 edda::execution::ExecutionDecision::Deny => {
-                                    app.show_toast(
-                                        "Privilege grant blocked by policy".to_owned(),
-                                        cx,
-                                    );
+                                    app.show_toast(app.ui_strings().grant_denied.to_owned(), cx);
                                 }
                             },
                         );
@@ -236,8 +232,8 @@ impl EddaApp {
                                 exec_req,
                                 verdict,
                                 (
-                                    "Confirm privilege grant change".to_owned(),
-                                    "Privilege grant requires confirmation by policy".to_owned(),
+                                    self.ui_strings().grant_confirm.to_owned(),
+                                    self.ui_strings().grant_confirm_reason.to_owned(),
                                     format!("pane:{}:read_write", pane_id.0),
                                     vec![pane_id],
                                 ),
@@ -253,7 +249,7 @@ impl EddaApp {
                             return;
                         }
                         edda::execution::ExecutionDecision::Deny => {
-                            self.show_toast("Privilege grant blocked by policy".to_owned(), cx);
+                            self.show_toast(self.ui_strings().grant_denied.to_owned(), cx);
                             return;
                         }
                     }

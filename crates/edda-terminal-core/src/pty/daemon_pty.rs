@@ -49,7 +49,7 @@ impl PtySession {
             cell_h,
         }: crate::pty::TerminalSize,
         scrollback_lines: usize,
-        wake_tx: async_channel::Sender<()>,
+        events: impl Into<crate::pty::PtyEvents>,
     ) -> Result<Self, String> {
         let (cols, rows, cell_w, cell_h, width_px, height_px) =
             normalize_size(cols, rows, cell_w, cell_h);
@@ -69,7 +69,7 @@ impl PtySession {
                 height_px,
             },
             scrollback_lines,
-            wake_tx,
+            events,
         )
     }
 
@@ -85,7 +85,7 @@ impl PtySession {
             height_px,
         }: AttachmentSize,
         scrollback_lines: usize,
-        wake_tx: async_channel::Sender<()>,
+        events: impl Into<crate::pty::PtyEvents>,
     ) -> Result<Self, String> {
         Self::from_daemon_attachment_with(
             title,
@@ -99,7 +99,7 @@ impl PtySession {
                 height_px,
             },
             scrollback_lines,
-            wake_tx,
+            events,
             attach_on_daemon,
         )
     }
@@ -116,12 +116,13 @@ impl PtySession {
             height_px,
         }: AttachmentSize,
         scrollback_lines: usize,
-        wake_tx: async_channel::Sender<()>,
+        events: impl Into<crate::pty::PtyEvents>,
         reattach_fn: F,
     ) -> Result<Self, String>
     where
         F: Fn(u64, u16, u16, u16, u16) -> Result<DaemonAttachment, String> + Send + 'static,
     {
+        let crate::pty::PtyEvents { wake_tx, palette } = events.into();
         let writer = super::writer::PtyWriter::for_remote(
             Box::new(DaemonPtyWriter::new(Arc::clone(&attachment.writer))),
             wake_tx.clone(),
@@ -160,6 +161,7 @@ impl PtySession {
         }));
 
         let listener = EddaEventListener {
+            device: crate::pty::device::Device::new(palette, cols, rows, width_px, height_px),
             writer: writer.clone(),
             textures: Arc::clone(&textures),
             retired_textures: Arc::clone(&retired_textures),

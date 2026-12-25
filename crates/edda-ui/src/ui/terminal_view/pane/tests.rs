@@ -352,6 +352,7 @@ fn snap_wide_col_start_includes_wide_char_from_second_cell() {
 
     let snap = TermSnapshot {
         generation: 1,
+        colors: Default::default(),
         title: String::new(),
         cursor_col: 0,
         cursor_row: 0,
@@ -371,14 +372,16 @@ fn snap_wide_col_start_includes_wide_char_from_second_cell() {
                     text: "a中x".to_owned(),
                     fg: TermColor::DefaultFg,
                     ..Default::default()
-                }],
+                }]
+                .into(),
             },
             TermLine {
                 spans: vec![TermSpan {
                     text: "👨‍💻 ok".to_owned(),
                     fg: TermColor::DefaultFg,
                     ..Default::default()
-                }],
+                }]
+                .into(),
             },
         ],
         images: Vec::new(),

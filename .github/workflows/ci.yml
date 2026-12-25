@@ -13,6 +13,9 @@ on:
       - 'plugins/**'
       - 'scripts/check-crates.sh'
       - 'scripts/check-architecture.py'
+      - 'scripts/check-install.py'
+      - 'scripts/input_latency.py'
+      - 'scripts/test_input_latency.py'
       - 'scripts/ui-smoke.sh'
       - 'build.rs'
       - 'release-plz.toml'
@@ -68,7 +71,7 @@ jobs:
             libwayland-dev libvulkan-dev \
             libfontconfig1-dev libfreetype6-dev \
             libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            pkg-config
+            pkg-config desktop-file-utils python3-gi gir1.2-glib-2.0
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -80,9 +83,14 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           python3 scripts/check-architecture.py
+          python3 -B scripts/test_input_latency.py
           cargo fmt --all -- --check
           bash -n scripts/check-crates.sh
           bash -n scripts/ui-smoke.sh
+
+      - name: Verify Linux desktop launchers
+        if: runner.os == 'Linux'
+        run: /usr/bin/python3 -B scripts/check-install.py
 
       - name: Verify macOS text rendering support
         if: runner.os == 'macOS'

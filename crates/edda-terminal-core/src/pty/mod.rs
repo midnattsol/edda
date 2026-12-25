@@ -2,6 +2,8 @@
 
 #[cfg(unix)]
 mod daemon_pty;
+mod device;
+pub use device::{PtyEvents, TerminalDefaults, TerminalPalette};
 mod extract;
 mod frame;
 pub use frame::trace_frame;
@@ -15,6 +17,9 @@ mod osc7;
 mod query;
 mod radar;
 mod reader;
+mod viewport;
+#[doc(hidden)]
+pub use viewport::Viewport as BenchViewport;
 
 pub use osc133::PtyTelemetryEvent;
 
@@ -74,7 +79,7 @@ impl KittyKeyboardFlags {
 }
 
 /// Color value stored in a terminal cell snapshot.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TermColor {
     #[default]
     DefaultFg,
@@ -159,27 +164,30 @@ pub enum DetectedLink {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Hash)]
 pub struct TermSpan {
     pub text: String,
     pub fg: TermColor,
     pub bg: Option<TermColor>,
     pub bold: bool,
     pub italic: bool,
+    pub dim: bool,
+    pub strikeout: bool,
     pub underline: TermUnderline,
     pub underline_color: Option<TermColor>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Immutable spans let successive viewport snapshots share unchanged rows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TermLine {
-    pub spans: Vec<TermSpan>,
+    pub spans: Arc<[TermSpan]>,
 }
 
 impl TermLine {
     pub fn plain_text(&self) -> String {
         let cap: usize = self.spans.iter().map(|s| s.text.len()).sum();
         let mut out = String::with_capacity(cap);
-        for span in &self.spans {
+        for span in self.spans.iter() {
             out.push_str(&span.text);
         }
         out
@@ -214,6 +222,7 @@ pub(super) fn next_snapshot_generation() -> u64 {
 #[derive(Clone)]
 pub struct TermSnapshot {
     pub generation: u64,
+    pub colors: TerminalDefaults,
     pub title: String,
     pub cursor_col: usize,
     pub cursor_row: usize,

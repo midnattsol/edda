@@ -29,8 +29,8 @@ impl EddaApp {
                         req,
                         verdict,
                         (
-                            "Confirm startup update check".to_owned(),
-                            "Startup update check requires confirmation by policy".to_owned(),
+                            app.ui_strings().update_confirm.to_owned(),
+                            app.ui_strings().update_confirm_reason.to_owned(),
                             target_url.to_owned(),
                             Vec::new(),
                         ),
@@ -91,8 +91,8 @@ impl EddaApp {
                     req,
                     verdict,
                     (
-                        "Confirm configuration reload".to_owned(),
-                        "Config reload requires confirmation by policy".to_owned(),
+                        self.ui_strings().reload_confirm.to_owned(),
+                        self.ui_strings().reload_confirm_reason.to_owned(),
                         "config.toml".to_owned(),
                         Vec::new(),
                     ),
@@ -102,7 +102,7 @@ impl EddaApp {
                 return;
             }
             edda::execution::ExecutionDecision::Deny => {
-                self.show_toast("Config reload blocked by policy".to_owned(), cx);
+                self.show_toast(self.ui_strings().reload_denied.to_owned(), cx);
                 return;
             }
         }
@@ -125,6 +125,7 @@ impl EddaApp {
         };
         let audit_changed = cfg.security.audit != self.config.security.audit;
         self.theme_idx = Theme::index_by_name(&cfg.theme);
+        self.theme().sync_terminal_palette(&self.terminal_palette);
         self.language = cfg.language;
         #[cfg(target_os = "macos")]
         mac_menu::refresh(self.language, cx);
@@ -137,6 +138,9 @@ impl EddaApp {
             session.set_scrollback_lines(effective_sb);
         }
         self.reconcile_group_profiles_against(&cfg.profiles);
+        if self.config.window.restore_session && !cfg.window.restore_session {
+            self.clear_workspace_checkpoint();
+        }
         self.config = cfg;
         self.sync_event_access(None);
         update_shared_security_config(&self.config);

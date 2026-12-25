@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 use rio_graphics::kitty_image_key;
 use rio_vt::crosswords::grid::Scroll;
 use rio_vt::crosswords::pos::{Column, Line};
-use rio_vt::crosswords::square::{ContentTag, Square};
+use rio_vt::crosswords::square::ContentTag;
+use rio_vt::crosswords::style::StyleFlags;
 use rio_vt::crosswords::{Crosswords, Mode};
 use rio_vt::event::EventListener;
 
@@ -193,7 +194,11 @@ impl PtySession {
     pub fn snapshot(&self) -> TermSnapshot {
         let snap = {
             let guard = self.lock_term();
-            self.snapshot_locked(&guard)
+            let offset = guard.display_offset() as i32;
+            let lines = (0..guard.screen_lines())
+                .map(|r| extract_line(&guard, Line(r as i32 - offset), guard.columns()))
+                .collect();
+            self.snapshot_locked(&guard, lines)
         };
         self.finish_snapshot(snap)
     }
@@ -215,9 +220,12 @@ impl PtySession {
         snap
     }
 
-    pub(super) fn snapshot_locked(&self, guard: &Crosswords<EddaEventListener>) -> TermSnapshot {
+    pub(super) fn snapshot_locked(
+        &self,
+        guard: &Crosswords<EddaEventListener>,
+        lines: Vec<TermLine>,
+    ) -> TermSnapshot {
         let exited = self.exited.load(Ordering::Acquire);
-        let cols = guard.columns();
         let rows = guard.screen_lines();
         let display_offset = guard.display_offset();
         let history_size = guard.history_size();
@@ -225,18 +233,14 @@ impl PtySession {
         let cursor_visible =
             display_offset == 0 && !exited && guard.mode().contains(Mode::SHOW_CURSOR);
 
-        let mut lines = Vec::with_capacity(rows);
-        let offset_i32 = display_offset as i32;
-        for row in 0..rows {
-            let line_idx = Line(row as i32 - offset_i32);
-            lines.push(extract_line(guard, line_idx, cols));
-        }
-
         // Collect visible Kitty & Sixel/iTerm2 image placements in stable absolute row space.
         let viewport_top_abs =
             guard.lines_evicted() as i64 + history_size as i64 - display_offset as i64;
         let mut images = Vec::new();
-        if let Ok(mut tex_map) = self.textures.lock() {
+        if !(guard.graphics.kitty_placements.is_empty()
+            && guard.graphics.atlas_placements.is_empty())
+            && let Ok(mut tex_map) = self.textures.lock()
+        {
             for p in guard.graphics.kitty_placements.values() {
                 let key = kitty_image_key(p.image_id);
                 let Some((img, exposed)) = tex_map.get_mut(&key) else {
@@ -281,6 +285,7 @@ impl PtySession {
 
         TermSnapshot {
             generation: super::next_snapshot_generation(),
+            colors: super::TerminalDefaults::from_colors(guard.colors()),
             title: String::new(),
             cursor_col: cursor.col.0,
             cursor_row: cursor.row.0.max(0) as usize,
@@ -330,6 +335,7 @@ pub(super) fn plain_line_effective_cols<T: EventListener>(
         }
         if !matches!(sq.content_tag(), ContentTag::Codepoint)
             || (matches!(sq.c(), ' ' | '\0') && sq.extras_id_checked().is_none())
+            || (row.has_styles && term.grid.style_of(&sq).flags.contains(StyleFlags::HIDDEN))
         {
             effective -= 1;
             continue;
