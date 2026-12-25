@@ -1,5 +1,5 @@
-//! A searchable recipient list and a separate review step. No grants are
-//! installed while searching, moving back or changing options.
+//! The recipient list and the permission controls share one draft. Only an
+//! explicit Apply changes the live grant.
 use super::*;
 use crate::app::pane_access::{InputAccess, PaneAccess, ReadAccess};
 use crate::config::{ControlConfig, ControlScope};
@@ -122,10 +122,10 @@ pub(super) struct AccessEditor {
     clients: Vec<Client>,
     filtered: Vec<usize>,
     selected: Option<usize>,
-    review: Option<Client>,
+    chosen: Option<usize>,
     loading: Option<gpui::Task<()>>,
     scroll: ds::scrollbar::ScrollArea,
-    review_scroll: gpui::ScrollHandle,
+    permissions_scroll: ds::scrollbar::ScrollArea,
 }
 
 fn is_custom(access: PaneAccess) -> bool {
@@ -164,25 +164,28 @@ impl AccessEditor {
             clients: Vec::new(),
             filtered: Vec::new(),
             selected: None,
-            review: None,
+            chosen: None,
             loading: None,
             scroll: Default::default(),
-            review_scroll: gpui::ScrollHandle::new(),
+            permissions_scroll: Default::default(),
         }
     }
 
+    fn chosen(&self) -> Option<&Client> {
+        self.chosen.and_then(|index| self.clients.get(index))
+    }
+
     fn choose(&mut self, index: usize) {
+        let Some(pos) = self.filtered.iter().position(|&i| i == index) else {
+            return;
+        };
         let Some(client) = self.clients.get(index) else {
             return;
         };
         self.draft.agent = client.fp;
-        self.review = Some(client.clone());
-        self.review_scroll = gpui::ScrollHandle::new();
-        self.selected = self.filtered.iter().position(|&i| i == index);
-    }
-
-    fn back(&mut self) -> bool {
-        self.review.take().is_some()
+        self.chosen = Some(index);
+        self.selected = Some(pos);
+        self.scroll.handle.scroll_to_item(pos);
     }
 }
 
@@ -204,6 +207,10 @@ impl EddaApp {
             self.show_toast(strings(self.language()).access_disabled.to_owned(), cx);
             return;
         }
+        if self.control_socket_path().is_none() {
+            self.show_toast(strings(self.language()).access_unavailable.to_owned(), cx);
+            return;
+        }
         let current =
             (self.pane_grant_scope(id) != CapabilityScope::None).then(|| self.access_options(id));
         let mut menu = ContextMenuState::new(ContextMenuTarget::Pane(id), Point::default());
@@ -219,28 +226,31 @@ impl EddaApp {
         cx.notify();
     }
 
-    fn back_from_access(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editor_mut().is_some_and(AccessEditor::back) {
-            window.focus(&self.focus, cx);
-            cx.notify();
-        } else {
-            self.close_access(window, cx);
-        }
-    }
-
     fn apply_access(&mut self, revoke: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editor) = self.editor_mut() else {
             return;
         };
         let (id, draft) = (editor.id, editor.draft);
+        let chosen = editor.chosen();
         let scope = if revoke {
             CapabilityScope::None
         } else {
-            if editor.review.is_none() || !allowed(draft, &self.config.control) {
+            let Some(chosen) = chosen else { return };
+            let terminal = chosen.terminal.then_some(chosen.pane).flatten();
+            if draft.agent != chosen.fp || !allowed(draft, &self.config.control) {
                 return;
             }
-            if !draft.matches(draft.agent.map(|fp| fp.pid)) {
-                self.back_from_access(window, cx);
+            let pid = draft.agent.map(|fp| fp.pid);
+            let attached = terminal.is_none_or(|pane| {
+                std::iter::once(&*self)
+                    .chain(self.other_windows(cx).into_iter().map(|(_, view)| view))
+                    .any(|app| {
+                        app.control_socket_path() == self.control_socket_path()
+                            && app.panes.get(&pane).and_then(|session| session.shell_pid()) == pid
+                    })
+            });
+            if !attached || !draft.matches(pid) {
+                window.focus(&self.focus, cx);
                 self.load_access_clients(cx);
                 self.show_toast(strings(self.language()).access_lost.to_owned(), cx);
                 return;
@@ -257,26 +267,40 @@ impl EddaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let search = self.focus.is_focused(window);
         let Some(editor) = self.editor_mut() else {
             return false;
         };
         let key = &event.keystroke;
         let mods = key.modifiers;
         let primary = mods.control || mods.platform;
-        let review = editor.review.is_some();
         match key.key.as_str() {
-            "escape" if !event.is_held => self.back_from_access(window, cx),
-            "enter" if review && primary && !event.is_held => self.apply_access(false, window, cx),
-            "r" if !review && primary && !event.is_held => self.load_access_clients(cx),
-            "tab" | "left" | "up" | "right" | "down" if review => {
+            "escape" if !event.is_held => self.close_access(window, cx),
+            "enter" if primary && !event.is_held => self.apply_access(false, window, cx),
+            "r" if primary && !event.is_held => {
+                window.focus(&self.focus, cx);
+                self.load_access_clients(cx);
+            }
+            "f" if primary => window.focus(&self.focus, cx),
+            "up" | "down" | "pageup" | "pagedown" if search => {
+                let delta = match key.key.as_str() {
+                    "pageup" => -5,
+                    "pagedown" => 5,
+                    "up" => -1,
+                    _ => 1,
+                };
+                editor.navigate(delta);
+                cx.notify();
+            }
+            "tab" | "left" | "up" | "right" | "down" if !search || key.key == "tab" => {
                 if mods.shift || matches!(key.key.as_str(), "left" | "up") {
                     window.focus_prev(cx);
                 } else {
                     window.focus_next(cx);
                 }
-                ds::surface::follow_focus(&editor.review_scroll, window, cx);
+                ds::surface::follow_focus(&editor.permissions_scroll.handle, window, cx);
             }
-            _ if review => {}
+            _ if !search => {}
             "enter" if !event.is_held => {
                 if let Some(index) = editor
                     .selected
@@ -286,17 +310,6 @@ impl EddaApp {
                     editor.choose(index);
                     cx.notify();
                 }
-            }
-            "up" | "down" | "tab" | "pageup" | "pagedown" => {
-                let delta = match key.key.as_str() {
-                    "pageup" => -5,
-                    "pagedown" => 5,
-                    "up" => -1,
-                    "tab" if mods.shift => -1,
-                    _ => 1,
-                };
-                editor.navigate(delta);
-                cx.notify();
             }
             _ => {
                 let result = editor.input.handle_key(event, cx);

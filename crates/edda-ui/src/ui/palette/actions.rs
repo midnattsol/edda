@@ -45,12 +45,9 @@ pub fn execute_action(
         }
         PaletteAction::Copy => on_active_pane(app, cx, EddaApp::copy_plain_text),
         PaletteAction::CopyPaneId(id) => app.copy_pane_id(id, cx),
+        PaletteAction::CopyPaneReference(id) => app.copy_pane_reference(id, cx),
         PaletteAction::OpenPaneAccess(id) => app.open_pane_access(id, window, cx),
-        PaletteAction::GoToPane(id) => {
-            if let Some(idx) = app.tabs.iter().position(|tab| tab.root.contains(id)) {
-                app.focus_tab_and_pane(idx, id, window, cx);
-            }
-        }
+        PaletteAction::GoToPane(id) => app.go_to_pane(id, window, cx),
         PaletteAction::CopyForLlm => {
             app.copy_for_llm(cx);
         }

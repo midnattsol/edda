@@ -74,9 +74,11 @@ impl EddaApp {
     }
 
     pub(super) fn alloc_id(&mut self) -> u64 {
-        let id = self.next_id;
-        self.next_id += 1;
-        id
+        // All windows route pane requests through one Tieline endpoint.
+        // Never reuse a number when a window closes or control restarts.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
     }
 
     pub(super) fn update_cell_width(&mut self, cx: &App) {
@@ -93,6 +95,57 @@ impl EddaApp {
 
     pub fn active_pane_id(&self) -> Option<PaneId> {
         self.tabs.get(self.active_tab).map(|t| t.focused_pane)
+    }
+
+    /// Only windows in this GPUI application share the control endpoint.
+    /// Skip our handle before asking GPUI for its root. The current window
+    /// is borrowed during input dispatch and GPUI cannot read it then.
+    pub(crate) fn other_windows<'a>(
+        &self,
+        cx: &'a Context<Self>,
+    ) -> Vec<(gpui::WindowHandle<Self>, &'a Self)> {
+        let mut windows: Vec<_> = cx
+            .windows()
+            .into_iter()
+            .filter(|handle| handle.window_id() != self.gpui_window_id)
+            .filter_map(|handle| {
+                let handle = handle.downcast::<Self>()?;
+                let entity = handle.entity(&**cx).ok()?;
+                Some((handle, entity.read(cx)))
+            })
+            .collect();
+        windows.sort_by_key(|(_, app)| app.window_id);
+        windows
+    }
+
+    pub(crate) fn window_label(&self) -> String {
+        format!("{} {}", self.ui_strings().window_label, self.window_id)
+    }
+
+    pub(crate) fn pane_hint(&self, id: PaneId) -> String {
+        format!("{} · #{}", self.window_label(), id.0)
+    }
+
+    pub(crate) fn go_to_pane(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(idx) = self.tabs.iter().position(|tab| tab.root.contains(id)) {
+            self.focus_tab_and_pane(idx, id, window, cx);
+            return;
+        }
+        let handle = self
+            .other_windows(cx)
+            .into_iter()
+            .find_map(|(handle, app)| app.panes.contains_key(&id).then_some(handle));
+        if let Some(handle) = handle {
+            let _ = handle.update(cx, |app, window, cx| {
+                if let Some(idx) = app.tabs.iter().position(|tab| tab.root.contains(id)) {
+                    if app.mission_control.is_some() && app.context_menu.is_none() {
+                        app.toggle_mission_control(cx);
+                    }
+                    app.focus_tab_and_pane(idx, id, window, cx);
+                    window.activate_window();
+                }
+            });
+        }
     }
 
     pub(crate) fn control_socket_path(&self) -> Option<&std::path::Path> {

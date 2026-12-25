@@ -90,7 +90,7 @@ edda ctl [--socket <path>] [--idempotency-key KEY] <subcommand>
 |---|---|
 | `edda ctl id` or `edda ctl whoami` | Show the instance PID, socket, service ID, window and calling pane. `caller_pane_id` is null if the caller cannot be matched to a live pane. |
 | `edda ctl describe` | Print the `tieline/1` capability manifest |
-| `edda ctl list` | List accessible tabs, panes, CWDs, grants, and live activity |
+| `edda ctl list` | List accessible panes with their service, window and pane IDs, tab, CWD, grants and live activity |
 | `edda ctl status [pane_id]` | Read live status and a redacted output tail |
 | `edda ctl read [pane_id] [--lines N] [--cursor C] [--max-bytes B] [--forward] [--raw]` | Read pane output (Secret Shield redacted by default; incremental `--cursor`) |
 | `edda ctl wait [pane_id] [--until idle\|needs_input\|agent:<state>\|match:<pat>] [--after-turn N] [--timeout S]` | Block (1–300s) with streaming progress until condition matches |
@@ -101,6 +101,8 @@ edda ctl [--socket <path>] [--idempotency-key KEY] <subcommand>
 | `edda ctl notify [--pane <id>] <message>` | Show an in-app toast notification |
 
 > `status`, `read`, `wait`, `split`, and `notify` default to `$EDDA_PANE_ID` when `pane_id` / `--pane` is omitted.
+
+Pane numbers are unique across windows in a running Edda process. Separate processes can both have a pane numbered `1`. Run `edda ctl id` in the source terminal to check the socket and service. The UI’s **Copy Tieline reference** action copies the target as JSON with `service_id`, `window_id` and `pane_id`. Use the pane number on the corresponding service. Check the identity again after a restart.
 
 ---
 

@@ -30,9 +30,25 @@ impl EddaApp {
         if self.panes.contains_key(&pane) {
             cx.write_to_clipboard(ClipboardItem::new_string(pane.0.to_string()));
             self.show_toast(
-                format!("{} · #{}", self.ui_strings().copied_pane_id, pane.0),
+                format!(
+                    "{} · {}",
+                    self.ui_strings().copied_pane_id,
+                    self.pane_hint(pane)
+                ),
                 cx,
             );
+        }
+    }
+
+    pub(crate) fn copy_pane_reference(&mut self, pane: PaneId, cx: &mut Context<Self>) {
+        if self.panes.contains_key(&pane) {
+            let reference = serde_json::json!({
+                "service_id": crate::control::service_id(std::process::id()),
+                "window_id": self.window_id,
+                "pane_id": pane.0,
+            });
+            cx.write_to_clipboard(ClipboardItem::new_string(reference.to_string()));
+            self.show_toast(self.ui_strings().copied_pane_ref.to_owned(), cx);
         }
     }
 

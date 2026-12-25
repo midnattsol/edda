@@ -138,7 +138,7 @@ pub(super) fn render_card_context_menu(
         .child(row_item(
             "mc-cm-copy-pane-id",
             s.copy_pane_id.into(),
-            &format!("#{}", pane_id.0),
+            &app.pane_hint(pane_id),
             false,
             Box::new(move |this, _, cx| this.copy_pane_id(pane_id, cx)),
         ))

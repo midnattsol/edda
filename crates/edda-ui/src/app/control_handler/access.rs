@@ -21,7 +21,7 @@ impl EddaApp {
             return;
         }
         let (ctrl_tx, ctrl_rx) = async_channel::bounded::<PendingControlRequest>(32);
-        match ControlServer::start(ctrl_tx) {
+        match ControlServer::start_for_window(ctrl_tx, self.window_id) {
             Ok(server) => {
                 self.control_server = Some(server);
                 self.sync_event_access(None);

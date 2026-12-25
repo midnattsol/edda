@@ -58,12 +58,22 @@ struct SharedControlServer {
 }
 
 impl SharedControlServer {
-    fn register_window(&self, tx: async_channel::Sender<PendingControlRequest>) -> u64 {
-        let id = self.next_window_id.fetch_add(1, Ordering::Relaxed);
-        if let Ok(mut guard) = self.windows.lock() {
-            guard.push((id, tx));
+    fn register_window(
+        &self,
+        tx: async_channel::Sender<PendingControlRequest>,
+        requested: Option<u64>,
+    ) -> Result<u64, String> {
+        let mut windows = self
+            .windows
+            .lock()
+            .map_err(|_| "window registry unavailable")?;
+        let id = requested.unwrap_or_else(|| self.next_window_id.load(Ordering::Relaxed));
+        if id == 0 || id == u64::MAX || windows.iter().any(|(wid, _)| *wid == id) {
+            return Err(format!("invalid or duplicate window ID {id}"));
         }
-        id
+        self.next_window_id.fetch_max(id + 1, Ordering::Relaxed);
+        windows.push((id, tx));
+        Ok(id)
     }
 
     fn unregister_window(&self, window_id: u64) {
@@ -186,38 +196,63 @@ pub struct ControlServer {
 }
 
 impl ControlServer {
+    #[cfg(test)]
     fn attach(
         shared: Arc<SharedControlServer>,
         tx: async_channel::Sender<PendingControlRequest>,
     ) -> Self {
+        Self::attach_window(shared, tx, None).unwrap()
+    }
+
+    fn attach_window(
+        shared: Arc<SharedControlServer>,
+        tx: async_channel::Sender<PendingControlRequest>,
+        requested: Option<u64>,
+    ) -> Result<Self, String> {
         // One independent observation stream per window. Match the routing
         // working set, not the much smaller event history.
         let statuses = shared.event_bus.changes(PANE_WINDOW_CACHE_CAP);
-        let window_id = shared.register_window(tx);
-        Self {
+        let window_id = shared.register_window(tx, requested)?;
+        Ok(Self {
             shared,
             window_id,
             statuses,
-        }
+        })
     }
 
     /// Starts or attaches to the process-wide `tieline/1` server at `$XDG_RUNTIME_DIR/tieline/edda-<pid>.sock`
     /// with an atomic `$XDG_RUNTIME_DIR/edda.sock` symlink and `EventBus` pub-sub.
     pub fn start(tx: async_channel::Sender<PendingControlRequest>) -> Result<Self, String> {
+        Self::start_inner(tx, None)
+    }
+
+    /// Keep events, retries and routing aligned with the UI even if control
+    /// was enabled after the window opened, or disabled and enabled again.
+    pub fn start_for_window(
+        tx: async_channel::Sender<PendingControlRequest>,
+        window_id: u64,
+    ) -> Result<Self, String> {
+        Self::start_inner(tx, Some(window_id))
+    }
+
+    fn start_inner(
+        tx: async_channel::Sender<PendingControlRequest>,
+        requested: Option<u64>,
+    ) -> Result<Self, String> {
         static ROUTER: OnceLock<Mutex<Option<Weak<SharedControlServer>>>> = OnceLock::new();
         let slot_lock = ROUTER.get_or_init(|| Mutex::new(None));
         let mut slot = slot_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(shared) = slot.as_ref().and_then(Weak::upgrade) {
-            return Ok(Self::attach(shared, tx));
+            return Self::attach_window(shared, tx, requested);
         }
 
         let dir = runtime_dir();
         ensure_secure_runtime_dir(&dir)?;
         let shared = Self::bind_shared(&dir, &tieline::tieline_runtime_dir())?;
         *slot = Some(Arc::downgrade(&shared));
-        Ok(Self::attach(shared, tx))
+        Self::attach_window(shared, tx, requested)
     }
 
     #[cfg(test)]
@@ -227,7 +262,7 @@ impl ControlServer {
         tx: async_channel::Sender<PendingControlRequest>,
     ) -> Result<Self, String> {
         let shared = Self::bind_shared(symlink_dir, tieline_dir)?;
-        Ok(Self::attach(shared, tx))
+        Self::attach_window(shared, tx, None)
     }
 
     fn bind_shared(

@@ -1,6 +1,26 @@
 use super::*;
 
 #[test]
+fn window_identity_survives_late_registration_and_reconnection() {
+    let dir = std::env::temp_dir().join(format!("edda-window-ids-{}", std::process::id()));
+    let channel = || async_channel::unbounded::<PendingControlRequest>().0;
+    std::fs::create_dir_all(&dir).unwrap();
+    let first = ControlServer::start_in_dir(&dir, &dir.join("tieline"), channel()).unwrap();
+    let attach = |id| ControlServer::attach_window(first.shared.clone(), channel(), Some(id));
+    let seventh = attach(7).unwrap();
+    assert_eq!(seventh.retry_cache().0, 7);
+    assert!(attach(7).is_err());
+    assert!(attach(0).is_err());
+    let another = ControlServer::attach(first.shared.clone(), channel());
+    assert_eq!(another.retry_cache().0, 8);
+    drop(seventh);
+    let again = attach(7).unwrap();
+    assert_eq!(again.retry_cache().0, 7);
+    drop((again, another, first));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn control_router_aggregates_list_and_routes_pane_targeted_requests() {
     let dir = std::env::temp_dir().join(format!("edda-router-test-{}", std::process::id()));
     let tieline_dir = dir.join("tieline");

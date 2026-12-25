@@ -233,7 +233,7 @@ impl EddaApp {
                     return;
                 }
                 if !snippets_only {
-                    state.add_panes(app);
+                    state.add_panes(app, cx);
                 }
                 app.palette = Some(state);
                 cx.notify();

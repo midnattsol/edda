@@ -73,11 +73,11 @@ Open the command palette with `Ctrl+Shift+P` (`Cmd+Shift+P` on macOS).
 
 | Type | Result |
 |---|---|
-| `id` | Press `Enter` to copy the active pane ID, or select a pane by its tab and split position. |
-| `#12` | Jump to pane 12 across tabs. |
+| `id` | Press `Enter` to copy the active pane number, choose **Copy Tieline reference** for the service, window and pane IDs, or find a pane by window, tab and split position. |
+| `#12` | Jump to pane 12 across tabs and windows of this Edda instance. |
 | `permissions` | With local control enabled, open [AI Access](configuration.md#right-click-and-pane-access) for this pane. |
 
-In **AI Access**, filter clients by app, tab, PID or source pane ID. Use `↑` and `↓` to choose a result, `Enter` to review and `Esc` to go back. Use `Tab` and `Shift+Tab` to move between controls, `Ctrl+Enter` to apply and `Ctrl+R` to refresh the client list.
+In **AI Access**, filter applications and terminals by name, tab, PID or source pane ID. Use `↑` and `↓` to move through results and `Enter` to select one. Use `Tab` and `Shift+Tab` to move between controls, `Ctrl+F` to return to search and `Ctrl+R` to refresh. Press `Ctrl+Enter` to apply or `Esc` to cancel.
 
 ---
 

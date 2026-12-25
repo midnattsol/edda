@@ -199,6 +199,7 @@ pub struct EddaApp {
     )>,
     pending_close_gen: u64,
     pub window_id: u64,
+    gpui_window_id: gpui::WindowId,
     pub protection_epoch: u64,
     pub protection_details_open: bool,
     pub pending_protection_confirm: Option<PendingProtectionConfirm>,
@@ -247,7 +248,6 @@ pub struct EddaApp {
     pub(crate) ime_marked_text: Option<String>,
     last_primary: Option<Arc<str>>,
     wake_tx: async_channel::Sender<()>,
-    next_id: u64,
     pub focus: FocusHandle,
     /// A tab click gives the next key priority over an alternate-screen app.
     pub clicked_tab_id: Option<u64>,

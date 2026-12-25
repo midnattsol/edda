@@ -352,7 +352,7 @@ pub(super) fn populate_pane_menu(
         ))
         .child(parent_item!(rows, parent_tab_stop, cx, mono_font, t;
             "ctx-copy-pane-id",
-            s.copy_pane_id, format!("#{}", pane_id.0), true, false, true,
+            s.copy_pane_id, app.pane_hint(pane_id), true, false, true,
             Box::new(move |this, _, cx| this.copy_pane_id(pane_id, cx)),
         ));
 

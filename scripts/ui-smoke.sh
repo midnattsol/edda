@@ -158,11 +158,23 @@ weston --config="$HOME/weston.ini" --backend=x11 --renderer=pixman --width=480 -
 compositor=$!
 win=$(timeout 10 xdotool search --sync --onlyvisible --limit 1 --class 'Weston Compositor')
 xdotool windowfocus "$win"
+printf ': > "$HOME/shell-ready"\n' >"$HOME/.bashrc"
 WAYLAND_DISPLAY=edda-test "$bin" -w "$HOME" >"$out/edda.log" 2>&1 &
 app=$!
 keys() { xdotool key --delay 140 "$@"; sleep .2; }
 capture() { sleep .3; kill -0 "$app"; timeout 5 import -window "$win" "$out/$1.png"; }
-sleep 2.5
+# The shell can be ready before the first frame on a cold graphics cache.
+# A blank Weston surface is a single color and won't receive keystrokes.
+colors=0
+for _ in {1..100}; do
+    kill -0 "$app"
+    if [[ -e "$HOME/shell-ready" ]]; then
+        colors=$(timeout 5 import -window "$win" -format '%k' info:)
+        if (( colors > 1 )); then break; fi
+    fi
+    sleep .2
+done
+(( colors > 1 ))
 xdotool windowactivate "$win" 2>/dev/null || xdotool windowfocus "$win"
 xdotool mousemove --window "$win" 240 160 click 1
 sleep .8
@@ -359,8 +371,8 @@ if command -v wl-paste >/dev/null 2>&1; then
     test "$copied" = "$expected"
 fi
 
-# The ctl commands above register this shell. Pick it, review and go back.
-# Neither entering review nor dismissing the dialog may install a grant.
+# Pick the registered shell, return to search and close the single dialog.
+# Selecting a recipient must not install a grant.
 keys ctrl+shift+p
 sleep .4
 xdotool type --delay 35 'permissions'
@@ -369,9 +381,9 @@ sleep .4
 xdotool type --delay 35 "$$"
 capture access-clients
 keys Return
-capture access-review
-keys Escape
-capture access-back
+capture access-selected
+keys ctrl+f ctrl+u
+capture access-search
 keys Escape
 "$bin" ctl list >"$out/ctl-after-cancel.json"
 grep -q '"access": null' "$out/ctl-after-cancel.json"
@@ -559,6 +571,28 @@ if command -v wl-copy >/dev/null 2>&1; then
     sleep .3
     keys Escape
 fi
+
+# All windows served by one Tieline endpoint must have disjoint pane IDs.
+keys ctrl+shift+n
+for _ in {1..30}; do
+    kill -0 "$app"
+    "$bin" ctl list >"$out/ctl-windows.json"
+    if [[ $(grep '"window_id":' "$out/ctl-windows.json" | sort -u | wc -l) -ge 2 ]]; then
+        break
+    fi
+    sleep .2
+done
+awk -v service="edda@$app" '
+    /"window_id":/ { windows[$2+0]=1 }
+    /"service_id":/ { if (!index($2, "\"" service "\"")) exit 1; services++ }
+    /"pane_id":/ { if (panes[$2+0]++) exit 1; count++ }
+    END { if (length(windows) < 2 || count != services || count < 2) exit 1 }
+' "$out/ctl-windows.json"
+keys ctrl+shift+p
+sleep .4
+xdotool type --delay 35 'id'
+capture pane-ids-across-windows
+keys Escape
 
 kill -0 "$app"
 # Graceful shutdown + zero orphan process verification under this isolated profile.

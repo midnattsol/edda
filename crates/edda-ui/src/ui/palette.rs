@@ -42,6 +42,7 @@ pub enum PaletteAction {
     Copy,
     CopyForLlm,
     CopyPaneId(PaneId),
+    CopyPaneReference(PaneId),
     OpenPaneAccess(PaneId),
     GoToPane(PaneId),
     PasteRedacted,

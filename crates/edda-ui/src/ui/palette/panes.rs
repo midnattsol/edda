@@ -1,12 +1,22 @@
 use super::*;
 
 impl PaletteState {
-    pub(crate) fn add_panes(&mut self, app: &EddaApp) {
+    pub(crate) fn add_panes(&mut self, app: &EddaApp, cx: &Context<EddaApp>) {
+        let panes = std::iter::once(app)
+            .chain(app.other_windows(cx).into_iter().map(|(_, view)| view))
+            .flat_map(|view| {
+                let window = view.window_label();
+                crate::ui::titlebar::pane_locations(view)
+                    .into_iter()
+                    .map(move |(id, name)| (id, format!("{window} · {name}")))
+            })
+            .collect();
         self.add_pane_entries(
             app.language(),
             app.active_pane_id(),
+            app.window_id,
             app.config.control.enabled,
-            crate::ui::titlebar::pane_locations(app),
+            panes,
         );
     }
 
@@ -14,6 +24,7 @@ impl PaletteState {
         &mut self,
         lang: Language,
         active: Option<PaneId>,
+        window_id: u64,
         control: bool,
         panes: Vec<(PaneId, String)>,
     ) {
@@ -21,12 +32,17 @@ impl PaletteState {
         if let Some(id) = active {
             let mut copy = PaletteEntry::new(
                 s.copy_pane_id,
-                format!("#{}", id.0),
+                format!("{} {window_id} · #{}", s.window_label, id.0),
                 PaletteAction::CopyPaneId(id),
             );
             copy.search_key.push_str("\0id panel\0panel id\0pane id");
             self.entries.push(copy);
             if control {
+                self.entries.push(PaletteEntry::new(
+                    s.copy_pane_ref,
+                    crate::control::service_id(std::process::id()),
+                    PaletteAction::CopyPaneReference(id),
+                ));
                 let mut access = PaletteEntry::new(
                     s.pal_pane_access,
                     format!("{} #{}", s.pane_label, id.0),
@@ -70,9 +86,11 @@ impl PaletteState {
         }
         let mut panes = Vec::new();
         let mut overview = None;
+        let mut reference = None;
         for (i, entry) in self.entries.iter().enumerate() {
             match entry.action {
                 PaletteAction::CopyPaneId(_) if all => self.filtered.push(i),
+                PaletteAction::CopyPaneReference(_) if all => reference = Some(i),
                 PaletteAction::ToggleMissionControl if all => overview = Some(i),
                 PaletteAction::GoToPane(id)
                     if number.is_none_or(|n| id.0.to_string().starts_with(n)) =>
@@ -90,6 +108,7 @@ impl PaletteState {
             return false;
         }
         self.filtered.extend(overview);
+        self.filtered.extend(reference);
         self.filtered.extend(panes);
         true
     }
@@ -105,6 +124,7 @@ mod tests {
             palette.add_pane_entries(
                 lang,
                 Some(PaneId(31)),
+                2,
                 true,
                 vec![
                     (PaneId(31), "edda · left".into()),
@@ -112,9 +132,9 @@ mod tests {
                 ],
             );
             for (query, count) in [
-                ("id", 4),
-                ("pane id", 4),
-                ("id del panel", 4),
+                ("id", 5),
+                ("pane id", 5),
+                ("id del panel", 5),
                 ("EDDA · ri", 1),
                 ("#3", 2),
                 ("permisos", if lang == Language::Es { 2 } else { 1 }),
@@ -130,7 +150,15 @@ mod tests {
                             palette.selected_action(),
                             Some(PaletteAction::CopyPaneId(PaneId(31)))
                         ));
-                        assert_eq!(palette.entries[palette.filtered[0]].hint.as_ref(), "#31");
+                        assert!(
+                            palette.entries[palette.filtered[0]]
+                                .hint
+                                .ends_with("2 · #31")
+                        );
+                        assert!(matches!(
+                            palette.entries[palette.filtered[2]].action,
+                            PaletteAction::CopyPaneReference(PaneId(31))
+                        ));
                         assert!(matches!(
                             palette.entries[palette.filtered[1]].action,
                             PaletteAction::ToggleMissionControl
@@ -155,6 +183,7 @@ mod tests {
         palette.add_pane_entries(
             Language::Es,
             Some(PaneId(3)),
+            1,
             false,
             vec![(PaneId(3), "edda".into())],
         );

@@ -38,7 +38,7 @@ impl EddaApp {
                     "protected_tabs": protected_tabs,
                     "instance_pid": instance_pid,
                     "socket_path": socket_path,
-                    "service_id": format!("edda@{instance_pid}"),
+                    "service_id": crate::control::service_id(instance_pid),
                     "window_id": self.window_id,
                 }))
             }
@@ -104,6 +104,8 @@ impl EddaApp {
                         });
                         accessible.push(json!({
                             "pane_id": pane_id.0,
+                            "window_id": self.window_id,
+                            "service_id": crate::control::service_id(std::process::id()),
                             "tab_index": tab_idx,
                             "active": tab_idx == self.active_tab && tab.focused_pane == pane_id,
                             "title": title,
@@ -425,7 +427,7 @@ pub(super) fn build_whoami_payload(
     serde_json::json!({
         "instance_pid": instance_pid,
         "socket_path": socket_path.map(|p| p.to_string_lossy().into_owned()),
-        "service_id": format!("edda@{instance_pid}"),
+        "service_id": crate::control::service_id(instance_pid),
         "window_id": window_id,
         "caller_pane_id": caller_pane.map(|p| p.0),
         "peer_pid": peer_pid,

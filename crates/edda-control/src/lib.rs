@@ -18,6 +18,11 @@ pub use protocol::{
 };
 pub use server::ControlServer;
 
+/// Process-qualified Tieline alias, also valid when the hub lists just `edda`.
+pub fn service_id(instance_pid: u32) -> String {
+    format!("edda@{instance_pid}")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ControlScope {
